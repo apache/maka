@@ -27,6 +27,7 @@ import {
   type Signal,
   type ViewRef,
 } from 'nsh';
+import { moveArrayItem } from '../dragDropCore';
 import type {
   QuoteRef,
   ResourceUpdate,
@@ -41,6 +42,7 @@ import type {
   WorkspacePath,
 } from '../../../../../packages/plugin-sdk/src/index.js';
 import type {
+  WorkspaceAttachmentPreview,
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
@@ -56,6 +58,7 @@ import type { DiffReviewBridge } from '../CurrentDiff';
 import type { Host } from '../host';
 import type { ImagePreview } from '../ImageThumbnail';
 import type { ViewerImage } from '../ImageViewer';
+import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { tr } from '../locale';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
@@ -75,6 +78,7 @@ import {
   createWorkspaceFiles,
   externalBasename,
   filePathKey,
+  isExternalFilePath,
   isWorkspacePath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
@@ -84,23 +88,37 @@ export type ResourceSection = 'launchpad' | 'files' | 'changes' | 'terminals' | 
 
 export type StageSectionTab = 'launchpad' | 'files' | 'changes' | 'terminals';
 
+export type StageScope =
+  | { readonly kind: 'session'; readonly sessionId: string }
+  | { readonly kind: 'root' };
+
 export type ResourceTab = {
   instance: number;
   identity: string;
-  sessionId: string;
   title: string;
 } & (
-  | { kind: 'file'; model: CurrentFileModel }
-  | { kind: 'diff'; model: CurrentDiffModel }
-  | { kind: 'image'; image: Pick<ImagePreview, 'uri'> }
-  | { kind: 'terminal'; model: TerminalModel }
+  | { kind: 'file'; sessionId: string; model: CurrentFileModel }
+  | { kind: 'diff'; sessionId: string; model: CurrentDiffModel }
+  | {
+      kind: 'image';
+      sessionId: string;
+      image: Pick<ImagePreview, 'uri'> & {
+        title?: string;
+        externalUrl?: string;
+        hostname?: string;
+      };
+    }
+  | { kind: 'media'; sessionId: string; media: MediaPreview }
+  | { kind: 'terminal'; sessionId: string; model: TerminalModel }
   | {
       kind: 'pr';
+      sessionId: string;
       repo?: { host: string; owner: string; repo: string };
       number: number;
     }
   | {
       kind: 'stage';
+      sessionId: string | null;
       contribution: UiContributionRef;
       tabKey: string;
       params: Signal<unknown>;
@@ -167,7 +185,11 @@ export function createResources(
   let navigatingHistory = false;
   let anchorNonce = 0;
   let nextInstance = 0;
-  const session = signal<string | null>(null);
+  const scope = signal<StageScope | null>(null);
+  const session = computed(() => {
+    const current = scope();
+    return current?.kind === 'session' ? current.sessionId : null;
+  });
   let pendingPreview: { sessionId: string } | null = null;
   let alive = true;
   let root: ViewRef | undefined;
@@ -177,7 +199,8 @@ export function createResources(
   let opener: (() => boolean) | undefined;
 
   const dispose = (tab: ResourceTab) => {
-    if (tab.kind !== 'image' && tab.kind !== 'pr' && tab.kind !== 'stage') tab.model.dispose();
+    if (tab.kind !== 'image' && tab.kind !== 'media' && tab.kind !== 'pr' && tab.kind !== 'stage')
+      tab.model.dispose();
   };
 
   const ensureSectionTab = (section: StageSectionTab) => {
@@ -222,9 +245,19 @@ export function createResources(
     navIndex.set(next.length - 1);
   };
 
-  const adopt = (selected: string | null) => {
+  const sameScope = (a: StageScope | null, b: StageScope | null): boolean => {
+    if (a === b) return true;
+    if (!a || !b || a.kind !== b.kind) return false;
+    return a.kind === 'root' || (b.kind === 'session' && a.sessionId === b.sessionId);
+  };
+
+  const scopeForSession = (sessionId: string | null): StageScope =>
+    sessionId !== null ? { kind: 'session', sessionId } : { kind: 'root' };
+
+  const adoptScope = (next: StageScope | null) => {
     pendingPreview = null;
-    if (selected !== session()) {
+    const prev = scope();
+    if (!sameScope(next, prev)) {
       imageViewer.set(null);
       overlays.set([]);
       fullscreen.set(false);
@@ -237,23 +270,30 @@ export function createResources(
           tab.model.suspend();
         } else dispose(tab);
       }
-      if (session() && drafts.length) parked.set(session()!, drafts);
-      tabs.set(selected ? (parked.get(selected) ?? []) : []);
-      if (selected) parked.delete(selected);
+      const prevSession = prev?.kind === 'session' ? prev.sessionId : null;
+      const nextSession = next?.kind === 'session' ? next.sessionId : null;
+      if (prevSession && drafts.length) parked.set(prevSession, drafts);
+      tabs.set(nextSession ? (parked.get(nextSession) ?? []) : []);
+      if (nextSession) parked.delete(nextSession);
       resetHistory();
       shown.set(false);
       active.set('launchpad');
       focusRequest.set(false);
       instance.set(instance() + 1);
-      session.set(selected);
+      scope.set(next);
       opener = undefined;
     }
   };
 
+  const adopt = (selected: string | null) =>
+    adoptScope(selected !== null ? { kind: 'session', sessionId: selected } : null);
+
   effect(() => {
     const sessions = options.sessions();
     untracked(() => {
-      if (session() !== null && !sessions.includes(session()!)) adopt(null);
+      const current = scope();
+      if (current?.kind === 'session' && !sessions.includes(current.sessionId)) adoptScope(null);
+      if (current?.kind === 'root' && sessions.length > 0 && fullscreen()) fullscreen.set(false);
       if (pendingPreview && !sessions.includes(pendingPreview.sessionId)) pendingPreview = null;
       for (const id of headers.keys()) if (!sessions.includes(id)) headers.delete(id);
       for (const id of lastTerminal.keys()) if (!sessions.includes(id)) lastTerminal.delete(id);
@@ -266,8 +306,85 @@ export function createResources(
     });
   });
 
+  const stageContributionId = (contribution: UiContributionRef) =>
+    JSON.stringify([contribution.instance.instance, contribution.id]);
+
+  effect(() => {
+    const rt = options.runtime;
+    if (!rt || !rt.ready()) return;
+    const available = new Map(
+      rt.stages().map((stage) => [stageContributionId(stage), stage] as const),
+    );
+    untracked(() => {
+      for (const [sessionId, list] of parked) {
+        let changed = false;
+        const kept: ResourceTab[] = [];
+        for (const tab of list) {
+          if (tab.kind !== 'stage') {
+            kept.push(tab);
+            continue;
+          }
+          const latest = available.get(stageContributionId(tab.contribution));
+          if (!latest) {
+            dispose(tab);
+            changed = true;
+          } else if (latest !== tab.contribution) {
+            kept.push({ ...tab, contribution: latest });
+            changed = true;
+          } else {
+            kept.push(tab);
+          }
+        }
+        if (changed) {
+          if (kept.length) parked.set(sessionId, kept);
+          else parked.delete(sessionId);
+        }
+      }
+
+      const currentTabs = tabs();
+      let changed = false;
+      let removedActive = false;
+      const nextTabs: ResourceTab[] = [];
+      for (const tab of currentTabs) {
+        if (tab.kind !== 'stage') {
+          nextTabs.push(tab);
+          continue;
+        }
+        const latest = available.get(stageContributionId(tab.contribution));
+        if (!latest) {
+          if (imageViewer()?.tab === tab) imageViewer.set(null);
+          dispose(tab);
+          if (active() === tab.instance) removedActive = true;
+          changed = true;
+        } else if (latest !== tab.contribution) {
+          nextTabs.push({ ...tab, contribution: latest });
+          changed = true;
+        } else {
+          nextTabs.push(tab);
+        }
+      }
+      if (!changed) return;
+      tabs.set(nextTabs);
+      if (removedActive) {
+        const fallback = pickFallbackActive();
+        if (fallback !== null) {
+          active.set(fallback);
+          focusRequest.set(true);
+        } else {
+          hide();
+          opener?.();
+        }
+      }
+    });
+  });
+
   const admits = (sessionId: string) =>
     alive && !options.blocked() && options.sessions().includes(sessionId);
+
+  const admitsRoot = () => alive && !options.blocked();
+
+  const admitsScope = (target: StageScope) =>
+    target.kind === 'session' ? admits(target.sessionId) : admitsRoot();
 
   const reveal = () => {
     if (!shown()) {
@@ -277,9 +394,11 @@ export function createResources(
     shown.set(true);
   };
 
-  const select = (target: { sessionId: string; instance: number }) => {
+  const select = (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
     if (
-      !admits(target.sessionId) ||
+      !admitsScope(targetScope) ||
+      !sameScope(scope(), targetScope) ||
       !tabs().some((tab) => tab.instance === target.instance && tab.sessionId === target.sessionId)
     )
       return;
@@ -334,9 +453,14 @@ export function createResources(
     tabs.set(current.map((t) => (t.instance === instanceId ? { ...t, title: nextTitle } : t)));
   };
 
-  const open = (sessionId: string, identity: string, build: (instance: number) => ResourceTab) => {
-    if (!admits(sessionId)) return undefined;
-    adopt(sessionId);
+  const openInScope = (
+    targetScope: StageScope,
+    identity: string,
+    build: (instance: number) => ResourceTab,
+  ) => {
+    if (!admitsScope(targetScope)) return undefined;
+    const wasShown = shown();
+    adoptScope(targetScope);
     imageViewer.set(null);
     let tab = tabs().find((candidate) => candidate.identity === identity);
     if (!tab) {
@@ -345,26 +469,39 @@ export function createResources(
     }
     active.set(tab.instance);
     reveal();
+    if (targetScope.kind === 'root' && !wasShown) fullscreen.set(true);
     focusRequest.set(true);
     return tab;
   };
 
-  const resolveSessionForStage = (requested?: string | null): string | null => {
-    if (requested && admits(requested)) return requested;
-    const current = session();
-    if (current && admits(current)) return current;
+  const open = (sessionId: string, identity: string, build: (instance: number) => ResourceTab) =>
+    openInScope({ kind: 'session', sessionId }, identity, build);
+
+  const resolveScopeForStage = (
+    requested: string | null | undefined,
+    allowRoot: boolean,
+  ): StageScope | null => {
+    if (requested !== undefined && requested !== null && requested !== '') {
+      return admits(requested) ? { kind: 'session', sessionId: requested } : null;
+    }
+    const current = scope();
+    if (current?.kind === 'session' && admits(current.sessionId)) return current;
     const available = options.sessions()[0] ?? null;
-    return available && admits(available) ? available : null;
+    if (available && admits(available)) return { kind: 'session', sessionId: available };
+    return allowRoot && admitsRoot() ? { kind: 'root' } : null;
   };
 
-  const openPluginStage = (
+  const openPluginStageInScope = (
     contribution: UiContributionRef,
+    targetScope: StageScope,
     stageOptions?: StageOpenOptions,
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
-    const targetSession = resolveSessionForStage(stageOptions?.sessionId);
-    if (!targetSession) return false;
-    if (contribution.instance.package?.id === 'maka.agent.workspace-files') {
+    if (!admitsScope(targetScope)) return false;
+    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    if (workspaceOwned) {
+      if (targetScope.kind !== 'session') return false;
+      const targetSession = targetScope.sessionId;
       if (contribution.id === 'terminals') {
         inventory({ sessionId: targetSession, kind: 'terminals' });
         return true;
@@ -389,21 +526,32 @@ export function createResources(
       title: resolveUiText(contribution.declaration.title, options.runtime?.locale()),
       ...(contribution.declaration.icon ? { icon: contribution.declaration.icon } : {}),
     };
-    const existing = tabs().find((candidate) => candidate.identity === identity);
-    const tab = open(targetSession, identity, (instance) => ({
-      kind: 'stage',
-      instance,
-      identity,
-      sessionId: targetSession,
-      title: defaultMeta.title,
-      contribution,
-      tabKey,
-      params: signal<unknown>(stageOptions?.params),
-      meta: signal<StageTabMeta>(defaultMeta),
-      activeContext: signal<StageActiveContext | null>(null),
-    }));
-    if (existing?.kind === 'stage' && stageOptions?.params !== undefined) {
-      existing.params.set(stageOptions.params);
+    const tabSessionId = targetScope.kind === 'session' ? targetScope.sessionId : null;
+    let created = false;
+    const tab = openInScope(targetScope, identity, (instance) => {
+      created = true;
+      return {
+        kind: 'stage',
+        instance,
+        identity,
+        sessionId: tabSessionId,
+        title: defaultMeta.title,
+        contribution,
+        tabKey,
+        params: signal<unknown>(stageOptions?.params),
+        meta: signal<StageTabMeta>(defaultMeta),
+        activeContext: signal<StageActiveContext | null>(null),
+      };
+    });
+    if (!created && tab?.kind === 'stage') {
+      if (tab.contribution !== contribution) {
+        tabs.set(
+          tabs().map((candidate) => (candidate === tab ? { ...tab, contribution } : candidate)),
+        );
+      }
+      if (stageOptions?.params !== undefined) {
+        tab.params.set(stageOptions.params);
+      }
     }
     if (!tab) return false;
     recordStep({
@@ -415,6 +563,36 @@ export function createResources(
       },
     });
     return true;
+  };
+
+  const openPluginStage = (
+    contribution: UiContributionRef,
+    stageOptions?: StageOpenOptions,
+  ): boolean => {
+    if (contribution.declaration.kind !== 'stage') return false;
+    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    const targetScope = resolveScopeForStage(stageOptions?.sessionId, !workspaceOwned);
+    if (!targetScope) return false;
+    return openPluginStageInScope(contribution, targetScope, stageOptions);
+  };
+
+  const openStageRouteInScope = (route: StageRoute, targetScope: StageScope): boolean => {
+    const rt = options.runtime;
+    if (!rt) return false;
+    const match = rt
+      .stages()
+      .find(
+        (item) =>
+          item.id === route.target.id &&
+          item.instance.path.length === route.target.path.length &&
+          item.instance.path.every((seg, idx) => seg === route.target.path[idx]),
+      );
+    if (!match) return false;
+    return openPluginStageInScope(match, targetScope, {
+      tabKey: route.tabKey,
+      params: route.params,
+      sessionId: targetScope.kind === 'session' ? targetScope.sessionId : null,
+    });
   };
 
   const openStageRoute = (route: StageRoute, sessionId?: string | null): boolean => {
@@ -430,6 +608,21 @@ export function createResources(
       );
     if (!match) return false;
     return openPluginStage(match, { tabKey: route.tabKey, params: route.params, sessionId });
+  };
+
+  const openStageUriInScope = (uri: string, targetScope: StageScope): boolean => {
+    const rt = options.runtime;
+    if (!rt) return false;
+    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+    if (!match) return false;
+    const contribution = rt.stageForScheme(match[1].toLowerCase());
+    if (!contribution || contribution.declaration.kind !== 'stage') return false;
+    const tabKey = contribution.declaration.singleton ? contribution.id : uri;
+    return openPluginStageInScope(contribution, targetScope, {
+      tabKey,
+      params: { uri },
+      sessionId: targetScope.kind === 'session' ? targetScope.sessionId : null,
+    });
   };
 
   const openStageUri = (uri: string, sessionId?: string | null): boolean => {
@@ -544,7 +737,12 @@ export function createResources(
     };
   };
 
-  const showImage = (sessionId: string, uri: string, restoreFocus?: () => boolean) => {
+  const showImage = (
+    sessionId: string,
+    uri: string,
+    restoreFocus?: () => boolean,
+    meta?: { title?: string; externalUrl?: string; hostname?: string },
+  ) => {
     if (!admits(sessionId)) return;
     open(sessionId, uri, (instance) => ({
       kind: 'image',
@@ -552,15 +750,44 @@ export function createResources(
       identity: uri,
       sessionId,
       get title() {
-        return tr('Original image');
+        return meta?.title || tr('Original image');
       },
-      image: { uri },
+      image: { uri, ...(meta ?? {}) },
     }));
     const fallback = headerOpener(sessionId);
     opener = () => restoreFocus?.() || fallback();
   };
   const openImage = (image: ImagePreview) =>
     showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
+  const openAttachment = (attachment: WorkspaceAttachmentPreview) => {
+    if (!admits(attachment.sessionId)) return;
+    openFile(
+      {
+        sessionId: attachment.sessionId,
+        path: { attachment: attachment.source },
+        parent: null,
+        title: attachment.name,
+      },
+      attachment.restoreFocus,
+      attachment.sessionId,
+    );
+  };
+  const openMedia = (media: MediaPreview): boolean => {
+    if (!admits(media.sessionId)) return false;
+    const identity = JSON.stringify(['media', media.sessionId, media.source]);
+    open(media.sessionId, identity, (instance) => ({
+      kind: 'media',
+      instance,
+      identity,
+      sessionId: media.sessionId,
+      title: media.name,
+      media,
+    }));
+    const fallback = headerOpener(media.sessionId);
+    opener = () => fallback();
+    return true;
+  };
+  const unregisterMediaOpener = registerMediaOpener(openMedia);
   const openLink = async (
     sessionId: string,
     target: string,
@@ -578,7 +805,15 @@ export function createResources(
     try {
       const link = await host.openLink(target, sourceSessionId);
       if (link && pendingPreview === request && admits(sessionId)) {
-        if ('uri' in link) {
+        if (link.kind === 'remote-image') {
+          showImage(sessionId, link.uri, restoreFocus, {
+            title: link.title,
+            externalUrl: link.externalUrl,
+            hostname: link.hostname,
+          });
+          return;
+        }
+        if (link.kind === 'image') {
           showImage(sessionId, link.uri, restoreFocus);
           return;
         }
@@ -590,14 +825,17 @@ export function createResources(
                 ...(typeof link.column === 'number' ? { column: link.column } : {}),
               }
             : undefined;
+        const title = isWorkspacePath(link.path)
+          ? host.pathLabel(link.path)
+          : isExternalFilePath(link.path)
+            ? externalBasename(link.path.absolute)
+            : link.title || tr('Attachment');
         openFile(
           {
             sessionId: sourceSessionId,
             path: link.path,
             parent: isWorkspacePath(link.path) ? parentPathOf(link.path) : null,
-            title: isWorkspacePath(link.path)
-              ? host.pathLabel(link.path)
-              : externalBasename(link.path.absolute),
+            title,
             ...(anchor ? { anchor } : {}),
           },
           restoreFocus,
@@ -616,9 +854,11 @@ export function createResources(
     }
   };
 
-  const inventory = (target: { sessionId: string; kind: ResourceSection }) => {
-    if (!admits(target.sessionId)) return;
-    adopt(target.sessionId);
+  const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
+    if (target.sessionId === null && target.kind !== 'launchpad') return;
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope)) return;
+    adoptScope(targetScope);
     imageViewer.set(null);
     const stageSection: StageSectionTab =
       target.kind === 'agent-terminals' ? 'terminals' : target.kind;
@@ -630,20 +870,24 @@ export function createResources(
     reveal();
   };
 
-  const applyNavStep = (sessionId: string, step: NavStep) => {
+  const applyNavStep = (targetScope: StageScope, step: NavStep) => {
     navigatingHistory = true;
     try {
+      const sid = targetScope.kind === 'session' ? targetScope.sessionId : null;
       if (step.kind === 'section') {
-        inventory({ sessionId, kind: step.section });
+        inventory({ sessionId: sid, kind: step.section });
       } else if (step.kind === 'file') {
-        if (step.rawSource) openFileRaw(step.target, undefined, sessionId);
-        else openFile(step.target, undefined, sessionId);
+        if (!sid) return;
+        if (step.rawSource) openFileRaw(step.target, undefined, sid);
+        else openFile(step.target, undefined, sid);
       } else if (step.kind === 'diff') {
+        if (!sid) return;
         openDiff(step.target);
       } else if (step.kind === 'pr') {
+        if (!sid) return;
         openPullRequest(step.target);
       } else if (step.kind === 'stage') {
-        openStageRoute(step.route, sessionId);
+        openStageRouteInScope(step.route, targetScope);
       }
     } finally {
       navigatingHistory = false;
@@ -654,23 +898,23 @@ export function createResources(
   const canGoForward = computed(() => navIndex() >= 0 && navIndex() + 1 < navStack().length);
 
   const goBack = () => {
-    const sid = session();
-    if (!sid || !canGoBack()) return;
+    const current = scope();
+    if (!current || !canGoBack()) return;
     const nextIdx = navIndex() - 1;
     const step = navStack()[nextIdx];
     if (!step) return;
     navIndex.set(nextIdx);
-    applyNavStep(sid, step);
+    applyNavStep(current, step);
   };
 
   const goForward = () => {
-    const sid = session();
-    if (!sid || !canGoForward()) return;
+    const current = scope();
+    if (!current || !canGoForward()) return;
     const nextIdx = navIndex() + 1;
     const step = navStack()[nextIdx];
     if (!step) return;
     navIndex.set(nextIdx);
-    applyNavStep(sid, step);
+    applyNavStep(current, step);
   };
 
   const hide = () => {
@@ -691,20 +935,19 @@ export function createResources(
     return dismiss;
   };
 
-  const activeStageContext = computed<StageActiveContext | null>(() => {
+  const activeStageContext = (sessionId?: string): StageActiveContext | null => {
     if (!shown()) return null;
     const current = activeTab();
-    if (current?.kind === 'stage') return current.activeContext();
-    return null;
-  });
+    if (current?.kind !== 'stage') return null;
+    if (sessionId !== undefined && current.sessionId !== sessionId) return null;
+    return current.activeContext();
+  };
 
   effect(() => {
     const rt = options.runtime;
     if (!rt) return;
     cleanup(
-      rt.handleStages((contribution, stageOptions) => {
-        openPluginStage(contribution, stageOptions);
-      }),
+      rt.handleStages((contribution, stageOptions) => openPluginStage(contribution, stageOptions)),
     );
   });
 
@@ -716,8 +959,9 @@ export function createResources(
     return null;
   };
 
-  const closeTab = async (target: { sessionId: string; instance: number }) => {
-    if (!admits(target.sessionId)) return;
+  const closeTab = async (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const tab = tabs().find((tab) => tab.instance === target.instance);
     if (!tab) return;
     if (tab.kind === 'file' && (tab.model.dirty() || tab.model.saving())) {
@@ -749,8 +993,9 @@ export function createResources(
     }
   };
 
-  const closeSection = (target: { sessionId: string; section: StageSectionTab }) => {
-    if (!admits(target.sessionId)) return;
+  const closeSection = (target: { sessionId: string | null; section: StageSectionTab }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const nextSecs = openSections().filter((s) => s !== target.section);
     openSections.set(nextSecs);
     if (target.section === 'terminals') {
@@ -774,23 +1019,58 @@ export function createResources(
     }
   };
 
-  const close = (target: { sessionId: string; instance: number }) => {
-    if (!admits(target.sessionId) || target.instance !== instance()) return;
+  const reorderSection = (target: {
+    sessionId: string | null;
+    section: StageSectionTab;
+    targetIndex: number;
+  }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
+    const current = openSections();
+    const from = current.indexOf(target.section);
+    if (from < 0) return;
+    openSections.set(moveArrayItem(current, from, target.targetIndex));
+  };
+
+  const reorderTab = (target: {
+    sessionId: string | null;
+    instance: number;
+    targetIndex: number;
+  }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
+    const all = tabs();
+    const terminalTabs = all.filter((t) => t.kind === 'terminal');
+    const nonTerm = all.filter((t) => t.kind !== 'terminal');
+    const from = nonTerm.findIndex((t) => t.instance === target.instance);
+    if (from < 0) return;
+    tabs.set([...terminalTabs, ...moveArrayItem(nonTerm, from, target.targetIndex)]);
+  };
+
+  const close = (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (
+      !admitsScope(targetScope) ||
+      !sameScope(scope(), targetScope) ||
+      target.instance !== instance()
+    )
+      return;
     hide();
     opener?.();
   };
 
-  const openLaunchpad = (target: { sessionId: string }) => {
-    if (admits(target.sessionId)) {
+  const openLaunchpad = (target: { sessionId: string | null }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (admitsScope(targetScope)) {
       inventory({ sessionId: target.sessionId, kind: 'launchpad' });
-      opener = headerOpener(target.sessionId);
+      opener = target.sessionId !== null ? headerOpener(target.sessionId) : undefined;
       focusRequest.set(true);
     }
   };
 
   const toggleStage = (target: { sessionId: string }) => {
     if (!admits(target.sessionId)) return;
-    if (shown() && session() === target.sessionId) {
+    if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
       opener?.();
       return;
@@ -880,7 +1160,7 @@ export function createResources(
     payload: string | { text?: string; quotes?: QuoteRef[]; files?: readonly StagePromptFile[] },
     mode: 'insert' | 'send',
   ): boolean => {
-    if (!options.prompt) return false;
+    if (!options.prompt || !admits(sessionId) || session() !== sessionId) return false;
     return options.prompt(
       sessionId,
       typeof payload === 'string' ? { text: payload, mode } : { ...payload, mode },
@@ -979,7 +1259,10 @@ export function createResources(
     }
   };
 
-  const fileNavigation = (target: WorkspaceFileTarget): FileCodeNavigation | undefined => {
+  const fileNavigation = (
+    target: WorkspaceFileTarget,
+    displaySession = target.sessionId,
+  ): FileCodeNavigation | undefined => {
     if (!isWorkspacePath(target.path)) return undefined;
     const workspacePath = target.path;
     return {
@@ -987,7 +1270,7 @@ export function createResources(
       get canPrompt() {
         return canPrompt();
       },
-      deliverPrompt: (text, mode) => deliverPrompt(target.sessionId, text, mode),
+      deliverPrompt: (text, mode) => deliverPrompt(displaySession, text, mode),
       async checkDefinition(position) {
         try {
           return await host.query('agent', 'codeDefinition', {
@@ -1206,6 +1489,7 @@ export function createResources(
     );
   });
   cleanup(() => {
+    unregisterMediaOpener();
     alive = false;
     imageViewer.set(null);
     tabs().forEach(dispose);
@@ -1259,15 +1543,18 @@ export function createResources(
           title:
             t.kind === 'pr' ? t.title : t.title.split(/[\\/]/).filter(Boolean).at(-1) || t.title,
           detail: t.title,
-          kind: t.kind,
+          kind: t.kind === 'media' ? 'file' : t.kind,
           select: () => select({ sessionId: sid, instance: t.instance }),
         }));
     },
     runtime: options.runtime ?? null,
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
+    openPluginStageInScope,
     openStageRoute,
+    openStageRouteInScope,
     openStageUri,
+    openStageUriInScope,
     openOverlay,
     overlays,
     activeStageContext,
@@ -1277,15 +1564,20 @@ export function createResources(
     openFileRaw,
     openDiff,
     openImage,
+    openAttachment,
+    openMedia,
     openLink,
     openImageViewer,
     imageViewer,
     select,
+    reorderTab,
+    reorderSection,
     closeTab,
     closeSection,
     hide,
     close,
     instance,
+    scope,
     sessionId: session,
     activeTab,
     canGoBack,
@@ -1299,7 +1591,12 @@ export function createResources(
     jumpToNote,
     fileNavigation,
     diffReview,
-    pathLabel: (path: WorkspaceFileTarget['path']) => host.pathLabel(path),
+    pathLabel: (path: WorkspaceFileTarget['path']) =>
+      isWorkspacePath(path)
+        ? host.pathLabel(path)
+        : isExternalFilePath(path)
+          ? externalBasename(path.absolute)
+          : tr('Attachment'),
     attach(node: ViewRef) {
       root = node;
     },

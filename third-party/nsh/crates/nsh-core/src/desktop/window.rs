@@ -36,7 +36,9 @@ pub enum WindowKind {
     Panel,
     /// A launcher, a tray popover, a command palette: no frame, floats on
     /// every workspace, closed by Escape and when it loses the focus, not
-    /// in the taskbar.
+    /// in the taskbar. On macOS it takes the focus without activating the
+    /// app, as Spotlight does, so it also shows over another app's full
+    /// screen space.
     Popup,
     /// A HUD, captions, annotations: transparent, lets the pointer through,
     /// never takes the focus, above everything on every workspace. Needs
@@ -173,6 +175,25 @@ pub struct WindowProgress {
     pub state: ProgressState,
 }
 
+/// Where a window's controls go in a hidden title bar (`controlsOffset`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, JsObject)]
+pub struct ControlsOffset {
+    /// Distance from the window's left edge to the close button's left edge, in points.
+    pub x: Points,
+    /// Distance from the window's top edge to the close button's top edge, in points;
+    /// omit to keep the controls vertically centered in the bar.
+    pub y: Option<Points>,
+}
+
+impl From<Point<Points>> for ControlsOffset {
+    fn from(point: Point<Points>) -> Self {
+        Self {
+            x: point.x,
+            y: Some(point.y),
+        }
+    }
+}
+
 /// The title bar a window has (`titleBar`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Default, JsObject)]
@@ -182,14 +203,19 @@ pub struct TitleBarOptions {
     #[prop(default)]
     pub style: TitleBarStyle,
     /// The app's bar's height in points, the system's window controls
-    /// centered in it; the platform's own without it.
+    /// centered in it; the platform's own without it. The height moves the
+    /// controls, not their size: macOS's traffic lights and Linux's GTK
+    /// window buttons keep the size and spacing the system and its theme
+    /// give them, however tall the bar is.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
-    /// window's top left corner. macOS only (the traffic lights): Windows
-    /// keeps its caption buttons at the top right and GTK places its window
-    /// buttons by the desktop's decoration layout, so elsewhere it has no
-    /// effect.
-    pub controls_offset: Option<Point<Points>>,
+    /// window's top left corner. Omitting `y` keeps them vertically centered
+    /// in `height` (or AppKit's natural bar without one). On Windows the
+    /// caption buttons move `x` in from the top right corner and `y` down,
+    /// with the same inset below them, so their hover fills stay inside an
+    /// inset header. GTK places its window buttons by the desktop's
+    /// decoration layout, so on Linux it has no effect.
+    pub controls_offset: Option<ControlsOffset>,
 }
 
 /// How a window follows its content's laid-out size (`sizeToContent`).
@@ -858,6 +884,9 @@ pub trait WindowBackend: Send + Sync {
 /// window handle and the component around them.
 #[doc(hidden)]
 pub fn declarations() -> String {
+    if !crate::element::DECLARATIONS {
+        return String::new();
+    }
     use std::fmt::Write as _;
     let mut types = TsTypes::default();
     let mut out = String::new();

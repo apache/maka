@@ -395,7 +395,7 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
             }};
             "#,
             contract = serde_json::to_string(&plugin_contract()).unwrap(),
-            close_url = format!("http://{http_addr}/goodbye"),
+            close_url = format_args!("http://{http_addr}/goodbye"),
         );
 
         let plugin_pkg = make_package(
@@ -1184,6 +1184,7 @@ async fn management_install_and_auto_wire_host_ui_and_tool_provider_entries() {
                     ),
                 ]),
                 contributions: BTreeMap::new(),
+                desktop_capabilities: Vec::new(),
             }),
             composition: None,
         };
@@ -2589,6 +2590,7 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
                     ),
                 ]),
                 contributions: BTreeMap::new(),
+                desktop_capabilities: Vec::new(),
             }),
             composition: None,
         };
@@ -2969,4 +2971,1065 @@ async fn multi_host_package_install_wires_acyclic_dag_and_toggles_atomically() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn js_width_subtyping_allows_declared_subset_and_rejects_undeclared_method() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        private_directory(&root_dir).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+        let query_method = || Method {
+            mode: MethodMode::Query,
+            input: json!({ "type": "object" }).into(),
+            output: json!({
+                "type": "object",
+                "required": ["ok"],
+                "properties": { "ok": { "type": "string" } }
+            })
+            .into(),
+            progress: None,
+            resources: BTreeMap::new(),
+        };
+        let full_provider = Contract {
+            name: "test.JsWidthProvider".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([
+                    ("ping".into(), query_method()),
+                    ("secret".into(), query_method()),
+                ]),
+            },
+        };
+        let subset_provider = Contract {
+            name: "test.JsWidthProvider".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([("ping".into(), query_method())]),
+            },
+        };
+        let consumer_export = Contract {
+            name: "test.JsWidthConsumer".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([(
+                    "callTarget".into(),
+                    Method {
+                        mode: MethodMode::Query,
+                        input: json!({
+                            "type": "object",
+                            "required": ["method"],
+                            "properties": { "method": { "type": "string" } }
+                        })
+                        .into(),
+                        output: json!({
+                            "type": "object",
+                            "required": ["ok"],
+                            "properties": {
+                                "ok": { "type": "boolean" },
+                                "value": {},
+                                "error": { "type": ["string", "null"] }
+                            }
+                        })
+                        .into(),
+                        progress: None,
+                        resources: BTreeMap::new(),
+                    },
+                )]),
+            },
+        };
+
+        let provider_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.width.provider",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "provider.mjs", "realm": "dedicated" },
+                            "configuration": { "type": "object" },
+                            "exports": {
+                                "svc": { "contract": full_provider, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                "provider.mjs".into(),
+                format!(
+                    r#"
+                    const CONTRACT = {full};
+                    export async function activate() {{
+                        return {{ svc: {{ contract: CONTRACT, service: ['svc'] }} }};
+                    }}
+                    export const svc = {{
+                        async ping() {{ return {{ ok: 'pong' }}; }},
+                        async secret() {{ return {{ ok: 'leaked' }}; }},
+                    }};
+                    "#,
+                    full = serde_json::to_string(&full_provider).unwrap(),
+                )
+                .into_bytes(),
+            ),
+        ]))
+        .unwrap();
+
+        let consumer_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.width.consumer",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "consumer.mjs", "realm": "dedicated" },
+                            "configuration": { "type": "object" },
+                            "imports": {
+                                "svc": { "contract": subset_provider, "cardinality": { "kind": "one" } }
+                            },
+                            "exports": {
+                                "api": { "contract": consumer_export, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            (
+                "consumer.mjs".into(),
+                format!(
+                    r#"
+                    const CONTRACT = {exp};
+                    export async function activate() {{
+                        return {{ api: {{ contract: CONTRACT, service: ['api'] }} }};
+                    }}
+                    export const api = {{
+                        async callTarget(input, _obs, context) {{
+                            try {{
+                                const value = await context.invoke({{
+                                    operation: 'call',
+                                    import: 'svc',
+                                    method: input.method,
+                                    input: {{}},
+                                }});
+                                return {{ ok: true, value, error: null }};
+                            }} catch (err) {{
+                                return {{ ok: false, value: null, error: String(err?.message ?? err) }};
+                            }}
+                        }},
+                    }};
+                    "#,
+                    exp = serde_json::to_string(&consumer_export).unwrap(),
+                )
+                .into_bytes(),
+            ),
+        ]))
+        .unwrap();
+
+        let gateway_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.width.gateway",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": maka_host_runtime::application::transport::GATEWAY },
+                        "configuration": { "type": "object" },
+                        "imports": {
+                            "consumer": { "contract": consumer_export, "cardinality": { "kind": "one" } }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let provider_key = Uuid::new_v4();
+        let consumer_key = Uuid::new_v4();
+        let gateway_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "provider": {
+                            "key": provider_key,
+                            "package": { "source": "pinned", "package": provider_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "consumer": {
+                            "key": consumer_key,
+                            "package": { "source": "pinned", "package": consumer_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "svc": [{ "kind": "instance", "path": ["provider"], "export": "svc" }]
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "consumer": [{ "kind": "instance", "path": ["consumer"], "export": "api" }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![provider_pkg, consumer_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "consumer": {
+                    "consumer": [gateway_key],
+                    "import": "consumer",
+                    "grant": { "methods": ["callTarget"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            NativeRegistry::default(),
+            Some(maka_host_js::factory(Default::default())),
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        #[cfg(unix)]
+        let address = {
+            let sock_dir = dir.path().join("sock");
+            private_directory(&sock_dir).unwrap();
+            sock_dir.join("host.sock")
+        };
+        #[cfg(windows)]
+        let address =
+            std::path::PathBuf::from(format!(r"\\.\pipe\maka-js-cws-test-{}", Uuid::new_v4()));
+        let local = LocalListener::bind(&address).unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn({
+            let stop = stop.clone();
+            async move { host.serve(local, None, stop).await }
+        });
+
+        let client = Client::connect(&address, None).await.unwrap();
+        let call_target = |method: &'static str| {
+            let client = &client;
+            async move {
+                let mut call = client
+                    .call("consumer", "callTarget".into(), json!({ "method": method }), Default::default())
+                    .await
+                    .unwrap();
+                call.start().await.unwrap();
+                match call.receive().await.unwrap() {
+                    Reply::Finished { result, cleanup } => {
+                        cleanup.unwrap();
+                        result.unwrap()
+                    }
+                    other => panic!("unexpected query reply: {other:?}"),
+                }
+            }
+        };
+
+        let ok = call_target("ping").await;
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["value"], json!({ "ok": "pong" }));
+
+        let denied = call_target("secret").await;
+        assert_eq!(denied["ok"], json!(false));
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("undeclared service method"),
+            "unexpected JS error: {denied}"
+        );
+
+        drop(client);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_background_js_plugin_does_not_block_host_open_and_shutdown_kills_child_process() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        private_directory(&root_dir).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+        let ping_contract = Contract {
+            name: "test.StartupJsPing".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([(
+                    "ping".into(),
+                    Method {
+                        mode: MethodMode::Query,
+                        input: json!({ "type": "object" }).into(),
+                        output: json!({ "type": "object" }).into(),
+                        progress: None,
+                        resources: BTreeMap::new(),
+                    },
+                )]),
+            },
+        };
+
+        let core_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.startup.core",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": "test.js.startup.core" },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            "svc": { "contract": ping_contract, "availability": "required" }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let pid_file = dir.path().join("child.pid");
+        let slow_js = format!(
+            r#"
+            const PING = {ping};
+            const PID_FILE = {pid_file};
+            export async function activate(_config, host) {{
+                const {{ processId }} = await host.invoke({{
+                    operation: 'processSpawn',
+                    command: '/bin/sh',
+                    args: ['-c', 'echo $$ > "$1"; exec sleep 60', '_', PID_FILE],
+                }});
+                await host.invoke({{ operation: 'processRead', processId }});
+                return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+            }}
+            export const svc = {{
+                async ping() {{ return {{ ok: true }}; }}
+            }};
+            "#,
+            ping = serde_json::to_string(&ping_contract).unwrap(),
+            pid_file = serde_json::to_string(&pid_file.to_string_lossy()).unwrap(),
+        );
+
+        let slow_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.startup.slow",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "slow.mjs", "realm": "dedicated" },
+                            "configuration": { "type": "object" },
+                            "exports": {
+                                "svc": { "contract": ping_contract, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            ("slow.mjs".into(), slow_js.into_bytes()),
+        ]))
+        .unwrap();
+
+        let gateway_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.startup.gateway",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": maka_host_runtime::application::transport::GATEWAY },
+                        "configuration": { "type": "object" },
+                        "imports": {
+                            "svc": { "contract": ping_contract, "cardinality": { "kind": "one" } }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let core_key = Uuid::new_v4();
+        let slow_key = Uuid::new_v4();
+        let gateway_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "core": {
+                            "key": core_key,
+                            "package": { "source": "pinned", "package": core_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "slow_bg": {
+                            "key": slow_key,
+                            "package": { "source": "pinned", "package": slow_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "svc": [{ "kind": "instance", "path": ["core"], "export": "svc" }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![core_pkg, slow_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "svc": {
+                    "consumer": [gateway_key],
+                    "import": "svc",
+                    "grant": { "methods": ["ping"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        struct FastCore;
+        impl Handler for FastCore {
+            fn call(
+                &self,
+                _method: String,
+                _input: Value,
+                _context: maka_host_runtime::application::Context,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                maka_host_runtime::application::HandlerResult,
+            > {
+                Box::pin(async { Ok(HandlerValue::Json(json!({ "ok": true }))) })
+            }
+        }
+        let mut native = NativeRegistry::default();
+        let ping_for_core = ping_contract.clone();
+        native
+            .insert(
+                "test.js.startup.core".into(),
+                Arc::new(move |_ctx, _cfg| {
+                    let contract = ping_for_core.clone();
+                    Box::pin(async move {
+                        NativeActivation {
+                            exports: Ok(BTreeMap::from([(
+                                "svc".into(),
+                                Published {
+                                    contract,
+                                    value: Arc::new(FastCore) as Arc<dyn Handler>,
+                                },
+                            )])),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .unwrap();
+
+        let opened_at = tokio::time::Instant::now();
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            native,
+            Some(maka_host_js::factory(Default::default())),
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            opened_at.elapsed() < Duration::from_secs(3),
+            "Host::open must return without waiting for slow background JS activate()"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let child_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background JS plugin did not spawn child process in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let shutdown_started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(4), host.shutdown())
+            .await
+            .expect("shutdown during background JS activate() must complete within bounded time")
+            .unwrap();
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(4),
+            "shutdown took too long: {:?}",
+            shutdown_started.elapsed()
+        );
+
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &child_pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !alive {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "spawned child process {child_pid} leaked after Host shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shared_realm_shutdown_isolates_stuck_activate_from_active_sibling_close() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        private_directory(&root_dir).unwrap();
+        let root = Arc::new(
+            RootOwner::create(
+                &root_dir,
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stuck_entered = Arc::new(tokio::sync::Notify::new());
+        let sibling_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stuck_entered_srv = stuck_entered.clone();
+        let sibling_closed_srv = sibling_closed.clone();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/stuck-entered") {
+                    stuck_entered_srv.notify_one();
+                } else if req.contains("/sibling-closed") {
+                    sibling_closed_srv.store(true, Ordering::SeqCst);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+ok")
+                    .await;
+            }
+        });
+
+        let ping_contract = Contract {
+            name: "test.SharedRealmPing".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([(
+                    "ping".into(),
+                    Method {
+                        mode: MethodMode::Query,
+                        input: json!({ "type": "object" }).into(),
+                        output: json!({ "type": "object" }).into(),
+                        progress: None,
+                        resources: BTreeMap::new(),
+                    },
+                )]),
+            },
+        };
+
+        let active_js = format!(
+            r#"
+            const PING = {ping};
+            let hostRef;
+            export async function activate(_config, host) {{
+                hostRef = host;
+                return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+            }}
+            export async function close() {{
+                await new Promise((resolve) => setTimeout(resolve, 650));
+                await hostRef.invoke({{ operation: 'fetch', url: {close_url}, method: 'POST' }});
+            }}
+            export const svc = {{
+                async ping() {{ return {{ ok: true }}; }}
+            }};
+            "#,
+            ping = serde_json::to_string(&ping_contract).unwrap(),
+            close_url = serde_json::to_string(&format!("http://{addr}/sibling-closed")).unwrap(),
+        );
+        let stuck_js = format!(
+            r#"
+            const PING = {ping};
+            export async function activate(_config, host) {{
+                await host.invoke({{ operation: 'fetch', url: {entered_url}, method: 'POST' }});
+                await new Promise(() => {{}});
+                return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+            }}
+            export const svc = {{
+                async ping() {{ return {{ ok: true }}; }}
+            }};
+            "#,
+            ping = serde_json::to_string(&ping_contract).unwrap(),
+            entered_url = serde_json::to_string(&format!("http://{addr}/stuck-entered")).unwrap(),
+        );
+
+        let active_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.shared.active",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "active.mjs", "realm": "shared" },
+                            "configuration": { "type": "object" },
+                            "exports": {
+                                "svc": { "contract": ping_contract, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            ("active.mjs".into(), active_js.into_bytes()),
+        ]))
+        .unwrap();
+        let stuck_pkg = Package::new(BTreeMap::from([
+            (
+                "maka.extension.json".into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "test.js.shared.stuck",
+                    "application": {
+                        "host": {
+                            "implementation": { "kind": "javascript", "module": "stuck.mjs", "realm": "shared" },
+                            "configuration": { "type": "object" },
+                            "exports": {
+                                "svc": { "contract": ping_contract, "availability": "required" }
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            ("stuck.mjs".into(), stuck_js.into_bytes()),
+        ]))
+        .unwrap();
+        let gateway_pkg = Package::new(BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.shared.gateway",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "native", "implementation": maka_host_runtime::application::transport::GATEWAY },
+                        "configuration": { "type": "object" },
+                        "imports": {
+                            "svc": { "contract": ping_contract, "cardinality": { "kind": "one" } }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )]))
+        .unwrap();
+
+        let active_key = Uuid::new_v4();
+        let stuck_key = Uuid::new_v4();
+        let gateway_key = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+
+        let source = store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "active_shared": {
+                            "key": active_key,
+                            "package": { "source": "pinned", "package": active_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "stuck_shared": {
+                            "key": stuck_key,
+                            "package": { "source": "pinned", "package": stuck_pkg.application_ref() },
+                            "usePackage": "host"
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "svc": [{ "kind": "instance", "path": ["active_shared"], "export": "svc" }]
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+                vec![],
+                vec![active_pkg, stuck_pkg, gateway_pkg],
+            )
+            .await
+            .unwrap();
+
+        let configuration = Configuration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "svc": {
+                    "consumer": [gateway_key],
+                    "import": "svc",
+                    "grant": { "methods": ["ping"], "recovery": false }
+                }
+            }))
+            .unwrap(),
+            product_methods: Default::default(),
+        };
+        store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let host = Host::open_with_options(
+            store.clone(),
+            deployment,
+            NativeRegistry::default(),
+            Some(maka_host_js::factory(Default::default())),
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), stuck_entered.notified())
+            .await
+            .expect("background stuck shared plugin must enter activate()");
+
+        tokio::time::timeout(Duration::from_secs(4), host.shutdown())
+            .await
+            .expect("shutdown must cancel stuck shared activate within bounded time")
+            .unwrap();
+        assert!(
+            sibling_closed.load(Ordering::SeqCst),
+            "cancelling stuck shared activate() must not terminate sibling plugin's close() hook"
+        );
+
+        server_task.abort();
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adopt_cancels_in_flight_background_js_activate_and_activates_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.path().join("root"),
+            &RootNamespaces {
+                ownership: dir.path().join("ownership"),
+                control: dir.path().join("control"),
+            },
+        )
+        .unwrap(),
+    );
+    let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+
+    let ping_contract = Contract {
+        name: "test.AdoptCancelPing".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: BTreeMap::from([(
+                "ping".into(),
+                Method {
+                    mode: MethodMode::Query,
+                    input: json!({ "type": "object" }).into(),
+                    output: json!({ "type": "object" }).into(),
+                    progress: None,
+                    resources: BTreeMap::new(),
+                },
+            )]),
+        },
+    };
+
+    let pid_file = dir.path().join("adopt-child.pid");
+    let slow_js = format!(
+        r#"
+        const PING = {ping};
+        const PID_FILE = {pid_file};
+        export async function activate(_config, host) {{
+            const {{ processId }} = await host.invoke({{
+                operation: 'processSpawn',
+                command: '/bin/sh',
+                args: ['-c', 'echo $$ > "$1"; exec sleep 60', '_', PID_FILE],
+            }});
+            await host.invoke({{ operation: 'processRead', processId }});
+            return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+        }}
+        export const svc = {{
+            async ping() {{ return {{ ok: true, gen: 'v1' }}; }}
+        }};
+        "#,
+        ping = serde_json::to_string(&ping_contract).unwrap(),
+        pid_file = serde_json::to_string(&pid_file.to_string_lossy()).unwrap(),
+    );
+    let fast_js = format!(
+        r#"
+        const PING = {ping};
+        export async function activate(_config, _host) {{
+            return {{ svc: {{ contract: PING, service: ['svc'] }} }};
+        }}
+        export const svc = {{
+            async ping() {{ return {{ ok: true, gen: 'v2' }}; }}
+        }};
+        "#,
+        ping = serde_json::to_string(&ping_contract).unwrap(),
+    );
+
+    let slow_pkg = Package::new(BTreeMap::from([
+        (
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.adopt.slow",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "javascript", "module": "slow.mjs", "realm": "dedicated" },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            "svc": { "contract": ping_contract, "availability": "required" }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        ),
+        ("slow.mjs".into(), slow_js.into_bytes()),
+    ]))
+    .unwrap();
+    let fast_pkg = Package::new(BTreeMap::from([
+        (
+            "maka.extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "test.js.adopt.fast",
+                "application": {
+                    "host": {
+                        "implementation": { "kind": "javascript", "module": "fast.mjs", "realm": "dedicated" },
+                        "configuration": { "type": "object" },
+                        "exports": {
+                            "svc": { "contract": ping_contract, "availability": "required" }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        ),
+        ("fast.mjs".into(), fast_js.into_bytes()),
+    ]))
+    .unwrap();
+
+    let bg_key = Uuid::new_v4();
+    let deployment = Uuid::new_v4();
+    store
+        .commit_application(
+            deployment,
+            0,
+            serde_json::from_value(json!({
+                "instances": {
+                    "bg": {
+                        "key": bg_key,
+                        "package": { "source": "pinned", "package": slow_pkg.application_ref() },
+                        "usePackage": "host"
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![slow_pkg],
+        )
+        .await
+        .unwrap();
+
+    let loaded = store.load_application(deployment).await.unwrap().unwrap();
+    let policy = Arc::new(maka_host_runtime::application::transport::PeerPolicy::default());
+    let application = maka_host_runtime::application::Application::start_loaded(
+        store.clone(),
+        loaded,
+        NativeRegistry::default(),
+        policy.issuer(),
+        policy,
+        Some(maka_host_js::factory(Default::default())),
+    )
+    .unwrap();
+
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let child_pid: i32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < pid_deadline,
+            "slow JS plugin must spawn child process during activate()"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let rev2 = store
+        .commit_application(
+            deployment,
+            1,
+            serde_json::from_value(json!({
+                "instances": {
+                    "bg": {
+                        "key": bg_key,
+                        "package": { "source": "pinned", "package": fast_pkg.application_ref() },
+                        "usePackage": "host"
+                    }
+                }
+            }))
+            .unwrap(),
+            vec![],
+            vec![fast_pkg],
+        )
+        .await
+        .unwrap();
+
+    application.adopt_committed(rev2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), application.ready())
+        .await
+        .expect("adopt must cancel slow JS activate and let replacement become ready")
+        .expect("replacement activation must succeed");
+
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !alive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < exit_deadline,
+            "child process {child_pid} must be terminated when adopt cancels slow activate()"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(application.client().snapshot().cleanup_error.is_none());
+    application.shutdown().await.unwrap();
+    store.drain().await;
 }

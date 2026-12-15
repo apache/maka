@@ -20,12 +20,12 @@ use objc2::{
     ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, Weak},
 };
-use objc2_foundation::{NSArray, NSObject, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
     UIAction, UIButton, UIButtonType, UIColor, UIContextMenuConfiguration,
-    UIContextMenuInteraction, UIControl, UIImage, UIMenu, UIMenuElement, UIMenuElementAttributes,
-    UIMenuElementState, UIMenuOptions, UIPreviewParameters, UIResponder, UITargetedPreview, UIView,
-    UIWindow,
+    UIContextMenuConfigurationElementOrder, UIContextMenuInteraction, UIControl, UIImage, UIMenu,
+    UIMenuElement, UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIPreviewParameters,
+    UIResponder, UITargetedPreview, UIView, UIWindow,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -36,6 +36,8 @@ use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
 pub(crate) struct Entry {
     id: String,
     label: String,
+    /// An action's second line (`UIMenuElement.subtitle`); empty: none.
+    subtitle: String,
     icon: String,
     checked: Option<bool>,
     disabled: bool,
@@ -71,6 +73,7 @@ fn parse_level(items: &[JsonValue], depth: usize) -> Vec<Entry> {
             Entry {
                 id: text("id"),
                 label: text("label"),
+                subtitle: text("subtitle"),
                 icon: text("icon"),
                 checked: item.get("checked").and_then(JsonValue::as_bool),
                 disabled: flag("disabled"),
@@ -129,6 +132,28 @@ fn symbol(name: &str) -> Option<Retained<UIImage>> {
     image
 }
 
+/// Lists the items of the menus `shower` shows top to bottom in the order
+/// given, wherever the menu opens. UIKit's default order (`.automatic`)
+/// keeps the first item nearest to where the menu comes from, so a menu
+/// opening upward from a trigger near the screen's bottom would list them,
+/// and each inline section's, reversed. `shower` is a `UIButton`, a
+/// `UIBarButtonItem` or a `UIContextMenuConfiguration`; their
+/// `preferredMenuElementOrder` is iOS 16's, and iOS 15 offers no fixed
+/// order, so menus there keep UIKit's.
+pub(crate) fn keep_item_order(shower: &NSObject) {
+    if shower.respondsToSelector(objc2::sel!(setPreferredMenuElementOrder:)) {
+        // SAFETY: callers pass only the three classes above, which declare
+        // this setter alike, taking the order (an NSInteger enum); checked
+        // to exist on this iOS.
+        let () = unsafe {
+            msg_send![
+                shower,
+                setPreferredMenuElementOrder: UIContextMenuConfigurationElementOrder::Fixed
+            ]
+        };
+    }
+}
+
 /// What a chosen action does with its id, told whether the action is one
 /// of a single-selection menu's own.
 pub(crate) type Choose = Rc<dyn Fn(String, bool)>;
@@ -172,6 +197,10 @@ fn level(
                     )
                 };
                 action.setAttributes(attributes(entry, disabled));
+                // iOS 15, the deployment target.
+                if !entry.subtitle.is_empty() {
+                    action.setSubtitle(Some(&NSString::from_str(&entry.subtitle)));
+                }
                 if let Some(checked) = entry.checked {
                     action.setState(if checked {
                         UIMenuElementState::On
@@ -449,6 +478,7 @@ pub(crate) fn factory() -> ComponentFactory {
         let button: Retained<NshMenuButton> =
             unsafe { msg_send![NshMenuButton::class(), buttonWithType: UIButtonType::Custom] };
         button.setShowsMenuAsPrimaryAction(true);
+        keep_item_order(&button);
         let component = SystemMenuButton {
             button,
             entries: Rc::new(Vec::new()),
@@ -499,7 +529,7 @@ mod tests {
         let entries = parse_items(&[
             json!({ "id": "settings", "label": "Settings", "icon": "gearshape" }),
             json!({ "id": "", "label": "Language", "items": [
-                { "id": "en", "label": "English", "checked": true },
+                { "id": "en", "label": "English", "subtitle": "Default", "checked": true },
             ] }),
             json!({ "id": "", "label": "", "inline": true, "items": [
                 { "id": "delete", "label": "Delete", "destructive": true, "disabled": true },
@@ -507,6 +537,8 @@ mod tests {
         ]);
         assert_eq!(entries[0].icon, "gearshape");
         assert_eq!(entries[1].items[0].checked, Some(true));
+        assert_eq!(entries[1].items[0].subtitle, "Default");
+        assert_eq!(entries[0].subtitle, "");
         assert!(!entries[1].inline);
         assert!(entries[2].inline);
         assert_eq!(

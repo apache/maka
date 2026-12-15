@@ -231,6 +231,7 @@ function TripDates() {
 |---|---|---|---|---|
 | `value` | `.value(..)` | `CalendarValue` | 无 | 值，由应用持有。 |
 | `defaultValue` | `.default_value(..)` | `CalendarValue` | `null` | 没有 `value` 时的初始值。 |
+| `defaultMonth` | `.default_month(..)` | `string` | 今天所在的月 | 没有值时最初显示的月份，用该月内的一个 ISO 日期表示（`"2026-12-01"`）。有值时显示值所在的月。 |
 | `range` | `.range(..)` | `boolean` | `false` | 选择范围：第一次按压开始，第二次结束。 |
 | `numberOfMonths` | `.number_of_months(..)` | `number` | `1` | 并排显示几个月。 |
 | `firstDayOfWeek` | `.first_day_of_week(..)` | `number` | `0` | 每周的第一天，`0` 为星期日到 `6` 为星期六。 |

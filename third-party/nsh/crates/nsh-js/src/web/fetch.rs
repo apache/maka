@@ -440,6 +440,18 @@ fn body_used(cx: Ctx, owner: Raw) -> R<bool> {
     Ok(used || (!stream.is_undefined() && readable::is_disturbed(cx, stream.raw())?))
 }
 
+/// Whether the body is disturbed or locked (Fetch Standard "unusable").
+fn body_unusable(cx: Ctx, owner: Raw) -> R<bool> {
+    let (used, stream) = {
+        let b = body(cx, owner)?;
+        (b.used, b.stream.clone_ref())
+    };
+    Ok(used
+        || (!stream.is_undefined()
+            && (readable::is_disturbed(cx, stream.raw())?
+                || readable::is_locked(cx, stream.raw())?)))
+}
+
 /// The body's bytes (a promise of a Uint8Array); it is used afterwards.
 fn consume(cx: Ctx, owner: Raw) -> R<V> {
     let (bytes, stream, used) = {
@@ -860,9 +872,7 @@ fn construct_request(cx: Ctx, new_target: Raw, input: Raw, init: Raw) -> R<V> {
         None => false,
     };
     let body_given = !init_body.is_nullish();
-    if (body_given || (has_input_body && init_body.is_undefined()))
-        && matches!(method.as_str(), "GET" | "HEAD")
-    {
+    if (body_given || has_input_body) && matches!(method.as_str(), "GET" | "HEAD") {
         return Err(js::type_error(
             cx,
             "Request with GET/HEAD method cannot have body",
@@ -889,11 +899,12 @@ fn construct_request(cx: Ctx, new_target: Raw, input: Raw, init: Raw) -> R<V> {
             }
         }
         b
-    } else if init_body.is_undefined()
-        && let Some(b) = &base
-    {
-        if body_used(cx, b.raw())? {
-            return Err(js::type_error(cx, "the input request's body was used"));
+    } else if let Some(b) = &base {
+        if body_unusable(cx, b.raw())? {
+            return Err(js::type_error(
+                cx,
+                "the input request's body is disturbed or locked",
+            ));
         }
         // The input's body moves here (the input is used).
         let taken = std::mem::take(&mut *body(cx, b.raw())?);
@@ -1071,8 +1082,16 @@ fn valid_status_text(s: &str) -> bool {
         .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
 }
 
-/// `initialize a response` with `init` and `body`.
-fn construct_response(cx: Ctx, new_target: Raw, body_init: Raw, init: Raw) -> R<V> {
+/// `initialize a response` with `init`, `body`, and an optional fallback
+/// `Content-Type` overriding the extracted body's default (e.g.
+/// `Response.json()`'s `"application/json"`).
+fn construct_response(
+    cx: Ctx,
+    new_target: Raw,
+    body_init: Raw,
+    init: Raw,
+    default_mime: Option<&str>,
+) -> R<V> {
     if !js::is_nullish(init) && !js::is_object(init) {
         return Err(js::type_error(cx, "ResponseInit must be an object"));
     }
@@ -1111,10 +1130,10 @@ fn construct_response(cx: Ctx, new_target: Raw, body_init: Raw, init: Raw) -> R<
             ));
         }
         let (b, mime) = extract_body(cx, body_init)?;
-        if let Some(mime) = mime
+        if let Some(mime) = default_mime.or(mime.as_deref())
             && !headers(cx, h.raw())?.has("content-type")
         {
-            headers(cx, h.raw())?.append(cx, "content-type", &mime)?;
+            headers(cx, h.raw())?.append(cx, "content-type", mime)?;
         }
         b
     };
@@ -1136,7 +1155,7 @@ fn construct_response(cx: Ctx, new_target: Raw, body_init: Raw, init: Raw) -> R<
 
 native!(
     fn response_constructor(cx, this, args) {
-        construct_response(cx, this, args.get(0), args.get(1))
+        construct_response(cx, this, args.get(0), args.get(1), None)
     }
 );
 
@@ -1194,27 +1213,15 @@ native!(
         if js::is_undefined(text.raw()) {
             return Err(js::type_error(cx, "the value cannot be serialized to JSON"));
         }
-        let r = construct_response(cx, js::UNDEFINED, text.raw(), args.get(1))?;
-        let h = response(cx, r.raw())?.headers.clone_ref();
-        let mut hd = headers(cx, h.raw())?;
-        // `Response.json` sets its own content type over the string's.
-        let explicit = js::is_object(args.get(1)) && {
-            drop(hd);
-            let ih = js::get(cx, args.get(1), "headers")?;
-            let given = !ih.is_undefined() && {
-                let probe = new_headers(cx, Vec::new(), Guard::None)?;
-                fill_headers(cx, probe.raw(), ih.raw())?;
-                headers(cx, probe.raw())?.has("content-type")
-            };
-            hd = headers(cx, h.raw())?;
-            given
-        };
-        if !explicit {
-            hd.list.retain(|(n, _)| n != "content-type");
-            hd.list.push(("content-type".to_owned(), "application/json".to_owned()));
-        }
-        drop(hd);
-        Ok(r)
+        // Pass `"application/json"` as the body's default type so `init.headers`
+        // is read and iterated only once inside `construct_response`.
+        construct_response(
+            cx,
+            js::UNDEFINED,
+            text.raw(),
+            args.get(1),
+            Some("application/json"),
+        )
     }
 );
 

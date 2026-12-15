@@ -105,7 +105,7 @@ impl Drop for Worker {
 
 enum GenerationError {
     Metadata(Arc<auxiliary::MetadataFailure>),
-    Cleanup(auxiliary::Cleanup),
+    Cleanup(Box<auxiliary::Cleanup>),
     Failure(TitleFailureCause),
     Operation(ToolError),
     Skipped,
@@ -141,7 +141,7 @@ enum TitleWorkError {
     Tool(ToolError),
     Observation(Arc<TitleObservationFailure>),
     Metadata(Arc<auxiliary::MetadataFailure>),
-    Cleanup(auxiliary::Cleanup),
+    Cleanup(Box<auxiliary::Cleanup>),
 }
 impl From<ToolError> for TitleWorkError {
     fn from(error: ToolError) -> Self {

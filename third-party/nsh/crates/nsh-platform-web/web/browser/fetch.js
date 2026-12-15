@@ -101,9 +101,12 @@ export function installFetch(target, call, { active = () => true, wake = () => {
   };
   async function fetch(input, init) {
     // A relative URL is the site's (`base`) where the realm's document has
-    // no `<base>` of it.
-    if (base && (typeof input === "string" || input instanceof URL)) {
-      try { input = new URL(String(input), base).href; } catch {}
+    // no `<base>` of it. In a test session it resolves against the page
+    // otherwise, as the browser would, so the test's routes answer it and
+    // `app.requests()` records it instead of it reaching the dev server.
+    const relativeTo = base ?? (network ? target.document?.baseURI : null);
+    if (relativeTo && (typeof input === "string" || input instanceof URL)) {
+      try { input = new URL(String(input), relativeTo).href; } catch {}
     }
     // The app's files are the engine's to read (the browser knows no
     // `asset:`), HTTP only a test's; `data:` and `blob:` URLs, and what does

@@ -57,6 +57,7 @@ function App() {
               <Toast
                 transitionStatus={entry().status}
                 accessibilityLabel={(entry().value as { title: string }).title}
+                role={entry().id === "c" ? "status" : undefined}
                 swipeDirection="left"
                 swipeThreshold={40}
                 startingClass="opacity-50"

@@ -19,7 +19,8 @@
 
 import { cleanup, signal, computed, Text, View, type JSX } from 'nsh';
 import { formatDuration } from './duration';
-import { tr, messageDateTime, messageTime } from './locale';
+import { messageDateTime, messageTime } from './localDayClock';
+import { tr } from './locale';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import type { replyMetrics } from './replyDetails';
 import { C, IconButton, captionTextStyle, textTooltip } from './ui';
@@ -29,6 +30,7 @@ export const compactCopyInset = -3;
 
 export function CompactReplyFooter(props: {
   copy: JSX.Element;
+  extra?: JSX.Element;
   at?: number;
   metrics(): ReturnType<typeof replyMetrics>;
 }) {
@@ -54,6 +56,7 @@ export function CompactReplyFooter(props: {
       }}
     >
       {props.copy}
+      {props.extra}
       <If when={details()}>
         <Text
           tooltip={textTooltip(() =>

@@ -914,22 +914,36 @@ impl RunSpec {
     }
 }
 impl RequestSpec {
-    pub fn content_refs(&self) -> Vec<&ContentRef> {
-        {
-            let mut refs = vec![
-                &self.composition.surface,
-                &self.source_capture,
-                &self.provenance,
-                &self.request,
-                &self.recovery_contract,
-            ];
-            refs.extend(self.tool_contracts.iter());
-            refs.extend(self.projection.iter());
-            refs.extend(self.adjudications.iter().map(|basis| &basis.evidence));
-            refs.extend(self.steering.iter());
+    pub fn durable_content_refs(&self) -> Vec<&ContentRef> {
+        let mut refs = vec![
+            &self.composition.surface,
+            &self.source_capture,
+            &self.request,
+            &self.provenance,
+            &self.recovery_contract,
+        ];
+        refs.extend(self.tool_contracts.iter());
+        refs.extend(self.projection.iter());
+        refs.extend(self.adjudications.iter().map(|basis| &basis.evidence));
+        refs.extend(self.steering.iter());
+        if !self.adjudications.is_empty() {
             refs.extend(self.request_contents.iter());
-            refs
         }
+        refs
+    }
+
+    pub fn ephemeral_prompt_refs(&self) -> &[ContentRef] {
+        if self.adjudications.is_empty() {
+            &self.request_contents
+        } else {
+            &[]
+        }
+    }
+
+    pub fn content_refs(&self) -> Vec<&ContentRef> {
+        let mut refs = self.durable_content_refs();
+        refs.extend(self.ephemeral_prompt_refs().iter());
+        refs
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -168,7 +168,7 @@ pub(crate) fn load_run(
     let query = if all {
         "SELECT body, body_encoding FROM agent_cells WHERE run=?1"
     } else {
-        "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=1 UNION ALL SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=0 AND cell IN (SELECT value FROM json_each(?2)) UNION ALL SELECT v.body, v.body_encoding FROM agent_tools t JOIN agent_cells v ON v.run=t.run AND v.owner_attempt=json_extract(t.body,'$.key.attempt') AND v.owner_call=json_extract(t.body,'$.key.call') WHERE t.run=?1 AND t.pending=1 AND json_extract(t.body,'$.admitted')=1 AND v.pending=0 AND v.cell NOT IN (SELECT value FROM json_each(?2))"
+        "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=1 UNION ALL SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND pending=0 AND cell IN (SELECT value FROM json_each(?2)) UNION ALL SELECT v.body, v.body_encoding FROM (SELECT run, jsonb(maka_content_text(body,body_encoding)) AS doc FROM agent_tools WHERE run=?1 AND pending=1) t JOIN agent_cells v ON v.run=t.run AND v.owner_attempt=json_extract(t.doc,'$.key.attempt') AND v.owner_call=json_extract(t.doc,'$.key.call') WHERE json_extract(t.doc,'$.admitted')=1 AND v.pending=0 AND v.cell NOT IN (SELECT value FROM json_each(?2))"
     };
     let mut stmt = c.prepare_cached(query)?;
     let mut rows = if all {

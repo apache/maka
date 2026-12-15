@@ -132,24 +132,44 @@ pub(super) fn open_regular(path: &Path, create: bool) -> io::Result<File> {
 }
 
 fn open_regular_with(path: &Path, create: bool, write: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(write).create(create);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
     #[cfg(windows)]
-    {
+    let file = if !create {
+        super::windows::open_nofollow(path, write)?
+    } else {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         };
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-    }
-    let file = options.open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let kind = super::windows::reject_reparse(&file)?;
+        if matches!(
+            kind,
+            maka_sandbox::windows::ReparsePointKind::Transparent(_)
+        ) && !file.metadata()?.is_dir()
+        {
+            super::windows::reopen_regular_without_reparse_flag(path, write, &file)?
+        } else {
+            file
+        }
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true).write(write).create(create);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        options.open(path)?
+    };
     stable(&file, path)?;
     Ok(file)
 }
@@ -292,5 +312,33 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         super::windows::private_directory(path)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn open_regular_reads_wof_compressed_marker_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(".maka-storage-root.json");
+        let payload = format!(r#"{{"padding":"{}"}}"#, "x".repeat(8192));
+        std::fs::write(&marker, &payload).unwrap();
+
+        let compact = std::process::Command::new("compact.exe")
+            .args(["/c", "/f", "/exe:xpress4k"])
+            .arg(&marker)
+            .output()
+            .unwrap();
+        assert!(compact.status.success(), "{compact:?}");
+
+        for create in [false, true] {
+            let mut file = open_regular(&marker, create).unwrap();
+            let mut actual = String::new();
+            file.read_to_string(&mut actual).unwrap();
+            assert_eq!(actual, payload);
+        }
     }
 }

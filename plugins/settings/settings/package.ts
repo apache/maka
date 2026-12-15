@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.settings',
   displayName: 'Settings',
+  icon: 'settings',
   description: 'Configure connections, models, preferences and installed UI.',
   application: {
     host: native(sdk.nativeImplementations.settings),
@@ -37,6 +38,10 @@ export default localizePackage({
         agent: one(sdk.contracts.agent),
         skills: { contract: sdk.contracts.skillLibrary, cardinality: { kind: 'optional' } },
         web: { contract: sdk.contracts.workspaceWeb, cardinality: { kind: 'optional' } },
+        decisions_api: {
+          contract: sdk.contracts.workspaceDecisionsApi,
+          cardinality: { kind: 'optional' },
+        },
         management: one(sdk.contracts.deploymentManager),
         receipts: one(sdk.contracts.receiptReader),
       },
@@ -49,6 +54,10 @@ export default localizePackage({
         connections: {
           kind: 'settings',
           title: localizedTitle('Models'),
+        },
+        memory: {
+          kind: 'settings',
+          title: localizedTitle('Memory'),
         },
         roles: {
           kind: 'settings',
@@ -65,6 +74,10 @@ export default localizePackage({
         'web-search': {
           kind: 'settings',
           title: localizedTitle('Web search'),
+        },
+        channels: {
+          kind: 'settings',
+          title: localizedTitle('Channels'),
         },
         network: {
           kind: 'settings',
@@ -84,11 +97,7 @@ export default localizePackage({
         },
         plugins: {
           kind: 'settings',
-          title: localizedTitle('Installed plugins'),
-        },
-        marketplace: {
-          kind: 'settings',
-          title: localizedTitle('Plugin marketplace'),
+          title: localizedTitle('Plugins'),
         },
         appearanceTextSize: {
           kind: 'command',

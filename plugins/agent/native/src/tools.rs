@@ -21,7 +21,7 @@
 
 mod computer;
 pub(crate) mod image;
-mod shell;
+pub(crate) mod shell;
 pub(crate) mod title;
 mod web;
 use crate::contract::{ServiceTool, ToolConfirmation, ToolInput, ToolResult};
@@ -110,6 +110,7 @@ impl SelectedTool {
         self.selection.name == expected_name
             && self.automation_operation == Some(operation)
             && self.selection.confirmation == ToolConfirmation::Preapproved
+            && self.selection.nestable
     }
     pub(crate) fn target(&self) -> &ServiceTarget {
         &self.selection.target
@@ -275,6 +276,10 @@ impl Declarations {
         self.0.contains(name)
     }
 
+    pub fn definition(&self, name: &str) -> Option<&ToolDefinition> {
+        self.0.definition(name)
+    }
+
     pub fn definitions(&self) -> impl Iterator<Item = &ToolDefinition> {
         self.0.definitions()
     }
@@ -294,14 +299,92 @@ impl Declarations {
         self.0.with_additional(declarations).map(Self)
     }
 
+    pub(crate) fn with_non_colliding_from(self, other: &Self) -> Self {
+        Self(self.0.with_non_colliding_from(&other.0))
+    }
+
     pub(crate) fn as_catalog(&self) -> &ToolCatalog {
         &self.0
     }
 
-    #[cfg(test)]
     pub(crate) fn from_catalog(catalog: ToolCatalog) -> Self {
         Self(catalog)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultErrorContract {
+    RpcOnly,
+    Files,
+    Processes,
+    Web,
+}
+
+impl ResultErrorContract {
+    fn for_contract(
+        contract: &maka_plugin_core::contract::Contract,
+        file_contract: &maka_plugin_core::contract::Contract,
+        process_contract: &maka_plugin_core::contract::Contract,
+        web_contract: &maka_plugin_core::contract::Contract,
+    ) -> Self {
+        if contract == file_contract {
+            Self::Files
+        } else if contract == process_contract {
+            Self::Processes
+        } else if contract == web_contract {
+            Self::Web
+        } else {
+            Self::RpcOnly
+        }
+    }
+
+    fn for_recovery_contract(
+        contract: &maka_plugin_core::operation::RecoveryContract,
+    ) -> Option<Self> {
+        if contract.transport != maka_plugin_core::contract::Transport::Remote {
+            return None;
+        }
+        match (contract.name.as_str(), contract.version) {
+            (
+                maka_workspace_api::files::CONTRACT_NAME,
+                maka_workspace_api::files::CONTRACT_VERSION,
+            ) => Some(Self::Files),
+            (
+                maka_workspace_api::processes::CONTRACT_NAME,
+                maka_workspace_api::processes::CONTRACT_VERSION,
+            ) => Some(Self::Processes),
+            (maka_web_api::contract::CONTRACT_NAME, maka_web_api::contract::CONTRACT_VERSION) => {
+                Some(Self::Web)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_error(self, method: &str, value: &Value) -> bool {
+        match self {
+            Self::RpcOnly => false,
+            Self::Files => maka_workspace_api::files::FileResult::method_is_error(method, value),
+            Self::Processes => {
+                maka_workspace_api::processes::ProcessResult::method_is_error(method, value)
+            }
+            Self::Web => maka_web_api::contract::ResultValue::method_is_error(method, value),
+        }
+    }
+}
+
+pub(crate) fn workspace_operation_is_error(reply: &OperationReply) -> Option<bool> {
+    let Receipt::Recorded {
+        outcome:
+            OperationOutcome::Returned {
+                result: OperationResult::Success { value },
+            },
+        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+    } = &reply.receipt
+    else {
+        return None;
+    };
+    let contract = ResultErrorContract::for_recovery_contract(&reply.reference.contract)?;
+    Some(contract.is_error(&reply.reference.method, value))
 }
 
 struct PreparedServiceTool {
@@ -311,11 +394,14 @@ struct PreparedServiceTool {
     computer: bool,
     network_ceiling: bool,
     file_ceiling: bool,
+    is_workspace_read: bool,
+    error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
     mode: MethodMode,
     shell_input: Option<Arc<Value>>,
+    read_input: Option<Arc<Value>>,
 }
 
 /// Pre-validated, pre-compiled Host tool catalog reused across Runs without
@@ -377,6 +463,7 @@ impl PreparedCatalog {
         let mut web_bindings = std::collections::BTreeMap::<ServiceTarget, Vec<Service>>::new();
         let mut shell_bindings = Vec::new();
         let mut skill_bindings = Vec::new();
+        let mut read_bindings = Vec::new();
         let mut handlers = Vec::with_capacity(self.services.len());
         for template in &self.services {
             let service = Service {
@@ -389,6 +476,7 @@ impl PreparedCatalog {
                 computer: template.computer,
                 network_ceiling: template.network_ceiling,
                 file_ceiling: template.file_ceiling,
+                error_contract: template.error_contract,
                 input_projection: template.input_projection,
                 title_kind: template.title_kind,
                 presentation: template.presentation.clone(),
@@ -416,6 +504,17 @@ impl PreparedCatalog {
                     .entry(template.selected.selection.target.clone())
                     .or_default()
                     .push(service.clone()),
+                ToolInput::Json if template.is_workspace_read => read_bindings.push((
+                    template.selected.selection.name.clone(),
+                    Arc::new(ReadResourceBinding {
+                        service: service.clone(),
+                        access: access.clone(),
+                        input: template
+                            .read_input
+                            .clone()
+                            .expect("workspace read tool captures input schema"),
+                    }),
+                )),
                 ToolInput::Json => {}
             }
             handlers.push((
@@ -453,6 +552,11 @@ impl PreparedCatalog {
                 .with_request_binding([name].into(), binding)
                 .map_err(|_| "agent_shell_binding_invalid")?;
         }
+        for (name, binding) in read_bindings {
+            catalog = catalog
+                .with_request_binding([name].into(), binding)
+                .map_err(|_| "agent_read_binding_invalid")?;
+        }
         Ok(catalog)
     }
 }
@@ -484,7 +588,7 @@ pub(crate) fn catalog(
     let computer_contract = maka_workspace_api::computer::contract();
     let web_contract = maka_web_api::contract();
     let skill_contract = maka_skills_api::contract();
-    let agent_contract = maka_agent_api::contract::contract();
+    let agent_contract = &*crate::AGENT_CONTRACT;
     let questions_contract = maka_interactions_api::questions::contract();
     let process_contract = maka_workspace_api::processes::contract();
     let deployment_contract =
@@ -555,7 +659,7 @@ pub(crate) fn catalog(
                     "search" => (Some(Kind::Search), Group::Web, None),
                     _ => (None, Group::Other, None),
                 }
-            } else if contract == &agent_contract {
+            } else if contract == agent_contract {
                 match selection.method.as_str() {
                     "create" | "sessionCreate" => {
                         (Some(Kind::CreateSession), Group::Sessions, None)
@@ -586,9 +690,10 @@ pub(crate) fn catalog(
                 (None, Group::PluginManagement, None)
             } else if contract.name == "maka.notes.Notes" && contract.version == 1 {
                 let kind = match selection.method.as_str() {
-                    "list" => Some(Kind::ListNotes),
+                    "list" | "search" => Some(Kind::ListNotes),
                     "read" => Some(Kind::ReadNote),
                     "write" => Some(Kind::WriteNote),
+                    "applyPatch" => Some(Kind::PatchNote),
                     _ => None,
                 };
                 (kind, Group::Other, None)
@@ -601,7 +706,7 @@ pub(crate) fn catalog(
                     ToolResult::Image => method.mode != MethodMode::Subscription,
                     ToolResult::Computer => {
                         method.mode != MethodMode::Mutation
-                            || binding.contract() != &maka_workspace_api::computer::contract()
+                            || contract != &computer_contract
                             || selection.nestable
                     }
                 }
@@ -622,7 +727,7 @@ pub(crate) fn catalog(
             }
             let input_schema = match selection.input {
                 ToolInput::Shell => {
-                    if binding.contract() != &maka_workspace_api::processes::contract()
+                    if contract != &process_contract
                         || selection.method != "execute"
                         || selection.result != ToolResult::Json
                     {
@@ -631,7 +736,7 @@ pub(crate) fn catalog(
                     shell::schema(method.input.as_ref().clone(), true)
                 }
                 ToolInput::Json => {
-                    if binding.contract() == &maka_web_api::contract()
+                    if contract == &web_contract
                         && maka_web_api::contract::model_input_schema(&selection.method).is_some()
                     {
                         return Err("agent_web_tool_projection_required".into());
@@ -644,7 +749,7 @@ pub(crate) fn catalog(
                     method.input.as_ref().clone()
                 }
                 ToolInput::Web => {
-                    if binding.contract() != &maka_web_api::contract()
+                    if contract != &web_contract
                         || selection.result != ToolResult::Json
                     {
                         return Err("agent_web_tool_contract_invalid".into());
@@ -667,14 +772,14 @@ pub(crate) fn catalog(
                 (Projection::Direct, input_schema)
             };
             let selected = SelectedTool {
-                requests_memory_extraction: contract == &agent_contract && selection.method == "requestMemoryExtraction",
+                requests_memory_extraction: contract == agent_contract && selection.method == "requestMemoryExtraction",
                 discovery_group,
                 automation_operation,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),
             };
             let presentation = selection.presentation.clone().or_else(|| {
-                (contract == &agent_contract
+                (contract == agent_contract
                     || contract == &deployment_contract
                     || contract == &questions_contract
                     || contract == &computer_contract
@@ -695,6 +800,7 @@ pub(crate) fn catalog(
                     .remote_target()
                     .map_or("local", |target| target.deployment.as_str())
             );
+            let is_workspace_read = contract == &file_contract && selection.method == "read";
             prepared_services.push(PreparedServiceTool {
                 services: selected.services(&services)?,
                 selected: selected.clone(),
@@ -705,12 +811,20 @@ pub(crate) fn catalog(
                 file_ceiling: contract == &file_contract
                     || (contract == &process_contract
                         && matches!(selection.method.as_str(), "execute" | "writeStdin")),
+                is_workspace_read,
+                error_contract: ResultErrorContract::for_contract(
+                    contract,
+                    &file_contract,
+                    &process_contract,
+                    &web_contract,
+                ),
                 input_projection,
                 title_kind,
                 presentation,
                 mode: method.mode,
                 shell_input: (selection.input == ToolInput::Shell)
                     .then(|| Arc::new(method.input.as_ref().clone())),
+                read_input: is_workspace_read.then(|| Arc::new(input_schema.clone())),
             });
             basis.push(selected);
             let mut description = selection.description.clone();
@@ -819,6 +933,7 @@ struct Service {
     /// The workspace file and process tools ask for file writes per call, so
     /// their floor carries the Run's file approval ceiling.
     file_ceiling: bool,
+    error_contract: ResultErrorContract,
     input_projection: Projection,
     title_kind: Option<title::Kind>,
     presentation: Option<String>,
@@ -955,6 +1070,7 @@ impl Service {
             computer,
             network_ceiling,
             file_ceiling,
+            error_contract,
             ..
         } = self;
         Box::pin(async move {
@@ -1070,17 +1186,19 @@ impl Service {
                     AssertUnwindSafe(async {
                         match mode {
                             MethodMode::Query => {
+                                let method = selection.method;
                                 let result = request
                                     .call_target(
                                         &selection.target,
-                                        selection.method,
+                                        method.clone(),
                                         input,
                                         Attachments::default(),
                                     )
                                     .map_err(ToolError::Failed)?
                                     .await
                                     .map_err(ToolError::Failed)?;
-                                Ok(ToolSuccess::from(result))
+                                let failed = error_contract.is_error(&method, &result);
+                                Ok(ToolSuccess::from(result).reporting_error(failed))
                             }
                             MethodMode::Mutation => {
                                 let language = access.spec().language;
@@ -1103,6 +1221,7 @@ impl Service {
                                     }),
                                 })
                                 .map_err(|error| ToolError::Failed(error.to_string()))?;
+                                let method = selection.method.clone();
                                 let observer = request
                                     .begin_mutation_target(
                                         &selection.target,
@@ -1136,7 +1255,11 @@ impl Service {
                                 if selection.result == ToolResult::Computer {
                                     computer::project(&access, reply, language).await
                                 } else {
-                                    mutation_result(reply, language)
+                                    mutation_result(
+                                        reply,
+                                        |value| error_contract.is_error(&method, value),
+                                        language,
+                                    )
                                 }
                             }
                             MethodMode::Subscription => {
@@ -1218,12 +1341,19 @@ pub(crate) fn operation_uuid(
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
 }
-fn mutation_result(reply: OperationReply, language: Language) -> Result<ToolSuccess, ToolError> {
+fn mutation_result(
+    reply: OperationReply,
+    is_error: impl FnOnce(&Value) -> bool,
+    language: Language,
+) -> Result<ToolSuccess, ToolError> {
     let unknown = maka_agent_facts::i18n::driver::operation_result_unknown(language);
     match &reply.receipt {
         Receipt::Recorded { outcome, .. } => match outcome {
             OperationOutcome::Returned { result } => {
-                let failed = matches!(result, OperationResult::Failure { .. });
+                let failed = match result {
+                    OperationResult::Failure { .. } => true,
+                    OperationResult::Success { value } => is_error(value),
+                };
                 Ok(ToolSuccess::from(ToolOutput::Operation(Box::new(reply)))
                     .reporting_error(failed))
             }
@@ -1265,5 +1395,194 @@ impl maka_tools::request::RequestBinding for SkillBinding {
                 maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>),
             )]))
         })
+    }
+}
+
+const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading.";
+
+struct ReadResourceBinding {
+    service: Service,
+    access: Arc<RunAccess>,
+    input: Arc<Value>,
+}
+impl maka_tools::request::RequestBinding for ReadResourceBinding {
+    fn bind(
+        &self,
+        _request: maka_tools::request::BindingRequest,
+    ) -> maka_tools::request::BindingFuture {
+        let service = self.service.clone();
+        let name = service.selection.name.clone();
+        let resources_only = self.access.resources_only();
+        let input = self.input.clone();
+        Box::pin(async move {
+            let bound = if resources_only {
+                let mut schema = (*input).clone();
+                if let Some(path_desc) = schema
+                    .pointer_mut("/properties/path")
+                    .and_then(Value::as_object_mut)
+                {
+                    path_desc.insert(
+                        "description".into(),
+                        Value::String(
+                            "Maka resource URI only: maka://session/<id>, maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, archive:<event-id>, or page.next.".into(),
+                        ),
+                    );
+                }
+                maka_tools::request::BoundTool::Input {
+                    handler: Arc::new(service) as Arc<dyn ToolPreparer>,
+                    schema,
+                    description: Some(RESOURCES_ONLY_READ_DESCRIPTION.into()),
+                }
+            } else {
+                maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>)
+            };
+            Ok(std::collections::BTreeMap::from([(name, bound)]))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        artifact::ToolReturn,
+        operation::resolve_reply,
+        tool_output::{DurableToolProjection, StoredOperationReturn, StoredToolResult},
+    };
+    use maka_agent_state::operation::{record_reply, recovered_cell_return, recovered_host_return};
+    use maka_plugin_core::{
+        composition::InstanceId,
+        deployment::DeploymentRef,
+        operation::{OperationCleanup, RecoveryContract, RecoveryProtocol, RecoveryRef},
+        shell_result::ShellStatus,
+    };
+
+    fn op_reply(
+        contract: &maka_plugin_core::contract::Contract,
+        method: &str,
+        cleanup: OperationCleanup,
+        result: OperationResult,
+    ) -> OperationReply {
+        OperationReply {
+            reference: RecoveryRef {
+                source: DeploymentRef {
+                    state_domain: "0".repeat(64),
+                    deployment: Uuid::new_v4(),
+                    revision: 1,
+                },
+                namespace: InstanceId(vec![Uuid::new_v4()]),
+                export: "export".into(),
+                method: method.into(),
+                operation: Uuid::new_v4(),
+                fingerprint: format!("sha256-{}", "0".repeat(64)),
+                contract: RecoveryContract::for_method(contract, method).expect("mutation method"),
+                recovery: RecoveryProtocol::JournalV1,
+            },
+            receipt: Receipt::Recorded {
+                outcome: OperationOutcome::Returned { result },
+                cleanup,
+            },
+        }
+    }
+
+    #[test]
+    fn recovered_workspace_operations_classify_contracts_and_roundtrip_offloaded_payloads() {
+        let processes = maka_workspace_api::processes::contract();
+        let files = maka_workspace_api::files::contract();
+        let web = maka_web_api::contract();
+        let computer = maka_workspace_api::computer::contract();
+
+        let payload = serde_json::json!({
+            "kind": "completed",
+            "value": {"status": ShellStatus::Failed, "exitCode": 1, "stderr": "x".repeat(4096)},
+        });
+        let failed_shell = op_reply(
+            &processes,
+            "execute",
+            OperationCleanup::Confirmed,
+            OperationResult::Success {
+                value: payload.clone(),
+            },
+        );
+        assert_eq!(workspace_operation_is_error(&failed_shell), Some(true));
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &files,
+                "write",
+                OperationCleanup::Confirmed,
+                OperationResult::Success {
+                    value: serde_json::json!({"kind": "failed", "message": "denied"})
+                },
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &web,
+                "fetch",
+                OperationCleanup::Confirmed,
+                OperationResult::Success {
+                    value: serde_json::json!({"kind": "failed", "message": "404"})
+                },
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &computer,
+                "evaluate",
+                OperationCleanup::Confirmed,
+                OperationResult::Success {
+                    value: serde_json::json!({"kind": "failed", "message": "boom"})
+                },
+            )),
+            None
+        );
+        assert_eq!(
+            workspace_operation_is_error(&op_reply(
+                &processes,
+                "execute",
+                OperationCleanup::Unconfirmed,
+                OperationResult::Success {
+                    value: payload.clone()
+                },
+            )),
+            None
+        );
+
+        let (recorded, material) = record_reply(failed_shell).expect("record");
+        let offloaded: OperationResult = serde_json::from_slice(
+            material
+                .expect("offloaded blob")
+                .memory_bytes()
+                .expect("bytes"),
+        )
+        .expect("decode");
+        let restored = resolve_reply(recorded.clone(), Some(offloaded)).expect("resolve");
+
+        let host_blob = recovered_host_return(&recorded, true).expect("host blob");
+        let host_ret: ToolReturn<StoredToolResult> =
+            serde_json::from_slice(host_blob.memory_bytes().expect("bytes")).expect("decode");
+        let StoredToolResult::Operation(op) = host_ret.body else {
+            panic!("expected operation");
+        };
+        let resolved_host = op.resolve(restored.clone()).expect("resolve host");
+        assert!(resolved_host.is_error);
+        assert_eq!(
+            resolved_host.projection,
+            DurableToolProjection::Json {
+                value: payload.clone()
+            }
+        );
+
+        let cell_blob = recovered_cell_return(&recorded, true).expect("cell blob");
+        let cell_ret: ToolReturn<StoredOperationReturn> =
+            serde_json::from_slice(cell_blob.memory_bytes().expect("bytes")).expect("decode");
+        let resolved_cell = cell_ret.body.resolve(restored).expect("resolve cell");
+        assert!(resolved_cell.is_error);
+        assert_eq!(
+            resolved_cell.projection,
+            DurableToolProjection::Json { value: payload }
+        );
     }
 }

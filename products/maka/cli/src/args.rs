@@ -215,8 +215,17 @@ impl Cli {
             };
             let timeout = std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default));
             if !self.operation_worker {
-                let settings_stdin = matches!(&self.command, Some(Command::Host(HostCommand::Init(args))) if args.settings_stdin);
-                return crate::operation::observe(timeout, settings_stdin)
+                use crate::operation::Input;
+                let input = match &self.command {
+                    Some(Command::Host(HostCommand::Init(args))) if args.settings_stdin => {
+                        Input::Settings
+                    }
+                    Some(Command::Host(HostCommand::Join(args))) if args.token_stdin => {
+                        Input::JoinToken
+                    }
+                    _ => Input::None,
+                };
+                return crate::operation::observe(timeout, input)
                     .await
                     .map(|()| std::process::ExitCode::SUCCESS);
             }

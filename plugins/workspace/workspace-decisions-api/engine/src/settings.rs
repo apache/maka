@@ -99,7 +99,7 @@ impl Settings {
         )
     }
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "DecisionsSnapshot")]
 pub struct Snapshot {

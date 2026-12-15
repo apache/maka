@@ -26,7 +26,10 @@ function load(name: SoundName): Promise<AudioBuffer | null> {
     buffer = fetch(`${BASE}sounds/${name}.wav`)
       .then((r) => r.arrayBuffer())
       .then((bytes) => audio.decodeAudioData(bytes))
-      .catch(() => null);
+      .catch(() => {
+        buffers.delete(name);
+        return null;
+      });
     buffers.set(name, buffer);
   }
   return buffer;

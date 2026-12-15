@@ -405,7 +405,6 @@ function WorkspacePages(props: { busy: boolean }) {
     needsYouCount: () => 0,
     sessions,
     hasMore: () => page < 3,
-    waitingForRevision: () => false,
     loading,
     projects: () =>
       props.busy
@@ -418,6 +417,11 @@ function WorkspacePages(props: { busy: boolean }) {
           }))
         : [],
     error: () => '',
+    groupedSessions: () => [],
+    sessionGroups: () => [],
+    sessionGroupsLoaded: () => true,
+    sessionGroupsError: () => '',
+    setGroupedSessionsActive: () => {},
     projectError: () => '',
     setScope() {},
     setFilter() {},

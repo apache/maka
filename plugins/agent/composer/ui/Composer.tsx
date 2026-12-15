@@ -27,12 +27,22 @@ import {
   fontSizes,
   fontWeights,
   lineWidth,
+  PILL,
   radius,
-  raisedShadow,
+  controlShadow,
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
+import { insertPromptTemplateEdit } from '../../../../products/maka/workbench/app/promptTemplatesCore';
+import {
+  promptHistoryDirections,
+  stepPromptHistory,
+  touchPromptHistoryCursor,
+  type PromptHistoryCursor,
+  type PromptHistorySelection,
+} from '../../../../products/maka/workbench/app/promptHistory';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
+import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
@@ -52,6 +62,8 @@ import type { AgentExecution } from '../../../../packages/plugin-sdk/src/generat
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type {
   ComposerBackend,
+  ComposerDropBounds,
+  ComposerReferenceInsertResult,
   ComposerSession,
   ComposerShelfStatus,
   ComposerViewInput,
@@ -74,7 +86,11 @@ import {
   composerToolbarIconSize,
   stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
-import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
+import { delayed } from '../../../../products/maka/workbench/app/delayed';
+import {
+  LOADING_DELAY_MS,
+  LoadingIndicator,
+} from '../../../../products/maka/workbench/app/Loading';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { ContextGauge } from '../../../../products/maka/workbench/app/ContextGauge';
 import {
@@ -86,6 +102,7 @@ import {
 import { FileDropHint } from '../../../../products/maka/workbench/app/FileDropHint';
 import { DraftQuotes } from './DraftQuotes';
 import { ComposerCompletion, createComposerCompletion } from './ComposerCompletion';
+import { referenceEdit, validSelection, type Selection } from './composerCompletionSyntax';
 import {
   dictationPreferences,
   supportsDictation,
@@ -110,13 +127,31 @@ import logo from '../../../../products/maka/workbench/app/assets/maka.png';
 
 let nextComposerToastOwner = 1;
 
-export function Composer(props: ComposerViewInput<JSX.Element>) {
+export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: string }) {
   const completion = createComposerCompletion({
+    rootId: props.rootId,
     session: props.session,
     pending: () => props.pending?.() ?? null,
     commands: props.commands,
     active: props.active,
   });
+  let composerCardRef: ViewRef | null = null;
+  const measureComposerCard = async (): Promise<ComposerDropBounds | null> => {
+    const box = await composerCardRef?.measure();
+    if (!box) return null;
+    return {
+      x: box.pagePosition.x,
+      y: box.pagePosition.y,
+      width: box.bounds.size.width,
+      height: box.bounds.size.height,
+    };
+  };
+  props.measureComposerCard?.(measureComposerCard);
+  cleanup(() => {
+    composerCardRef = null;
+    props.measureComposerCard?.(null);
+  });
+  const externalDrop = () => props.dropHighlight?.() ?? null;
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
   const dictationError = createText();
   if (desktopAvailable && supportsDictation()) {
@@ -141,43 +176,79 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     if (phase && phase !== 'idle') dictationError.set('');
   });
   const listening = () => !!dictation() && dictation()!.listening();
-  const predictionEditor = signal<{ owner: ComposerSession; node: ComposerEditor } | null>(null);
+  const predictionEditor = signal<{
+    owner: ComposerSession | null;
+    targetId: string;
+    node: ComposerEditor;
+  } | null>(null);
+  const editorSelection = signal<PromptHistorySelection>({ start: 0, end: 0 });
+  const historyCursor = signal<PromptHistoryCursor | null>(null);
   const suggestedMessage = () => {
-    const owner = props.session();
     if (
-      !owner ||
       !props.active() ||
       props.blocked?.() ||
-      !owner.connected() ||
-      !owner.editable() ||
-      owner.loading() ||
-      owner.recovering() ||
-      owner.continuing() ||
-      owner.run() !== null ||
-      owner.draft() !== '' ||
-      owner.attachments.restoring() ||
-      owner.attachments.files().length > 0 ||
-      !!owner.quotes().length ||
-      owner.attachments.rows().length > 0 ||
       completion.composing() ||
       completion.opened() !== null
     )
       return null;
-    return owner.prediction.current();
+    const owner = props.session();
+    if (owner) {
+      if (
+        !owner.connected() ||
+        !owner.editable() ||
+        owner.loading() ||
+        owner.recovering() ||
+        owner.continuing() ||
+        owner.run() !== null ||
+        owner.draft() !== '' ||
+        owner.attachments.restoring() ||
+        owner.attachments.files().length > 0 ||
+        !!owner.quotes().length ||
+        owner.attachments.rows().length > 0
+      )
+        return null;
+      return owner.prediction.current();
+    }
+    const local = props.pending?.() ?? null;
+    if (
+      !local?.prediction ||
+      (platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false)) ||
+      !local.ready() ||
+      local.sending() ||
+      local.picking() ||
+      local.workspace() === '' ||
+      local.draft() !== '' ||
+      local.files().length > 0
+    )
+      return null;
+    return local.prediction.current();
+  };
+  const dismissSuggestedMessage = (targetId: string, sourceTurnId: string) => {
+    const owner = props.session();
+    if (owner && owner.sessionId === targetId) {
+      owner.prediction.dismiss(sourceTurnId);
+      return;
+    }
+    const local = props.pending?.() ?? null;
+    if (local && local.id === targetId) {
+      local.prediction?.dismiss(sourceTurnId);
+    }
   };
   const acceptSuggestedMessage = (offered: {
-    sessionId: string;
+    targetId: string;
     sourceTurnId: string;
     text: string;
   }) => {
     const owner = props.session();
+    const local = owner ? null : (props.pending?.() ?? null);
+    const activeTargetId = owner?.sessionId ?? local?.id ?? null;
     const suggestion = suggestedMessage();
     const editor = predictionEditor();
     if (
       completion.composing() ||
-      !owner ||
-      owner.sessionId !== offered.sessionId ||
-      editor?.owner !== owner ||
+      activeTargetId === null ||
+      activeTargetId !== offered.targetId ||
+      editor?.targetId !== offered.targetId ||
       suggestion?.sourceTurnId !== offered.sourceTurnId ||
       suggestion.text !== offered.text
     )
@@ -190,15 +261,17 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       expectedText: '',
       expectedSelection: { start: 0, end: 0 },
     });
-    owner.prediction.dismiss(offered.sourceTurnId);
+    dismissSuggestedMessage(offered.targetId, offered.sourceTurnId);
   };
   effect(() => {
     const owner = props.session();
+    const local = owner ? null : (props.pending?.() ?? null);
+    const targetId = owner?.sessionId ?? local?.id ?? null;
     const suggestion = suggestedMessage();
     const editor = predictionEditor();
-    if (!owner || !suggestion || editor?.owner !== owner || completion.composing()) return;
+    if (!targetId || !suggestion || editor?.targetId !== targetId || completion.composing()) return;
     const offered = {
-      sessionId: owner.sessionId,
+      targetId,
       sourceTurnId: suggestion.sourceTurnId,
       text: suggestion.text,
     };
@@ -206,6 +279,67 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       editor.node.bindKey(key, () => acceptSuggestedMessage(offered)),
     );
     return () => bindings.forEach((unbind) => unbind());
+  });
+  effect(() => {
+    props.session()?.sessionId;
+    historyCursor.set(null);
+  });
+  effect(() => {
+    const owner = props.session();
+    const cursor = historyCursor();
+    if (cursor !== null && (!owner || owner.draft() !== cursor.text)) {
+      historyCursor.set(null);
+    }
+  });
+  const stepHistory = (direction: -1 | 1) => {
+    const owner = props.session();
+    const current = predictionEditor();
+    if (
+      !owner ||
+      current?.owner !== owner ||
+      !props.active() ||
+      props.blocked?.() ||
+      !owner.editable() ||
+      hasOpenModalSurface() ||
+      completion.composing() ||
+      completion.opened() !== null ||
+      listening()
+    )
+      return;
+    const entries = owner.promptHistory?.() ?? [];
+    const next = stepPromptHistory(entries, historyCursor(), owner.draft(), direction);
+    if (!next) return;
+    completion.suppress(owner, next.text);
+    owner.changeDraft(next.text);
+    historyCursor.set(next.cursor);
+  };
+  effect(() => {
+    const owner = props.session();
+    const current = predictionEditor();
+    if (
+      !owner ||
+      current?.owner !== owner ||
+      !props.active() ||
+      props.blocked?.() ||
+      !owner.editable() ||
+      hasOpenModalSurface() ||
+      completion.composing() ||
+      completion.opened() !== null ||
+      listening()
+    )
+      return;
+    const entries = owner.promptHistory?.() ?? [];
+    const dirs = promptHistoryDirections(
+      entries,
+      historyCursor(),
+      owner.draft(),
+      editorSelection(),
+    );
+    const unbind: (() => void)[] = [];
+    if (dirs.up) unbind.push(current.node.bindKey('up', () => stepHistory(-1), { repeat: true }));
+    if (dirs.down)
+      unbind.push(current.node.bindKey('down', () => stepHistory(1), { repeat: true }));
+    return () => unbind.forEach((remove) => remove());
   });
   const hero = () => props.session() === null || props.session()!.empty();
   // A focused composer darkens its field's ring instead of drawing the accent.
@@ -245,13 +379,18 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     !!props.session()?.recovering() ||
     !!props.session()?.continuing() ||
     !!pending()?.sending();
+  const showSessionLoading = delayed(
+    () => !!props.session()?.loading() || !!props.session()?.recovering(),
+    LOADING_DELAY_MS,
+  );
+  const showPrimaryLoading = () =>
+    stopPrimary()
+      ? props.session()!.stopping()
+      : !!props.session()?.continuing() || !!pending()?.sending() || showSessionLoading();
   // Only draft blocks belong to the composer's own status row; workspace, transcript,
   // and attachment-tray blocks are rendered by their owning surfaces.
-  const warning = () => {
-    if (confirming()) return '';
-    const block = sendBlock();
-    return block?.kind === 'draft' ? block.message : '';
-  };
+  const draftNotice = sendBlockNotice(sendBlock, ['draft']);
+  const warning = () => (confirming() ? '' : draftNotice());
   const cannotSend = () =>
     props.blocked?.() ||
     (props.session() === null &&
@@ -325,8 +464,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     platform.idiom !== 'terminal' &&
     (props.session() !== null || pending() !== null) &&
     (draggingOverEditor() || (props.fileDragging?.() ?? false));
-  const controlCClearsDraft =
-    platform.idiom === 'terminal' || keymap.label('mod+c') !== keymap.label('ctrl+c');
+  const controlCClearsDraft = platform.idiom === 'terminal';
   effect(() => {
     const owner = props.session();
     if (
@@ -361,7 +499,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     }
     if (completion.composing()) return;
     const suggestion = suggestedMessage();
-    if (suggestion) props.session()!.prediction.dismiss(suggestion.sourceTurnId);
+    const targetId = props.session()?.sessionId ?? props.pending?.()?.id ?? null;
+    if (suggestion && targetId !== null) dismissSuggestedMessage(targetId, suggestion.sourceTurnId);
     else props.stopAction()();
   };
   effect(() => {
@@ -479,8 +618,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       style={{
         ...composerIconSlot,
         backgroundColor: C.action,
-        borderRadius: composerIconSlot.height / 2,
-        ...raisedShadow(),
+        borderRadius: radius(PILL),
+        ...controlShadow(),
       }}
       hoverStyle={{ backgroundColor: C.actionHover }}
       focusVisibleStyle={actionFocusStyle()}
@@ -489,7 +628,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <If
-        when={stopPrimary() ? props.session()!.stopping() : confirming()}
+        when={showPrimaryLoading()}
         else={
           <Icon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
@@ -609,18 +748,19 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         paddingBottom: hero() || platform.idiom !== 'terminal' ? 16 : 8,
       }}
     >
+      <If when={hero() && platform.idiom !== 'terminal'}>
+        <View style={[{ flexGrow: 1, flexShrink: 1, flexBasis: 0 }, { pointerEvents: 'none' }]} />
+      </If>
       <If when={hero()}>
         {/* The completion menu opens over the hero: it steps aside rather than show cut. */}
         <View
           testID="composer-hero"
           style={{
             flexShrink: 0,
-            gap: compact() ? 8 : noConnections() ? 12 : 16,
+            gap: compact() ? 8 : 16,
             // The tray's band counts toward the space under the hero, so the field sits where
             // it would without one.
-            paddingBottom:
-              (noConnections() ? (compact() ? 16 : 24) : 12) -
-              (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
+            paddingBottom: 12 - (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
             ...(platform.idiom === 'terminal'
               ? {}
               : {
@@ -639,7 +779,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               justifyContent: 'center',
               gap: platform.idiom === 'terminal' ? 12 : 4,
               paddingTop: compact() ? 8 : 16,
-              paddingBottom: noConnections() ? 0 : compact() ? 8 : 16,
+              paddingBottom: compact() ? 8 : 16,
             }}
           >
             <If when={windowSize().height >= 336}>
@@ -692,48 +832,10 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               </Button>
             </View>
           </If>
-          <If when={noConnections()}>
-            <View style={{ alignItems: 'center', gap: compact() ? 8 : 12 }}>
-              <Text
-                style={{
-                  color: C.muted,
-                  fontSize: fontSizes.secondary,
-                  textAlign: 'center',
-                  maxWidth: 420,
-                }}
-              >
-                {tr(
-                  'Conversations need a model. Add a connection with your API key or account first.',
-                )}
-              </Text>
-              <Button
-                accessibilityLabel={tr('Add a model connection')}
-                onPress={props.settings}
-                style={{
-                  ...controlStyle(),
-                  alignSelf: 'center',
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 8,
-                  backgroundColor: C.action,
-                }}
-                surface="action"
-              >
-                <Text
-                  style={{
-                    color: C.onAction,
-                    fontSize: fontSizes.secondary,
-                    fontWeight: fontWeights.medium,
-                  }}
-                >
-                  {tr('Add a model connection')}
-                </Text>
-              </Button>
-            </View>
-          </If>
         </View>
       </If>
       {props.request}
+      <If when={props.session() !== null}>{props.aboveTray}</If>
       <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={24}>
@@ -764,6 +866,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           }}
         </Each>
         <View
+          ref={(node) => {
+            composerCardRef = node;
+          }}
           onFocusIn={() => cardFocused.set(true)}
           onFocusOut={() => cardFocused.set(false)}
           accessibilityLabel={tr('Conversation composer')}
@@ -773,7 +878,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
               : composerFieldStyle(editorFocused())),
             borderRadius: cardRadius(),
-            ...(fileDragging() ? { borderColor: C.accent } : {}),
+            ...(fileDragging() || externalDrop()?.active ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'
               ? {
                   paddingHorizontal: 16,
@@ -905,7 +1010,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     ]}
                   >
                     <If when={owner !== null}>
-                      <DraftAttachments draft={owner!.attachments} preview={owner!.previewImage} />
+                      <DraftAttachments
+                        draft={owner!.attachments}
+                        preview={owner!.previewImage}
+                        openAttachment={owner!.openAttachment}
+                      />
                       <DraftQuotes
                         owner={owner!}
                         focusEditor={focusEditor}
@@ -969,10 +1078,64 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       <SkillInput
                         ref={(node) => {
                           editor.set(node);
-                          props.attach(node);
+                          const target = owner ?? local;
+                          const applyEditorInsert = async (
+                            computeEdit: (
+                              text: string,
+                              currentSelection: Selection,
+                            ) => { start: number; end: number; text: string },
+                          ): Promise<ComposerReferenceInsertResult> => {
+                            if (
+                              !target ||
+                              (props.session() ?? pending()) !== target ||
+                              (owner && !owner.editable()) ||
+                              (local && local.sending())
+                            ) {
+                              return 'rejected';
+                            }
+                            if (node.composing() || completion.composing()) return 'composing';
+                            const text = target.draft();
+                            const currentSelection = selection();
+                            if (!validSelection(text, currentSelection)) return 'rejected';
+                            const edit = computeEdit(text, currentSelection);
+                            completion.close();
+                            let applied: boolean;
+                            try {
+                              applied = await node.replaceRange({
+                                ...edit,
+                                expectedText: text,
+                                expectedSelection: currentSelection,
+                              });
+                            } catch {
+                              return 'rejected';
+                            }
+                            if ((props.session() ?? pending()) !== target) return 'rejected';
+                            if (!applied) {
+                              return node.composing() || completion.composing()
+                                ? 'composing'
+                                : 'rejected';
+                            }
+                            node.focus();
+                            return 'applied';
+                          };
+                          props.attach({
+                            focus: () => node.focus(),
+                            bindKey: (key, action, options) => node.bindKey(key, action, options),
+                            insertReference: (token: string) =>
+                              applyEditorInsert((text, currentSelection) =>
+                                referenceEdit(text, currentSelection, null, token),
+                              ),
+                            insertText: (content: string) =>
+                              applyEditorInsert((text, currentSelection) =>
+                                insertPromptTemplateEdit(text, currentSelection, content),
+                              ),
+                          });
                           node.bindKey('mod+u', toggleAttachments);
                           completion.attach(owner?.sessionId ?? null, node);
-                          predictionEditor.set(owner ? { owner, node } : null);
+                          editorSelection.set({ start: 0, end: 0 });
+                          historyCursor.set(null);
+                          const targetId = owner?.sessionId ?? local?.id ?? null;
+                          predictionEditor.set(targetId ? { owner, targetId, node } : null);
                         }}
                         onEscape={escapeComposer}
                         testID="message"
@@ -1025,6 +1188,12 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         }}
                         onSelectionChange={(event) => {
                           selection.set({ ...event });
+                          editorSelection.set({ ...event });
+                          if (owner) {
+                            historyCursor.set(
+                              touchPromptHistoryCursor(historyCursor(), owner.draft(), event),
+                            );
+                          }
                           const target = owner ?? local;
                           if (target) completion.selection(target, event);
                         }}
@@ -1042,7 +1211,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                                 const suggestion = suggestedMessage();
                                 if (suggestion && event.text === '')
                                   acceptSuggestedMessage({
-                                    sessionId: owner.sessionId,
+                                    targetId: owner.sessionId,
                                     sourceTurnId: suggestion.sourceTurnId,
                                     text: suggestion.text,
                                   });
@@ -1050,7 +1219,15 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                               }
                             : local
                               ? (event) => {
-                                  if (!listening()) completion.submitPending(local, event.text);
+                                  if (listening()) return;
+                                  const suggestion = suggestedMessage();
+                                  if (suggestion && event.text === '')
+                                    acceptSuggestedMessage({
+                                      targetId: local.id,
+                                      sourceTurnId: suggestion.sourceTurnId,
+                                      text: suggestion.text,
+                                    });
+                                  else completion.submitPending(local, event.text);
                                 }
                               : undefined
                         }
@@ -1058,7 +1235,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                           suggestedMessage() !== null
                             ? ''
                             : owner || local
-                              ? tr('Message or run a task…')
+                              ? (owner?.promptHistory?.().length ?? 0) > 0
+                                ? tr('@ reference · $ skills · / commands · ↑ history')
+                                : tr('@ reference · $ skills · / commands')
                               : tr('Choose a workspace to begin…')
                         }
                         style={[
@@ -1068,7 +1247,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                             flexShrink: 1,
                             color: C.text,
                             ...bodyTextStyle,
-                            ...(owner !== null && suggestedMessage() !== null
+                            ...((owner !== null || local !== null) && suggestedMessage() !== null
                               ? {
                                   position: 'absolute',
                                   top: 0,
@@ -1081,7 +1260,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                           { pointerEvents: owner || local ? 'auto' : 'none' },
                         ]}
                       />
-                      <If when={owner !== null && suggestedMessage() !== null}>
+                      <If when={(owner !== null || local !== null) && suggestedMessage() !== null}>
                         <Text
                           accessibilityLabel={tr('Suggested message: {message}', {
                             message: suggestedMessage()!.text,
@@ -1093,7 +1272,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                           <Text
                             accessibilityLabel={tr('Use suggested message')}
                             onPress={inputAction(acceptSuggestedMessage, {
-                              sessionId: owner!.sessionId,
+                              targetId: owner?.sessionId ?? local!.id,
                               sourceTurnId: suggestedMessage()!.sourceTurnId,
                               text: suggestedMessage()!.text,
                             })}
@@ -1146,7 +1325,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   }
                   style={{
                     ...composerIconSlot,
-                    borderRadius: composerIconSlot.height / 2,
+                    borderRadius: radius(PILL),
                   }}
                   hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   activeStyle={{ backgroundColor: stateLayer('press') }}
@@ -1265,7 +1444,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     }}
                     style={{
                       ...composerIconSlot,
-                      borderRadius: composerIconSlot.height / 2,
+                      borderRadius: radius(PILL),
                     }}
                   >
                     <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />
@@ -1331,6 +1510,58 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           <If when={fileDragging()}>
             <FileDropHint radius={cardRadius()} />
           </If>
+          <If when={!fileDragging() && Boolean(externalDrop()?.active)}>
+            <View
+              style={[
+                {
+                  position: 'absolute',
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  borderRadius: cardRadius(),
+                  backgroundColor: stateLayer('selected'),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  paddingHorizontal: 12,
+                },
+                { pointerEvents: 'none' },
+              ]}
+            >
+              <If when={Boolean(externalDrop()?.label)}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    maxWidth: '100%',
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: radius(PILL),
+                    backgroundColor: C.floating,
+                    borderWidth: lineWidth(),
+                    borderColor: C.accent,
+                  }}
+                >
+                  <Icon name="reply" size={13} color={C.accentText} />
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        fontWeight: fontWeights.medium,
+                        color: C.accentText,
+                        flexShrink: 1,
+                        minWidth: 0,
+                      },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {externalDrop()?.label}
+                  </Text>
+                </View>
+              </If>
+            </View>
+          </If>
           <ComposerCompletion state={completion} />
         </View>
         {/* The terminal reserves the warning row so the composer never jumps;
@@ -1353,6 +1584,70 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           </Text>
         </If>
       </View>
+      <If when={hero() && platform.idiom !== 'terminal'}>
+        <View
+          style={{
+            flexGrow: 1,
+            flexShrink: 1,
+            flexBasis: 0,
+            // NSH defaults minHeight to 0 (Yoga semantics); keep the CTA floor independent of
+            // noConnections() so delayed connection reads never shift the hero on 640x480 windows.
+            minHeight: compact() ? 100 : 112,
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+          }}
+        >
+          <If when={noConnections()}>
+            <View
+              style={{
+                alignItems: 'center',
+                gap: compact() ? 8 : 12,
+                paddingTop: compact() ? 16 : 20,
+                opacity: completion.opened() === null ? 1 : 0,
+                pointerEvents: completion.opened() === null ? 'auto' : 'none',
+                transitionProperty: 'opacity',
+                transitionDuration: 120,
+              }}
+            >
+              <Text
+                style={{
+                  color: C.muted,
+                  fontSize: fontSizes.secondary,
+                  textAlign: 'center',
+                  maxWidth: 420,
+                }}
+              >
+                {tr(
+                  'Conversations need a model. Add a connection with your API key or account first.',
+                )}
+              </Text>
+              <Button
+                accessibilityLabel={tr('Add a model connection')}
+                onPress={props.settings}
+                style={{
+                  ...controlStyle(),
+                  alignSelf: 'center',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  backgroundColor: C.action,
+                }}
+                surface="action"
+              >
+                <Text
+                  style={{
+                    color: C.onAction,
+                    fontSize: fontSizes.secondary,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {tr('Add a model connection')}
+                </Text>
+              </Button>
+            </View>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }

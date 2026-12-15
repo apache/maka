@@ -152,6 +152,7 @@ pub(crate) fn decode_command<'js>(name: &str, arg: Value<'js>) -> compat::Result
         "injectJavaScript" => Command::InjectJavaScript(string(&arg)?),
         "postMessage" => Command::PostMessage(string(&arg)?),
         "insertText" => Command::InsertText(string(&arg)?),
+        "commitComposition" => Command::CommitComposition,
         "sendInput" => match web_input(&arg) {
             Some(input) => Command::SendInput(input),
             None => return Ok(None),
@@ -928,6 +929,11 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> compat::Result<AnimationOp> {
         ANIMATION_READ => AnimationOp::Read {
             node,
             request: r.int()? as nsh_core::animation::AnimationId,
+        },
+        ANIMATION_ADJUST => AnimationOp::Adjust {
+            node,
+            factor: r.number()?,
+            offset: r.number()?,
         },
         other => {
             return Err(Exception::throw_type(

@@ -38,20 +38,33 @@ const TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy)]
 pub(super) struct Slots {
     pub query: u32,
+    pub query_temp: u32,
     pub first: u32,
     pub second: u32,
+    pub tile_base: u32,
+}
+
+impl Slots {
+    pub fn owns_image(self, image_id: u32) -> bool {
+        image_id == self.first
+            || image_id == self.second
+            || (image_id >= self.tile_base
+                && image_id < self.tile_base + nsh_terminal::kitty::MAX_TILE_SLOTS)
+    }
 }
 
 impl Default for Slots {
     fn default() -> Self {
         let random = uuid::Uuid::new_v4();
-        let query = u32::from_le_bytes(random.as_bytes()[..4].try_into().unwrap()).max(1);
-        let first = query.wrapping_add(1).max(1);
-        let second = first.wrapping_add(1).max(1);
+        let span = 4 + nsh_terminal::kitty::MAX_TILE_SLOTS;
+        let base = u32::from_le_bytes(random.as_bytes()[..4].try_into().unwrap())
+            .clamp(1, u32::MAX - span);
         Self {
-            query,
-            first,
-            second,
+            query: base,
+            query_temp: base + 1,
+            first: base + 2,
+            second: base + 3,
+            tile_base: base + 4,
         }
     }
 }
@@ -117,12 +130,14 @@ pub(crate) struct Capabilities {
     pub mouse: MouseCoordinates,
     // None during startup, before any image protocol has replied positively.
     pub protocol: Option<Protocol>,
-    #[cfg_attr(
-        not(any(test, target_os = "macos", target_os = "windows")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub synchronized: bool,
     pub sixel_geometry: SixelGeometry,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub kitty_transport: nsh_terminal::kitty::KittyTransport,
+    pub is_otty: bool,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub sixel_incremental: bool,
 }
 
 impl Capabilities {
@@ -185,6 +200,11 @@ impl Capabilities {
                 && f32::from(position.y) < f32::from(viewport.height)
         })
     }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn sixel_allows_incremental(self) -> bool {
+        self.sixel_incremental && self.viewport() == self.pixel_size()
+    }
 }
 
 #[derive(Default)]
@@ -192,8 +212,10 @@ pub(crate) struct Probe {
     pub(super) slots: Slots,
     deadline: Option<Instant>,
     kitty: Option<(bool, Instant)>,
+    kitty_temp: Option<(bool, Instant)>,
+    temp_probe_files: Option<nsh_terminal::kitty::TempFiles>,
     mouse: Option<(bool, Instant)>,
-    identity: Option<(Option<PixelOrigin>, Instant)>,
+    identity: Option<(Option<PixelOrigin>, bool, bool, Instant)>,
     sixel: Option<(bool, Instant)>,
     sixel_mode: Option<(DecModeSetting, Instant)>,
     inline: Option<(Features, Instant)>,
@@ -208,7 +230,7 @@ impl Probe {
     /// receipts. An image id alone cannot identify which reuse failed.
     pub fn check_graphics_response(&self, event: &Event) -> Result<(), String> {
         if let Event::KittyGraphicsResponse(reply) = event
-            && [self.slots.first, self.slots.second].contains(&reply.image_id)
+            && self.slots.owns_image(reply.image_id)
             && let Err(error) = &reply.result
         {
             return Err(format!("terminal rejected the pixel frame: {error}"));
@@ -224,8 +246,19 @@ impl Probe {
         if !self.measurement.begin(1)? {
             return Err("terminal geometry query is already in flight".into());
         }
-        let mut bytes = nsh_terminal::kitty::capability_query(self.slots.query)
-            .map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        // Send the temp-file probe before the direct query so any Kitty terminal
+        // answers t=t in FIFO order before self.kitty settles.
+        if let Ok((temp_query, guard)) =
+            nsh_terminal::kitty::capability_query_temp_file(self.slots.query_temp)
+        {
+            self.temp_probe_files = Some(guard);
+            bytes.extend(temp_query);
+        }
+        bytes.extend(
+            nsh_terminal::kitty::capability_query(self.slots.query)
+                .map_err(|error| error.to_string())?,
+        );
         // DA1 is already requested by the character image probe. Mouse
         // precision, identity, static Sixel mode and synchronization remain
         // independent facts, irrespective of the selected image transport.
@@ -239,8 +272,9 @@ impl Probe {
         let deadline = at + TIMEOUT;
         self.deadline = Some(deadline);
         self.kitty = self.kitty.filter(|(_, at)| *at <= deadline);
+        self.kitty_temp = self.kitty_temp.filter(|(_, at)| *at <= deadline);
         self.mouse = self.mouse.filter(|(_, at)| *at <= deadline);
-        self.identity = self.identity.filter(|(_, at)| *at <= deadline);
+        self.identity = self.identity.filter(|(_, _, _, at)| *at <= deadline);
         self.sixel = self.sixel.filter(|(_, at)| *at <= deadline);
         self.sixel_mode = self.sixel_mode.filter(|(_, at)| *at <= deadline);
         self.inline = self.inline.filter(|(_, at)| *at <= deadline);
@@ -267,6 +301,12 @@ impl Probe {
             {
                 self.kitty.get_or_insert((reply.result.is_ok(), now));
             }
+            Event::KittyGraphicsResponse(reply)
+                if reply.image_id == self.slots.query_temp && reply.placement_id.is_none() =>
+            {
+                self.kitty_temp.get_or_insert((reply.result.is_ok(), now));
+                self.temp_probe_files = None;
+            }
             Event::Csi(Csi::Mode(Mode::ReportDecPrivateMode {
                 mode: DecPrivateMode::Code(mode),
                 setting,
@@ -287,7 +327,10 @@ impl Probe {
                     .get_or_insert((attributes.attributes.contains(&4), now));
             }
             Event::Dcs(Dcs::TerminalNameAndVersion(identity)) => {
-                self.identity.get_or_insert((pixel_origin(identity), now));
+                let is_otty = identity.starts_with("otty(");
+                let is_xterm = identity.starts_with("XTerm(");
+                self.identity
+                    .get_or_insert((pixel_origin(identity), is_otty, is_xterm, now));
             }
             Event::Iterm2Capabilities(features) => {
                 self.inline.get_or_insert((Features::parse(features), now));
@@ -299,6 +342,10 @@ impl Probe {
 
     pub fn needs_static_sixel(&self) -> bool {
         matches!(self.sixel_mode, Some((DecModeSetting::Reset, _)))
+    }
+
+    pub fn clear_temp_probe(&mut self) {
+        self.temp_probe_files = None;
     }
 
     /// Image support, real geometry and pointer coordinates are independent.
@@ -339,12 +386,30 @@ impl Probe {
         }
         let mouse = if self.mouse.is_some_and(|(supported, _)| supported) {
             self.identity
-                .and_then(|(origin, _)| origin)
+                .and_then(|(origin, _, _, _)| origin)
                 .map(MouseCoordinates::Pixels)
                 .unwrap_or(MouseCoordinates::Cells)
         } else {
             MouseCoordinates::Cells
         };
+        let kitty_transport = if protocol == Protocol::Kitty
+            && self.kitty_temp.is_some_and(|(supported, _)| supported)
+        {
+            nsh_terminal::kitty::KittyTransport::TempFile
+        } else {
+            nsh_terminal::kitty::KittyTransport::Direct
+        };
+        let is_otty = self.identity.is_some_and(|(_, otty, _, _)| otty);
+        let is_xterm = self.identity.is_some_and(|(_, _, xterm, _)| xterm);
+        // Incremental Sixel patches require toggling DECSDM (?80l/?80h) so cursor
+        // addressing is honored, and must be disabled on xterm (16-graphic cap
+        // evicts the lowest-row full-screen base image after 16 patches).
+        let sixel_incremental = protocol == Protocol::Sixel
+            && !is_xterm
+            && matches!(
+                self.sixel_mode,
+                Some((DecModeSetting::Set | DecModeSetting::Reset, _))
+            );
         let capabilities = Capabilities {
             size,
             mouse,
@@ -353,6 +418,9 @@ impl Probe {
                 || self.synchronized.is_some_and(|(supported, _)| supported),
             sixel_geometry: self.sixel_geometry,
             ui_scale: 1.0,
+            kitty_transport,
+            is_otty,
+            sixel_incremental,
         };
         if protocol == Protocol::Sixel && capabilities.pixel_size() != capabilities.viewport() {
             // No app exists yet: use the original Unicode path instead of

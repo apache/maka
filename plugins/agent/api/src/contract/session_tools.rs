@@ -56,6 +56,8 @@ pub struct SessionSummary {
     pub role_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendPreference>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_system_prompt: bool,
     pub permissions: WorkspacePermissions,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
@@ -85,6 +87,7 @@ impl From<Session> for SessionSummary {
             role_name: session.applied_role.as_ref().map(|role| role.name.clone()),
             role_slug: session.applied_role.map(|role| role.slug.0),
             backend: session.backend,
+            has_system_prompt: session.has_system_prompt,
             permissions: session.permissions,
             labels: session.labels,
             pinned: session.pinned,
@@ -227,6 +230,20 @@ pub struct SessionReadInput {
     pub row: Option<SessionRowLookup>,
 }
 
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionAttachmentEntry")]
+pub struct SessionAttachmentEntry {
+    pub name: String,
+    pub mime_type: String,
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub bytes: u64,
+    pub kind: AttachmentKind,
+    /// Pass directly to Read({ path }), VideoView({ path }), or SessionSend({ attachments }).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_path: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionRunOverview")]
@@ -241,6 +258,9 @@ pub struct SessionRunOverview {
     pub reply_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
+    /// Artifacts produced by tools or cells during this Run (with canonical maka:// URIs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<SessionAttachmentEntry>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -276,6 +296,8 @@ pub struct AgentTranscriptEntry {
     pub total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_citation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SessionAttachmentEntry>,
     pub text: String,
 }
 
@@ -372,6 +394,8 @@ pub enum SessionTranscript {
 pub struct SessionReadOutput {
     pub session: SessionSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<SessionRunOverview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_interactions: Vec<InteractionRecord>,
@@ -466,6 +490,9 @@ pub struct SessionCreateInput {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub tools: Option<Vec<String>>,
+    /// Optional conversation-specific instructions appended after workspace and role rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     /// Seed the new conversation from an existing Session prefix instead of starting empty.
     #[serde(default)]
     pub fork_from: Option<SessionForkFrom>,
@@ -556,6 +583,16 @@ pub enum SessionManageAction {
         labels: Option<Vec<String>>,
         #[serde(default)]
         pinned: Option<bool>,
+        #[serde(default)]
+        #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+        expected_revision: Option<u64>,
+    },
+    SetSystemPrompt {
+        /// Conversation-specific instructions appended after workspace and role rules.
+        /// Pass null or an empty/whitespace string to clear.
+        #[serde(default)]
+        #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+        prompt: Option<String>,
         #[serde(default)]
         #[schemars(range(min = 1, max = MAX_SAFE_INT))]
         expected_revision: Option<u64>,

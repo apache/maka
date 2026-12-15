@@ -30,11 +30,13 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildPdfViewerAssets } from '../../workbench/scripts/build-pdf-viewer.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const appDir = resolve(scriptDir, '..');
 const repoRoot = resolve(appDir, '..', '..', '..');
 const nshRoot = join(repoRoot, 'third-party', 'nsh');
+const rustc = process.env.RUSTC || 'rustc';
 
 const args = process.argv.slice(2);
 function flagValue(name) {
@@ -46,10 +48,29 @@ const outDir = flagValue('--outDir') ?? join(appDir, 'dist');
 const inputsOut = flagValue('--inputsOut');
 const watchOut = flagValue('--watchOut');
 
+function assertWasmTargetInstalled() {
+  let wasmLibDir;
+  try {
+    wasmLibDir = execFileSync(
+      rustc,
+      ['--print', 'target-libdir', '--target', 'wasm32-unknown-unknown'],
+      { encoding: 'utf8' },
+    ).trim();
+  } catch {
+    return;
+  }
+  if (wasmLibDir && !existsSync(wasmLibDir)) {
+    console.error(
+      `Missing Rust target wasm32-unknown-unknown (${wasmLibDir}). Run: rustup target add wasm32-unknown-unknown`,
+    );
+    process.exit(1);
+  }
+}
+
 function rustupLlvmBinDir() {
   try {
-    const sysroot = execFileSync('rustc', ['--print', 'sysroot'], { encoding: 'utf8' }).trim();
-    const hostTuple = execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(
+    const sysroot = execFileSync(rustc, ['--print', 'sysroot'], { encoding: 'utf8' }).trim();
+    const hostTuple = execFileSync(rustc, ['-vV'], { encoding: 'utf8' }).match(
       /^host:\s*(\S+)/m,
     )?.[1];
     if (!hostTuple) return null;
@@ -60,15 +81,21 @@ function rustupLlvmBinDir() {
   }
 }
 
+if (!process.env.NSH_BIN && !process.env.NSH_RUNTIME) {
+  assertWasmTargetInstalled();
+}
+
 const env = { ...process.env };
-// Strip outer Cargo host-target flags when invoked from a Cargo build.rs so
-// nsh's nested wasm32-unknown-unknown runtime build does not inherit macOS/Linux rustflags.
+// Strip outer Cargo host-target flags and build-dir overrides when invoked from
+// a Cargo build.rs so nsh's nested builds do not inherit macOS/Linux rustflags
+// or deadlock on the outer workspace's Cargo build lock.
 for (const key of [
   'CARGO_ENCODED_RUSTFLAGS',
   'RUSTFLAGS',
   'CARGO_MAKEFLAGS',
   'CARGO_BUILD_TARGET',
   'CARGO_TARGET_DIR',
+  'CARGO_BUILD_BUILD_DIR',
 ]) {
   delete env[key];
 }
@@ -136,6 +163,14 @@ const pkg = spawnSync(nshBin, ['package', appDir, '--target', 'web', '-o', outDi
 });
 if (pkg.status !== 0) process.exit(pkg.status ?? 1);
 
+const bundleDir = join(outDir, 'Maka');
+const assetRoot = existsSync(bundleDir) ? bundleDir : outDir;
+const { inputs: pdfInputs } = await buildPdfViewerAssets({
+  outDir: join(assetRoot, 'pdf-viewer'),
+  includeClassicWorker: true,
+  gzip: true,
+});
+
 let bundledInputs = [];
 if (existsSync(rawInputsPath)) {
   const parsed = JSON.parse(readFileSync(rawInputsPath, 'utf8'));
@@ -143,6 +178,11 @@ if (existsSync(rawInputsPath)) {
     throw new Error(`Expected array of bundled input paths in ${rawInputsPath}`);
   }
   bundledInputs = parsed;
+}
+bundledInputs = [...new Set([...bundledInputs, ...pdfInputs])].sort();
+if (inputsOut) {
+  mkdirSync(dirname(inputsOut), { recursive: true });
+  writeFileSync(inputsOut, `${JSON.stringify(bundledInputs, null, 2)}\n`, 'utf8');
 }
 if (watchOut) {
   mkdirSync(dirname(watchOut), { recursive: true });

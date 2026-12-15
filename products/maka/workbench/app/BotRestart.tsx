@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { cleanup, inputAction, signal, Text } from 'nsh';
+import { cleanup, inputAction, platform, signal, Text } from 'nsh';
 import { tr } from './locale';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { Button, C, quietFocusStyle, stateLayer, textTooltip, toolbarControlStyle } from './ui';
+import { Button, C, headerControlStyle, quietFocusStyle, stateLayer, textTooltip } from './ui';
 import { errorText, renderText } from './text';
 
 /**
@@ -62,7 +62,11 @@ export function BotRestart(props: { restart(): Promise<void> }) {
         accessibilityLabel={tr('Start the Bot over')}
         tooltip={textTooltip(() => tr('Start the Bot over'))}
         onPress={inputAction(() => asking.set(true), null)}
-        style={{ ...toolbarControlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
+        style={{
+          ...headerControlStyle(),
+          ...(platform.idiom === 'terminal' ? {} : { width: 28, paddingHorizontal: 0 }),
+          alignItems: 'center',
+        }}
         focusStyle={quietFocusStyle()}
       >
         <Icon name="refresh" color={C.secondary} />
@@ -72,7 +76,7 @@ export function BotRestart(props: { restart(): Promise<void> }) {
           <DialogHeader
             title={tr('Start the Bot over?')}
             detail={tr(
-              'This opens a new Bot. The current Bot is archived with its conversation. Its checklist and scheduled tasks are not carried over.',
+              'This opens a new Bot. The current Bot and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
             )}
           />
           <If when={error() !== null}>

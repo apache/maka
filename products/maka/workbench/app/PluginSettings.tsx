@@ -18,22 +18,41 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { inputAction, List } from 'nsh';
-import { tr } from './locale';
+import { inputAction, List, platform, Text, View } from 'nsh';
+import { currentLocale, tr } from './locale';
 import type {
+  DesktopCapability,
   ManagedInstance,
   SettingField,
   SettingValue,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDialog';
+import { desktopCapabilitySupported, desktopLeaseHost } from './desktopLeaseHost';
+import { C, captionTextStyle, fontWeights } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
+import { entryLabel, groupEnabledState } from './pluginGrouping';
+import {
+  formatVersionLabel,
+  groupInstalledVersion,
+  isRemovablePluginGroup,
+} from './pluginLifecycle';
 import { pluginDescription, pluginTitle, settingCaption } from './pluginSettingsState.ts';
-import type { PluginSettingsOwner, PluginAction } from './pluginSettingsState.ts';
+import type {
+  MemberFields,
+  PluginAction,
+  PluginEntryGroup,
+  PluginSettingsOwner,
+  PluginSettingsTab,
+} from './pluginSettingsState.ts';
+import { CommunityPlugins } from './CommunityPlugins';
 import { PluginIcon } from './PluginIcon';
 import { ChoiceIndicator } from './ChoiceIndicator';
-import { SettingsSkeleton } from './Loading';
+import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { RootUiSettings } from './RootUiSettings';
 import {
   SettingsBody,
+  SettingsButton,
+  SettingsConfirm,
   SettingsDiscard,
   SettingsFormFooter,
   SettingsInput,
@@ -45,55 +64,102 @@ import {
   SettingsSegmented,
   SettingsSelect,
   SettingsSwitch,
+  SettingsTabs,
   SettingsTextArea,
 } from './SettingsPage';
 
+const terminal = platform.idiom === 'terminal';
+
 /** Whether a plugin is a quick tool, living in the quick launcher rather than in Maka itself. */
 export type QuickToolCheck = (instance: ManagedInstance) => boolean;
+
+function PluginsLoadingOrProblem(props: { owner: PluginSettingsOwner }) {
+  const owner = props.owner;
+  return (
+    <SettingsBody>
+      <If
+        when={owner.loading()}
+        else={<SettingsProblem retry={inputAction(owner.reload, owner.action())} />}
+      >
+        <SettingsSkeleton padded={false} sections={2} rows={3} label={tr('Reading plugins…')} />
+      </If>
+    </SettingsBody>
+  );
+}
 
 export function PluginSettings(props: { owner: PluginSettingsOwner; quickTool: QuickToolCheck }) {
   const owner = props.owner;
   return (
     <>
       <If
-        when={owner.inventory()}
+        when={owner.selected()}
         else={
-          <SettingsBody>
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <SettingsTabs<PluginSettingsTab>
+              items={[
+                { key: 'installed', label: tr('Installed') },
+                { key: 'marketplace', label: tr('Marketplace') },
+              ]}
+              value={owner.tab()}
+              accessibilityLabel={tr('Plugins')}
+              onChange={owner.setTab}
+            />
             <If
-              when={owner.loading()}
-              else={<SettingsProblem retry={inputAction(owner.reload, owner.action())} />}
+              when={owner.tab() === 'marketplace'}
+              else={
+                <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
+                  <Each of={[owner.navigation()]} key={(identity) => identity}>
+                    {() => (
+                      <PluginList
+                        owner={owner}
+                        request={owner.action()}
+                        quickTool={props.quickTool}
+                      />
+                    )}
+                  </Each>
+                </If>
+              }
             >
-              <SettingsSkeleton
-                padded={false}
-                sections={2}
-                rows={3}
-                label={tr('Reading plugins…')}
-              />
+              <CommunityPlugins owner={owner} />
             </If>
-          </SettingsBody>
+          </View>
         }
       >
-        <Each of={[owner.navigation()]} key={(identity) => identity}>
-          {() => {
-            const request = owner.action();
-            return (
-              <If
-                when={owner.selected()}
-                else={<PluginList owner={owner} request={request} quickTool={props.quickTool} />}
-              >
+        <If when={owner.inventory()} else={<PluginsLoadingOrProblem owner={owner} />}>
+          <Each of={[owner.navigation()]} key={(identity) => identity}>
+            {() => {
+              const request = owner.action();
+              return (
                 <If when={owner.editor()} else={<PluginDetail owner={owner} request={request} />}>
                   <PluginField owner={owner} request={request} />
                 </If>
-              </If>
-            );
-          }}
-        </Each>
+              );
+            }}
+          </Each>
+        </If>
       </If>
       <If when={owner.discarding.asking()}>
         <SettingsDiscard
           name={owner.editor()?.field.label}
           onDiscard={owner.discarding.discard}
           onKeep={owner.discarding.keep}
+        />
+      </If>
+      <If when={owner.confirmingRemove()}>
+        <SettingsConfirm
+          title={tr('Remove {name}?', {
+            name: pluginTitle(owner.confirmingRemove()!.primary),
+          })}
+          body={tr(
+            'This removes the plugin and all of its instances from this Host. Your other settings stay intact.',
+          )}
+          confirm={owner.removingGroup() ? tr('Removing…') : tr('Remove')}
+          cancel={tr('Cancel')}
+          destructive
+          disabled={owner.disabled() || owner.removingGroup() !== null}
+          error={owner.removeError() || undefined}
+          onConfirm={() => void owner.confirmRemove()}
+          onCancel={owner.cancelRemove}
         />
       </If>
     </>
@@ -124,7 +190,7 @@ function PluginList(props: {
           request={props.request}
           title={tr('Maka plugins')}
           note={tr('Manage plugins for this connection. Your conversation and draft stay open.')}
-          instances={owner.filtered().filter((instance) => !props.quickTool(instance))}
+          groups={owner.filteredGroups().filter((group) => !group.members.some(props.quickTool))}
         />
       </SettingsAnchor>
       <SettingsAnchor id="quick-tools">
@@ -135,10 +201,10 @@ function PluginList(props: {
           note={tr(
             'Tools in the quick launcher. Their commands and settings are under Quick tools.',
           )}
-          instances={owner.filtered().filter(props.quickTool)}
+          groups={owner.filteredGroups().filter((group) => group.members.some(props.quickTool))}
         />
       </SettingsAnchor>
-      <If when={!owner.filtered().length}>
+      <If when={!owner.filteredGroups().length}>
         <SettingsSection>
           <SettingsRow label={tr('No matching plugins.')} tone="muted" />
         </SettingsSection>
@@ -152,37 +218,50 @@ function PluginGroup(props: {
   request: PluginAction;
   title: string;
   note: string;
-  instances: ManagedInstance[];
+  groups: PluginEntryGroup[];
 }) {
   const owner = props.owner;
   return (
-    <If when={props.instances.length > 0}>
+    <If when={props.groups.length > 0}>
       <SettingsSection title={props.title} note={props.note}>
-        <Each<ManagedInstance>
-          of={props.instances}
-          key={(instance) => JSON.stringify(instance.instance)}
-        >
-          {(row) => (
-            <SettingsRow
-              label={pluginTitle(row())}
-              leading={
-                <PluginIcon
-                  packageId={row().package.id}
-                  muted={row().disabled || row().parentDisabled}
-                />
-              }
-              description={pluginDescription(row()) || row().path.join(' / ')}
-              tone={row().disabled ? 'muted' : undefined}
-              status={row().parentDisabled ? tr('Parent disabled') : undefined}
-              accessibilityLabel={tr('Open plugin {name}', { name: pluginTitle(row()) })}
-              opens
-              disabled={owner.disabled()}
-              onPress={inputAction(owner.open, {
-                request: props.request,
-                instance: row().instance,
-              })}
-            />
-          )}
+        <Each<PluginEntryGroup> of={props.groups} key={(group) => group.id}>
+          {(row) => {
+            const primary = () => row().primary;
+            const state = () => groupEnabledState(row().members);
+            const updateInfo = () => owner.updateAvailableForGroup(row());
+            return (
+              <SettingsRow
+                label={pluginTitle(primary())}
+                leading={
+                  <PluginIcon
+                    icon={primary().presentation?.icon}
+                    muted={state().allDisabled || state().allParentDisabled}
+                  />
+                }
+                description={
+                  pluginDescription(primary()) ||
+                  (row().members.length > 1 ? row().baseName : primary().path.join(' / '))
+                }
+                tone={state().allDisabled ? 'muted' : undefined}
+                status={
+                  state().allParentDisabled
+                    ? tr('Parent disabled')
+                    : state().partial
+                      ? tr('Partially enabled')
+                      : updateInfo()
+                        ? (updateInfo()!.transition ?? tr('Update available'))
+                        : undefined
+                }
+                accessibilityLabel={tr('Open plugin {name}', { name: pluginTitle(primary()) })}
+                opens
+                disabled={owner.disabled()}
+                onPress={inputAction(owner.open, {
+                  request: props.request,
+                  instance: primary().instance,
+                })}
+              />
+            );
+          }}
         </Each>
       </SettingsSection>
     </If>
@@ -192,8 +271,64 @@ function PluginGroup(props: {
 function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction }) {
   const owner = props.owner;
   const request = props.request;
-  const plugin = () => owner.selected()!;
-  const locked = () => owner.disabled() || (plugin().disabled && plugin().parentDisabled);
+  const group = () => owner.selectedGroup()!;
+  const plugin = () => group().primary;
+  const members = () => group().members;
+  const state = () => groupEnabledState(members());
+  const locked = () => owner.disabled() || (!state().allEnabled && state().allParentDisabled);
+  const allStructural = () => members().every((member) => member.structural);
+  const installedVersion = () => groupInstalledVersion(group());
+  const communityRepo = () => owner.communityRepoForGroup(group());
+  const communitySlug = () => owner.communitySlugForGroup(group());
+  const updateInfo = () => owner.updateAvailableForGroup(group());
+  const feedback = () => {
+    const current = owner.updateFeedback();
+    return current?.groupId === group().id ? current : null;
+  };
+  const checking = () => owner.checkingUpdate() === group().id;
+  const updating = () => {
+    const slug = communitySlug();
+    const active = owner.updatingCommunity();
+    return !!slug && !!active && active.toLowerCase() === slug.toLowerCase();
+  };
+  const canInstallUpdate = () =>
+    Boolean(updateInfo() || (feedback()?.kind === 'verify' && communityRepo()?.installable));
+  const removable = () => isRemovablePluginGroup(group());
+  const locationText = () =>
+    members().length > 1
+      ? `${group().baseName} (${members().map(entryLabel).join(' · ')})`
+      : plugin().path.join(' / ');
+  const packageText = () => {
+    const revisions = new Set(members().map((member) => member.package.revision));
+    if (revisions.size <= 1) return `${plugin().package.id} · ${plugin().package.revision}`;
+    return `${plugin().package.id} · ${members()
+      .map((member) => `${entryLabel(member)}:${member.package.revision.slice(0, 14)}`)
+      .join(', ')}`;
+  };
+  const capabilities = () => {
+    const items: { instance: ManagedInstance; cap: DesktopCapability; key: string }[] = [];
+    for (const member of members()) {
+      for (const cap of member.desktopCapabilities ?? []) {
+        if (!desktopCapabilitySupported(cap)) continue;
+        items.push({
+          instance: member,
+          cap,
+          key: `${JSON.stringify(member.instance)}:${cap}`,
+        });
+      }
+    }
+    return items;
+  };
+  const visibleSections = (): MemberFields[] => {
+    const detail = owner.detailFields();
+    if (!detail) return [];
+    if (detail.kind === 'nested') {
+      return [{ instance: detail.instance, page: detail.page }];
+    }
+    if (detail.pages.length <= 1) return detail.pages;
+    const nonEmpty = detail.pages.filter((entry) => entry.page.fields.length > 0);
+    return nonEmpty.length > 0 ? nonEmpty : [detail.pages[0]];
+  };
   return (
     <SettingsBody>
       <If when={pluginDescription(plugin())}>
@@ -208,80 +343,233 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
         <SettingsSwitch
           label={tr('Enabled')}
           status={
-            plugin().parentDisabled
+            state().allParentDisabled
               ? tr('Enable the parent plugin before enabling this child.')
-              : undefined
+              : state().partial
+                ? tr('Partially enabled')
+                : undefined
           }
-          checked={!plugin().disabled}
+          checked={state().allEnabled}
           disabled={locked()}
-          onPress={inputAction(owner.toggle, { request, enabled: plugin().disabled })}
+          onPress={inputAction(owner.toggle, { request, enabled: !state().allEnabled })}
         />
-        <SettingsRow label={tr('Location')} description={plugin().path.join(' / ')} />
-        <SettingsRow
-          label={tr('Package')}
-          description={`${plugin().package.id} · ${plugin().package.revision}`}
-        />
+        <SettingsRow label={tr('Location')} description={locationText()} />
+        <If when={installedVersion()}>
+          <SettingsRow
+            label={tr('Version')}
+            description={formatVersionLabel(installedVersion())!}
+          />
+        </If>
+        <SettingsRow label={tr('Package')} description={packageText()} />
       </SettingsSection>
-      <If when={plugin().structural}>
-        <SettingsLede>{tr('Open a plugin in this group to edit its settings.')}</SettingsLede>
-      </If>
-      <If when={owner.fields()}>
-        <SettingsSection
-          title={
-            owner.fields()!.path.length
-              ? `${tr('Configuration')} / ${owner.fields()!.path.join(' / ')}`
-              : tr('Configuration')
-          }
-        >
-          <List
-            viewport="parent"
-            each={owner.fields()!.fields}
-            keyExtractor={(field) => field.key}
-            estimatedItemSize={52}
-            onLoadMore={() => void owner.loadMore(request)}
-          >
-            {(item) => (
-              <Each<SettingField> of={[item()]} key={(field) => field.key}>
-                {(row) => {
-                  const field = row();
-                  const group = ['object', 'array'].includes(field.kind);
-                  return (
-                    <SettingsRow
-                      label={field.label}
-                      description={
-                        group
-                          ? field.kind === 'array'
-                            ? tr('List')
-                            : tr('Group')
-                          : field.editable
-                            ? settingCaption(field.value)
-                            : tr('Read only or private')
-                      }
-                      accessibilityLabel={
-                        group
-                          ? tr('Open plugin group {name}', { name: field.label })
-                          : tr('Edit plugin setting {name}', { name: field.label })
-                      }
-                      opens
-                      disabled={owner.disabled() || !field.editable}
-                      onPress={
-                        group
-                          ? inputAction(owner.group, { request, key: field.key })
-                          : inputAction(owner.edit, { request, key: field.key })
-                      }
-                    />
-                  );
-                }}
-              </Each>
-            )}
-          </List>
-          <If when={!owner.fields()!.fields.length}>
-            <SettingsRow label={tr('No editable fields in this group.')} tone="muted" />
-          </If>
+      <If when={communitySlug()}>
+        <SettingsSection>
+          <SettingsRow
+            label={updateInfo() ? tr('Update available') : tr('Updates')}
+            description={
+              updating() || checking()
+                ? communitySlug()!
+                : feedback()?.kind === 'error'
+                  ? feedback()!.text
+                  : updateInfo()
+                    ? (updateInfo()!.transition ?? communitySlug()!)
+                    : feedback()
+                      ? feedback()!.text
+                      : communitySlug()!
+            }
+            tone={feedback()?.kind === 'error' ? 'danger' : undefined}
+            trailing={
+              <If
+                when={updating()}
+                else={
+                  <If
+                    when={checking()}
+                    else={
+                      <If
+                        when={canInstallUpdate()}
+                        else={
+                          <SettingsButton
+                            label={tr('Check for updates')}
+                            disabled={owner.disabled()}
+                            onPress={() => void owner.checkGroupUpdate(group(), currentLocale())}
+                          />
+                        }
+                      >
+                        <SettingsButton
+                          label={tr('Update')}
+                          tone="primary"
+                          disabled={owner.disabled()}
+                          onPress={() => {
+                            const slug = communitySlug();
+                            if (slug) void owner.updateCommunity(slug, group());
+                          }}
+                        />
+                      </If>
+                    }
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <LoadingIndicator size={14} label={tr('Checking…')} />
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        {tr('Checking…')}
+                      </Text>
+                    </View>
+                  </If>
+                }
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <LoadingIndicator size={14} label={tr('Updating…')} />
+                  <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Updating…')}</Text>
+                </View>
+              </If>
+            }
+          />
         </SettingsSection>
       </If>
-      <If when={!plugin().structural && !owner.fields() && !owner.loading()}>
+      <If when={capabilities().length > 0}>
+        <SettingsSection title={tr('Desktop capabilities')}>
+          <Each<{ instance: ManagedInstance; cap: DesktopCapability; key: string }>
+            of={capabilities()}
+            key={(entry) => entry.key}
+          >
+            {(entry) => {
+              const activeLease = () =>
+                desktopLeaseHost.activeForInstance(entry().instance.instance, entry().cap);
+              return (
+                <SettingsRow
+                  strongLabel
+                  label={tr(capabilityTitleKey(entry().cap))}
+                  description={tr(capabilityDescriptionKey(entry().cap))}
+                  detail={
+                    <If when={activeLease()}>
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        {activeLease()!.summary}
+                      </Text>
+                    </If>
+                  }
+                  trailing={
+                    <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontWeight: fontWeights.medium,
+                          color: activeLease() ? C.success : C.muted,
+                        }}
+                      >
+                        {activeLease() ? tr('Active') : tr('desktopLeases.inactive')}
+                      </Text>
+                      <If when={activeLease()}>
+                        <SettingsButton
+                          label={tr('Revoke')}
+                          tone="danger"
+                          onPress={() => void desktopLeaseHost.revoke(activeLease()!.leaseId)}
+                        />
+                      </If>
+                    </View>
+                  }
+                />
+              );
+            }}
+          </Each>
+        </SettingsSection>
+      </If>
+      <If when={allStructural()}>
+        <SettingsLede>{tr('Open a plugin in this group to edit its settings.')}</SettingsLede>
+      </If>
+      <Each<MemberFields>
+        of={visibleSections()}
+        key={(entry) => `${JSON.stringify(entry.instance.instance)}:${entry.page.path.join('/')}`}
+      >
+        {(section) => {
+          const page = () => section().page;
+          const targetInstance = () => section().instance;
+          const title = () => {
+            if (page().path.length) {
+              return `${tr('Configuration')} / ${page().path.join(' / ')}`;
+            }
+            return visibleSections().length > 1
+              ? `${tr('Configuration')} · ${entryLabel(targetInstance())}`
+              : tr('Configuration');
+          };
+          return (
+            <SettingsSection title={title()}>
+              <List
+                viewport="parent"
+                each={page().fields}
+                keyExtractor={(field) => field.key}
+                estimatedItemSize={52}
+                onLoadMore={() => void owner.loadMore(request, targetInstance().instance)}
+              >
+                {(item) => (
+                  <Each<SettingField> of={[item()]} key={(field) => field.key}>
+                    {(row) => {
+                      const field = row();
+                      const isGroup = ['object', 'array'].includes(field.kind);
+                      return (
+                        <SettingsRow
+                          label={field.label}
+                          description={
+                            isGroup
+                              ? field.kind === 'array'
+                                ? tr('List')
+                                : tr('Group')
+                              : field.editable
+                                ? settingCaption(field.value)
+                                : tr('Read only or private')
+                          }
+                          accessibilityLabel={
+                            isGroup
+                              ? tr('Open plugin group {name}', { name: field.label })
+                              : tr('Edit plugin setting {name}', { name: field.label })
+                          }
+                          opens
+                          disabled={owner.disabled() || !field.editable}
+                          onPress={
+                            isGroup
+                              ? inputAction(owner.group, {
+                                  request,
+                                  key: field.key,
+                                  instance: targetInstance().instance,
+                                })
+                              : inputAction(owner.edit, {
+                                  request,
+                                  key: field.key,
+                                  instance: targetInstance().instance,
+                                })
+                          }
+                        />
+                      );
+                    }}
+                  </Each>
+                )}
+              </List>
+              <If when={!page().fields.length}>
+                <SettingsRow label={tr('No editable fields in this group.')} tone="muted" />
+              </If>
+            </SettingsSection>
+          );
+        }}
+      </Each>
+      <If when={!allStructural() && visibleSections().length === 0 && !owner.loading()}>
         <SettingsProblem retry={inputAction(owner.reload, request)} />
+      </If>
+      <If when={removable()}>
+        <SettingsSection>
+          <SettingsRow
+            label={tr('Remove plugin')}
+            trailing={
+              <SettingsButton
+                label={tr('Remove')}
+                tone="danger"
+                disabled={
+                  owner.disabled() ||
+                  owner.removingGroup() !== null ||
+                  owner.checkingUpdate() !== null
+                }
+                onPress={() => owner.requestRemove(group())}
+              />
+            }
+          />
+        </SettingsSection>
       </If>
     </SettingsBody>
   );

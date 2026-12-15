@@ -18,6 +18,7 @@
  */
 
 import {
+  batch,
   effect,
   Image,
   keymap,
@@ -25,9 +26,9 @@ import {
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   type Bounds,
-  type ImageStyle,
   type InputRef,
   type JSX,
   type StyleProp,
@@ -41,8 +42,6 @@ import { randomUuid } from './lib/webRpc';
 import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
 
 import { Button, C } from '../../workbench/app/ui';
-
-const MAX_COMPOSER_HEIGHT = 176;
 
 export type ComposerInputState = {
   readonly value: string;
@@ -73,7 +72,6 @@ export type ComposerInputRef = {
   setSelection(start: number, end?: number): void;
   replaceRange(request: ComposerReplacement): Promise<boolean>;
   insertText(text: string): void;
-  contentHeight(): Promise<number | null>;
   caretBounds(): Promise<Bounds | null>;
 };
 
@@ -87,7 +85,7 @@ export type ComposerInputProps = {
   valueCount?: number;
   readOnly?: boolean;
   openSessionReferences?: boolean;
-  onOpenSessionReference?(event: { sessionId: string }): void;
+  onOpenSessionReference?(event: { sessionId: string; rootId?: string | null }): void;
   placeholder?: string;
   tokenColor?: string;
   tokenBackgroundColor?: string;
@@ -101,6 +99,7 @@ export type ComposerInputProps = {
     nodes?: Record<string, TextStyle>;
   };
   style?: StyleProp<ViewStyle>;
+  onContentSizeChange?(event: { contentSize: { width: number; height: number } }): void;
   onChange?(event: { value: string; count: number }): void;
   onSelectionChange?(event: { start: number; end: number }): void;
   onCompositionChange?(event: { composing: boolean }): void;
@@ -118,7 +117,6 @@ export function ComposerInput(props: ComposerInputProps) {
   let currentValue = props.value;
   let selection = { start: props.value.length, end: props.value.length };
   let composing = false;
-  let measuredContentHeight = 0;
   let lastLocalCaret: Bounds | null = null;
   let lastPageCaret: Bounds | null = null;
   const focused = signal(false);
@@ -227,10 +225,6 @@ export function ComposerInput(props: ComposerInputProps) {
     insertText(text: string) {
       applyEdit(selection.start, selection.end, text);
     },
-    async contentHeight() {
-      const base = measuredContentHeight > 0 ? measuredContentHeight : lineHeight();
-      return Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight(), base));
-    },
     async caretBounds(): Promise<Bounds | null> {
       if (lastPageCaret && lastPageCaret.size.height > 0) {
         return lastPageCaret;
@@ -288,7 +282,6 @@ export function ComposerInput(props: ComposerInputProps) {
           {
             flex: 1,
             minHeight: lineHeight(),
-            maxHeight: MAX_COMPOSER_HEIGHT,
             backgroundColor: 'transparent',
             borderWidth: 0,
             padding: 0,
@@ -297,7 +290,9 @@ export function ComposerInput(props: ComposerInputProps) {
         ]}
         onContentSizeChange={({ size }) => {
           if (size.height > 0) {
-            measuredContentHeight = size.height;
+            props.onContentSizeChange?.({
+              contentSize: { width: size.width, height: Math.max(lineHeight(), size.height) },
+            });
           }
         }}
         onChange={({ value }) => {
@@ -558,37 +553,104 @@ export type LiveImageFrame = {
   height: number;
 };
 
+type LiveSlot = {
+  id: number;
+  uri: string;
+};
+
 export function LiveImage(props: {
   frame?: LiveImageFrame | null;
   onLoad?(event: { width: number; height: number }): void;
   onError?(event: { message: string }): void;
   style?: StyleProp<ViewStyle>;
 }) {
-  const src = () => {
-    const frame = props.frame;
-    if (!frame || !frame.mimeType || !frame.dataBase64) return '';
-    return `data:${frame.mimeType};base64,${frame.dataBase64}`;
+  let nextId = 0;
+  let shown: LiveSlot | null = null;
+  let pending: LiveSlot | null = null;
+  const shownId = signal<number | null>(null);
+  const entries = signal<LiveSlot[]>([]);
+
+  const sync = () => {
+    const next: LiveSlot[] = [];
+    if (shown) next.push(shown);
+    if (pending) next.push(pending);
+    batch(() => {
+      shownId.set(shown?.id ?? null);
+      entries.set(next);
+    });
   };
+
+  const clearAll = () => {
+    shown = null;
+    pending = null;
+    sync();
+  };
+
+  effect(() => {
+    const frame = props.frame;
+    untracked(() => {
+      if (!frame || !frame.mimeType || !frame.dataBase64) {
+        clearAll();
+        return;
+      }
+      nextId += 1;
+      pending = {
+        id: nextId,
+        uri: `data:${frame.mimeType};base64,${frame.dataBase64}`,
+      };
+      sync();
+    });
+  });
+
   return (
-    <Image
-      src={src()}
-      fadeDuration={0}
-      retainPrevious
+    <View
       style={[
-        { width: '100%', height: '100%' },
-        { objectFit: 'contain' },
-        props.style as StyleProp<ImageStyle>,
+        { width: '100%', height: '100%', position: 'relative', overflow: 'hidden' },
+        props.style,
       ]}
-      onLoad={({ size }) => {
-        if (props.frame) {
-          props.onLoad?.({ width: size.width, height: size.height });
-        }
-      }}
-      onError={({ message }) => {
-        if (props.frame) {
-          props.onError?.({ message });
-        }
-      }}
-    />
+    >
+      <Each of={entries()} key={(entry) => entry.id}>
+        {(entry) => {
+          const { id, uri } = untracked(entry);
+          return (
+            <Image
+              src={uri}
+              fadeDuration={0}
+              style={{
+                position: 'absolute',
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'contain',
+                pointerEvents: 'none',
+                opacity: shownId() === id ? 1 : 0,
+              }}
+              onLoad={({ size }) => {
+                if (pending?.id === id) {
+                  shown = pending;
+                  pending = null;
+                  sync();
+                } else if (pending !== null || shown?.id !== id) {
+                  return;
+                }
+                props.onLoad?.({ width: size.width, height: size.height });
+              }}
+              onError={({ message }) => {
+                if (pending?.id === id || (pending === null && shown?.id === id)) {
+                  clearAll();
+                  props.onError?.({ message });
+                } else if (shown?.id === id) {
+                  shown = null;
+                  sync();
+                }
+              }}
+            />
+          );
+        }}
+      </Each>
+    </View>
   );
 }

@@ -42,6 +42,8 @@ pub struct PackageDescription {
 pub struct PackagePresentation {
     pub display_name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default)]
     pub localizations: BTreeMap<String, PackageDescription>,
 }
@@ -105,6 +107,15 @@ pub struct EntryDeclaration {
     pub exports: BTreeMap<String, Export>,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopCapability {
+    KeyMapping,
+    MenuBarItems,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UiEntry {
@@ -113,6 +124,12 @@ pub struct UiEntry {
     #[serde(default)]
     pub imports: BTreeMap<String, Import>,
     pub contributions: BTreeMap<String, UiContribution>,
+    #[serde(
+        default,
+        rename = "desktopCapabilities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub desktop_capabilities: Vec<DesktopCapability>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -121,6 +138,14 @@ pub struct UiText {
     pub fallback: String,
     #[serde(default)]
     pub translations: BTreeMap<String, String>,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSection {
+    Channels,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -164,9 +189,15 @@ pub enum UiContribution {
     },
     ToolRenderer {
         presentation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<UiText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
     },
     Settings {
         title: UiText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<SettingsSection>,
     },
 }
 
@@ -176,7 +207,13 @@ impl UiEntry {
             return Err(Error::Declaration("UI module is missing".into()));
         }
         crate::schema(&self.configuration)?;
-        validate_imports(&self.imports)?;
+        validate_imports(&self.imports, false)?;
+        let mut seen_capabilities = std::collections::BTreeSet::new();
+        for capability in &self.desktop_capabilities {
+            if !seen_capabilities.insert(*capability) {
+                return Err(Error::Declaration("duplicate desktop capability".into()));
+            }
+        }
         for (id, contribution) in &self.contributions {
             crate::name(id)?;
             let label = match contribution {
@@ -226,8 +263,32 @@ impl UiEntry {
                     }
                     &title.fallback
                 }
-                UiContribution::Settings { title } => &title.fallback,
-                UiContribution::ToolRenderer { presentation } => presentation,
+                UiContribution::Settings { title, .. } => &title.fallback,
+                UiContribution::ToolRenderer {
+                    presentation,
+                    title,
+                    icon,
+                } => {
+                    crate::presentation_key(presentation)?;
+                    if let Some(title) = title
+                        && title.fallback.is_empty()
+                    {
+                        return Err(Error::Declaration(format!(
+                            "UI tool renderer {id} has an empty title"
+                        )));
+                    }
+                    if let Some(icon) = icon
+                        && (icon.is_empty()
+                            || !icon
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                    {
+                        return Err(Error::Declaration(format!(
+                            "UI tool renderer {id} has invalid icon {icon}"
+                        )));
+                    }
+                    presentation
+                }
             };
             if label.is_empty() {
                 return Err(Error::Declaration(format!(
@@ -269,7 +330,10 @@ impl EntryDeclaration {
             _ => {}
         }
         crate::schema(&self.configuration)?;
-        validate_imports(&self.imports)?;
+        validate_imports(
+            &self.imports,
+            matches!(self.implementation, Implementation::Native { .. }),
+        )?;
         for (name, export) in &self.exports {
             crate::name(name)?;
             export.contract.validate()?;
@@ -287,7 +351,7 @@ impl EntryDeclaration {
             if !self
                 .exports
                 .get(name)
-                .is_some_and(|declared| declared.contract.accepts(contract(value)))
+                .is_some_and(|declared| declared.contract == *contract(value))
             {
                 return Err(Error::Contract(format!(
                     "undeclared or changed export: {name}"
@@ -303,11 +367,19 @@ impl EntryDeclaration {
     }
 }
 
-pub(crate) fn validate_imports(imports: &BTreeMap<String, Import>) -> Result<(), Error> {
+pub(crate) fn validate_imports(
+    imports: &BTreeMap<String, Import>,
+    allow_dynamic: bool,
+) -> Result<(), Error> {
     for (name, import) in imports {
         crate::name(name)?;
         import.contract.validate()?;
         import.cardinality.validate()?;
+        if !allow_dynamic && import.cardinality.is_dynamic() {
+            return Err(Error::Declaration(format!(
+                "dynamic import cardinality is only supported on native host entries: {name}"
+            )));
+        }
     }
     Ok(())
 }
@@ -465,5 +537,177 @@ impl NativeDefinition {
                 .map(|(name, contract)| (name.into(), contract))
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deployment::management::{ManagedInstance, UiInstance};
+    use serde_json::json;
+
+    #[test]
+    fn ui_entry_desktop_capabilities_validate_and_skip_empty_serialization() {
+        let omitted: UiEntry = serde_json::from_value(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {}
+        }))
+        .unwrap();
+        assert!(omitted.desktop_capabilities.is_empty());
+        omitted.validate().unwrap();
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("desktopCapabilities")
+                .is_none()
+        );
+
+        let valid: UiEntry = serde_json::from_value(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {},
+            "desktopCapabilities": ["keyMapping", "menuBarItems"]
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+        assert_eq!(
+            valid.desktop_capabilities,
+            vec![
+                DesktopCapability::KeyMapping,
+                DesktopCapability::MenuBarItems
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&valid).unwrap()["desktopCapabilities"],
+            json!(["keyMapping", "menuBarItems"])
+        );
+
+        let duplicate: UiEntry = serde_json::from_value(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {},
+            "desktopCapabilities": ["menuBarItems", "menuBarItems"]
+        }))
+        .unwrap();
+        let err = duplicate.validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate desktop capability"));
+
+        let unknown = serde_json::from_value::<UiEntry>(json!({
+            "module": "ui.js",
+            "configuration": { "type": "object" },
+            "contributions": {},
+            "desktopCapabilities": ["systemMetrics"]
+        }));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn management_instances_preserve_desktop_capabilities() {
+        let managed: ManagedInstance = serde_json::from_value(json!({
+            "instance": ["00000000-0000-4000-8000-000000000001"],
+            "path": ["demo"],
+            "package": {
+                "id": "demo.plugin",
+                "revision": "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "structural": false,
+            "disabled": true,
+            "parentDisabled": false,
+            "desktopCapabilities": ["keyMapping"]
+        }))
+        .unwrap();
+        assert_eq!(
+            managed.desktop_capabilities,
+            vec![DesktopCapability::KeyMapping]
+        );
+
+        let ui: UiInstance = serde_json::from_value(json!({
+            "instance": ["00000000-0000-4000-8000-000000000001"],
+            "path": ["demo"],
+            "package": {
+                "id": "demo.plugin",
+                "revision": "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "configuration": {},
+            "module": "ui.js",
+            "definitionBasis": "def",
+            "bindingBasis": "bind",
+            "imports": {},
+            "contributions": {},
+            "desktopCapabilities": ["menuBarItems"]
+        }))
+        .unwrap();
+        assert_eq!(
+            ui.desktop_capabilities,
+            vec![DesktopCapability::MenuBarItems]
+        );
+    }
+
+    #[test]
+    fn settings_contribution_section_is_optional_typed_and_omitted_when_none() {
+        let omitted: UiContribution = serde_json::from_value(json!({
+            "kind": "settings",
+            "title": { "fallback": "General" }
+        }))
+        .unwrap();
+        assert_eq!(
+            omitted,
+            UiContribution::Settings {
+                title: UiText {
+                    fallback: "General".into(),
+                    translations: BTreeMap::new(),
+                },
+                section: None,
+            }
+        );
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("section")
+                .is_none()
+        );
+
+        let channels: UiContribution = serde_json::from_value(json!({
+            "kind": "settings",
+            "title": { "fallback": "WeChat iLink" },
+            "section": "channels"
+        }))
+        .unwrap();
+        assert_eq!(
+            channels,
+            UiContribution::Settings {
+                title: UiText {
+                    fallback: "WeChat iLink".into(),
+                    translations: BTreeMap::new(),
+                },
+                section: Some(SettingsSection::Channels),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&channels).unwrap()["section"],
+            json!("channels")
+        );
+
+        let entry: UiEntry = serde_json::from_value(json!({
+            "module": "ui/index.js",
+            "configuration": { "type": "object" },
+            "contributions": {
+                "settings": {
+                    "kind": "settings",
+                    "title": { "fallback": "WeChat iLink" },
+                    "section": "channels"
+                }
+            }
+        }))
+        .unwrap();
+        entry.validate().unwrap();
+
+        let unknown = serde_json::from_value::<UiContribution>(json!({
+            "kind": "settings",
+            "title": { "fallback": "Unknown" },
+            "section": "invalid_section"
+        }));
+        assert!(unknown.is_err());
     }
 }

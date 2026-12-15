@@ -454,6 +454,154 @@ fn structural_imports_forward_exact_capabilities_and_detect_dependency_cycles() 
 }
 
 #[test]
+fn structural_forwarding_preserves_narrowed_import_surface_and_rejects_widening() {
+    use crate::contract::{Method, MethodMode};
+
+    let query = || Method {
+        mode: MethodMode::Query,
+        input: json!({ "type": "object" }).into(),
+        output: json!({ "type": "object" }).into(),
+        progress: None,
+        resources: BTreeMap::new(),
+    };
+    let make_contract = |methods: &[&str]| Contract {
+        name: "example.Narrowable".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service {
+            methods: methods.iter().map(|m| ((*m).into(), query())).collect(),
+        },
+    };
+    let full = make_contract(&["read", "write"]);
+    let narrow = make_contract(&["read"]);
+
+    let (mut input, mut packages) = fixture();
+
+    let mut provider_entry = entry();
+    provider_entry.exports.insert(
+        "Svc".into(),
+        Export {
+            contract: full.clone(),
+            availability: Availability::Required,
+        },
+    );
+    packages
+        .insert(
+            package("provider.full", 1),
+            Declaration {
+                host: Some(provider_entry),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    let make_child_pkg = |import_contract: Contract| {
+        let mut child = entry();
+        child.imports.insert(
+            "svc".into(),
+            Import {
+                contract: import_contract,
+                cardinality: Cardinality::One,
+            },
+        );
+        Declaration {
+            host: Some(child),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        }
+    };
+    packages
+        .insert(package("child.narrow", 1), make_child_pkg(narrow.clone()))
+        .unwrap();
+    packages
+        .insert(package("child.wide", 1), make_child_pkg(full))
+        .unwrap();
+
+    let make_wrapper = |child_pkg: PackageRef| {
+        let mut wrapper = template("wrapper");
+        wrapper.imports.insert(
+            "svc".into(),
+            Import {
+                contract: narrow.clone(),
+                cardinality: Cardinality::One,
+            },
+        );
+        wrapper
+            .exports
+            .insert("Forwarded".into(), Target::Import { name: "svc".into() });
+        let child = wrapper.children.get_mut("content").unwrap();
+        child.package = child_pkg.into();
+        child
+            .bindings
+            .insert("svc".into(), vec![Target::Import { name: "svc".into() }]);
+        Declaration {
+            host: None,
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: Some(wrapper),
+        }
+    };
+    packages
+        .insert(
+            package("wrapper.narrow", 1),
+            make_wrapper(package("child.narrow", 1)),
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("wrapper.widening", 1),
+            make_wrapper(package("child.wide", 1)),
+        )
+        .unwrap();
+
+    let mut provider_node = node(90, package("provider.full", 1), PackageUse::Host);
+    provider_node
+        .configuration
+        .values
+        .insert("title".into(), json!("p"));
+    input.instances.insert("provider".into(), provider_node);
+    input.instances.get_mut("a").unwrap().package = package("wrapper.narrow", 1).into();
+    input
+        .instances
+        .get_mut("a")
+        .unwrap()
+        .bindings
+        .insert("svc".into(), vec![local(&["provider"], "Svc")]);
+
+    // Case 1: Wrapper declares {read}; child also declares {read} -> allowed.
+    assert!(Plan::prepare(&input, &packages, &RemoteExports::new()).is_ok());
+
+    // Case 2: Wrapper declares {read}, child tries to widen to {read, write} -> rejected.
+    input.instances.get_mut("a").unwrap().package = package("wrapper.widening", 1).into();
+    let err = Plan::prepare(&input, &packages, &RemoteExports::new()).unwrap_err();
+    assert!(
+        err.to_string().contains("does not accept its bound export"),
+        "expected widening through Target::Import to be rejected, got: {err}"
+    );
+
+    // Case 3: Wrapper forwards its {read} import as a structural export; external consumer asking
+    // for {read, write} through that forwarded export must also be rejected.
+    input.instances.get_mut("a").unwrap().package = package("wrapper.narrow", 1).into();
+    let mut external = node(91, package("child.wide", 1), PackageUse::Host);
+    external
+        .configuration
+        .values
+        .insert("title".into(), json!("ext"));
+    external
+        .bindings
+        .insert("svc".into(), vec![local(&["a"], "Forwarded")]);
+    input.instances.insert("external".into(), external);
+    let err = Plan::prepare(&input, &packages, &RemoteExports::new()).unwrap_err();
+    assert!(
+        err.to_string().contains("does not accept its bound export"),
+        "expected widening through structural export forward to be rejected, got: {err}"
+    );
+}
+
+#[test]
 fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
     use crate::composition::UiTarget;
     use crate::package::{UiContribution, UiEntry, UiText};
@@ -489,6 +637,7 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
                             },
                         ),
                     ]),
+                    desktop_capabilities: Vec::new(),
                 }),
                 composition: None,
             },
@@ -1308,6 +1457,7 @@ fn named_host_entries_form_acyclic_dag_and_reject_reserved_names() {
             ),
         ]),
         contributions: BTreeMap::new(),
+        desktop_capabilities: Vec::new(),
     };
 
     let mut agent_entry = entry();
@@ -1414,5 +1564,385 @@ fn named_host_entries_form_acyclic_dag_and_reject_reserved_names() {
     assert!(
         err.contains("missing"),
         "expected missing host entry diagnostic, got: {err}"
+    );
+}
+
+#[test]
+fn upgraded_consumer_accepts_legacy_provider_with_omitted_optional_output_field() {
+    use crate::contract::{Method, MethodMode};
+
+    let tool_provider_contract = |with_presentation: bool| {
+        let mut props = json!({
+            "name": { "type": "string", "minLength": 1 },
+            "description": { "type": "string", "minLength": 1 },
+            "inputSchema": true,
+            "nestable": { "type": "boolean", "default": true }
+        });
+        if with_presentation {
+            props["presentation"] = json!({ "type": ["string", "null"] });
+        }
+        Contract {
+            name: "maka.agent.ToolProvider".into(),
+            version: 1,
+            transport: Transport::Remote,
+            interface: Interface::Service {
+                methods: BTreeMap::from([(
+                    "listTools".into(),
+                    Method {
+                        mode: MethodMode::Query,
+                        progress: None,
+                        input: json!({ "type": "object", "additionalProperties": false }).into(),
+                        output: json!({
+                            "$defs": {
+                                "AgentToolProviderTool": {
+                                    "type": "object",
+                                    "properties": props,
+                                    "additionalProperties": false,
+                                    "required": ["name", "description", "inputSchema"]
+                                }
+                            },
+                            "type": "object",
+                            "properties": {
+                                "tools": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/$defs/AgentToolProviderTool" }
+                                }
+                            },
+                            "additionalProperties": false,
+                            "required": ["tools"]
+                        })
+                        .into(),
+                        resources: BTreeMap::new(),
+                    },
+                )]),
+            },
+        }
+    };
+
+    let make_host =
+        |id: &str, imports: BTreeMap<String, Import>, exports: BTreeMap<String, Export>| {
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: id.into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports,
+                    exports,
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            }
+        };
+    let make_agent = |c: Contract| {
+        make_host(
+            "maka.agent.agent",
+            BTreeMap::from([(
+                "toolProviders".into(),
+                Import {
+                    contract: c,
+                    cardinality: Cardinality::Many { min: 0, max: 32 },
+                },
+            )]),
+            BTreeMap::new(),
+        )
+    };
+    let make_provider = |c: Contract| {
+        make_host(
+            "community.legacy-plugin",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "tools".into(),
+                Export {
+                    contract: c,
+                    availability: Availability::Required,
+                },
+            )]),
+        )
+    };
+
+    let input: Input = serde_json::from_value(json!({
+        "instances": {
+            "agent": {
+                "key": Uuid::from_u128(201),
+                "package": { "source": "pinned", "package": package("agent", 2) },
+                "usePackage": "host",
+                "bindings": {
+                    "toolProviders": [{ "kind": "instance", "path": ["legacy-plugin"], "export": "tools" }]
+                }
+            },
+            "legacy-plugin": {
+                "key": Uuid::from_u128(202),
+                "package": { "source": "pinned", "package": package("legacy-plugin", 1) },
+                "usePackage": "host"
+            }
+        }
+    }))
+    .unwrap();
+
+    // Upgraded Agent (accepts optional `presentation`) cleanly plans existing legacy ToolProvider@1 binding.
+    let mut upgraded = Packages::default();
+    upgraded
+        .insert(
+            package("agent", 2),
+            make_agent(tool_provider_contract(true)),
+        )
+        .unwrap();
+    upgraded
+        .insert(
+            package("legacy-plugin", 1),
+            make_provider(tool_provider_contract(false)),
+        )
+        .unwrap();
+    let plan = Plan::prepare(&input, &upgraded, &RemoteExports::new()).unwrap();
+    assert_eq!(
+        instance(&plan, &["agent"]).bindings["toolProviders"].len(),
+        1
+    );
+
+    // Open-world output evolution: legacy consumer snapshot (with additionalProperties: false)
+    // accepts a newer provider adding an optional output field like `presentation`.
+    let mut reverse = Packages::default();
+    reverse
+        .insert(
+            package("agent", 2),
+            make_agent(tool_provider_contract(false)),
+        )
+        .unwrap();
+    reverse
+        .insert(
+            package("legacy-plugin", 1),
+            make_provider(tool_provider_contract(true)),
+        )
+        .unwrap();
+    assert!(Plan::prepare(&input, &reverse, &RemoteExports::new()).is_ok());
+
+    // Breaking output change (wrong type for an existing required field) is still rejected
+    // with consumer/provider/method context.
+    let mut broken_contract = tool_provider_contract(false);
+    if let Interface::Service { methods } = &mut broken_contract.interface {
+        methods.get_mut("listTools").unwrap().output = json!({
+            "type": "object",
+            "properties": { "tools": { "type": "string" } },
+            "required": ["tools"],
+            "additionalProperties": false
+        })
+        .into();
+    }
+    let mut broken = Packages::default();
+    broken
+        .insert(
+            package("agent", 2),
+            make_agent(tool_provider_contract(false)),
+        )
+        .unwrap();
+    broken
+        .insert(package("legacy-plugin", 1), make_provider(broken_contract))
+        .unwrap();
+    let diag = Plan::prepare_diagnosed(&input, &broken, &RemoteExports::new()).unwrap_err();
+    assert!(matches!(diag.error, Error::Contract(_)));
+    assert_eq!(
+        diag.instance.as_ref().map(|n| n.path.as_slice()),
+        Some(&["agent".to_string()][..])
+    );
+    assert_eq!(
+        diag.provider.as_ref().map(|n| n.path.as_slice()),
+        Some(&["legacy-plugin".to_string()][..])
+    );
+    let msg = diag.error.to_string();
+    assert!(
+        msg.contains("listTools")
+            && msg.contains("output")
+            && msg.contains("agent")
+            && msg.contains("legacy-plugin"),
+        "expected full edge diagnostic, got: {msg}"
+    );
+
+    // Disabling the incompatible provider omits it from Many { min: 0 } without deleting wiring.
+    let mut disabled_broken = input.clone();
+    disabled_broken
+        .instances
+        .get_mut("legacy-plugin")
+        .unwrap()
+        .disabled = true;
+    let plan = Plan::prepare(&disabled_broken, &broken, &RemoteExports::new()).unwrap();
+    assert!(instance(&plan, &["agent"]).bindings["toolProviders"].is_empty());
+}
+
+#[test]
+fn missing_export_on_forwarded_chain_attributes_immediate_referrer_independent_of_key_order() {
+    let mut packages = Packages::default();
+    let empty_entry = || {
+        let mut host = entry();
+        host.configuration = json!({ "type": "object" }).into();
+        host
+    };
+    let mut gateway_host = empty_entry();
+    gateway_host.imports.insert(
+        "upstream".into(),
+        Import {
+            contract: contract(),
+            cardinality: Cardinality::Optional,
+        },
+    );
+    packages
+        .insert(
+            package("builtin.gateway", 1),
+            Declaration {
+                host: Some(gateway_host),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("thirdparty.forward", 1),
+            Declaration {
+                host: None,
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: Some(Template {
+                    ui: None,
+                    parameters: BTreeMap::new(),
+                    imports: BTreeMap::from([(
+                        "upstream".into(),
+                        Import {
+                            contract: contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::from([(
+                        "api".into(),
+                        Target::Import {
+                            name: "upstream".into(),
+                        },
+                    )]),
+                    children: BTreeMap::new(),
+                }),
+            },
+        )
+        .unwrap();
+    // Agent no longer exports 'api'.
+    packages
+        .insert(
+            package("builtin.agent", 2),
+            Declaration {
+                host: Some(empty_entry()),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    for (gateway_key, forward_key) in [(1u128, 2u128), (2u128, 1u128)] {
+        let mut gateway = node(gateway_key, package("builtin.gateway", 1), PackageUse::Host);
+        gateway
+            .bindings
+            .insert("upstream".into(), vec![local(&["forward"], "api")]);
+        let mut forward = node(
+            forward_key,
+            package("thirdparty.forward", 1),
+            PackageUse::Composition,
+        );
+        forward
+            .bindings
+            .insert("upstream".into(), vec![local(&["agent"], "api")]);
+        let agent = node(3, package("builtin.agent", 2), PackageUse::Host);
+        let input = Input {
+            base: None,
+            ui: None,
+            instances: BTreeMap::from([
+                ("gateway".into(), gateway),
+                ("forward".into(), forward),
+                ("agent".into(), agent),
+            ]),
+        };
+        let diag = Plan::prepare_diagnosed(&input, &packages, &RemoteExports::new()).unwrap_err();
+        assert_eq!(
+            diag.instance.as_ref().map(|n| n.path.as_slice()),
+            Some(&["forward".to_string()][..]),
+            "immediate referrer must be forward regardless of UUID order ({gateway_key}, {forward_key}): {}",
+            diag.error
+        );
+        assert_eq!(
+            diag.provider.as_ref().map(|n| n.path.as_slice()),
+            Some(&["agent".to_string()][..])
+        );
+    }
+}
+
+#[test]
+fn dependency_cycle_diagnostic_reports_all_cycle_participants_with_packages() {
+    let make_service = |import_name: &str, export_name: &str, card: Cardinality| {
+        let mut host = entry();
+        host.configuration = json!({ "type": "object" }).into();
+        host.imports.insert(
+            import_name.into(),
+            Import {
+                contract: contract(),
+                cardinality: card,
+            },
+        );
+        host.exports.insert(
+            export_name.into(),
+            Export {
+                contract: contract(),
+                availability: Availability::Required,
+            },
+        );
+        Declaration {
+            host: Some(host),
+            hosts: BTreeMap::new(),
+            ui: None,
+            composition: None,
+        }
+    };
+    let mut packages = Packages::default();
+    packages
+        .insert(
+            package("builtin.a", 1),
+            make_service("ext", "a", Cardinality::Optional),
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("thirdparty.x", 1),
+            make_service("b", "x", Cardinality::One),
+        )
+        .unwrap();
+    packages
+        .insert(
+            package("builtin.b", 1),
+            make_service("a", "b", Cardinality::One),
+        )
+        .unwrap();
+
+    let mut a = node(1, package("builtin.a", 1), PackageUse::Host);
+    a.bindings.insert("ext".into(), vec![local(&["x"], "x")]);
+    let mut x = node(2, package("thirdparty.x", 1), PackageUse::Host);
+    x.bindings.insert("b".into(), vec![local(&["b"], "b")]);
+    let mut b = node(3, package("builtin.b", 1), PackageUse::Host);
+    b.bindings.insert("a".into(), vec![local(&["a"], "a")]);
+    let input = Input {
+        base: None,
+        ui: None,
+        instances: BTreeMap::from([("a".into(), a), ("x".into(), x), ("b".into(), b)]),
+    };
+    let diag = Plan::prepare_diagnosed(&input, &packages, &RemoteExports::new()).unwrap_err();
+    assert!(
+        diag.error
+            .to_string()
+            .contains("cyclic capability dependency")
+    );
+    // x has an optional incoming edge from a, so it is ranked first ahead of required nodes.
+    let paths: Vec<String> = diag.cycle.iter().map(|n| n.path.join("/")).collect();
+    assert_eq!(paths, vec!["x", "a", "b"]);
+    assert_eq!(
+        diag.cycle[0].package.as_ref().map(|p| p.id.as_str()),
+        Some("thirdparty.x")
     );
 }

@@ -22,6 +22,7 @@ import * as conversationsUi from '../../../../plugins/agent/conversations/ui/ind
 import * as composerUi from '../../../../plugins/agent/composer/ui/index';
 import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
 import * as notesUi from '../../../../plugins/application/notes/ui/index';
+import { localizedTitle } from '../../../../plugins/shared/manifest-i18n';
 import * as settingsUi from '../../../../plugins/settings/settings/ui';
 import { webHostRuntime } from './webHost';
 
@@ -46,6 +47,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.workbench', revision: 'sha256-web-workbench' },
         presentation: {
           displayName: 'Maka',
+          icon: 'maka',
           description: 'Compose the Maka workbench layout from UI contributions.',
         },
         configuration: {
@@ -70,6 +72,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.conversations', revision: 'sha256-web-conversations' },
         presentation: {
           displayName: 'Conversations',
+          icon: 'maka',
           description: 'Browse conversations, inspect history and coordinate session tasks.',
         },
         configuration: {
@@ -92,7 +95,6 @@ export function buildWebUiCatalog() {
           receipts: 1,
         },
         contributions: {
-          quickConversations: { kind: 'view', contract: 'maka.quick-launcher.tool' },
           rooms: { kind: 'view', contract: 'maka.conversations.rooms' },
           navigation: { kind: 'view', contract: 'maka.conversations.navigation' },
           session: { kind: 'view', contract: 'maka.conversations.session' },
@@ -220,6 +222,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.composer', revision: 'sha256-web-composer' },
         presentation: {
           displayName: 'Composer',
+          icon: 'edit',
           description: 'Compose messages with skills, files, images and session controls.',
         },
         configuration: {},
@@ -237,6 +240,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.agent.workspace-files', revision: 'sha256-web-workspace-files' },
         presentation: {
           displayName: 'Workspace files',
+          icon: 'folder',
           description: 'Read and modify files within granted workspace access.',
         },
         configuration: {},
@@ -296,6 +300,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.notes', revision: 'sha256-web-notes' },
         presentation: {
           displayName: 'Notes',
+          icon: 'note',
           description:
             'Agent-native live documents with rich media, interactive blocks, and workspace Markdown unification.',
         },
@@ -328,9 +333,24 @@ export function buildWebUiCatalog() {
             kind: 'view',
             contract: 'maka.storage.plugin',
           },
-          'note-list': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/list' },
-          'note-read': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/read' },
-          'note-write': { kind: 'tool_renderer', presentation: 'maka.notes.Notes@1/write' },
+          'note-list': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/list',
+            title: localizedTitle('List notes'),
+            icon: 'note',
+          },
+          'note-read': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/read',
+            title: localizedTitle('Read note'),
+            icon: 'note',
+          },
+          'note-write': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/write',
+            title: localizedTitle('Write note'),
+            icon: 'note',
+          },
         },
       },
       {
@@ -339,6 +359,7 @@ export function buildWebUiCatalog() {
         package: { id: 'maka.agent.settings', revision: 'sha256-web-settings' },
         presentation: {
           displayName: 'Settings',
+          icon: 'settings',
           description: 'Configure connections, models, preferences and installed UI.',
         },
         configuration: {},
@@ -359,16 +380,17 @@ export function buildWebUiCatalog() {
           Settings: { kind: 'view', contract: 'maka.settings' },
           general: { kind: 'settings', title: text('General') },
           connections: { kind: 'settings', title: text('Models') },
+          memory: { kind: 'settings', title: text('Memory') },
           roles: { kind: 'settings', title: text('Roles') },
           skills: { kind: 'settings', title: text('Skills') },
           mcp: { kind: 'settings', title: text('MCP servers') },
           'web-search': { kind: 'settings', title: text('Web search') },
+          channels: { kind: 'settings', title: text('Channels') },
           network: { kind: 'settings', title: text('Network') },
           storage: { kind: 'settings', title: text('Storage') },
           'system-permissions': { kind: 'settings', title: text('System permissions') },
           'remote-access': { kind: 'settings', title: text('Remote Access') },
-          plugins: { kind: 'settings', title: text('Installed plugins') },
-          marketplace: { kind: 'settings', title: text('Plugin marketplace') },
+          plugins: { kind: 'settings', title: text('Plugins') },
           appearanceTextSize: { kind: 'command', title: text('Change text size') },
           uiScaleReset: {
             kind: 'command',

@@ -1599,6 +1599,30 @@ async fn automation_delivery(
                 .ok_or_else(|| "automation missing ID".to_string())
         }
     };
+    let preview = mutate(
+        client,
+        "agent",
+        "testScheduleScript",
+        json!({
+            "sessionId": session,
+            "source": format!(r#"const byName = Object.fromEntries(ALL_TOOLS.map((t) => [t.name, t.description]));
+                if (!byName.Read?.includes("Read(input:") || !byName.Read.includes("Promise<")) throw Error("Read declaration missing schema: " + byName.Read);
+                if (!byName.Shell?.includes("Shell(input:") || !byName.Shell.includes('"title"?:') || byName.Shell.includes('"shell"?:')) throw Error("Shell declaration mismatch: " + byName.Shell);
+                if (!byName.WebFetch?.includes("WebFetch(input:") || !byName.WebFetch.includes('"kind": "completed"')) throw Error("WebFetch declaration mismatch: " + byName.WebFetch);
+                const sh = await tools.Shell({{ command: "echo ok", title: "schema parity check", login: false }});
+                if (sh.kind !== "completed" || sh.value.output.stdout.trim() !== "ok") throw Error("Shell with title failed: " + JSON.stringify(sh));
+                let rejectedShellField = false;
+                try {{ await tools.Shell({{ command: "echo bad", shell: {{ preference: "auto", executable: "" }} }}); }} catch (_) {{ rejectedShellField = true; }}
+                if (!rejectedShellField) throw Error("Shell unexpectedly accepted host-only shell field");
+                const blockedFetch = await tools.WebFetch({{ url: "{base}/condition" }});
+                if (blockedFetch.kind !== "failed" || !blockedFetch.message.includes("HTTP call authority is retired or denied")) throw Error("WebFetch failed envelope mismatch: " + JSON.stringify(blockedFetch));
+                return true;"#)
+        }),
+        Attachments::new(),
+    )
+    .await?;
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["triggered"], true, "{preview}");
     // The scheduler computes the next tick at admission; the RPC need not win a
     // race against a client-supplied subsecond one-shot deadline.
     let timer = json!({"kind":"interval","everySeconds":1,"startAt":now_ms()});
@@ -1622,7 +1646,7 @@ async fn automation_delivery(
         "AUTOMATION-BLOCKED-NETWORK",
         "steering",
         json!({"kind":"script","everySeconds":1,"startAt":now_ms()+100,
-            "source":format!("await tools.WebFetch({{ url: \"{base}/condition\" }}); return true;")
+            "source":format!(r#"const res = await tools.WebFetch({{ url: "{base}/condition" }}); if (res.kind !== "failed") throw Error("expected WebFetch failed result, got: " + JSON.stringify(res)); throw Error(res.message);"#)
         }),
         None,
         None,
@@ -1802,7 +1826,7 @@ async fn automation_delivery(
         json!({"kind":"create","input":{"timezone":"UTC","misfire":"skip","task":{
             "title":"POST check","intentBody":"AUTOMATION-FOLLOWUP-POST","maxFires":2,
             "schedule":{"kind":"script","everySeconds":1,"startAt":now_ms()+100,
-                "source":format!(r#"const out = await tools.Shell({{ command: 'curl -fsS -X POST -H "x-condition: ready" -d "check" "{base}/condition"' }});
+                "source":format!(r#"const out = await tools.Shell({{ command: 'curl -fsS -X POST -H "x-condition: ready" -d "check" "{base}/condition"', title: 'Check condition endpoint' }});
                     if (out.kind !== "completed" || out.value.exitCode !== 0) throw Error(JSON.stringify(out));
                     const saved = load("state");
                     if (saved && saved.padding.length !== 65510) throw Error("incomplete state");

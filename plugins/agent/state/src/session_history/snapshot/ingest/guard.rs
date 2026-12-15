@@ -20,9 +20,7 @@ use super::*;
 
 impl SessionHistory {
     pub async fn validate_restore_source(&self, source: &Snapshot) -> Result<(), StoreError> {
-        self.data
-            .query(RestoreBasis::new(self, source).await?)
-            .await
+        self.query_hot(RestoreBasis::new(self, source).await?).await
     }
     /// Root separately guards metadata rebinding; this protects the unchanged
     /// original history, allowing only completed installations of this source.
@@ -185,8 +183,13 @@ impl<S: Statement> Statement for GuardRestore<S> {
         self.inner.retain()
     }
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let owner = serde_json::to_string(&self.basis.namespace.owner)?;
+        let thawed =
+            crate::cold_archive::ensure_thawed_in_tx(c, &owner, &self.basis.namespace.session)?;
         self.basis.validate(c)?;
-        self.inner.execute(c)
+        let mut prepared = self.inner.execute(c)?;
+        prepared.changed |= thawed;
+        Ok(prepared)
     }
     fn committed(value: Self::Value) -> Self::Output {
         S::committed(value)

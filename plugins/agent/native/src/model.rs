@@ -156,6 +156,7 @@ pub(crate) struct Source {
     pricing: Arc<dyn maka_agent_engine::pricing::Pricing>,
     credentials: Credentials,
     pub accepted: AcceptedModel,
+    pub input_modalities: Option<maka_agent_facts::configuration::InputModalities>,
     definition: Arc<Definition>,
     session: String,
     revision: SourceRevision,
@@ -268,10 +269,11 @@ impl Source {
                 model
             };
             revision.name = row.provider.name.clone();
-            let source = Self {
+            let mut source = Self {
                 pricing: Arc::new(ConfigPricing(configuration.clone())),
                 configuration,
                 credentials,
+                input_modalities: None,
                 accepted: AcceptedModel {
                     input_limit: maka_agent_facts::context::effective_input_limit(model.info.context_window, model.info.input_limit),
                     public_model,
@@ -299,7 +301,8 @@ impl Source {
                 session,
                 revision,
             };
-            source.prepare_with(material, model, false).await?;
+            let prepared = source.prepare_with(material, model, false).await?;
+            source.input_modalities = Some(prepared.provider.input_modalities);
             Ok(source)
         }.instrument(span).await
     }
@@ -332,6 +335,7 @@ impl Source {
             configuration,
             credentials,
             accepted,
+            input_modalities: None,
             definition,
             session,
             revision,
@@ -475,6 +479,12 @@ impl Source {
             provider_id: self.accepted.provider.name.clone(),
             provider: ProviderConfig {
                 adapter: Some(model.adapter),
+                connection_id: Some(self.accepted.binding.connection_id.clone()),
+                input_modalities: maka_agent_facts::configuration::InputModalities::resolve(
+                    model.info.modalities.as_ref(),
+                    Some(&capabilities),
+                ),
+                media_transport: model.media_transport,
                 capabilities,
                 image_input: model.info.image_input.clone(),
                 kind: model.protocol,

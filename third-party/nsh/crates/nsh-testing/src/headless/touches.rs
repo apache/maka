@@ -56,15 +56,6 @@ impl Headless {
             }
         }
         self.input_with(nsh_core::platform::InputModality::Pointer);
-        // The fingers still down were down while the app's time passed
-        // since the last step (a `wait`).
-        if !self.touches.is_empty()
-            && let Some(at) = self.touch_at
-        {
-            let since = self.clock.now().saturating_duration_since(at);
-            self.touch_time += since.as_secs_f64() * 1000.0;
-            self.touch_at = Some(self.clock.now());
-        }
         let ticks = pointers.iter().map(|p| p.actions.len()).max().unwrap_or(0);
         for tick in 0..ticks {
             self.touch_tick(pointers, tick)?;
@@ -114,10 +105,9 @@ impl Headless {
         }
         if !down.is_empty() {
             // A first finger starts a new gesture: it ends what a responder
-            // held before, and the touches' time starts over.
+            // held before.
             if self.touches.is_empty() {
                 self.screen.reset_js_block();
-                self.touch_time = 0.0;
             }
             let ids: Vec<u32> = down.iter().map(|t| t.id).collect();
             self.touches.extend(down);
@@ -144,8 +134,6 @@ impl Headless {
         } else {
             self.display_frame();
         }
-        self.touch_time += rest.as_secs_f64() * 1000.0;
-        self.touch_at = Some(self.clock.now());
         Ok(())
     }
 
@@ -206,7 +194,7 @@ impl Headless {
             .collect();
         let event = TouchEvent {
             phase,
-            timestamp: self.touch_time,
+            timestamp: self.event_time(self.clock.now()),
             points,
             modifiers: self.held,
             activated: None,

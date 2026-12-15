@@ -21,6 +21,7 @@
 mod adapter;
 pub(super) mod body;
 mod decode;
+pub(super) mod files;
 mod lane;
 pub(super) mod request;
 mod stream;
@@ -40,14 +41,16 @@ pub(super) enum Error {
     Cancelled,
     #[error("Responses resource cleanup is unconfirmed")]
     CleanupUnconfirmed,
-    #[error("Responses stream ended without completion")]
+    #[error("{message}")]
     Truncated {
+        message: &'static str,
         replay_safe: bool,
         retained_output_safe: bool,
     },
     #[error("Responses provider failed: {error:?}")]
     Provider {
         error: Box<maka_provider_protocol::output::ProviderError>,
+        headers: std::collections::BTreeMap<String, String>,
         observed_output: bool,
         replay_safe: bool,
         retained_output_safe: bool,
@@ -67,19 +70,23 @@ impl From<maka_provider_protocol::responses::Error> for Error {
         match error {
             ProtocolError::Invalid(message) => Self::Invalid(message),
             ProtocolError::Truncated {
+                message,
                 replay_safe,
                 retained_output_safe,
             } => Self::Truncated {
+                message,
                 replay_safe,
                 retained_output_safe,
             },
             ProtocolError::Provider {
                 error,
+                headers,
                 observed_output,
                 replay_safe,
                 retained_output_safe,
             } => Self::Provider {
                 error,
+                headers,
                 observed_output,
                 replay_safe,
                 retained_output_safe,

@@ -76,7 +76,7 @@ impl Catalog<'_> {
                     result
                         .receipts
                         .push(skill.receipt(SkillInvocationMode::Explicit, request));
-                    if loaded_ids.insert(skill.skill.location.id.to_lowercase()) {
+                    if loaded_ids.insert(skill.skill.location.reference.clone()) {
                         result.loaded.push(LoadedSkill {
                             id: skill.skill.location.id.clone(),
                             name: skill.skill.document.manifest.name.clone(),

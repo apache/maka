@@ -43,7 +43,6 @@ pub(super) struct ExtractionAuthority {
     project: Arc<MemoryProject>,
     config: Arc<ConfigurationStore>,
     writer: DataWriter,
-    agent_requested: bool,
     pub(super) instruction: Option<String>,
     route: Arc<std::sync::OnceLock<crate::model::AcceptedModel>>,
     automatic: Option<Arc<automatic::Work>>,
@@ -75,30 +74,21 @@ impl ExtractionAuthority {
     }
 
     pub(super) async fn check(&self) -> Result<(), String> {
-        if self.automatic.is_none() {
-            let policy = self
-                .config
-                .runtime_policy()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !policy.policy.memory.enabled
-                || (self.agent_requested && !policy.policy.memory.agent_read_enabled)
-            {
-                return Err("agent_memory_extraction_policy_changed".into());
-            }
-        }
         self.project
             .verify_location(&self.guard.source.location)
             .await?;
-        if let Some(work) = &self.automatic {
-            let (enabled, epoch) = self
-                .config
-                .memory_state()
-                .await
-                .map_err(|e| e.to_string())?;
-            if !enabled || epoch != work.master_epoch {
-                return Err("agent_memory_extraction_policy_changed".into());
-            }
+        let (enabled, epoch) = self
+            .config
+            .memory_state()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !enabled
+            || self
+                .automatic
+                .as_ref()
+                .is_some_and(|work| epoch != work.master_epoch)
+        {
+            return Err("agent_memory_extraction_policy_changed".into());
         }
         self.writer
             .query(ProviderGuard {
@@ -106,7 +96,16 @@ impl ExtractionAuthority {
                 automatic: self.automatic.clone(),
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|error| {
+                if matches!(error.underlying(), StoreError::InvalidTransition(_)) {
+                    return error.to_string();
+                }
+                extraction::source_read_error(
+                    &self.guard.history.cut.session,
+                    self.automatic.is_some(),
+                    error,
+                )
+            })
     }
 }
 
@@ -210,17 +209,17 @@ impl Owner {
         request: ExtractionRequest,
         call: &Scope,
     ) -> Result<ExtractionCommit, String> {
-        if matches!(&input.scope, MemoryScope::Project {session_id} if session_id != &input.session_id)
-        {
-            return Err("agent_memory_evidence_scope".into());
-        }
+        let personal = match &input.scope {
+            MemoryScope::Personal => true,
+            MemoryScope::Project { session_id } if session_id == &input.session_id => false,
+            _ => return Err("agent_memory_evidence_scope".into()),
+        };
         let session = self.scoped_session(call, &input.session_id).await?;
         let config = &session.configuration;
         if session.archived
             || config.incognito
             || config.parent_session_id.is_some()
             || config.tools.is_some()
-            || self.bot.is(&input.session_id)
             || maka_agent_state::room::RoomStore::new(writer.clone(), self.run_owner())
                 .exists(&input.session_id)
                 .await
@@ -228,17 +227,14 @@ impl Owner {
         {
             return Err("agent_memory_ordinary_session_required".into());
         }
-        let agent_requested = call.identity.agent().is_some();
         let (origin, command, automatic, (source, project)) = match request {
             ExtractionRequest::Application { origin, command } => {
-                let policy = self
+                let (enabled, _) = self
                     .configuration
-                    .runtime_policy()
+                    .memory_state()
                     .await
                     .map_err(|e| e.to_string())?;
-                if !policy.policy.memory.enabled
-                    || (agent_requested && !policy.policy.memory.agent_read_enabled)
-                {
+                if !enabled {
                     return Err("agent_memory_disabled".into());
                 }
                 let (source, project) = self
@@ -277,9 +273,10 @@ impl Owner {
                 (origin, None, Some((work, model)), observed)
             }
         };
-        let destination = match input.scope {
-            MemoryScope::Personal => self.memory_scope(MemoryScope::Personal).await?,
-            MemoryScope::Project { .. } => source.clone(),
+        let destination = if personal {
+            self.memory_scope(MemoryScope::Personal).await?
+        } else {
+            source.clone()
         };
         let history = self
             .durable
@@ -313,7 +310,7 @@ impl Owner {
             Some(&call.cancellation),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| extraction::source_read_error(&cut.session, automatic.is_some(), error))?;
         let (route, instruction) = match command {
             Some(command) => (
                 std::sync::OnceLock::from(command.model),
@@ -321,10 +318,7 @@ impl Owner {
             ),
             None => (route, None),
         };
-        // Older steering records identify the sender, but a former Bot's background Run
-        // cannot prove it received the message during the Session's ordinary lifetime.
-        let background_steering_basis =
-            (!self.has_bot_history(&input.session_id).await?).then(|| config.permission_basis());
+        let background_steering_basis = Some(config.permission_basis());
         let mut authority = ExtractionAuthority {
             project,
             guard: ExtractionGuard {
@@ -340,7 +334,6 @@ impl Owner {
             },
             config: self.configuration.clone(),
             writer: writer.clone(),
-            agent_requested,
             instruction,
             route: Arc::new(route),
             automatic,

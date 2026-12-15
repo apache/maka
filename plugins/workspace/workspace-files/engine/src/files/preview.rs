@@ -79,14 +79,15 @@ impl Directory {
         expose(self.capture_file(path, version, image_only, cancel))
     }
 
-    fn check_read_policy(
+    pub(super) fn check_read_policy(
         &self,
         path: &WorkspacePath,
         policy: Option<&maka_sandbox::filesystem::Compiled>,
     ) -> io::Result<()> {
         if let Some(policy) = policy {
             let relative =
-                gix::path::from_bstring(path.bytes()?).map_err(|_| error("files_invalid_path"))?;
+                gix::path::from_bstring(path.bytes().map_err(|_| error("files_invalid_path"))?)
+                    .map_err(|_| error("files_invalid_path"))?;
             if !policy.access(&self.root_path().join(relative)).can_read() {
                 return Err(error("files_private"));
             }
@@ -153,12 +154,18 @@ impl Directory {
                 return Ok(FileCapture::Changed);
             }
             let chunk = &buffer[..count];
-            if image_only && !checked_prefix {
+            if !checked_prefix {
                 checked_prefix = true;
-                if !matches!(
-                    maka_agent_facts::attachment::sniff_binary_mime(chunk),
+                let sniffed = maka_agent_facts::attachment::sniff_binary_mime(chunk);
+                let is_image_header = matches!(
+                    sniffed,
                     Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
-                ) {
+                );
+                let is_pdf_file = is_pdf_file_name(name) && sniffed == Some("application/pdf");
+                if (image_only && !is_image_header)
+                    || is_pdf_file
+                    || (chunk.contains(&0) && !is_image_header)
+                {
                     return Ok(FileCapture::Binary {
                         bytes: before.len(),
                     });
@@ -238,7 +245,7 @@ impl Directory {
         Ok(canonical)
     }
 
-    fn file_parent(
+    pub(super) fn file_parent(
         &self,
         path: &WorkspacePath,
         cancel: &AtomicBool,
@@ -398,18 +405,89 @@ impl Directory {
     }
 }
 
-fn same_file(left: &Metadata, right: &Metadata) -> bool {
+pub(super) fn same_file(left: &Metadata, right: &Metadata) -> bool {
     left.is_file() && right.is_file() && left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-fn same_version(left: &Metadata, right: &Metadata) -> io::Result<bool> {
+pub(super) fn same_version(left: &Metadata, right: &Metadata) -> io::Result<bool> {
     Ok(same_file(left, right)
         && left.len() == right.len()
         && left.modified()? == right.modified()?
         && left.created().ok() == right.created().ok())
 }
 
-fn time(time: Option<cap_std::time::SystemTime>) -> Option<(u64, u32)> {
+pub(super) fn is_pdf_file_name(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub(super) fn time(time: Option<cap_std::time::SystemTime>) -> Option<(u64, u32)> {
     time.and_then(|value| value.into_std().duration_since(std::time::UNIX_EPOCH).ok())
         .map(|value| (value.as_secs(), value.subsec_nanos()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    #[test]
+    fn ascii_pdf_fast_bails_as_binary_without_misclassifying_as_text() {
+        let temp = tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let workspace = root.join("ws");
+        let private = root.join("private");
+        let control = root.join("control");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        let (workspace, identity) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &workspace, &identity, &private, &control, None, None, &cancel,
+        )
+        .unwrap();
+
+        let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+        std::fs::write(workspace.join("report.pdf"), pdf_bytes).unwrap();
+        std::fs::write(workspace.join("notes.txt"), pdf_bytes).unwrap();
+
+        let pdf = dir
+            .read_file(
+                &WorkspacePath::from_path(Path::new("report.pdf")).unwrap(),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert!(matches!(
+            pdf,
+            FileCapture::Binary { bytes } if bytes == pdf_bytes.len() as u64
+        ));
+
+        let external =
+            Directory::read_external_file(&workspace.join("report.pdf"), None, false, &cancel)
+                .unwrap();
+        assert!(matches!(
+            external,
+            FileCapture::Binary { bytes } if bytes == pdf_bytes.len() as u64
+        ));
+
+        let text = dir
+            .read_file(
+                &WorkspacePath::from_path(Path::new("notes.txt")).unwrap(),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert!(matches!(
+            text,
+            FileCapture::Ready(FileSnapshot {
+                content: FileContent::Text,
+                ..
+            })
+        ));
+    }
 }

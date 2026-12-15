@@ -343,7 +343,7 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
 
 ### 标签
 
-装饰的 `label` 在其范围的位置显示一段文字：写成 `⏰ 2026-11-25 09:00` 的日期显示为「明天 09:00」标签，链接的源文本显示为它的标题。`labelClass` 和 `labelStyle` 设置标签框的样式（背景、圆角、内边距），标签框位于行内、与文本居中对齐，宽度按它排版的结果。标签文字使用其所在位置由装饰的 `fontFamily` / `fontSize` 设置的字体（标题中的日期与标题同样大小），除非 `labelClass` 另行设置。当编辑器有焦点、且有光标或选区接触到这个范围（在范围内或在它的任一端）时，改为显示范围的原文，光标像在其他文本中一样在其中移动和编辑；光标离开后，标签重新出现。文本仍属于文档：复制、撤销、搜索和屏幕阅读器读到的都是原文。标签只显示在同一行内、不为空的范围上；与前面一个带标签的范围重叠的范围显示原文。
+装饰的 `label` 在其范围的位置显示一段文字：写成 `⏰ 2026-11-25 09:00` 的日期显示为「明天 09:00」标签，链接的源文本显示为它的标题。`labelClass` 和 `labelStyle` 设置标签框的样式（背景、圆角、内边距），标签框位于行内、与文本居中对齐，宽度按它排版的结果。标签文字使用其所在位置由装饰的 `fontFamily` / `fontSize` 设置的字体（标题中的日期与标题同样大小），除非 `labelClass` 另行设置。当编辑器有焦点、且有光标或选区接触到这个范围（在范围内或在它的任一端）时，改为显示范围的原文，光标像在其他文本中一样在其中移动和编辑；光标离开后，标签重新出现。文本仍属于文档：复制、撤销、搜索和屏幕阅读器读到的都是原文。在空范围（`start == end`）上，标签以行内虚拟文本的形式插入而不隐藏任何原文（如参数提示、行尾诊断），光标接触到它时仍保持显示。非空范围必须位于同一行内；与前面一个替换标签重叠的范围显示原文，落在生效替换标签内部的空范围标签也会跳过显示。
 
 ```tsx
 <Editor
@@ -617,7 +617,7 @@ const scrolled = signal(false);
 
 ## 方法
 
-`ref={editor}` 提供编辑器的方法（`EditorRef`），供应用的按钮、菜单和按键使用。返回值的方法（`value()`、`selections()`、`replaceAll()`、`canUndo()`、`caretBounds()`、`folds()` 等）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const text = await editor.value()`。方法收到超出文本的行（`fold`、`scrollToLine`、`goToLine` 等）时什么也不改变，并在日志中记一条警告，写明方法和那一行。
+`ref={editor}` 提供编辑器的方法（`EditorRef`），供应用的按钮、菜单和按键使用。返回值的方法（`value()`、`selections()`、`replaceAll()`、`canUndo()`、`caretBounds()`、`folds()` 等）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const text = await editor.value()`。方法收到超出文本的行（`fold`、`scrollToLine`、`goToLine` 等）时什么也不改变，并在日志中记一条警告，写明方法和那一行。在编辑器首次布局之前（例如挂载时对 ref 的 effect 里）调用 `scrollToLine`、`revealPosition` 和 `goToLine`，会在编辑器有了尺寸后再滚动；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
 
 | 方法 | 说明 |
 |---|---|

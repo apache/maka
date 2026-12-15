@@ -21,33 +21,39 @@
 //! This crate does not choose a next action, schedule work, or recreate live grants.
 pub mod artifacts;
 pub mod cells;
+pub mod cold_archive;
 pub mod computer;
 pub mod cross_root;
 pub mod diagnostics;
+mod ephemeral_prompts;
 pub mod external_effects;
 pub mod external_publication;
 pub mod external_steering;
 pub mod fold;
 pub mod interactions;
 pub mod memory;
+mod migrate_v90;
+mod migrate_v96;
 mod namespace;
 pub mod operation;
 pub mod queue;
 pub mod recall;
 pub mod room;
 pub mod session_catalog;
+pub mod session_groups;
 pub mod session_history;
 mod sql;
 pub mod storage;
 mod store;
 pub mod usage;
+pub use sql::RunSteeringRefs;
 pub use store::{
     Admission, AdmissionGuard, AnswerPage, CallerFence, CallerStatus, CellChildAdmission,
     CellChildAdmissionOutcome, Change, CleanupFrontier, Commit, ContentBlob, DriverClaim,
     DriverDomain, DriverPurpose, Head, ImmutableContentBody, LiveAuthority, LocalResult,
     ModelCleanupItem, NotificationAttention, NotificationState, ProviderToolLookup,
     PublicationRead, ReadyCause, ReadyRun, RunObservation, SessionObligation, SessionQuiescence,
-    SessionQuiescenceGuard, StopOutcome, StopRun, Store,
+    SessionQuiescenceGuard, StopOutcome, StopRun, Store, unarchived_descendants_in_tx,
 };
 
 pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
@@ -539,7 +545,407 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: Some(migrate_legacy_script_automations),
     },
+    maka_event_log::migration::Migration {
+        version: 83,
+        description: "user-defined conversation groups and 1-to-1 session memberships",
+        sql: include_str!("../migrations/0083_session_groups.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 86,
+        description: "rewrite retired not_your_worker send receipts and room delivery reasons",
+        sql: include_str!("../migrations/0086_remove_not_your_worker.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(migrate_remove_not_your_worker),
+    },
+    maka_event_log::migration::Migration {
+        version: 87,
+        description: "archive quiescent unarchived descendants of archived Bot sessions",
+        sql: include_str!("../migrations/0087_archive_former_bot_descendants.sql"),
+        configure: None,
+        data: Some(migrate_archive_former_bot_descendants),
+    },
+    maka_event_log::migration::Migration {
+        version: 88,
+        description: "reclaim ephemeral step-preparation FrozenPrompt blobs on terminated runs",
+        sql: include_str!("../migrations/0088_reclaim_ephemeral_prompts.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(ephemeral_prompts::migrate_reclaim_all_terminated),
+    },
+    maka_event_log::migration::Migration {
+        version: 89,
+        description: "compress agent_recall_messages payloads and compact FTS5 gram tokens",
+        sql: include_str!("../migrations/0089_compress_recall_store.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(recall::migrate_v89::run),
+    },
+    maka_event_log::migration::Migration {
+        version: 90,
+        description: "drop redundant indexes and compress agent_tools and agent_attempts",
+        sql: include_str!("../migrations/0090_normalize_runtime_storage.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(migrate_v90::migrate_normalize_runtime_storage),
+    },
+    maka_event_log::migration::Migration {
+        version: 92,
+        description: "add cold session archives and decouple catalog/recall message sequence FKs",
+        sql: include_str!("../migrations/0092_cold_session_archives.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 93,
+        description: "restore agent_session_history namespace_id and run FK indexes",
+        sql: include_str!("../migrations/0093_restore_session_history_namespace_index.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 95,
+        description: "narrow agent_catalog_revision triggers to catalog projection tables",
+        sql: include_str!("../migrations/0095_narrow_catalog_revision_triggers.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 96,
+        description: "upgrade legacy file-kind audio and video artifact records in place",
+        sql: include_str!("../migrations/0096_artifact_media_kinds.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(migrate_v96::migrate_artifact_media_kinds),
+    },
+    maka_event_log::migration::Migration {
+        version: 98,
+        description: "discard unresolved memory candidates and update automatic extraction receipts",
+        sql: include_str!("../migrations/0098_retire_pending_memories.sql"),
+        configure: None,
+        data: None,
+    },
+    maka_event_log::migration::Migration {
+        version: 100,
+        description: "add catalog sort activity projection and split message revision triggers",
+        sql: include_str!("../migrations/0100_catalog_sort_projection.sql"),
+        configure: Some(maka_event_log::content::register_sql_functions),
+        data: Some(cold_archive::backfill_archived_catalog_activity),
+    },
 ];
+
+fn v87_session_is_quiescent(
+    c: &rusqlite::Connection,
+    session: &str,
+) -> Result<bool, maka_event_log::StoreError> {
+    let busy: bool = c.prepare_cached(
+        "SELECT
+            EXISTS(SELECT 1 FROM agent_queue_items WHERE session=?1 AND state='pending')
+            OR EXISTS(SELECT 1 FROM agent_runs WHERE session=?1 AND local=1 AND terminal IS NULL)
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND json_extract(r.terminal,'$') IS NOT 'cancelled' AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND json_extract(r.external,'$.admitted')=1 AND (json_extract(r.external,'$.cleanup.kind') IS NOT 'confirmed' OR (json_extract(r.external,'$.closed') IS NULL AND json_extract(r.terminal,'$') IS NOT 'cancelled')))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_external_steering s WHERE s.run=r.run AND s.admitted_fact IS NULL))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1))
+            OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.session=?1 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_external_publications p WHERE p.run=r.run AND NOT (json_extract(p.body,'$.admitted') IS NOT NULL AND json_extract(p.body,'$.settled') IS NOT NULL AND (json_extract(p.body,'$.admitted')=json_extract(p.body,'$.settled') OR (json_extract(p.body,'$.settled')+1=json_extract(p.body,'$.admitted') AND EXISTS(SELECT 1 FROM agent_external_publication_items pi WHERE pi.run=p.run AND pi.publication=p.publication AND pi.item_index=json_extract(p.body,'$.settled') AND json_extract(pi.body,'$.cleanup.kind')='confirmed'))))))
+            OR EXISTS(SELECT 1 FROM agent_cells cell LEFT JOIN agent_runs r ON r.run=cell.run WHERE cell.session=?1 AND cell.pending=1 AND (cell.run IS NULL OR r.local=1))
+            OR EXISTS(SELECT 1 FROM agent_cell_notifications n LEFT JOIN agent_runs r ON r.run=n.run WHERE n.session=?1 AND n.consumed_step IS NULL AND (n.run IS NULL OR (r.local=1 AND r.terminal IS NULL)))",
+    )?
+    .query_row(rusqlite::params![session], |r| r.get(0))?;
+    Ok(!busy)
+}
+
+fn migrate_archive_former_bot_descendants(
+    c: &rusqlite::Connection,
+) -> Result<(), maka_event_log::StoreError> {
+    use std::collections::BTreeSet;
+
+    let mut bot_sessions: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut missing_former_keys: BTreeSet<String> = BTreeSet::new();
+    let mut existing_former_keys: BTreeSet<String> = BTreeSet::new();
+
+    {
+        let mut stmt = c.prepare(
+            "SELECT key, CASE WHEN key = 'bot' OR key LIKE '%_bot' THEN value_json ELSE NULL END
+             FROM plugin_data
+             WHERE package_id = 'maka.bot' AND scope_id = 'profile' AND value_json IS NOT NULL
+               AND (key = 'bot' OR key LIKE '%_bot' OR instr(key, 'former/') > 0 OR instr(key, 'outbox/') > 0)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if let Some((prefix, session_id)) = key.split_once("former/") {
+                if !session_id.is_empty() && session_id.starts_with(prefix) {
+                    existing_former_keys.insert(key.clone());
+                    bot_sessions.insert((prefix.to_owned(), session_id.to_owned()));
+                }
+            } else if let Some((prefix, rest)) = key.split_once("outbox/") {
+                if let Some((session_id, _)) = rest.split_once('/')
+                    && !session_id.is_empty()
+                    && session_id.starts_with(prefix)
+                {
+                    bot_sessions.insert((prefix.to_owned(), session_id.to_owned()));
+                    missing_former_keys.insert(format!("{prefix}former/{session_id}"));
+                }
+            } else if key == "bot" || key.ends_with("_bot") {
+                let prefix = &key[..key.len() - "bot".len()];
+                if let Some(value_json) = row.get::<_, Option<String>>(1)?
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&value_json)
+                    && let Some(session_id) =
+                        value.get("sessionId").and_then(serde_json::Value::as_str)
+                    && !session_id.is_empty()
+                    && session_id.starts_with(prefix)
+                {
+                    bot_sessions.insert((prefix.to_owned(), session_id.to_owned()));
+                    missing_former_keys.insert(format!("{prefix}former/{session_id}"));
+                }
+            }
+        }
+    }
+
+    let mut insert_former = c.prepare(
+        "INSERT OR IGNORE INTO plugin_data (package_id, scope_id, key, revision, value_json)
+         VALUES ('maka.bot', 'profile', ?1, 1, '{}')",
+    )?;
+    for former_key in missing_former_keys {
+        if !existing_former_keys.contains(&former_key) {
+            insert_former.execute(rusqlite::params![former_key])?;
+        }
+    }
+    drop(insert_former);
+
+    let mut archived_check = c.prepare(
+        "SELECT EXISTS(
+            SELECT 1 FROM session_control s
+            JOIN session_creations r ON r.session_id = s.id AND r.ready = 1 AND r.visible = 1
+            WHERE s.id = ?1 AND s.archived = 1
+              AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id = s.id AND d.remove_session = 1)
+        )",
+    )?;
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for (prefix, bot_id) in &bot_sessions {
+        let is_archived_bot: bool =
+            archived_check.query_row(rusqlite::params![bot_id], |r| r.get(0))?;
+        if is_archived_bot {
+            for descendant in unarchived_descendants_in_tx(c, prefix, bot_id)? {
+                candidates.insert(descendant);
+            }
+        }
+    }
+    drop(archived_check);
+
+    let mut update = c.prepare(
+        "UPDATE session_control
+         SET archived = 1, revision = revision + 1
+         WHERE id = ?1 AND archived = 0 AND revision < 9007199254740991",
+    )?;
+    let mut archived_any = false;
+    for session_id in candidates {
+        if v87_session_is_quiescent(c, &session_id)? {
+            let changed = update.execute(rusqlite::params![session_id])?;
+            archived_any |= changed > 0;
+        }
+    }
+    drop(update);
+
+    if archived_any {
+        c.execute(
+            "UPDATE session_catalog_revision SET revision = revision + 1 WHERE singleton = 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn migrate_remove_not_your_worker(
+    c: &rusqlite::Connection,
+) -> Result<(), maka_event_log::StoreError> {
+    let mut select = c.prepare(
+        "SELECT owner, session, message, body_json FROM agent_room_messages
+         WHERE instr(body_json, 'agent_not_your_worker') > 0",
+    )?;
+    let rows: Vec<(String, String, String, String)> = select
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    drop(select);
+    let mut update = c.prepare(
+        "UPDATE agent_room_messages SET body_json = ?1
+         WHERE owner = ?2 AND session = ?3 AND message = ?4",
+    )?;
+    for (owner, session, message, raw) in rows {
+        let mut body: serde_json::Value = serde_json::from_str(&raw)?;
+        let mut changed = false;
+        if let Some(deliveries) = body
+            .get_mut("deliveries")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for delivery in deliveries {
+                if delivery.get("kind").and_then(serde_json::Value::as_str) == Some("rejected")
+                    && delivery.get("reason").and_then(serde_json::Value::as_str)
+                        == Some("agent_not_your_worker")
+                    && let Some(map) = delivery.as_object_mut()
+                {
+                    map.insert(
+                        "reason".into(),
+                        serde_json::Value::String("agent_session_unavailable".into()),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            update.execute(rusqlite::params![
+                serde_json::to_string(&body)?,
+                owner,
+                session,
+                message
+            ])?;
+        }
+    }
+    drop(update);
+
+    let has_ops: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='application_operations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_ops {
+        use rusqlite::OptionalExtension;
+        use std::collections::HashMap;
+
+        #[derive(serde::Deserialize)]
+        struct OpContractHeader {
+            name: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct OpRequestHeader {
+            method: Option<String>,
+            contract: Option<OpContractHeader>,
+        }
+
+        let has_req_enc: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('application_operations') WHERE name = 'request_encoding')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_content_enc = maka_event_log::content::has_encoding_column(c)?;
+        let op_sql = if has_req_enc {
+            "SELECT deployment, namespace, operation, request_json, request_encoding, outcome_content_id
+             FROM application_operations
+             WHERE outcome_content_id IS NOT NULL
+               AND json_extract(outcome_json, '$.kind') = 'returned'"
+        } else {
+            "SELECT deployment, namespace, operation, request_json, 0, outcome_content_id
+             FROM application_operations
+             WHERE outcome_content_id IS NOT NULL
+               AND json_extract(outcome_json, '$.kind') = 'returned'"
+        };
+        let content_sql = if has_content_enc {
+            "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id = ?1"
+        } else {
+            "SELECT payload FROM contents WHERE id = ?1"
+        };
+
+        let mut outcome_cache: HashMap<i64, Option<(String, Vec<u8>)>> = HashMap::new();
+        let mut ops_to_update: Vec<(String, String, String, i64)> = Vec::new();
+        {
+            let mut op_select = c.prepare(op_sql)?;
+            let mut content_select = c.prepare(content_sql)?;
+            let mut rows = op_select.query([])?;
+            while let Some(row) = rows.next()? {
+                let req_enc: i64 = row.get(4)?;
+                let request_json =
+                    maka_event_log::content::decode_inline_text(row.get_ref(3)?, req_enc)?;
+                let Ok(header) = serde_json::from_str::<OpRequestHeader>(&request_json) else {
+                    continue;
+                };
+                let is_agent_send =
+                    matches!(header.method.as_deref(), Some("send" | "sessionSend"))
+                        && header
+                            .contract
+                            .as_ref()
+                            .and_then(|contract| contract.name.as_deref())
+                            == Some("maka.agent.Agent");
+                if !is_agent_send {
+                    continue;
+                }
+                let outcome_content_id: i64 = row.get(5)?;
+                let needs_rewrite = match outcome_cache.get(&outcome_content_id) {
+                    Some(entry) => entry.is_some(),
+                    None => {
+                        let replacement = content_select
+                            .query_row([outcome_content_id], |r| r.get::<_, Vec<u8>>(0))
+                            .optional()?
+                            .and_then(|outcome_bytes| {
+                                let mut outcome =
+                                    serde_json::from_slice::<serde_json::Value>(&outcome_bytes)
+                                        .ok()?;
+                                let is_not_your_worker =
+                                    outcome.get("kind").and_then(serde_json::Value::as_str)
+                                        == Some("success")
+                                        && outcome
+                                            .pointer("/value/kind")
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some("not_your_worker");
+                                if !is_not_your_worker {
+                                    return None;
+                                }
+                                let session_id = outcome
+                                    .pointer("/value/sessionId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                outcome["value"] = serde_json::json!({
+                                    "kind": "rejected",
+                                    "sessionId": session_id,
+                                    "reason": "turn_stopped",
+                                    "skills": null,
+                                });
+                                let new_bytes = serde_json::to_vec(&outcome).ok()?;
+                                let digest = {
+                                    use sha2::Digest;
+                                    format!(
+                                        "sha256:{}",
+                                        hex::encode(sha2::Sha256::digest(&new_bytes))
+                                    )
+                                };
+                                Some((digest, new_bytes))
+                            });
+                        let matched = replacement.is_some();
+                        outcome_cache.insert(outcome_content_id, replacement);
+                        matched
+                    }
+                };
+                if needs_rewrite {
+                    ops_to_update.push((row.get(0)?, row.get(1)?, row.get(2)?, outcome_content_id));
+                }
+            }
+        }
+
+        if !ops_to_update.is_empty() {
+            let mut rewritten_ids: HashMap<i64, i64> = HashMap::new();
+            for (old_id, replacement) in outcome_cache {
+                if let Some((digest, new_bytes)) = replacement {
+                    let new_id = maka_event_log::content::put(c, &digest, &new_bytes)?;
+                    rewritten_ids.insert(old_id, new_id);
+                }
+            }
+            let mut op_update = c.prepare(
+                "UPDATE application_operations SET outcome_content_id = ?1
+                 WHERE deployment = ?2 AND namespace = ?3 AND operation = ?4",
+            )?;
+            for (deployment, namespace, operation, old_content_id) in ops_to_update {
+                op_update.execute(rusqlite::params![
+                    rewritten_ids[&old_content_id],
+                    deployment,
+                    namespace,
+                    operation
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
     let mut changed = false;

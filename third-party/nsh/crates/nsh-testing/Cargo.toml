@@ -37,7 +37,7 @@ nsh-bundler = { workspace = true, features = ["bundle"], optional = true }
 # Tests compile shaders. The runner serves the files of the UI sets'
 # crates from where they were built (`AssetFile::source`, kept by
 # `declarations` in a release build too).
-nsh-core = { workspace = true, features = ["shader", "declarations"] }
+nsh-core = { workspace = true, features = ["shader", "declarations", "terminal-layout"] }
 nsh-engine.workspace = true
 nsh-js = { workspace = true, optional = true, features = ["zlib", "crypto"] }
 nsh-dev = { workspace = true, optional = true }

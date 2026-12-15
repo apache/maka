@@ -40,8 +40,8 @@ use serde_json::Value;
 /// through its raw response; they do not influence executor token totals.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub output_tokens_details: Option<OutputTokensDetails>,
@@ -74,11 +74,11 @@ pub enum IterationKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct TokenCounts {
-    pub input: u64,
-    pub uncached_input: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub output: u64,
+    pub input: Option<u64>,
+    pub uncached_input: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub output: Option<u64>,
     pub reasoning: Option<u64>,
 }
 
@@ -92,16 +92,25 @@ impl Usage {
             .iter()
             .any(|v| v.kind == IterationKind::FallbackMessage);
         let (input, output) = if !served_fallback && executor.clone().next().is_some() {
-            executor.try_fold((0, 0), |(input, output), v| {
+            let (input, output) = executor.try_fold((0, 0), |(input, output), v| {
                 Ok::<_, Error>((add(input, v.input_tokens)?, add(output, v.output_tokens)?))
-            })?
+            })?;
+            (Some(input), Some(output))
         } else {
             (self.input_tokens, self.output_tokens)
         };
-        let cache_read = self.cache_read_input_tokens.unwrap_or_default();
-        let cache_write = self.cache_creation_input_tokens.unwrap_or_default();
+        let cache_read = self.cache_read_input_tokens;
+        let cache_write = self.cache_creation_input_tokens;
+        let total_input = input
+            .map(|uncached| {
+                add(
+                    add(uncached, cache_read.unwrap_or_default())?,
+                    cache_write.unwrap_or_default(),
+                )
+            })
+            .transpose()?;
         Ok(TokenCounts {
-            input: add(add(input, cache_read)?, cache_write)?,
+            input: total_input,
             uncached_input: input,
             cache_read,
             cache_write,

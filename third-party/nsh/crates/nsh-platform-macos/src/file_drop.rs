@@ -1,4 +1,4 @@
-//! AppKit file-list drops, routed by the same hit testing as pointer input.
+//! AppKit file and web-link drops, routed by the same hit testing as pointer input.
 //!
 //! A drag offers local files (`public.file-url`: Finder, a screenshot's
 //! thumbnail), which drop as their URLs, or only promises files
@@ -10,6 +10,8 @@
 //! source's own container): the picture drops as its contents (`files`)
 //! too, as a paste takes it ([`crate::system::pasted`]). Such sources may
 //! offer only the generic operation, not a copy, and a drop takes either.
+//! A browser link offered as `public.url` drops in `links` when that
+//! pasteboard item offers no file.
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -23,13 +25,16 @@ use nsh_core::{
     EventKind, EventPayload, FileContents,
     geometry::{Point, Points, point},
     picker::{FilePickRequest, PickedFile, finish_files, read_picked_files},
+    platform::web_link,
 };
 use objc2::{
     ClassType, msg_send,
     rc::Retained,
     runtime::{AnyClass, AnyObject, ProtocolObject},
 };
-use objc2_app_kit::{NSDragOperation, NSDraggingInfo, NSFilePromiseReceiver, NSPasteboard, NSView};
+use objc2_app_kit::{
+    NSDragOperation, NSDraggingInfo, NSFilePromiseReceiver, NSPasteboard, NSPasteboardItem, NSView,
+};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSString, NSURL};
 
 use crate::{
@@ -39,14 +44,13 @@ use crate::{
     view::NshView,
 };
 
+const FILE_URL: &str = "public.file-url";
+const WEB_URL: &str = "public.url";
+
 #[derive(Default)]
 pub(crate) struct State {
     target: RefCell<Option<NshView>>,
-    uris: RefCell<Vec<String>>,
-    /// The MIME types of the files a drag without file URLs promises, or
-    /// of what it drops as contents ([`offered_types`]; `""` for a type
-    /// with none).
-    promised: RefCell<Vec<String>>,
+    metadata: RefCell<DragMetadata>,
     /// The queue promised files are read on, kept while they are written.
     promise_queue: std::cell::OnceCell<Retained<NSOperationQueue>>,
     destinations: RefCell<Destinations>,
@@ -125,33 +129,74 @@ pub(crate) fn accepting(surface: &Surface) -> bool {
 }
 
 pub(crate) fn register(view: &NSView) {
-    let kind = NSString::from_str("public.file-url");
-    let mut kinds = vec![kind];
+    let mut kinds = vec![NSString::from_str(FILE_URL), NSString::from_str(WEB_URL)];
     kinds.extend(IMAGE_TYPES.iter().map(|(_, kind)| NSString::from_str(kind)));
     kinds.extend(NSFilePromiseReceiver::readableDraggedTypes().to_vec());
     let kinds = kinds.iter().map(|k| &**k).collect::<Vec<_>>();
     view.registerForDraggedTypes(&NSArray::from_slice(&kinds));
 }
 
-/// Whether the drag being tracked offers files: local ones, promised ones
-/// or pictures.
-fn offered(surface: &Surface) -> bool {
-    !surface.file_drop.uris.borrow().is_empty() || !surface.file_drop.promised.borrow().is_empty()
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DropUrls {
+    uris: Vec<String>,
+    links: Vec<String>,
 }
 
-/// What `onFileDragEnter` gets: the files' URLs, or for promised files and
-/// pictures, their types (none are written or read before the drop).
-fn entered_payload(surface: &Surface) -> EventPayload {
-    let uris = surface.file_drop.uris.borrow();
-    if uris.is_empty() {
-        let promised = surface.file_drop.promised.borrow().clone();
-        EventPayload::FileContents(Box::new(FileContents::new(Vec::new(), promised, None)))
-    } else {
-        EventPayload::FileDrop(uris.clone())
+impl DropUrls {
+    fn contents(
+        self,
+        files: Vec<PickedFile>,
+        mime_types: Vec<String>,
+        at: Option<Point<Points>>,
+    ) -> Box<FileContents> {
+        Box::new(
+            FileContents::new(files, mime_types, at)
+                .with_uris(self.uris)
+                .with_links(self.links),
+        )
+    }
+
+    fn drop_payload(self, at: Point<Points>) -> EventPayload {
+        if self.links.is_empty() {
+            EventPayload::FileDropAt {
+                uris: self.uris,
+                page_position: at,
+            }
+        } else {
+            EventPayload::FileContents(self.contents(Vec::new(), Vec::new(), Some(at)))
+        }
     }
 }
 
-/// The operation a drop of files makes when the drag's source allows
+#[derive(Default)]
+struct DragMetadata {
+    urls: DropUrls,
+    mime_types: Vec<String>,
+}
+
+impl DragMetadata {
+    fn offered(&self) -> bool {
+        !self.urls.uris.is_empty() || !self.urls.links.is_empty() || !self.mime_types.is_empty()
+    }
+
+    fn entered_payload(&self) -> EventPayload {
+        if self.urls.links.is_empty() && !self.urls.uris.is_empty() {
+            EventPayload::FileDrop(self.urls.uris.clone())
+        } else {
+            EventPayload::FileContents(self.urls.clone().contents(
+                Vec::new(),
+                self.mime_types.clone(),
+                None,
+            ))
+        }
+    }
+}
+
+fn offered(surface: &Surface) -> bool {
+    surface.file_drop.metadata.borrow().offered()
+}
+
+/// The operation a drop makes when the drag's source allows
 /// `mask`: a copy, else the generic operation, all some sources offer;
 /// never a move, which has the source remove what it dragged, or a link.
 fn drop_operation(mask: NSDragOperation) -> NSDragOperation {
@@ -192,18 +237,14 @@ fn set_target(surface: &Surface, target: Option<NshView>) {
     if let Some(next) = &target
         && next.state().events.contains(EventKind::FileDragEnter)
     {
-        surface.event(
-            next.id(),
-            EventKind::FileDragEnter,
-            entered_payload(surface),
-        );
+        let payload = surface.file_drop.metadata.borrow().entered_payload();
+        surface.event(next.id(), EventKind::FileDragEnter, payload);
     }
     *current = target;
 }
 
 pub(crate) fn clear(surface: &Surface) {
-    surface.file_drop.uris.borrow_mut().clear();
-    surface.file_drop.promised.borrow_mut().clear();
+    *surface.file_drop.metadata.borrow_mut() = DragMetadata::default();
     set_target(surface, None);
 }
 
@@ -226,21 +267,7 @@ pub(crate) fn begin(
     if surface.input_paused.get() {
         return NSDragOperation::None;
     }
-    let offers = offers_on(&sender.draggingPasteboard());
-    // Local files win: a screenshot's thumbnail offers both. Promised
-    // files come next: an image dragged out of a page carries its picture
-    // too, but the promised file keeps its name and format.
-    let (uris, promised) = match uris_of(&offers) {
-        Some(uris) => (uris, Vec::new()),
-        None => match promised_types(&promises(sender)) {
-            promised if promised.is_empty() && has_pictures(&offers) => {
-                (Vec::new(), offered_types(&offers))
-            }
-            promised => (Vec::new(), promised),
-        },
-    };
-    *surface.file_drop.uris.borrow_mut() = uris;
-    *surface.file_drop.promised.borrow_mut() = promised;
+    *surface.file_drop.metadata.borrow_mut() = drag_offers(&sender.draggingPasteboard()).metadata();
     update(surface, sender)
 }
 
@@ -275,16 +302,31 @@ pub(crate) fn perform(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingI
         .ns()
         .convertPoint_fromView(sender.draggingLocation(), None);
     let (x, y) = (point.x as f32, point.y as f32);
-    let board = sender.draggingPasteboard();
-    let offers = offers_on(&board);
-    if let Some(uris) = uris_of(&offers) {
-        return drop_uris(surface, x, y, uris);
+    perform_board(surface, x, y, &sender.draggingPasteboard())
+}
+
+fn perform_board(surface: &Surface, x: f32, y: f32, board: &NSPasteboard) -> bool {
+    let drag = drag_offers(board);
+    let Some(destination) = input::file_drop_target(surface, x, y) else {
+        clear(surface);
+        return false;
+    };
+    let at = point(Points(x), Points(y));
+    if drag.contents.is_empty() {
+        if drag.urls.uris.is_empty() && drag.urls.links.is_empty() {
+            clear(surface);
+            return false;
+        }
+        drop_urls(surface, destination, at, drag.urls);
+        return true;
     }
-    let receivers = promises(sender);
-    if promised_types(&receivers).is_empty() && has_pictures(&offers) {
-        return drop_contents(surface, x, y, &board, &offers);
+    clear(surface);
+    let (pending, receivers) = drag.take_contents(board);
+    if receivers.is_empty() {
+        drop_contents(surface, destination.id(), at, pending)
+    } else {
+        drop_promises(surface, destination.id(), at, receivers, pending)
     }
-    drop_promises(surface, x, y, receivers)
 }
 
 /// What one item of a drag drops as.
@@ -292,6 +334,7 @@ pub(crate) fn perform(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingI
 enum Offer {
     /// A local file or directory, by its URL.
     Uri(String),
+    Promise(Retained<NSFilePromiseReceiver>),
     /// A picture as its data: that of pasteboard item `item`, of the first
     /// of `kinds` (those of [`IMAGE_TYPES`] it offers, in that order) that
     /// has data, named after the item's file if it names one.
@@ -317,11 +360,7 @@ fn offer(
     readable: impl FnOnce(&Path) -> bool,
 ) -> Option<Offer> {
     let offers = |kind: &str| types.iter().any(|offered| offered == kind);
-    let kinds = IMAGE_TYPES
-        .iter()
-        .map(|(_, kind)| *kind)
-        .filter(|kind| offers(kind))
-        .collect::<Vec<_>>();
+    let kinds = picture_kinds(types).collect::<Vec<_>>();
     if kinds.is_empty() {
         return uri.map(Offer::Uri);
     }
@@ -340,16 +379,69 @@ fn offer(
     Some(Offer::Picture { item, kinds, name })
 }
 
-/// What each item on `board` drops as ([`offer`]).
-fn offers_on(board: &NSPasteboard) -> Vec<Offer> {
-    let file = NSString::from_str("public.file-url");
-    let Some(items) = board.pasteboardItems() else {
-        return Vec::new();
-    };
-    items
+fn picture_kinds(types: &[String]) -> impl Iterator<Item = &'static str> {
+    IMAGE_TYPES
         .iter()
+        .map(|(_, kind)| *kind)
+        .filter(|kind| types.iter().any(|offered| offered == *kind))
+}
+
+#[derive(Default)]
+struct DragOffers {
+    urls: DropUrls,
+    contents: Vec<Offer>,
+}
+
+impl DragOffers {
+    fn metadata(&self) -> DragMetadata {
+        DragMetadata {
+            urls: self.urls.clone(),
+            mime_types: offered_types(&self.contents),
+        }
+    }
+
+    fn take_contents(
+        self,
+        board: &NSPasteboard,
+    ) -> (ContentsDrop, Vec<(usize, Retained<NSFilePromiseReceiver>)>) {
+        let request = FilePickRequest::new(true, 0);
+        let pending = ContentsDrop {
+            urls: self.urls,
+            taken: take(board, &self.contents, request.limit as usize),
+            written: Vec::new(),
+        };
+        let receivers = self
+            .contents
+            .into_iter()
+            .enumerate()
+            .filter_map(|(order, offer)| match offer {
+                Offer::Promise(receiver) => Some((order, receiver)),
+                _ => None,
+            })
+            .collect();
+        (pending, receivers)
+    }
+}
+
+struct ItemOffer {
+    file: Option<Offer>,
+    link: Option<String>,
+    offers_promise: bool,
+    receiver: Option<Retained<NSFilePromiseReceiver>>,
+}
+
+fn drag_offers(board: &NSPasteboard) -> DragOffers {
+    let file = NSString::from_str(FILE_URL);
+    let web_url = NSString::from_str(WEB_URL);
+    let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+    let change_count = board.changeCount();
+    let items = board.pasteboardItems();
+    let items = items
+        .as_ref()
+        .into_iter()
+        .flat_map(|items| items.iter())
         .enumerate()
-        .filter_map(|(index, item)| {
+        .map(|(index, item)| {
             let uri = item
                 .stringForType(&file)
                 .and_then(|uri| local_file_uri(&uri));
@@ -358,9 +450,92 @@ fn offers_on(board: &NSPasteboard) -> Vec<Offer> {
                 .iter()
                 .map(|kind| kind.to_string())
                 .collect::<Vec<_>>();
-            offer(index, uri, &types, prefer_file_url)
+            let file = offer(index, uri, &types, prefer_file_url);
+            let link = if file.is_none() && types.iter().any(|kind| kind == WEB_URL) {
+                item.stringForType(&web_url)
+                    .and_then(|url| web_link(&url.to_string()))
+            } else {
+                None
+            };
+            ItemOffer {
+                file,
+                link,
+                offers_promise: item.availableTypeFromArray(&promise_types).is_some(),
+                receiver: None,
+            }
         })
-        .collect()
+        .collect();
+    select_offers(board, change_count, items)
+}
+
+fn select_offers(
+    board: &NSPasteboard,
+    change_count: isize,
+    mut items: Vec<ItemOffer>,
+) -> DragOffers {
+    if items.iter().any(|item| item.link.is_some()) && items.iter().any(|item| item.offers_promise)
+    {
+        if let Some(receivers) = indexed_promises(board, change_count, &items) {
+            for (index, receiver) in receivers {
+                items[index].receiver = Some(receiver);
+            }
+        } else {
+            let contents = promises(board);
+            if !contents.is_empty() {
+                let links = items
+                    .into_iter()
+                    .filter(|item| !item.offers_promise)
+                    .filter_map(|item| item.link)
+                    .collect();
+                return DragOffers {
+                    urls: DropUrls {
+                        links,
+                        ..DropUrls::default()
+                    },
+                    contents,
+                };
+            }
+        }
+    }
+
+    if !items
+        .iter()
+        .any(|item| item.link.is_some() && item.receiver.is_none())
+    {
+        let offers = items
+            .into_iter()
+            .filter_map(|item| item.file)
+            .collect::<Vec<_>>();
+        if let Some(uris) = uris_of(&offers) {
+            return DragOffers {
+                urls: DropUrls {
+                    uris,
+                    ..DropUrls::default()
+                },
+                contents: Vec::new(),
+            };
+        }
+        let promises = promises(board);
+        return DragOffers {
+            urls: DropUrls::default(),
+            contents: if promises.is_empty() {
+                offers
+            } else {
+                promises
+            },
+        };
+    }
+
+    let mut drag = DragOffers::default();
+    for item in items {
+        match (item.file, item.receiver) {
+            (Some(Offer::Uri(uri)), _) => drag.urls.uris.push(uri),
+            (_, Some(receiver)) => drag.contents.push(Offer::Promise(receiver)),
+            (Some(picture), None) => drag.contents.push(picture),
+            (None, None) => drag.urls.links.extend(item.link),
+        }
+    }
+    drag
 }
 
 /// The URLs of `offers`, when all are files.
@@ -369,31 +544,30 @@ fn uris_of(offers: &[Offer]) -> Option<Vec<String>> {
         .iter()
         .map(|offer| match offer {
             Offer::Uri(uri) => Some(uri.clone()),
-            Offer::Picture { .. } => None,
+            Offer::Promise(_) | Offer::Picture { .. } => None,
         })
         .collect::<Option<Vec<_>>>()?;
     (!uris.is_empty()).then_some(uris)
 }
 
-/// Whether some of `offers` drop as pictures: then all drop as their
-/// contents ([`drop_contents`]).
-fn has_pictures(offers: &[Offer]) -> bool {
-    offers
-        .iter()
-        .any(|offer| matches!(offer, Offer::Picture { .. }))
-}
-
 /// The MIME types of `offers` before the drop, for `onFileDragEnter`: a
-/// file's by its name ([`nsh_core::platform::file_mime_type`], as for
-/// `uris`), a picture's as it drops ([`picture_type`]).
+/// file's by its name, a promise's by its advertised type, or a picture's
+/// as it drops.
 fn offered_types(offers: &[Offer]) -> Vec<String> {
-    offers
-        .iter()
-        .map(|offer| match offer {
-            Offer::Uri(uri) => nsh_core::platform::file_mime_type(uri).to_owned(),
-            Offer::Picture { kinds, .. } => picture_type(kinds[0]).0.to_owned(),
-        })
-        .collect()
+    let mut types = Vec::new();
+    for offer in offers {
+        match offer {
+            Offer::Uri(uri) => types.push(nsh_core::platform::file_mime_type(uri).to_owned()),
+            Offer::Promise(receiver) => types.extend(
+                receiver
+                    .fileTypes()
+                    .iter()
+                    .map(|kind| mime_type(&kind.to_string())),
+            ),
+            Offer::Picture { kinds, .. } => types.push(picture_type(kinds[0]).0.to_owned()),
+        }
+    }
+    types
 }
 
 /// The MIME type and file extension a picture of pasteboard type `kind`
@@ -439,14 +613,15 @@ enum Taken {
 /// here: a pasteboard is read on the main thread). Only the first `limit`
 /// pictures are copied: no more than `limit` files drop. A picture with no
 /// data is left out.
-fn take(board: &NSPasteboard, offers: &[Offer], limit: usize) -> Vec<Taken> {
+fn take(board: &NSPasteboard, offers: &[Offer], limit: usize) -> Vec<(usize, Taken)> {
     let items = board.pasteboardItems();
     let mut taken = Vec::new();
     let mut pictures = 0;
     for (n, offer) in offers.iter().enumerate() {
-        match offer {
-            Offer::Uri(uri) => taken.extend(nsh_core::access::file_url_path(uri).map(Taken::File)),
-            Offer::Picture { .. } if pictures == limit => {}
+        let data = match offer {
+            Offer::Uri(uri) => nsh_core::access::file_url_path(uri).map(Taken::File),
+            Offer::Promise(_) => None,
+            Offer::Picture { .. } if pictures == limit => None,
             Offer::Picture { item, kinds, name } => {
                 let item = items.as_ref().and_then(|items| items.iter().nth(*item));
                 let data = kinds.iter().find_map(|kind| {
@@ -458,13 +633,14 @@ fn take(board: &NSPasteboard, offers: &[Offer], limit: usize) -> Vec<Taken> {
                     continue;
                 };
                 pictures += 1;
-                taken.push(Taken::Picture {
+                Some(Taken::Picture {
                     kind,
                     stem: name.clone().unwrap_or_else(|| format!("image-{}", n + 1)),
                     bytes,
-                });
+                })
             }
-        }
+        };
+        taken.extend(data.map(|data| (n, data)));
     }
     taken
 }
@@ -475,7 +651,10 @@ fn take(board: &NSPasteboard, offers: &[Offer], limit: usize) -> Vec<Taken> {
 /// (a directory, a pipe, a device, whose reading may never end) and what
 /// cannot be read or converted are left out. Off the main thread: it reads
 /// files and converts pictures.
-fn contents_of(taken: Vec<Taken>, request: &FilePickRequest) -> Vec<PickedFile> {
+fn contents_of(
+    taken: impl IntoIterator<Item = Taken>,
+    request: &FilePickRequest,
+) -> Vec<PickedFile> {
     let limit = request.limit.max(1) as usize;
     let mut files = Vec::new();
     for taken in taken {
@@ -505,34 +684,52 @@ fn contents_of(taken: Vec<Taken>, request: &FilePickRequest) -> Vec<PickedFile> 
     finish_files(request, files)
 }
 
-/// Drops `offers` at `x`, `y` on the view there that listens, as their
-/// contents (`files`): whether one takes them. What they drop is taken from
-/// `board` here ([`take`]), then read and converted on a global queue
-/// ([`contents_of`]), and `onFileDrop` gets it on the main thread, unless
-/// none of it could be read.
+#[derive(Default)]
+struct ContentsDrop {
+    urls: DropUrls,
+    taken: Vec<(usize, Taken)>,
+    /// Those written so far (`None`: failed), with their promise's order.
+    written: Vec<(usize, Option<PathBuf>)>,
+}
+
+impl ContentsDrop {
+    fn finish(mut self, at: Point<Points>) -> Option<Box<FileContents>> {
+        let files = if self.urls.links.is_empty() && !self.written.is_empty() {
+            self.written.sort_by_key(|(order, _)| *order);
+            let paths = self
+                .written
+                .into_iter()
+                .filter_map(|(_, path)| path)
+                .collect::<Vec<_>>();
+            read_promised(&paths)
+        } else {
+            self.taken.extend(
+                self.written
+                    .into_iter()
+                    .filter_map(|(order, path)| path.map(|path| (order, Taken::File(path)))),
+            );
+            self.taken.sort_by_key(|(order, _)| *order);
+            let request = FilePickRequest::new(true, 0);
+            contents_of(self.taken.into_iter().map(|(_, taken)| taken), &request)
+        };
+        if files.is_empty() && self.urls.links.is_empty() {
+            return None;
+        }
+        let mime_types = files.iter().map(|file| file.mime.clone()).collect();
+        Some(self.urls.contents(files, mime_types, Some(at)))
+    }
+}
+
 fn drop_contents(
     surface: &Surface,
-    x: f32,
-    y: f32,
-    board: &NSPasteboard,
-    offers: &[Offer],
+    id: nsh_core::NodeId,
+    at: Point<Points>,
+    pending: ContentsDrop,
 ) -> bool {
-    let destination = input::file_drop_target(surface, x, y);
-    clear(surface);
-    let Some(destination) = destination else {
-        return false;
-    };
-    let request = FilePickRequest::new(true, 0);
-    let taken = take(board, offers, request.limit as usize);
-    if taken.is_empty() {
+    if pending.taken.is_empty() && pending.urls.links.is_empty() {
         return false;
     }
-    let (id, key, generation, at) = (
-        destination.id(),
-        surface.key(),
-        surface.generation(),
-        point(Points(x), Points(y)),
-    );
+    let (key, generation) = (surface.key(), surface.generation());
     surface
         .pending_drops
         .set(surface.pending_drops.get().saturating_add(1));
@@ -540,13 +737,7 @@ fn drop_contents(
         DispatchQueueGlobalPriority::Default,
     ))
     .exec_async(move || {
-        let files = contents_of(taken, &request);
-        let contents = if files.is_empty() {
-            None
-        } else {
-            let mime_types = files.iter().map(|file| file.mime.clone()).collect();
-            Some(FileContents::new(files, mime_types, Some(at)))
-        };
+        let contents = pending.finish(at);
         DispatchQueue::main().exec_async(move || {
             let Some(surface) = Surface::with_key(key).filter(|s| s.generation() == generation)
             else {
@@ -556,7 +747,7 @@ fn drop_contents(
                 surface.event(
                     id,
                     EventKind::FileDrop,
-                    EventPayload::FileContents(Box::new(contents)),
+                    EventPayload::FileContents(contents),
                 );
             }
             surface
@@ -568,30 +759,29 @@ fn drop_contents(
     true
 }
 
-/// Drops the files `receivers` promise at `x`, `y` on the view there that
-/// listens: whether one took them. The files are written to a folder of
-/// their own, then read on AppKit's queue, and `onFileDrop` gets their
-/// contents (`files`), in the drag's order, once all are written; the
-/// folder is removed after.
+/// Whether the destination took the promises or their fallback contents.
+/// The files are written into a temporary folder, read on AppKit's queue
+/// and delivered beside the other items after each receiver has reported
+/// its advertised files. The folder is removed when AppKit releases the readers.
 fn drop_promises(
     surface: &Surface,
-    x: f32,
-    y: f32,
-    receivers: Vec<Retained<NSFilePromiseReceiver>>,
+    id: nsh_core::NodeId,
+    at: Point<Points>,
+    receivers: Vec<(usize, Retained<NSFilePromiseReceiver>)>,
+    pending: ContentsDrop,
 ) -> bool {
-    let destination = input::file_drop_target(surface, x, y);
-    let mut control = None;
-    surface.control(|c| control = Some(c.clone()));
-    clear(surface);
-    let (Some(destination), Some(control)) = (destination, control) else {
+    let Some(control) = surface.event_control() else {
         return false;
     };
-    let count = receivers
-        .iter()
-        .map(|r| r.fileTypes().count())
-        .sum::<usize>();
-    if count == 0 {
-        return false;
+    let (receivers, expected): (Vec<_>, Vec<_>) = receivers
+        .into_iter()
+        .filter_map(|(order, receiver)| {
+            let count = receiver.fileTypes().count();
+            (count > 0).then_some((receiver, (order, count)))
+        })
+        .unzip();
+    if receivers.is_empty() {
+        return drop_contents(surface, id, at, pending);
     }
     let Some(folder) = promise_folder() else {
         return false;
@@ -600,14 +790,13 @@ fn drop_promises(
         .to_str()
         .map(|path| NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true))
     else {
+        remove_promise_folder(&folder);
         return false;
     };
-    let id = destination.id();
     let delivery = Arc::new(PromisedDrop {
-        at: point(Points(x), Points(y)),
+        at,
         folder,
-        count,
-        written: Mutex::new(Vec::new()),
+        pending: Mutex::new(Some(PendingPromises::new(expected, pending))),
         deliver: Box::new(move |contents| {
             control.dispatch_event(
                 id,
@@ -620,7 +809,7 @@ fn drop_promises(
         .file_drop
         .promise_queue
         .get_or_init(NSOperationQueue::new);
-    for (order, receiver) in receivers.iter().enumerate() {
+    for (slot, receiver) in receivers.into_iter().enumerate() {
         let delivery = delivery.clone();
         let reader = RcBlock::new(move |url: NonNull<NSURL>, error: *mut NSError| {
             // SAFETY: AppKit hands the reader a valid URL.
@@ -636,7 +825,7 @@ fn drop_promises(
                 );
                 None
             };
-            delivery.written(order, path);
+            delivery.written(slot, path);
         });
         // SAFETY: an empty options dictionary; the reader only moves
         // `Send` data between AppKit's queue and the engine.
@@ -652,46 +841,72 @@ fn drop_promises(
     true
 }
 
+struct PendingPromises {
+    /// Each receiver's drag order and remaining advertised callbacks.
+    receivers: Vec<(usize, usize)>,
+    remaining: usize,
+    contents: ContentsDrop,
+}
+
+impl PendingPromises {
+    fn new(receivers: Vec<(usize, usize)>, contents: ContentsDrop) -> Self {
+        let remaining = receivers.iter().map(|(_, count)| count).sum();
+        Self {
+            receivers,
+            remaining,
+            contents,
+        }
+    }
+}
+
 /// Files promised by a drop, gathered as AppKit writes them.
 struct PromisedDrop {
     /// Where they were let go, in the event root's coordinates.
     at: Point<Points>,
     /// The folder they are written to.
     folder: PathBuf,
-    /// How many are promised.
-    count: usize,
-    /// Those written so far (`None`: failed), with their promise's order.
-    written: Mutex<Vec<(usize, Option<PathBuf>)>>,
+    pending: Mutex<Option<PendingPromises>>,
     /// Hands the files read to the view they were dropped on.
     deliver: Box<dyn Fn(Box<FileContents>) + Send + Sync>,
 }
 
 impl PromisedDrop {
-    /// One promised file was written (`Some`) or failed (`None`): when it
-    /// is the last, the files are read and dropped, and their folder
-    /// removed.
-    fn written(&self, order: usize, path: Option<PathBuf>) {
-        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        written.push((order, path));
-        if written.len() != self.count {
-            return;
+    /// One promised file was written (`Some`) or failed (`None`). Legacy
+    /// providers can call back more times than their advertised file count.
+    fn written(&self, slot: usize, path: Option<PathBuf>) {
+        let contents = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(drop) = pending.as_mut() else {
+                return;
+            };
+            let (order, remaining) = &mut drop.receivers[slot];
+            if *remaining == 0 {
+                return;
+            }
+            *remaining -= 1;
+            drop.contents.written.push((*order, path));
+            drop.remaining -= 1;
+            if drop.remaining != 0 {
+                return;
+            }
+            pending.take().unwrap().contents
+        };
+        if let Some(contents) = contents.finish(self.at) {
+            (self.deliver)(contents);
         }
-        written.sort_by_key(|(order, _)| *order);
-        let paths = written
-            .drain(..)
-            .filter_map(|(_, path)| path)
-            .collect::<Vec<_>>();
-        drop(written);
-        let files = read_promised(&paths);
-        if let Err(e) = std::fs::remove_dir_all(&self.folder) {
-            log::warn!("cannot remove {}: {e}", self.folder.display());
-        }
-        if files.is_empty() {
-            return;
-        }
-        let mime_types = files.iter().map(|file| file.mime.clone()).collect();
-        let contents = FileContents::new(files, mime_types, Some(self.at));
-        (self.deliver)(Box::new(contents));
+    }
+}
+
+impl Drop for PromisedDrop {
+    fn drop(&mut self) {
+        // Legacy sources can still be writing when the advertised count is met.
+        remove_promise_folder(&self.folder);
+    }
+}
+
+fn remove_promise_folder(folder: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(folder) {
+        log::warn!("cannot remove {}: {e}", folder.display());
     }
 }
 
@@ -717,28 +932,57 @@ fn promise_folder() -> Option<PathBuf> {
     Some(folder)
 }
 
-/// The file promises on the drag's pasteboard.
-fn promises(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<Retained<NSFilePromiseReceiver>> {
-    let board = sender.draggingPasteboard();
-    let classes = NSArray::from_slice(&[NSFilePromiseReceiver::class()]);
-    // SAFETY: an array of a class that reads from pasteboards, no options.
-    let Some(objects) = (unsafe { board.readObjectsForClasses_options(&classes, None) }) else {
-        return Vec::new();
-    };
-    objects
+fn promises(board: &NSPasteboard) -> Vec<Offer> {
+    read_objects(board, &[NSFilePromiseReceiver::class()])
         .iter()
+        .flat_map(|objects| objects.iter())
         .filter_map(|object| object.downcast::<NSFilePromiseReceiver>().ok())
+        .filter(|receiver| receiver.fileTypes().count() > 0)
+        .map(Offer::Promise)
         .collect()
 }
 
-/// The MIME types of the files `receivers` promise, in order (`""` for a
-/// type without one).
-fn promised_types(receivers: &[Retained<NSFilePromiseReceiver>]) -> Vec<String> {
-    receivers
-        .iter()
-        .flat_map(|receiver| receiver.fileTypes().to_vec())
-        .map(|kind| mime_type(&kind.to_string()))
-        .collect()
+/// AppKit reads items in pasteboard order and can return the original item
+/// when no receiver can be read. Use positions only after checking the
+/// board version, object count and indices of the returned original items.
+fn indexed_promises(
+    board: &NSPasteboard,
+    change_count: isize,
+    items: &[ItemOffer],
+) -> Option<Vec<(usize, Retained<NSFilePromiseReceiver>)>> {
+    let objects = read_objects(
+        board,
+        &[NSFilePromiseReceiver::class(), NSPasteboardItem::class()],
+    )?;
+    if objects.count() != items.len() {
+        return None;
+    }
+    let mut receivers = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        match object.downcast::<NSFilePromiseReceiver>() {
+            Ok(receiver) => {
+                if !items[index].offers_promise {
+                    return None;
+                }
+                if receiver.fileTypes().count() > 0 {
+                    receivers.push((index, receiver));
+                }
+            }
+            Err(object) => {
+                let item = object.downcast::<NSPasteboardItem>().ok()?;
+                if board.indexOfPasteboardItem(&item) != index {
+                    return None;
+                }
+            }
+        }
+    }
+    (board.changeCount() == change_count).then_some(receivers)
+}
+
+fn read_objects(board: &NSPasteboard, classes: &[&AnyClass]) -> Option<Retained<NSArray>> {
+    let classes = NSArray::from_slice(classes);
+    // SAFETY: callers pass classes implementing NSPasteboardReading; no options.
+    unsafe { board.readObjectsForClasses_options(&classes, None) }
 }
 
 /// The MIME type of uniform type `identifier` (`public.png`:
@@ -760,36 +1004,52 @@ fn mime_type(identifier: &str) -> String {
     .unwrap_or_default()
 }
 
-/// Drops `uris` at `x`, `y` (the event root's coordinates) on the view
-/// there that listens: whether one took them. The test agent's `dropFiles`
-/// comes here too.
-pub(crate) fn drop_uris(surface: &Surface, x: f32, y: f32, uris: Vec<String>) -> bool {
-    let Some(destination) = input::file_drop_target(surface, x, y) else {
-        clear(surface);
-        return false;
+fn drop_urls(surface: &Surface, destination: NshView, at: Point<Points>, urls: DropUrls) {
+    *surface.file_drop.metadata.borrow_mut() = DragMetadata {
+        urls: urls.clone(),
+        mime_types: Vec::new(),
     };
-    if uris.is_empty() {
-        clear(surface);
-        return false;
-    }
-    *surface.file_drop.uris.borrow_mut() = uris.clone();
-    set_target(surface, Some(destination.clone()));
-    surface.event(
-        destination.id(),
-        EventKind::FileDrop,
-        EventPayload::FileDropAt {
-            uris,
-            page_position: point(Points(x), Points(y)),
-        },
-    );
+    let id = destination.id();
+    set_target(surface, Some(destination));
+    surface.event(id, EventKind::FileDrop, urls.drop_payload(at));
     clear(surface);
-    true
+}
+
+#[cfg(test)]
+struct Board(Retained<NSPasteboard>);
+
+#[cfg(test)]
+impl Drop for Board {
+    fn drop(&mut self) {
+        // SAFETY: NSPasteboard's method; the pasteboard is not used again.
+        let _: () = unsafe { msg_send![&*self.0, releaseGlobally] };
+    }
+}
+
+#[cfg(any(feature = "dev", test))]
+fn split_test_urls(uris: Vec<String>) -> Result<DropUrls, String> {
+    let (uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
+    Ok(DropUrls { uris, links })
+}
+
+#[cfg(feature = "dev")]
+pub(crate) fn drop_test_urls(
+    surface: &Surface,
+    at: Point<Points>,
+    uris: Vec<String>,
+) -> Result<bool, String> {
+    let Some(destination) = input::file_drop_target(surface, at.x.0, at.y.0) else {
+        clear(surface);
+        return Ok(false);
+    };
+    drop_urls(surface, destination, at, split_test_urls(uris)?);
+    Ok(true)
 }
 
 /// A drag entering an input's text view (a text area, a field's editor).
 /// AppKit offers a drag to the deepest view registered for one of its
-/// types, and a text view registers for files to insert their paths: files
-/// (local, promised or pictures) over an input inside a file drop target go
+/// types, and a text view can register for types a file or link drag
+/// carries. Files and links over an input inside a file drop target go
 /// to that target, as anywhere else in it (`Some`, with the operation a drop
 /// makes, a copy or the generic one); any other drag stays the text view's
 /// (`None`), text drags included.
@@ -819,7 +1079,7 @@ pub(crate) fn text_updated(
 }
 
 /// A drop on an input's text view: whether the target around it took the
-/// files (`Some`), or `None` for the text view to handle ([`text_entered`]).
+/// files or links (`Some`), or `None` for the text view to handle ([`text_entered`]).
 pub(crate) fn text_performed(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
@@ -872,21 +1132,23 @@ mod tests {
         std::fs::write(folder.join("b.txt"), b"hello").unwrap();
         let dropped = Arc::new(Mutex::new(Vec::new()));
         let seen = dropped.clone();
-        let drop = PromisedDrop {
+        let delivery = PromisedDrop {
             at: point(Points(40.), Points(50.)),
             folder: folder.clone(),
-            count: 3,
-            written: Mutex::new(Vec::new()),
+            pending: Mutex::new(Some(PendingPromises::new(
+                vec![(0, 1), (1, 1), (2, 1)],
+                ContentsDrop::default(),
+            ))),
             deliver: Box::new(move |contents| seen.lock().unwrap().push(contents)),
         };
         // AppKit may finish the promises in any order; one failed.
-        drop.written(2, Some(folder.join("b.txt")));
-        drop.written(1, None);
+        delivery.written(2, Some(folder.join("b.txt")));
+        delivery.written(1, None);
         assert!(
             dropped.lock().unwrap().is_empty(),
             "nothing before the last file"
         );
-        drop.written(0, Some(folder.join("a.png")));
+        delivery.written(0, Some(folder.join("a.png")));
         let dropped = dropped.lock().unwrap();
         assert_eq!(dropped.len(), 1);
         let contents = &dropped[0];
@@ -902,7 +1164,46 @@ mod tests {
             contents.page_position,
             Some(point(Points(40.), Points(50.)))
         );
+        drop(delivery);
         assert!(!folder.exists(), "the drop's folder is removed");
+    }
+
+    #[test]
+    fn surplus_promise_callbacks_do_not_complete_another_receivers_work_or_redeliver() {
+        let folder = promise_folder().unwrap();
+        let first = folder.join("first.txt");
+        let second = folder.join("second.txt");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let seen = dropped.clone();
+        let readers = Arc::new(PromisedDrop {
+            at: DROP_AT,
+            folder: folder.clone(),
+            pending: Mutex::new(Some(PendingPromises::new(
+                vec![(0, 1), (1, 1)],
+                ContentsDrop::default(),
+            ))),
+            deliver: Box::new(move |contents| seen.lock().unwrap().push(contents)),
+        });
+        let second_reader = readers.clone();
+        readers.written(0, Some(first.clone()));
+        readers.written(0, None);
+        assert!(dropped.lock().unwrap().is_empty());
+        assert!(folder.exists());
+        second_reader.written(1, Some(second.clone()));
+        readers.written(0, Some(first));
+        second_reader.written(1, None);
+        second_reader.written(1, Some(second));
+        {
+            let dropped = dropped.lock().unwrap();
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(file_names(&dropped[0]), ["first.txt", "second.txt"]);
+        }
+        drop(readers);
+        assert!(folder.exists(), "the second reader still holds the folder");
+        drop(second_reader);
+        assert!(!folder.exists());
     }
 
     #[test]
@@ -1013,7 +1314,6 @@ mod tests {
                 "file:///tmp/dir/".to_owned()
             ])
         );
-        assert!(!has_pictures(&files));
         assert_eq!(uris_of(&[]), None);
         let mixed = [
             file("a.txt"),
@@ -1025,7 +1325,6 @@ mod tests {
             file("dir/"),
         ];
         assert_eq!(uris_of(&mixed), None);
-        assert!(has_pictures(&mixed));
         // Before the drop: files by their names, pictures as they drop.
         assert_eq!(
             offered_types(&mixed),
@@ -1082,16 +1381,6 @@ mod tests {
         );
         assert_eq!(picture_data("public.tiff", b"no picture".to_vec()), None);
         assert_eq!(picture_data("public.png", Vec::new()), None);
-    }
-
-    /// A pasteboard of its own, released when dropped.
-    struct Board(Retained<NSPasteboard>);
-
-    impl Drop for Board {
-        fn drop(&mut self) {
-            // SAFETY: NSPasteboard's method; the pasteboard is not used again.
-            let _: () = unsafe { msg_send![&*self.0, releaseGlobally] };
-        }
     }
 
     #[test]
@@ -1184,7 +1473,7 @@ mod tests {
                 name: Some("denied".to_owned()),
             }
         });
-        let offers = offers_on(&board.0);
+        let offers = drag_offers(&board.0).contents;
         assert_eq!(offers, expected);
         assert_eq!(uris_of(&offers), None);
         assert_eq!(
@@ -1200,7 +1489,12 @@ mod tests {
         );
 
         let request = FilePickRequest::new(true, 0);
-        let files = contents_of(take(&board.0, &offers, 100), &request);
+        let files = contents_of(
+            take(&board.0, &offers, 100)
+                .into_iter()
+                .map(|(_, taken)| taken),
+            &request,
+        );
         let named = files
             .iter()
             .map(|file| (file.name.as_str(), file.mime.as_str()))
@@ -1230,20 +1524,27 @@ mod tests {
 
     /// A pasteboard of `items`, each its types and data.
     fn board_of(items: &[&[(&str, &[u8])]]) -> Board {
-        use objc2_app_kit::{NSPasteboardItem, NSPasteboardWriting};
+        board_with_items(items.iter().map(|data| pasteboard_item(data)))
+    }
+
+    fn pasteboard_item(data: &[(&str, &[u8])]) -> Retained<NSPasteboardItem> {
         use objc2_foundation::NSData;
+
+        let item = NSPasteboardItem::new();
+        for (kind, bytes) in data {
+            assert!(item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind)));
+        }
+        item
+    }
+
+    fn board_with_items(items: impl IntoIterator<Item = Retained<NSPasteboardItem>>) -> Board {
+        use objc2_app_kit::NSPasteboardWriting;
 
         let board = Board(NSPasteboard::pasteboardWithUniqueName());
         board.0.clearContents();
         let items = items
-            .iter()
-            .map(|data| {
-                let item = NSPasteboardItem::new();
-                for (kind, bytes) in *data {
-                    item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind));
-                }
-                ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item)
-            })
+            .into_iter()
+            .map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained)
             .collect::<Vec<_>>();
         assert!(board.0.writeObjects(&NSArray::from_retained_slice(&items)));
         board
@@ -1256,7 +1557,7 @@ mod tests {
             &[("public.png", b""), ("public.tiff", &tiff)],
             &[("public.png", b"")],
         ]);
-        let offers = offers_on(&board.0);
+        let offers = drag_offers(&board.0).contents;
         assert_eq!(
             offers[0],
             Offer::Picture {
@@ -1268,11 +1569,14 @@ mod tests {
         // The second has no data at all: left out.
         assert_eq!(
             take(&board.0, &offers, 100),
-            [Taken::Picture {
-                kind: "public.tiff",
-                stem: "image-1".to_owned(),
-                bytes: tiff,
-            }]
+            [(
+                0,
+                Taken::Picture {
+                    kind: "public.tiff",
+                    stem: "image-1".to_owned(),
+                    bytes: tiff,
+                }
+            )]
         );
     }
 
@@ -1281,14 +1585,14 @@ mod tests {
         let png: &[u8] = b"\x89PNG";
         let picture: &[(&str, &[u8])] = &[("public.png", png)];
         let board = board_of(&[picture; 3]);
-        let offers = offers_on(&board.0);
+        let offers = drag_offers(&board.0).contents;
         let mut offers_and_file = offers;
         offers_and_file.push(Offer::Uri("file:///tmp/a.txt".to_owned()));
         let taken = take(&board.0, &offers_and_file, 2);
         assert_eq!(
             taken
                 .iter()
-                .map(|taken| match taken {
+                .map(|(_, taken)| match taken {
                     Taken::File(path) => path.display().to_string(),
                     Taken::Picture { stem, .. } => stem.clone(),
                 })
@@ -1423,6 +1727,402 @@ mod tests {
         // A reference to nothing (the file is gone) is no file.
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(local_file_uri(&reference), None);
+    }
+
+    const LINK_A: &str = "https://example.test/a%20b?q=1";
+    const LINK_B: &str = "http://other.example/page";
+    const FILE_A: &str = "file:///tmp/nsh-link-a.txt";
+    const FILE_B: &str = "file:///tmp/nsh-link-b.pdf";
+    const PROMISED_TYPE: &str = "com.apple.pasteboard.promised-file-content-type";
+    const DROP_AT: Point<Points> = point(Points(40.), Points(50.));
+
+    const LINK_ITEMS: [&[(&str, &[u8])]; 2] = [
+        &[("public.url", b"https://Example.TEST/a%20b?q=1")],
+        &[("public.url", LINK_B.as_bytes())],
+    ];
+
+    fn file_contents(payload: EventPayload) -> Box<FileContents> {
+        let EventPayload::FileContents(contents) = payload else {
+            panic!("expected FileContents, got {payload:?}");
+        };
+        contents
+    }
+
+    fn check_url_payloads(board: &NSPasteboard, expected_uris: &[&str]) {
+        let entry = drag_offers(board).metadata();
+        assert!(entry.offered());
+        let entered = file_contents(entry.entered_payload());
+        assert_eq!(entered.uris, expected_uris);
+        assert_eq!(entered.links, [LINK_A, LINK_B]);
+        assert!(entered.files.is_empty());
+        assert!(entered.mime_types.is_empty());
+        assert_eq!(entered.page_position, None);
+
+        let drop = drag_offers(board);
+        assert!(drop.contents.is_empty());
+        let dropped = file_contents(drop.urls.drop_payload(DROP_AT));
+        assert_eq!(dropped.uris, entered.uris);
+        assert_eq!(dropped.links, entered.links);
+        assert!(dropped.files.is_empty());
+        assert!(dropped.mime_types.is_empty());
+        assert_eq!(dropped.page_position, Some(DROP_AT));
+    }
+
+    #[test]
+    fn link_only_pasteboard_uses_file_contents() {
+        let board = board_of(&LINK_ITEMS);
+        check_url_payloads(&board.0, &[]);
+    }
+
+    #[test]
+    fn files_and_links_keep_their_order_in_both_drag_orders() {
+        let [link_a, link_b] = LINK_ITEMS;
+        let file_a: &[(&str, &[u8])] = &[
+            ("public.file-url", FILE_A.as_bytes()),
+            ("public.url", b"https://example.test/a.txt"),
+        ];
+        let file_b: &[(&str, &[u8])] = &[
+            ("public.file-url", FILE_B.as_bytes()),
+            ("public.url", b"https://example.test/b.pdf"),
+        ];
+        for items in [
+            [file_a, file_b, link_a, link_b],
+            [link_a, link_b, file_a, file_b],
+        ] {
+            let board = board_of(&items);
+            check_url_payloads(&board.0, &[FILE_A, FILE_B]);
+        }
+    }
+
+    #[test]
+    fn file_only_pasteboard_keeps_legacy_payloads() {
+        let board = board_of(&[
+            &[("public.file-url", FILE_A.as_bytes())],
+            &[("public.file-url", FILE_B.as_bytes())],
+        ]);
+        let entered = drag_offers(&board.0).metadata().entered_payload();
+        assert!(matches!(entered, EventPayload::FileDrop(uris) if uris == [FILE_A, FILE_B]));
+        let drop = drag_offers(&board.0);
+        assert!(drop.contents.is_empty());
+        assert!(matches!(
+            drop.urls.drop_payload(DROP_AT),
+            EventPayload::FileDropAt { uris, page_position }
+                if uris == [FILE_A, FILE_B] && page_position == DROP_AT
+        ));
+    }
+
+    fn file_names(contents: &FileContents) -> Vec<&str> {
+        contents
+            .files
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn promised_files_win_over_their_web_links() {
+        let board = board_of(&[
+            &[
+                (PROMISED_TYPE, b"public.png"),
+                ("public.url", LINK_A.as_bytes()),
+            ],
+            &[
+                (PROMISED_TYPE, b"public.jpeg"),
+                ("public.url", LINK_B.as_bytes()),
+            ],
+        ]);
+        let entry = drag_offers(&board.0).metadata();
+        assert!(entry.offered());
+        let entered = file_contents(entry.entered_payload());
+        assert_eq!(entered.mime_types, ["image/png", "image/jpeg"]);
+        assert!(entered.uris.is_empty());
+        assert!(entered.links.is_empty());
+        assert!(entered.files.is_empty());
+
+        let (mut pending, receivers) = drag_offers(&board.0).take_contents(&board.0);
+        assert_eq!(
+            receivers
+                .iter()
+                .map(|(order, _)| *order)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(pending.taken.is_empty());
+        let folder = promise_folder().unwrap();
+        let png = folder.join("promised.png");
+        let jpeg = folder.join("promised.jpg");
+        std::fs::write(&png, PNG_SIGNATURE).unwrap();
+        std::fs::write(&jpeg, b"\xff\xd8").unwrap();
+        pending.written = vec![(1, Some(jpeg)), (0, Some(png))];
+        let dropped = pending.finish(DROP_AT).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(dropped.mime_types, entered.mime_types);
+        assert_eq!(file_names(&dropped), ["promised.png", "promised.jpg"]);
+        assert!(dropped.uris.is_empty());
+        assert!(dropped.links.is_empty());
+        assert_eq!(dropped.page_position, Some(DROP_AT));
+    }
+
+    #[test]
+    fn inline_pictures_win_over_their_web_links() {
+        let jpeg = b"\xff\xd8\xff\xe0";
+        let board = board_of(&[
+            &[
+                ("public.png", PNG_SIGNATURE),
+                ("public.url", LINK_A.as_bytes()),
+            ],
+            &[("public.jpeg", jpeg), ("public.url", LINK_B.as_bytes())],
+        ]);
+        let entered = file_contents(drag_offers(&board.0).metadata().entered_payload());
+        assert_eq!(entered.mime_types, ["image/png", "image/jpeg"]);
+        assert!(entered.uris.is_empty());
+        assert!(entered.links.is_empty());
+        let (pending, receivers) = drag_offers(&board.0).take_contents(&board.0);
+        assert!(receivers.is_empty());
+        let dropped = pending.finish(DROP_AT).unwrap();
+        assert_eq!(file_names(&dropped), ["image-1.png", "image-2.jpg"]);
+        assert_eq!(dropped.mime_types, entered.mime_types);
+        assert_eq!(&*dropped.files[0].data, PNG_SIGNATURE);
+        assert_eq!(&*dropped.files[1].data, jpeg);
+        assert!(dropped.uris.is_empty());
+        assert!(dropped.links.is_empty());
+        assert_eq!(dropped.page_position, Some(DROP_AT));
+    }
+
+    #[test]
+    fn unacceptable_urls_and_plain_text_offer_no_drop() {
+        for (kind, a, b) in [
+            ("public.utf8-plain-text", LINK_A, LINK_B),
+            ("public.url", "javascript:alert(1)", "javascript:void(0)"),
+            (
+                "public.url",
+                "ftp://example.test/a",
+                "ftp://other.example/b",
+            ),
+            ("public.url", FILE_A, "relative.png"),
+        ] {
+            let board = board_of(&[&[(kind, a.as_bytes())], &[(kind, b.as_bytes())]]);
+            let entry = drag_offers(&board.0).metadata();
+            assert!(!entry.offered(), "{kind}: {a}, {b}");
+            let drop = drag_offers(&board.0);
+            assert_eq!(drop.urls, DropUrls::default());
+            assert!(drop.contents.is_empty());
+        }
+    }
+
+    #[test]
+    fn enter_and_drop_agree_on_mixed_item_representations() {
+        let [link_a, link_b] = LINK_ITEMS;
+        let board = board_of(&[
+            link_a,
+            &[
+                ("public.png", PNG_SIGNATURE),
+                ("public.url", b"https://example.test/picture-a"),
+            ],
+            &[
+                ("public.file-url", FILE_A.as_bytes()),
+                (PROMISED_TYPE, b"public.tiff"),
+                ("public.url", b"https://example.test/file-a"),
+            ],
+            &[
+                (PROMISED_TYPE, b"public.jpeg"),
+                ("public.png", PNG_SIGNATURE),
+                ("public.url", b"https://example.test/promise-a"),
+            ],
+            link_b,
+            &[
+                (PROMISED_TYPE, b"com.compuserve.gif"),
+                ("public.png", PNG_SIGNATURE),
+                ("public.url", b"https://example.test/promise-b"),
+            ],
+            &[
+                ("public.png", PNG_SIGNATURE),
+                ("public.url", b"https://example.test/picture-b"),
+            ],
+            &[
+                ("public.file-url", FILE_B.as_bytes()),
+                (PROMISED_TYPE, b"public.tiff"),
+                ("public.url", b"https://example.test/file-b"),
+            ],
+        ]);
+        let entered = file_contents(drag_offers(&board.0).metadata().entered_payload());
+        assert_eq!(entered.uris, [FILE_A, FILE_B]);
+        assert_eq!(entered.links, [LINK_A, LINK_B]);
+        assert_eq!(
+            entered.mime_types,
+            ["image/png", "image/jpeg", "image/gif", "image/png"]
+        );
+        assert!(entered.files.is_empty());
+        assert_eq!(entered.page_position, None);
+
+        let (mut pending, receivers) = drag_offers(&board.0).take_contents(&board.0);
+        assert_eq!(
+            receivers
+                .iter()
+                .map(|(order, _)| *order)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let folder = promise_folder().unwrap();
+        let jpeg = folder.join("promised.jpg");
+        let gif = folder.join("promised.gif");
+        std::fs::write(&jpeg, b"\xff\xd8").unwrap();
+        std::fs::write(&gif, b"GIF89a").unwrap();
+        pending.written = vec![(receivers[1].0, Some(gif)), (receivers[0].0, Some(jpeg))];
+        let dropped = pending.finish(DROP_AT).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(dropped.uris, entered.uris);
+        assert_eq!(dropped.links, entered.links);
+        assert_eq!(dropped.mime_types, entered.mime_types);
+        assert_eq!(
+            file_names(&dropped),
+            ["image-1.png", "promised.jpg", "promised.gif", "image-4.png"]
+        );
+        assert_eq!(dropped.page_position, Some(DROP_AT));
+    }
+
+    #[test]
+    fn test_agent_preserves_file_url_spelling_and_refuses_other_schemes() {
+        let files = ["file:///tmp/a b.txt", "file://server/x"];
+        let urls = split_test_urls(types(&[
+            "https://Example.TEST/a%20b?q=1",
+            files[0],
+            LINK_B,
+            files[1],
+        ]))
+        .unwrap();
+        let dropped = file_contents(urls.drop_payload(DROP_AT));
+        assert_eq!(dropped.uris, files);
+        assert_eq!(dropped.links, [LINK_A, LINK_B]);
+        for rejected in ["javascript:alert(1)", "ftp://example.test/a"] {
+            let result = split_test_urls(types(&[LINK_A, files[0], rejected, LINK_B, files[1]]));
+            assert!(matches!(result, Err(error) if error.contains("neither a local file")));
+        }
+    }
+
+    #[test]
+    fn empty_promise_receivers_leave_their_pictures_beside_links() {
+        let [link_a, link_b] = LINK_ITEMS;
+        let jpeg = b"\xff\xd8\xff\xe0";
+        let empty_promise = |kind, data| {
+            let item = pasteboard_item(&[(kind, data)]);
+            let file_types = NSArray::<NSString>::new();
+            // SAFETY: the legacy promise flavor takes a property-list array of UTIs.
+            assert!(unsafe {
+                item.setPropertyList_forType(&file_types, &NSString::from_str(PROMISED_TYPE))
+            });
+            item
+        };
+        let board = board_with_items([
+            pasteboard_item(link_a),
+            empty_promise("public.png", PNG_SIGNATURE),
+            pasteboard_item(link_b),
+            empty_promise("public.jpeg", jpeg),
+        ]);
+        let objects = read_objects(&board.0, &[NSFilePromiseReceiver::class()]).unwrap();
+        assert_eq!(objects.count(), 2);
+        for object in objects.iter() {
+            let receiver = object.downcast::<NSFilePromiseReceiver>().unwrap();
+            assert_eq!(receiver.fileTypes().count(), 0);
+        }
+        assert_mixed_pictures_and_links(&board.0, ["image-1.png", "image-2.jpg"], jpeg);
+    }
+
+    #[test]
+    fn unreadable_file_urls_fall_back_to_pictures_beside_links() {
+        let [link_a, link_b] = LINK_ITEMS;
+        let folder = promise_folder().unwrap();
+        let uri = |name| {
+            let path = folder.join(name);
+            NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()))
+                .absoluteString()
+                .unwrap()
+                .to_string()
+        };
+        let first = uri("chat photo.png");
+        let second = uri("another photo.jpg");
+        let jpeg = b"\xff\xd8\xff\xe0";
+        let board = board_of(&[
+            &[
+                ("public.file-url", first.as_bytes()),
+                ("public.png", PNG_SIGNATURE),
+            ],
+            link_a,
+            &[
+                ("public.file-url", second.as_bytes()),
+                ("public.jpeg", jpeg),
+            ],
+            link_b,
+        ]);
+        std::fs::remove_dir_all(folder).unwrap();
+        assert_mixed_pictures_and_links(&board.0, ["chat photo.png", "another photo.jpg"], jpeg);
+    }
+
+    fn assert_mixed_pictures_and_links(board: &NSPasteboard, names: [&str; 2], jpeg: &[u8]) {
+        let entered = file_contents(drag_offers(board).metadata().entered_payload());
+        assert_eq!(entered.links, [LINK_A, LINK_B]);
+        assert_eq!(entered.mime_types, ["image/png", "image/jpeg"]);
+        assert!(entered.uris.is_empty());
+
+        let (pending, receivers) = drag_offers(board).take_contents(board);
+        assert!(receivers.is_empty());
+        let dropped = pending.finish(DROP_AT).unwrap();
+        assert_eq!(dropped.links, entered.links);
+        assert_eq!(dropped.mime_types, entered.mime_types);
+        assert!(dropped.uris.is_empty());
+        assert_eq!(file_names(&dropped), names);
+        assert_eq!(&*dropped.files[0].data, PNG_SIGNATURE);
+        assert_eq!(&*dropped.files[1].data, jpeg);
+    }
+
+    #[test]
+    fn unpaired_receivers_use_drag_wide_promises_beside_independent_links() {
+        let [link_a, link_b] = LINK_ITEMS;
+        let board = board_of(&[
+            link_a,
+            &[
+                (PROMISED_TYPE, b"public.jpeg"),
+                ("public.url", b"https://example.test/promise-a"),
+            ],
+            &[("public.png", PNG_SIGNATURE)],
+            link_b,
+            &[
+                (PROMISED_TYPE, b"com.compuserve.gif"),
+                ("public.url", b"https://example.test/promise-b"),
+            ],
+            &[("public.png", PNG_SIGNATURE)],
+        ]);
+        let link = |url: &str, offers_promise| ItemOffer {
+            file: None,
+            link: Some(url.into()),
+            offers_promise,
+            receiver: None,
+        };
+        let picture = |item| ItemOffer {
+            file: Some(Offer::Picture {
+                item,
+                kinds: vec!["public.png"],
+                name: None,
+            }),
+            link: None,
+            offers_promise: false,
+            receiver: None,
+        };
+        let items = vec![
+            link(LINK_A, false),
+            link("https://example.test/promise-a", true),
+            picture(2),
+            link(LINK_B, false),
+            link("https://example.test/promise-b", true),
+            picture(5),
+        ];
+        let drag = select_offers(&board.0, board.0.changeCount() - 1, items);
+        let entered = file_contents(drag.metadata().entered_payload());
+        assert_eq!(entered.links, [LINK_A, LINK_B]);
+        assert_eq!(entered.mime_types, ["image/jpeg", "image/gif"]);
+        let (pending, receivers) = drag.take_contents(&board.0);
+        assert_eq!(receivers.len(), 2);
+        assert!(pending.taken.is_empty());
     }
 }
 

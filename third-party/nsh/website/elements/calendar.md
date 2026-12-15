@@ -266,6 +266,7 @@ language.
 |---|---|---|---|---|
 | `value` | `.value(..)` | `CalendarValue` | none | The value, owned by the app. |
 | `defaultValue` | `.default_value(..)` | `CalendarValue` | `null` | The value at first, without `value`. |
+| `defaultMonth` | `.default_month(..)` | `string` | today's month | The month shown at first while there is no value, as an ISO date in it (`"2026-12-01"`). A value's month comes first. |
 | `range` | `.range(..)` | `boolean` | `false` | Pick a range: the first press starts it, the second ends it. |
 | `numberOfMonths` | `.number_of_months(..)` | `number` | `1` | How many months show side by side. |
 | `firstDayOfWeek` | `.first_day_of_week(..)` | `number` | `0` | The day the weeks start on, `0` Sunday to `6` Saturday. |

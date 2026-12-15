@@ -58,9 +58,12 @@ impl ConfigurationStore {
 
     pub async fn memory_state(&self) -> Result<(bool, u64)> {
         self.transaction(TransactionMode::Deferred, |connection| {
-            let (enabled, epoch) = connection.prepare_cached("SELECT document->>'$.policy.memory.enabled', memory_epoch FROM runtime_policy WHERE singleton=1")?
+            let (enabled, epoch) = connection.prepare_cached(
+                "SELECT (document->>'$.policy.memory.enabled') AND (document->>'$.policy.memory.agentReadEnabled'),
+                        memory_epoch FROM runtime_policy WHERE singleton=1"
+            )?
                 .query_row([], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
-                .unwrap_or_else(|| (RuntimePolicy::default().memory.enabled, 0));
+                .unwrap_or((false, 0));
             Ok((enabled, crate::database::unsigned(epoch)?))
         }).await
     }
@@ -75,13 +78,18 @@ impl ConfigurationStore {
             .configuration_policy_gate()
             .write_owned()
             .await;
-        self.transaction(TransactionMode::Immediate, move |connection| {
-            let result = update(connection, expected_revision, change)?;
-            // The accepted job keeps the guard across COMMIT even if its caller disconnects.
-            Ok((result, guard))
-        })
-        .await
-        .map(|(result, _guard)| result)
+        let result = self
+            .transaction(TransactionMode::Immediate, move |connection| {
+                let result = update(connection, expected_revision, change)?;
+                // The accepted job keeps the guard across COMMIT even if its caller disconnects.
+                Ok((result, guard))
+            })
+            .await
+            .map(|(result, _guard)| result)?;
+        if let RuntimePolicyMutationResult::Committed { revision } = result {
+            self.notify_runtime_policy_revision(revision);
+        }
+        Ok(result)
     }
 
     pub async fn set_memory(
@@ -192,6 +200,84 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn set_decisions(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::DecisionPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        self.update_policy(expected_revision, move |policy| policy.decisions = value)
+            .await
+    }
+
+    pub async fn set_prompt_templates(
+        &self,
+        expected_revision: u64,
+        value: Vec<maka_agent_facts::configuration::policy::PromptTemplate>,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_prompt_templates", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetPromptTemplates {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_prompt_templates operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.prompt_templates = value
+        })
+        .await
+    }
+
+    pub async fn set_image_generation(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::ImageGenerationPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_image_generation", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetImageGeneration {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_image_generation operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.image_generation = value
+        })
+        .await
+    }
+
+    pub async fn set_storage_lifecycle(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::StorageLifecyclePolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_storage_lifecycle", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetStorageLifecycle {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_storage_lifecycle operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.storage_lifecycle = value
+        })
+        .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,
@@ -216,10 +302,15 @@ impl ConfigurationStore {
         expected_revision: u64,
         change: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
     ) -> Result<RuntimePolicyMutationResult> {
-        self.transaction(TransactionMode::Immediate, move |connection| {
-            update(connection, expected_revision, change)
-        })
-        .await
+        let result = self
+            .transaction(TransactionMode::Immediate, move |connection| {
+                update(connection, expected_revision, change)
+            })
+            .await?;
+        if let RuntimePolicyMutationResult::Committed { revision } = result {
+            self.notify_runtime_policy_revision(revision);
+        }
+        Ok(result)
     }
 }
 
@@ -264,9 +355,10 @@ pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -
     connection.execute(
         "INSERT INTO runtime_policy(singleton, document, memory_epoch) VALUES (1, ?1, ?2)
          ON CONFLICT(singleton) DO UPDATE SET document=excluded.document, memory_epoch=CASE
-           WHEN runtime_policy.document->>'$.policy.memory.enabled' <> excluded.document->>'$.policy.memory.enabled'
+           WHEN ((runtime_policy.document->>'$.policy.memory.enabled') AND (runtime_policy.document->>'$.policy.memory.agentReadEnabled'))
+             <> ((excluded.document->>'$.policy.memory.enabled') AND (excluded.document->>'$.policy.memory.agentReadEnabled'))
            THEN ?3 ELSE runtime_policy.memory_epoch END",
-        rusqlite::params![document, if snapshot.policy.memory.enabled { 0 } else { revision }, revision],
+        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { revision } else { 0 }, revision],
     )?;
     Ok(())
 }
@@ -292,4 +384,114 @@ fn read_with_epoch(connection: &Connection) -> Result<(RuntimePolicySnapshot, u6
     let snapshot = decode_canonical_snapshot(serde_json::from_str(&document)?)
         .map_err(|_| ConfigError::UnsupportedDatabase)?;
     Ok((snapshot, crate::database::unsigned(epoch)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::language::LanguagePreference;
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn test_root() -> (tempfile::TempDir, Arc<RootOwner>) {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("owners"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        (temp, owner)
+    }
+
+    #[tokio::test]
+    async fn runtime_policy_watch_broadcasts_on_commit_across_store_handles_and_skips_conflicts() {
+        let (_temp, owner) = test_root().await;
+        let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+        let observer = ConfigurationStore::for_root(owner).await.unwrap();
+        let mut rx = observer.subscribe_runtime_policy();
+
+        let committed = writer
+            .set_language(0, LanguagePreference::from_locale("zh-CN"))
+            .await
+            .unwrap();
+        assert_eq!(
+            committed,
+            RuntimePolicyMutationResult::Committed { revision: 1 }
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("watch should notify after set_language commit")
+            .unwrap();
+        assert_eq!(*rx.borrow_and_update(), 1);
+
+        // Stale revision conflict must not trigger a watch notification.
+        let conflict = writer
+            .set_language(0, LanguagePreference::from_locale("en"))
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict,
+            RuntimePolicyMutationResult::RevisionConflict {
+                expected_revision: 0,
+                actual_revision: 1,
+            }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.changed())
+                .await
+                .is_err(),
+            "revision conflict must not broadcast"
+        );
+
+        // replace_runtime_policy (update_memory_gated path) also broadcasts the new revision.
+        let mut next = writer.runtime_policy().await.unwrap().policy;
+        next.memory.enabled = false;
+        let replaced = writer.replace_runtime_policy(1, next).await.unwrap();
+        assert_eq!(
+            replaced,
+            RuntimePolicyMutationResult::Committed { revision: 2 }
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("watch should notify after replace_runtime_policy commit")
+            .unwrap();
+        assert_eq!(*rx.borrow_and_update(), 2);
+
+        // set_prompt_templates routes through update_policy and broadcasts the new revision.
+        let prompt_updated = writer
+            .set_prompt_templates(
+                2,
+                vec![maka_agent_facts::configuration::policy::PromptTemplate {
+                    id: "tpl-1".into(),
+                    name: "review".into(),
+                    title: "Code review".into(),
+                    content: "Review the diff.".into(),
+                    updated_at: 100,
+                    pin_action: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prompt_updated,
+            RuntimePolicyMutationResult::Committed { revision: 3 }
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("watch should notify after set_prompt_templates commit")
+            .unwrap();
+        assert_eq!(*rx.borrow_and_update(), 3);
+
+        observer.shutdown().await.unwrap();
+        writer.shutdown().await.unwrap();
+    }
 }

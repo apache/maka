@@ -21,6 +21,7 @@
 use super::super::{chat_source, responses};
 use super::{FragmentSequence, SourceFragment as F};
 use crate::ModelError;
+use maka_agent_facts::configuration::MediaTransportCapabilities;
 use maka_agent_facts::{
     language::Language,
     model::prompt_source::source::{
@@ -28,12 +29,15 @@ use maka_agent_facts::{
         RecipeSource, SourceBudget, SourceBytes, SourceRead,
     },
 };
-use std::{io, sync::Arc};
-#[derive(Clone, Copy)]
+use std::{collections::BTreeMap, io, sync::Arc};
+#[derive(Clone)]
 pub(super) enum Codec {
     Chat,
     ChatTool,
-    Responses,
+    Responses {
+        media_transport: MediaTransportCapabilities,
+        staged: Option<Arc<BTreeMap<usize, String>>>,
+    },
 }
 struct ContentArray {
     parts: Arc<dyn RecipeSource<ContentRecipe>>,
@@ -85,11 +89,12 @@ impl ByteSource for ContentArray {
     fn open(&self, budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
         Box::new(Cursor {
             parts: self.parts.open(0),
-            codec: self.codec,
+            codec: self.codec.clone(),
             language: self.language,
             budget,
             active: Some(FragmentSequence::new(Arc::from([F::literal(b"[")]))),
             first: true,
+            media_ordinal: 0,
             closing: false,
             done: false,
         })
@@ -102,6 +107,7 @@ struct Cursor {
     budget: Arc<dyn SourceBudget>,
     active: Option<FragmentSequence>,
     first: bool,
+    media_ordinal: usize,
     closing: bool,
     done: bool,
 }
@@ -143,8 +149,26 @@ impl ByteCursor for Cursor {
                             )
                             .await
                         }
-                        Codec::Responses => {
-                            responses::render_content_part(part, self.budget.clone()).await
+                        Codec::Responses {
+                            media_transport,
+                            ref staged,
+                        } => {
+                            let staged_id = if matches!(part, ContentRecipe::Media { .. }) {
+                                let ord = self.media_ordinal;
+                                self.media_ordinal += 1;
+                                staged
+                                    .as_ref()
+                                    .and_then(|map| map.get(&ord).map(String::as_str))
+                            } else {
+                                None
+                            };
+                            responses::render_content_part(
+                                part,
+                                media_transport,
+                                staged_id,
+                                self.budget.clone(),
+                            )
+                            .await
                         }
                     }
                     .map_err(|error: ModelError| io::Error::other(error))?;

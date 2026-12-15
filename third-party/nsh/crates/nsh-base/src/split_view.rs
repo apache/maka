@@ -34,6 +34,10 @@
 //!   ([`ColumnVisibility::name`]).
 //! - `revision`: a number the component bumps to show `columnVisibility`
 //!   again after the user changed what shows and the app kept its value.
+//! - `sidebarWidth`: `null` when unset, or `{ min?, ideal?, max? }` in points
+//!   (normalized: positive finite numbers, `min <= max`, `ideal` clamped).
+//! - `contentWidth`: `null` when unset, or `{ min?, ideal?, max? }` in points
+//!   (same normalization).
 //! - event `columnVisibilityChange`: the user or the system changed what
 //!   shows (a name, never `"automatic"`).
 //! - event `compactColumnChange`: in the collapsed split the user went back
@@ -41,7 +45,6 @@
 //!   one that shows now ([`ColumnVisibility::of_compact_column`]).
 //! - event `layout`: `{ sidebar, content?, detail }`, each `{ width,
 //!   height }`: the size of each column's stack.
-//!
 //! # Elsewhere
 //!
 //! The columns are a dock area's (`dock/`, the code `DockArea` runs, in this
@@ -60,20 +63,21 @@
 
 use nsh_core::{
     JsonValue,
-    element::{NativeEvent, Renderer, Style, StyleRefinement, native},
+    element::{
+        JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropError, Renderer, Style,
+        StyleRefinement, TsTypes, native,
+    },
     geometry::{Bounds, Size},
     platform::{Os, SPLIT_VIEW_COMPONENT},
     prelude::*,
 };
 
 use crate::dock::{
-    AreaCx, DockAreaEvent, DockAreaLayout, DockAreaProps, DockLayout, DockNode, DockPanel,
-    DockPanelOptions, DockPlacement, DockRegion, area_view,
+    AreaBounds, AreaCx, DockAreaEvent, DockAreaLayout, DockAreaProps, DockLayout, DockNode,
+    DockPanel, DockPanelOptions, DockPlacement, DockRegion, PANEL_MIN_SIZE, SizeBounds, area_view,
 };
-
-/// The sidebar's width outside iOS (iPadOS's default for a split view's
-/// primary column).
-pub(crate) const SIDEBAR_WIDTH: Points = px(320.0);
+/// The sidebar's width outside iOS (a compact desktop sidebar column).
+pub(crate) const SIDEBAR_WIDTH: Points = px(200.0);
 
 /// The content column's width outside iOS (iPadOS's default for a split
 /// view's supplementary column).
@@ -162,6 +166,215 @@ impl ColumnVisibility {
     }
 }
 
+/// Width constraints for a [`SplitView`] column (`sidebarWidth` /
+/// `contentWidth`), in points (TS: `number | { min?: number; ideal?: number;
+/// max?: number }`, aligned with SwiftUI's `navigationSplitViewColumnWidth`).
+///
+/// Out-of-range values are normalized consistently across platforms:
+/// - Non-positive (`<= 0`) or non-finite (`NaN`, `±Infinity`) bounds are
+///   ignored as unset.
+/// - When `min > max`, `min` shrinks to `max` (`max` wins, matching
+///   [`crate::ResizablePanel`]).
+/// - When `ideal` falls outside `[min, max]`, it is clamped into `[min, max]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SplitColumnWidth {
+    /// Minimum column width, in points.
+    pub min: Option<Points>,
+    /// Preferred (initial) column width, in points.
+    pub ideal: Option<Points>,
+    /// Maximum column width, in points.
+    pub max: Option<Points>,
+}
+
+impl SplitColumnWidth {
+    /// Unconstrained column width (keeps the platform's default).
+    pub const fn new() -> Self {
+        Self {
+            min: None,
+            ideal: None,
+            max: None,
+        }
+    }
+
+    /// Sets the minimum width, in points.
+    pub const fn min(mut self, width: Points) -> Self {
+        self.min = Some(width);
+        self
+    }
+
+    /// Sets the preferred (initial) width, in points.
+    pub const fn ideal(mut self, width: Points) -> Self {
+        self.ideal = Some(width);
+        self
+    }
+
+    /// Sets the maximum width, in points.
+    pub const fn max(mut self, width: Points) -> Self {
+        self.max = Some(width);
+        self
+    }
+
+    /// Whether none of `min`, `ideal`, or `max` is set.
+    const fn is_empty(self) -> bool {
+        self.min.is_none() && self.ideal.is_none() && self.max.is_none()
+    }
+
+    /// Normalizes out-of-range fields: drops non-positive or non-finite
+    /// values, shrinks `min` to `max` when `min > max`, and clamps `ideal`
+    /// into `[min, max]`.
+    fn normalized(self) -> Self {
+        let valid = |w: Option<Points>| w.filter(|p| p.is_finite() && *p > Points::ZERO);
+        let max = valid(self.max);
+        let min = valid(self.min).map(|m| match max {
+            Some(cap) => m.min(cap),
+            None => m,
+        });
+        let ideal = valid(self.ideal).map(|v| clamp_width(v, min, max));
+        Self { min, ideal, max }
+    }
+
+    /// Resolves this width for desktop/dock platforms against `default_ideal`:
+    /// returns `(initial_width, bounds)`.
+    fn resolve_desktop(self, default_ideal: Points) -> (Points, SizeBounds) {
+        let n = self.normalized();
+        let initial = clamp_width(n.ideal.unwrap_or(default_ideal), n.min, n.max);
+        let min = match n.min {
+            Some(floor) => floor,
+            None => PANEL_MIN_SIZE.min(initial),
+        };
+        let min = match n.max {
+            Some(cap) => min.min(cap),
+            None => min,
+        };
+        (initial, SizeBounds { min, max: n.max })
+    }
+
+    /// Serializes the normalized width for the iOS native split view prop
+    /// (`null` when unset, else `{ min?, ideal?, max? }`).
+    fn to_native_json(self) -> JsonValue {
+        let n = self.normalized();
+        if n.is_empty() {
+            return JsonValue::Null;
+        }
+        let mut map = serde_json::Map::new();
+        if let Some(min) = n.min {
+            map.insert("min".into(), JsonValue::from(min.0));
+        }
+        if let Some(ideal) = n.ideal {
+            map.insert("ideal".into(), JsonValue::from(ideal.0));
+        }
+        if let Some(max) = n.max {
+            map.insert("max".into(), JsonValue::from(max.0));
+        }
+        JsonValue::Object(map)
+    }
+
+    /// Decodes the iOS native split view prop written by `to_native_json`
+    /// (`null` or `{ min?, ideal?, max? }`) into a normalized width, so the
+    /// platform applies the same rules as every other one.
+    #[doc(hidden)]
+    pub fn from_native_json(value: Option<&JsonValue>) -> Self {
+        let Some(obj) = value.and_then(JsonValue::as_object) else {
+            return Self::default();
+        };
+        let field = |key: &str| {
+            obj.get(key)
+                .and_then(JsonValue::as_f64)
+                .map(|n| px(n as f32))
+        };
+        Self {
+            min: field("min"),
+            ideal: field("ideal"),
+            max: field("max"),
+        }
+        .normalized()
+    }
+}
+
+fn clamp_width(value: Points, min: Option<Points>, max: Option<Points>) -> Points {
+    let value = match min {
+        Some(floor) => value.max(floor),
+        None => value,
+    };
+    match max {
+        Some(cap) => value.min(cap),
+        None => value,
+    }
+}
+
+impl From<Points> for SplitColumnWidth {
+    fn from(ideal: Points) -> Self {
+        Self::new().ideal(ideal)
+    }
+}
+
+impl From<Option<SplitColumnWidth>> for SplitColumnWidth {
+    fn from(width: Option<SplitColumnWidth>) -> Self {
+        width.unwrap_or_default()
+    }
+}
+
+impl JsValue for SplitColumnWidth {
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.declare("SplitColumnWidth", |_| {
+            "/** Width of a `SplitView` column, in points: a preferred (`ideal`) width or `{ min?, ideal?, max? }` bounds. */\n\
+             export type SplitColumnWidth = number | { min?: number; ideal?: number; max?: number };\n"
+                .to_owned()
+        })
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if value.is_nullish() {
+            return Ok(Self::default());
+        }
+        if let Some(n) = value.as_number() {
+            return Ok(Self::from(px(n as f32)));
+        }
+        let wanted = "a number or `{ min?, ideal?, max? }`";
+        if value.kind() != JsKind::Object || value.array_len()?.is_some() {
+            return Err(value.expected(wanted));
+        }
+        let field = |key: &str| -> Result<Option<Points>, PropError> {
+            let entry = value.field(key)?;
+            let entry = entry.get();
+            if entry.is_nullish() {
+                return Ok(None);
+            }
+            match entry.as_number() {
+                Some(n) => Ok(Some(px(n as f32))),
+                None => Err(entry.expected(wanted)),
+            }
+        };
+        Ok(Self {
+            min: field("min")?,
+            ideal: field("ideal")?,
+            max: field("max")?,
+        })
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        if self.min.is_none()
+            && self.max.is_none()
+            && let Some(ideal) = self.ideal
+        {
+            return (ideal.0 as f64).to_js(host);
+        }
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        if let Some(min) = self.min {
+            host.set_field(object, "min", (min.0 as f64).to_js(host)?.into_raw())?;
+        }
+        if let Some(ideal) = self.ideal {
+            host.set_field(object, "ideal", (ideal.0 as f64).to_js(host)?.into_raw())?;
+        }
+        if let Some(max) = self.max {
+            host.set_field(object, "max", (max.0 as f64).to_js(host)?.into_raw())?;
+        }
+        Ok(owned)
+    }
+}
+
 /// The props of [`SplitView`].
 #[derive(Debug, Clone, Copy, PartialEq, Props)]
 pub struct SplitViewProps {
@@ -169,6 +382,15 @@ pub struct SplitViewProps {
     /// it in `onColumnVisibilityChange`. Without it the view keeps its
     /// own, starting from `automatic`.
     pub column_visibility: Prop<Option<ColumnVisibility>>,
+    /// Preferred width and optional min/max bounds for the sidebar column, in
+    /// points (a number sets `ideal`; ignored in compact presentation).
+    #[prop(default)]
+    pub sidebar_width: Prop<SplitColumnWidth>,
+    /// Preferred width and optional min/max bounds for the content column, in
+    /// points (a number sets `ideal`; ignored in two-column or compact
+    /// presentation).
+    #[prop(default)]
+    pub content_width: Prop<SplitColumnWidth>,
     /// The first column: a `NavStack` of the app's sections or lists.
     pub sidebar: Prop<Option<Slot>>,
     /// The middle column of three, between the sidebar and the detail: a
@@ -333,6 +555,12 @@ fn native_columns(
             .prop("revision", move || {
                 JsonValue::from(visibility.revision.get())
             })
+            .prop("sidebarWidth", move || {
+                props.sidebar_width.get().to_native_json()
+            })
+            .prop("contentWidth", move || {
+                props.content_width.get().to_native_json()
+            })
             .on_native_event(move |event: &NativeEvent| {
                 let next = match &*event.name {
                     "columnVisibilityChange" => {
@@ -384,13 +612,40 @@ fn dock_columns(props: SplitViewProps, visibility: Visibility, triple: Memo<bool
     // The layouts' ids are made once for each number of columns, so a
     // change of what shows keeps every group of the area.
     let layouts = computed(move || Layouts::new(triple.get()));
+    let sidebar_spec = computed(move || props.sidebar_width.get().resolve_desktop(SIDEBAR_WIDTH));
+    let content_spec = computed(move || props.content_width.get().resolve_desktop(CONTENT_WIDTH));
+    let bounds = computed(move || AreaBounds {
+        left: sidebar_spec.get().1,
+        center_panel: Some((CONTENT, content_spec.get().1)),
+    });
     // The widths the user dragged the columns to, laid over the layout
     // the visibility and size class give, so a resize outlives the drag
-    // and a change of what shows.
+    // and a change of what shows. Each kept width records the configured
+    // ideal it belonged to, so changing `ideal` reactively takes effect.
     let resized = signal(Resized::default());
     let layout = computed(move || {
-        let mut layout = layouts.with(|l| l.layout(triple.get(), visibility.get(), compact.get()));
-        resized.with(|r| r.apply(&mut layout));
+        let (sidebar_initial, sidebar_bounds) = sidebar_spec.get();
+        let (content_initial, content_bounds) = content_spec.get();
+        let sidebar_ideal = props.sidebar_width.get().normalized().ideal;
+        let content_ideal = props.content_width.get().normalized().ideal;
+        let mut layout = layouts.with(|l| {
+            l.layout(
+                triple.get(),
+                visibility.get(),
+                compact.get(),
+                sidebar_initial,
+                content_initial,
+            )
+        });
+        resized.with(|r| {
+            r.apply(
+                &mut layout,
+                sidebar_ideal,
+                sidebar_bounds,
+                content_ideal,
+                content_bounds,
+            )
+        });
         layout
     });
     let panels = computed(move || {
@@ -417,17 +672,20 @@ fn dock_columns(props: SplitViewProps, visibility: Visibility, triple: Memo<bool
     };
     // The user resizes the columns by their handles (`resizable` on);
     // nothing else changes the area's layout: no tabs, no drawers.
-    let a = AreaCx::new(
+    let a = AreaCx::with_bounds(
         area,
         move |event| {
             if let DockAreaEvent::LayoutChange(next) = event {
                 let mut r = resized.get_untracked();
-                if r.take(&next) {
+                let sidebar_ideal = props.sidebar_width.get_untracked().normalized().ideal;
+                let content_ideal = props.content_width.get_untracked().normalized().ideal;
+                if r.take(&next, sidebar_ideal, content_ideal) {
                     resized.set(r);
                 }
             }
         },
         true,
+        Some(bounds),
     );
     area_view(a)
 }
@@ -465,8 +723,16 @@ impl Layouts {
         Self { regular, compact }
     }
 
-    /// The layout showing `visibility`, compact or not.
-    fn layout(&self, triple: bool, visibility: ColumnVisibility, compact: bool) -> DockAreaLayout {
+    /// The layout showing `visibility`, compact or not, with configured
+    /// initial column widths applied in regular presentation.
+    fn layout(
+        &self,
+        triple: bool,
+        visibility: ColumnVisibility,
+        compact: bool,
+        sidebar_width: Points,
+        content_width: Points,
+    ) -> DockAreaLayout {
         if compact {
             let mut layout = self.compact.clone();
             show_tab(&mut layout.center, visibility.compact_column(triple));
@@ -475,34 +741,47 @@ impl Layouts {
         let mut layout = self.regular.clone();
         if let Some(sidebar) = layout.left.as_mut() {
             sidebar.open = Some(visibility.shows_sidebar(triple));
+            sidebar.size = Some(sidebar_width);
+        }
+        if triple
+            && let DockNode::Split { sizes, .. } = &mut layout.center
+            && let Some(first) = sizes.first_mut()
+        {
+            *first = Some(content_width);
         }
         layout
     }
 }
 
 /// The column widths the user resized to: the sidebar's (the left dock)
-/// and the center split's slots (the content's in three columns).
+/// and the center split's slots (the content's in three columns), each paired
+/// with the configured `ideal` active at the time of the drag.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Resized {
-    sidebar: Option<Points>,
-    center: Vec<Option<Points>>,
+    sidebar: Option<(Option<Points>, Points)>,
+    center: Option<(Option<Points>, Vec<Option<Points>>)>,
 }
 
 impl Resized {
     /// Takes the sizes of a layout the area reports; only the full layout
     /// (the sidebar docked) has them. Whether anything changed.
-    fn take(&mut self, layout: &DockAreaLayout) -> bool {
+    fn take(
+        &mut self,
+        layout: &DockAreaLayout,
+        sidebar_ideal: Option<Points>,
+        content_ideal: Option<Points>,
+    ) -> bool {
         let Some(left) = layout.left.as_ref() else {
             return false;
         };
         let mut next = self.clone();
         if let Some(size) = left.size {
-            next.sidebar = Some(size);
+            next.sidebar = Some((sidebar_ideal, size));
         }
         if let DockNode::Split { sizes, .. } = &layout.center
             && sizes.iter().any(Option::is_some)
         {
-            next.center = sizes.clone();
+            next.center = Some((content_ideal, sizes.clone()));
         }
         let changed = next != *self;
         *self = next;
@@ -510,20 +789,40 @@ impl Resized {
     }
 
     /// Lays the kept sizes over `layout` (the full one; the compact one has
-    /// no sizes to keep).
-    fn apply(&self, layout: &mut DockAreaLayout) {
+    /// no sizes to keep), clamping them to the current bounds and dropping
+    /// overrides whose `ideal` has since changed.
+    fn apply(
+        &self,
+        layout: &mut DockAreaLayout,
+        sidebar_ideal: Option<Points>,
+        sidebar_bounds: SizeBounds,
+        content_ideal: Option<Points>,
+        content_bounds: SizeBounds,
+    ) {
         let Some(left) = layout.left.as_mut() else {
             return;
         };
-        if self.sidebar.is_some() {
-            left.size = self.sidebar;
-        }
-        if let DockNode::Split {
-            sizes, children, ..
-        } = &mut layout.center
-            && self.center.len() == children.len()
+        if let Some((for_ideal, size)) = self.sidebar
+            && for_ideal == sidebar_ideal
         {
-            *sizes = self.center.clone();
+            left.size = Some(clamp_width(
+                size,
+                Some(sidebar_bounds.min),
+                sidebar_bounds.max,
+            ));
+        }
+        if let Some((for_ideal, kept)) = &self.center
+            && *for_ideal == content_ideal
+            && let DockNode::Split {
+                sizes, children, ..
+            } = &mut layout.center
+            && kept.len() == children.len()
+        {
+            let mut clamped = kept.clone();
+            if let Some(Some(first)) = clamped.first_mut() {
+                *first = clamp_width(*first, Some(content_bounds.min), content_bounds.max);
+            }
+            *sizes = clamped;
         }
     }
 }
@@ -620,7 +919,7 @@ mod tests {
             (DoubleColumn, false),
             (DetailOnly, false),
         ] {
-            let layout = layouts.layout(true, visibility, false);
+            let layout = layouts.layout(true, visibility, false, SIDEBAR_WIDTH, CONTENT_WIDTH);
             let (center, sidebar) = shown(&layout);
             assert_eq!(
                 center,
@@ -634,11 +933,12 @@ mod tests {
         }
         // Two columns: `doubleColumn` keeps the sidebar.
         let layouts = Layouts::new(false);
-        let (center, sidebar) = shown(&layouts.layout(false, DoubleColumn, false));
+        let (center, sidebar) =
+            shown(&layouts.layout(false, DoubleColumn, false, SIDEBAR_WIDTH, CONTENT_WIDTH));
         assert_eq!(center, [("detail".into(), true)]);
         assert_eq!(sidebar, Some(true));
         assert_eq!(
-            shown(&layouts.layout(false, DetailOnly, false)).1,
+            shown(&layouts.layout(false, DetailOnly, false, SIDEBAR_WIDTH, CONTENT_WIDTH)).1,
             Some(false)
         );
     }
@@ -653,7 +953,7 @@ mod tests {
             (DoubleColumn, "content"),
             (DetailOnly, "detail"),
         ] {
-            let layout = layouts.layout(true, visibility, true);
+            let layout = layouts.layout(true, visibility, true, SIDEBAR_WIDTH, CONTENT_WIDTH);
             let (center, sidebar) = shown(&layout);
             assert_eq!(sidebar, None, "no dock at compact width");
             let active: Vec<_> = center.iter().filter(|(_, a)| *a).map(|(p, _)| p).collect();
@@ -661,7 +961,8 @@ mod tests {
             assert_eq!(center.len(), 3, "every column stays placed");
         }
         let layouts = Layouts::new(false);
-        let (center, _) = shown(&layouts.layout(false, DetailOnly, true));
+        let (center, _) =
+            shown(&layouts.layout(false, DetailOnly, true, SIDEBAR_WIDTH, CONTENT_WIDTH));
         assert_eq!(center, [("sidebar".into(), false), ("detail".into(), true)]);
     }
 
@@ -682,14 +983,38 @@ mod tests {
             }
             out
         };
-        let all = layouts.layout(true, ColumnVisibility::All, false);
-        let detail = layouts.layout(true, ColumnVisibility::DetailOnly, false);
+        let all = layouts.layout(
+            true,
+            ColumnVisibility::All,
+            false,
+            SIDEBAR_WIDTH,
+            CONTENT_WIDTH,
+        );
+        let detail = layouts.layout(
+            true,
+            ColumnVisibility::DetailOnly,
+            false,
+            SIDEBAR_WIDTH,
+            CONTENT_WIDTH,
+        );
         assert!(ids(&all).iter().all(Option::is_some));
         assert_eq!(ids(&all), ids(&detail));
-        let compact = layouts.layout(true, ColumnVisibility::All, true);
+        let compact = layouts.layout(
+            true,
+            ColumnVisibility::All,
+            true,
+            SIDEBAR_WIDTH,
+            CONTENT_WIDTH,
+        );
         assert_eq!(
             ids(&compact),
-            ids(&layouts.layout(true, ColumnVisibility::DetailOnly, true))
+            ids(&layouts.layout(
+                true,
+                ColumnVisibility::DetailOnly,
+                true,
+                SIDEBAR_WIDTH,
+                CONTENT_WIDTH,
+            ))
         );
     }
 
@@ -706,5 +1031,168 @@ mod tests {
             "a column not laid out keeps the view's size"
         );
         assert_eq!(sizes[2], Some(Size::new(px(704.5), px(800.0))));
+    }
+
+    #[test]
+    fn column_width_normalizes_out_of_range_and_non_finite_values() {
+        // Unset keeps defaults untouched.
+        assert!(SplitColumnWidth::default().is_empty());
+        assert_eq!(
+            SplitColumnWidth::default().to_native_json(),
+            JsonValue::Null
+        );
+        assert_eq!(
+            SplitColumnWidth::default().resolve_desktop(SIDEBAR_WIDTH),
+            (
+                SIDEBAR_WIDTH,
+                SizeBounds {
+                    min: PANEL_MIN_SIZE,
+                    max: None,
+                }
+            )
+        );
+
+        // Non-positive and non-finite values are treated as unset.
+        let invalid = SplitColumnWidth {
+            min: Some(px(-10.0)),
+            ideal: Some(px(f32::NAN)),
+            max: Some(px(f32::INFINITY)),
+        };
+        assert_eq!(invalid.normalized(), SplitColumnWidth::default());
+        assert_eq!(invalid.to_native_json(), JsonValue::Null);
+
+        let zero = SplitColumnWidth::new()
+            .min(px(0.0))
+            .ideal(px(0.0))
+            .max(px(-5.0));
+        assert_eq!(zero.normalized(), SplitColumnWidth::default());
+
+        // `min > max`: `max` wins (`min` shrinks to `max`), and `ideal` clamps into `[max, max]`.
+        let inverted = SplitColumnWidth::new()
+            .min(px(300.0))
+            .ideal(px(250.0))
+            .max(px(180.0));
+        assert_eq!(
+            inverted.normalized(),
+            SplitColumnWidth::new()
+                .min(px(180.0))
+                .ideal(px(180.0))
+                .max(px(180.0))
+        );
+        assert_eq!(
+            inverted.resolve_desktop(SIDEBAR_WIDTH),
+            (
+                px(180.0),
+                SizeBounds {
+                    min: px(180.0),
+                    max: Some(px(180.0)),
+                }
+            )
+        );
+
+        // `ideal` outside `[min, max]` clamps into range.
+        assert_eq!(
+            SplitColumnWidth::new()
+                .min(px(180.0))
+                .ideal(px(120.0))
+                .max(px(300.0))
+                .normalized()
+                .ideal,
+            Some(px(180.0))
+        );
+        assert_eq!(
+            SplitColumnWidth::new()
+                .min(px(180.0))
+                .ideal(px(420.0))
+                .max(px(300.0))
+                .normalized()
+                .ideal,
+            Some(px(300.0))
+        );
+
+        // Narrow rail below `PANEL_MIN_SIZE`: `ideal` alone lowers the floor to match,
+        // and explicit `min` is honored directly.
+        assert_eq!(
+            SplitColumnWidth::from(px(72.0)).resolve_desktop(SIDEBAR_WIDTH),
+            (
+                px(72.0),
+                SizeBounds {
+                    min: px(72.0),
+                    max: None,
+                }
+            )
+        );
+        assert_eq!(
+            SplitColumnWidth::new()
+                .min(px(64.0))
+                .ideal(px(80.0))
+                .max(px(160.0))
+                .resolve_desktop(SIDEBAR_WIDTH),
+            (
+                px(80.0),
+                SizeBounds {
+                    min: px(64.0),
+                    max: Some(px(160.0)),
+                }
+            )
+        );
+
+        // Only `min` above default lifts the initial desktop width; only `max` below default caps it.
+        assert_eq!(
+            SplitColumnWidth::new()
+                .min(px(260.0))
+                .resolve_desktop(SIDEBAR_WIDTH)
+                .0,
+            px(260.0)
+        );
+        assert_eq!(
+            SplitColumnWidth::new()
+                .max(px(160.0))
+                .resolve_desktop(SIDEBAR_WIDTH)
+                .0,
+            px(160.0)
+        );
+    }
+
+    #[test]
+    fn column_width_native_json_round_trips_and_normalizes() {
+        assert_eq!(
+            SplitColumnWidth::from_native_json(None),
+            SplitColumnWidth::default()
+        );
+        assert_eq!(
+            SplitColumnWidth::from_native_json(Some(&JsonValue::Null)),
+            SplitColumnWidth::default()
+        );
+        let width = SplitColumnWidth::new()
+            .min(px(180.0))
+            .ideal(px(240.0))
+            .max(px(360.0));
+        assert_eq!(
+            SplitColumnWidth::from_native_json(Some(&width.to_native_json())),
+            width
+        );
+        // Inverted min > max shrinks min to max and clamps ideal into [max, max].
+        let inverted = serde_json::json!({ "min": 320.0, "ideal": 260.0, "max": 200.0 });
+        assert_eq!(
+            SplitColumnWidth::from_native_json(Some(&inverted)),
+            SplitColumnWidth::new()
+                .min(px(200.0))
+                .ideal(px(200.0))
+                .max(px(200.0))
+        );
+    }
+
+    #[test]
+    fn column_width_declares_typescript_union_type() {
+        let mut types = TsTypes::default();
+        assert_eq!(SplitColumnWidth::ts_type(&mut types), "SplitColumnWidth");
+        let declared = format!("{types:?}");
+        assert!(
+            declared.contains(
+                "export type SplitColumnWidth = number | { min?: number; ideal?: number; max?: number };"
+            ),
+            "{declared}"
+        );
     }
 }

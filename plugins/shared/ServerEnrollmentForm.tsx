@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, signal, Text, View, type JSX } from 'nsh';
+import { platform, signal, Text, View, type InputRef, type JSX } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import {
   parseServerInviteLink,
@@ -78,6 +78,8 @@ export function ServerEnrollmentForm(props: {
   const pin = signal('');
   const busy = signal(false);
   const failure = signal('');
+  let inviteRef: InputRef | undefined;
+  let pinRef: InputRef | undefined;
 
   const canJoin = () =>
     !busy() &&
@@ -308,7 +310,10 @@ export function ServerEnrollmentForm(props: {
                 accessibilityLabel={props.labels().link}
                 placeholder="maka://server/v1?…"
                 autoCapitalize="none"
+                autoCorrect={false}
                 autoComplete="off"
+                keyboardType={touch ? 'url' : undefined}
+                returnKeyType={touch ? 'go' : undefined}
                 value={link()}
                 onChange={({ value }) => link.set(value)}
                 onSubmit={() => void join()}
@@ -325,9 +330,14 @@ export function ServerEnrollmentForm(props: {
                   accessibilityLabel={props.labels().url}
                   placeholder="https://server.example"
                   autoCapitalize="none"
+                  autoCorrect={false}
                   autoComplete="off"
+                  keyboardType={touch ? 'url' : undefined}
+                  returnKeyType={touch ? 'next' : undefined}
+                  submitBehavior={touch ? 'submit' : undefined}
                   value={url()}
                   onChange={({ value }) => url.set(value)}
+                  onSubmit={() => inviteRef?.focus()}
                   style={inputStyle()}
                   focusStyle={inputFocusStyle()}
                 />
@@ -335,13 +345,18 @@ export function ServerEnrollmentForm(props: {
               <View style={{ gap: 4 }}>
                 <Text style={fieldLabelStyle()}>{props.labels().invite}</Text>
                 <Input
+                  ref={(node) => (inviteRef = node)}
                   accessibilityLabel={props.labels().invite}
                   placeholder={props.labels().invite}
                   autoCapitalize="none"
+                  autoCorrect={false}
                   masked
                   autoComplete="off"
+                  returnKeyType={touch ? 'next' : undefined}
+                  submitBehavior={touch ? 'submit' : undefined}
                   value={invite()}
                   onChange={({ value }) => invite.set(value)}
+                  onSubmit={() => pinRef?.focus()}
                   style={inputStyle()}
                   focusStyle={inputFocusStyle()}
                 />
@@ -349,10 +364,13 @@ export function ServerEnrollmentForm(props: {
               <View style={{ gap: 4 }}>
                 <Text style={fieldLabelStyle()}>{props.labels().pin}</Text>
                 <Input
+                  ref={(node) => (pinRef = node)}
                   accessibilityLabel={props.labels().pin}
                   placeholder={props.labels().pin}
                   autoCapitalize="none"
+                  autoCorrect={false}
                   autoComplete="off"
+                  returnKeyType={touch ? 'go' : undefined}
                   value={pin()}
                   onChange={({ value }) => pin.set(value)}
                   onSubmit={() => void join()}

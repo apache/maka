@@ -383,14 +383,12 @@ define_class!(
         #[unsafe(method(textViewDidBeginEditing:))]
         fn text_view_did_begin(&self, view: &UITextView) {
             input::began_editing(view);
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, true));
+            input::text_view_focused(self, view, true);
         }
 
         #[unsafe(method(textViewDidEndEditing:))]
         fn text_view_did_end(&self, view: &UITextView) {
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, false));
+            input::text_view_focused(self, view, false);
         }
 
         #[unsafe(method(textView:shouldChangeTextInRange:replacementText:))]
@@ -729,6 +727,13 @@ impl EventTarget {
             .or_default() += 1;
     }
 
+    /// Reports that input `view` took or lost the focus without the
+    /// delegate's editing callbacks (a read-only text area, `Area`).
+    pub(crate) fn input_focus_changed(&self, view: &UIView, focused: bool) {
+        let id = view.tag() as NodeId;
+        self.with_mounter(move |m| m.input_focused(id, focused));
+    }
+
     /// Reports how far text area `view` scrolled, if a bar of the app's
     /// follows it and it changed (`input::report_scroll`).
     pub(crate) fn input_scrolled(&self, view: &UIView) {
@@ -1008,6 +1013,19 @@ impl EventTarget {
             )
         });
         self.caret_moved(view);
+    }
+
+    /// `onFloatingCursor` of input `id`: the keyboard's trackpad's `phase`,
+    /// and where it points in the input (`at`; none at the end).
+    pub(crate) fn floating_cursor(&self, id: NodeId, phase: &'static str, at: Option<CGPoint>) {
+        let mut fields = vec![("phase", nsh_core::PayloadValue::Str(phase.to_owned()))];
+        if let Some(at) = at {
+            let position = point(px(at.x as f32), px(at.y as f32));
+            fields.push(("position", nsh_core::PayloadValue::Point(position)));
+        }
+        self.with_mounter(move |m| {
+            m.input_event(id, EventKind::FloatingCursor, EventPayload::Map(fields))
+        });
     }
 
     /// `onPaste` of input `id`: what the user pasted.

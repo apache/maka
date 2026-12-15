@@ -83,7 +83,7 @@ impl Scheduler {
         let mut tools = vec![ToolRegistration {
             definition: ToolDefinition { provider: None, name: "ScheduledTask".into(),
                 description: concat!(
-                    "Manage this conversation's automations. Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
+                    "Manage automations for this conversation (or across conversations when called from the Bot). Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
                     "Use a time schedule or a Code Mode script. Scripts run async JavaScript with the conversation's sandboxed tools (tools.Read, tools.Write, tools.Edit, tools.ApplyPatch, tools.Shell, tools.WebFetch, tools.SessionList, tools.SessionRead, tools.Recall, tools.RecallMore, and permitted tools.mcp__* listed in ALL_TOOLS) and default to 60-second checks. ",
                     "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Boolean checks fire on the first true and rearm on false. A true keyed check fires when its key differs from the last fired key, even across false checks. Summary and data accompany the message. Use text(...) for diagnostic output. ",
@@ -376,9 +376,13 @@ impl Owner {
             }
             return Ok(receipt["result"].clone());
         }
+        if self.settings.bot {
+            self.bot.load().await.map_err(reason)?;
+        }
+        let is_bot = self.settings.bot && self.bot.is(&context.execution.session_id);
         let mut catalog = self.scheduler.load().await?;
         if let Input::List { after } = &input {
-            let mut tasks = catalog.plans.values().filter(|saved| after.as_ref().is_none_or(|after| saved.plan.task.id > *after) && matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id))
+            let mut tasks = catalog.plans.values().filter(|saved| after.as_ref().is_none_or(|after| saved.plan.task.id > *after) && (is_bot || matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)))
                 .take(21).map(Saved::summary).collect::<Vec<_>>();
             let more = tasks.len() > 20;
             tasks.truncate(20);
@@ -550,7 +554,8 @@ impl Owner {
                 if saved.plan.edit_revision != revision {
                     return Err("scheduler_revision_changed".into());
                 }
-                if !matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)
+                if !is_bot
+                    && !matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)
                 {
                     return Err("scheduler_task_outside_conversation".into());
                 }

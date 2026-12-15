@@ -60,8 +60,17 @@ import { inlineTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, topChromeBar, windowDrag
 import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
-import { SettingsAnchorProvider, type AnchorRequest } from './SettingsAnchor';
-import { filterSettings, type SearchDestination } from './settingsSearch';
+import {
+  SettingsAnchorHighlightProvider,
+  SettingsAnchorProvider,
+  type AnchorRequest,
+} from './SettingsAnchor';
+import {
+  CHANNELS_SETTINGS_ID,
+  encodeChannelSearchTarget,
+  isChannelSettingsContribution,
+} from './channelSettingsCore';
+import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
   SettingsButton,
@@ -87,21 +96,22 @@ import {
   stateLayer,
   textTooltip,
   fontWeights,
-  fontSizes,
+  pageTitleTextStyle,
 } from './ui';
 
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
   connections: 'cpu',
+  memory: 'thinking',
   roles: 'bot',
   skills: 'book',
   mcp: 'link',
   'web-search': 'search',
+  [CHANNELS_SETTINGS_ID]: 'conversation',
   network: 'globe',
   storage: 'folder',
   'remote-access': 'inspector',
   plugins: 'app',
-  marketplace: 'archive',
   'system-permissions': 'shield',
   [quickToolsSettings]: 'command',
 };
@@ -135,11 +145,16 @@ export function ModelSettings(props: {
           sameValue(tool.instance.instance, item.instance.instance),
       );
   const pages = computed(() => {
+    const localTarget = props.input.isLocalTarget?.() ?? true;
     const shown = runtime
       .settings()
       .filter(
         (item) =>
           !quickTool(item) &&
+          !isChannelSettingsContribution(item) &&
+          (localTarget ||
+            (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
+            !sameValue(item.instance.instance, props.context.instance)) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
@@ -159,9 +174,37 @@ export function ModelSettings(props: {
   cleanup(() => {
     alive = false;
   });
+  const pending = signal<SearchDestination | null>(null);
   effect(() => {
     if (!runtime.ready() || contributed()) return;
-    const fallback = pages().find((item) => matches(item, props.defaultRoute)) ?? pages()[0];
+    const requested = props.route();
+    const channelMatch = requested
+      ? runtime
+          .settings()
+          .find((item) => isChannelSettingsContribution(item) && matches(item, requested))
+      : undefined;
+    const channelsRoute: SettingsRoute = {
+      instance: props.context.instance,
+      id: CHANNELS_SETTINGS_ID,
+    };
+    const channelsPage = channelMatch
+      ? (pages().find((item) => matches(item, channelsRoute)) ??
+        pages().find((item) => item.id === CHANNELS_SETTINGS_ID))
+      : undefined;
+    if (channelMatch && channelsPage) {
+      pending.set({
+        page: channelsPage.key,
+        id: encodeChannelSearchTarget(channelMatch.key, null),
+        title: '',
+        group: '',
+        keywords: [],
+      });
+    }
+    const fallback =
+      channelsPage ??
+      resolveSettingsPage(pages(), requested, (item) => matches(item, requested)) ??
+      pages().find((item) => matches(item, props.defaultRoute)) ??
+      pages()[0];
     props.route.set(fallback ? { instance: fallback.instance.instance, id: fallback.id } : null);
   });
   // The page may hold the exit behind a prompt, so the request is checked again when it runs.
@@ -171,6 +214,9 @@ export function ModelSettings(props: {
     if (current?.leave) current.leave(next);
     else next();
   };
+  if (props.input.attach) {
+    cleanup(props.input.attach({ leave, busy }));
+  }
   const choose = (request: { from: string | null; to: string }) => {
     const valid = () =>
       alive &&
@@ -194,9 +240,9 @@ export function ModelSettings(props: {
   const composing = signal(false);
   const field = signal<InputRef | null>(null);
   const cursor = signal(0);
-  const pending = signal<SearchDestination | null>(null);
   const anchor = signal<AnchorRequest | null>(null);
   const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
+  const setAnchorHighlight = (id: string | null) => (id ? highlight(id) : anchor.set(null));
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {
@@ -358,15 +404,40 @@ export function ModelSettings(props: {
     untracked(() => {
       const requestedPage = props.input.page;
       if (!requestedPage || !alive || busy()) return;
-      const targetRoute =
-        requestedPage === 'external-agents'
-          ? props.defaultRoute
-          : { instance: props.context.instance, id: requestedPage };
-      const target =
-        pages().find((item) => matches(item, targetRoute)) ??
-        pages().find((item) => item.id === requestedPage);
+      const targetRoute = {
+        instance: props.context.instance,
+        id:
+          requestedPage === 'external-agents'
+            ? 'connections'
+            : requestedPage === 'tray-menu'
+              ? 'general'
+              : requestedPage,
+      };
+      const target = resolveSettingsPage(pages(), targetRoute, (item) =>
+        matches(item, targetRoute),
+      );
       if (!target) return;
       const from = contributed()?.key ?? null;
+      if (requestedPage === 'tray-menu') {
+        const targetRow: SearchDestination = {
+          page: target.key,
+          id: 'tray-menu',
+          title: '',
+          group: '',
+          keywords: [],
+        };
+        leave(() => {
+          if (!alive || busy() || (contributed()?.key ?? null) !== from) return;
+          if (!operations.pending().length) {
+            operations.error.set('');
+            operations.notice.set('');
+          }
+          anchor.set(null);
+          props.route.set({ instance: target.instance.instance, id: target.id });
+          pending.set(targetRow);
+        });
+        return;
+      }
       if (from === target.key) {
         const current = page();
         if (current?.nested() && current.returnToRoot) {
@@ -549,8 +620,10 @@ export function ModelSettings(props: {
       )}
     </Each>
   );
+  const hasOuterTopChrome = () => topChromeBar || Boolean(props.input.topChrome?.());
+  const useInlineTitleBar = () => inlineTitleBar && !props.input.topChrome?.();
   const narrowBackBar = () => {
-    if (inlineTitleBar) {
+    if (useInlineTitleBar()) {
       return (
         <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
           <View
@@ -573,7 +646,7 @@ export function ModelSettings(props: {
           flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 8,
-          paddingTop: topChromeBar ? 4 : 8,
+          paddingTop: hasOuterTopChrome() ? 4 : 8,
         }}
       >
         {backToApp(false)}
@@ -582,6 +655,7 @@ export function ModelSettings(props: {
   };
   const wide = signal(false);
   const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  const headerGutter = () => (terminal ? 0 : windowSize().width < 640 ? 12 : settingsGutter);
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
@@ -619,7 +693,7 @@ export function ModelSettings(props: {
                     flexDirection: 'row',
                     alignItems: 'center',
                     paddingHorizontal: 8,
-                    paddingTop: inlineTitleBar ? 0 : 4,
+                    paddingTop: useInlineTitleBar() ? 0 : 4,
                     paddingBottom: 8,
                     gap: 4,
                   }}
@@ -650,16 +724,16 @@ export function ModelSettings(props: {
             width: 224,
             flexShrink: 0,
             backgroundColor: terminal ? C.background : C.chrome,
-            paddingTop: terminal ? 0 : inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
+            paddingTop: terminal ? 0 : useInlineTitleBar() ? 0 : hasOuterTopChrome() ? 4 : 12,
             gap: terminal ? 0 : 8,
             ...(terminal ? { borderRightWidth: 1, borderRightColor: C.line } : {}),
           }}
         >
-          {inlineTitleBar ? (
+          <If when={useInlineTitleBar()}>
             <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
               <View />
             </TitleBar>
-          ) : null}
+          </If>
           <View
             style={{
               paddingHorizontal: terminal ? 8 : 12,
@@ -688,14 +762,14 @@ export function ModelSettings(props: {
           minHeight: 0,
           margin: terminal ? 0 : PANEL_INSET,
           marginLeft: terminal || rail() ? 0 : PANEL_INSET,
-          marginTop: terminal ? 0 : topChromeBar ? 0 : rail() ? PANEL_INSET : 0,
+          marginTop: terminal ? 0 : hasOuterTopChrome() ? 0 : rail() ? PANEL_INSET : 0,
           ...(terminal && rail() ? { paddingLeft: 16 } : {}),
           backgroundColor: terminal ? undefined : C.panel,
           borderRadius: terminal ? 0 : radius(12),
           overflow: 'hidden',
         }}
       >
-        <View desktop={rail() && inlineTitleBar ? windowDrag : undefined}>
+        <View desktop={rail() && useInlineTitleBar() ? windowDrag : undefined}>
           <View
             style={{
               width: '100%',
@@ -703,9 +777,9 @@ export function ModelSettings(props: {
               flexDirection: 'row',
               alignItems: 'center',
               gap: 8,
-              minHeight: terminal ? 16 : rail() ? 56 : 48,
-              paddingLeft: settingsGutter + settingsInset,
-              paddingRight: terminal ? 0 : settingsGutter,
+              minHeight: terminal ? 16 : rail() ? 56 : 52,
+              paddingLeft: headerGutter() + settingsInset,
+              paddingRight: headerGutter(),
             }}
           >
             <If when={page()?.nested() ?? false}>
@@ -731,10 +805,7 @@ export function ModelSettings(props: {
                   flex: 1,
                   minWidth: 0,
                   color: C.text,
-                  fontWeight: fontWeights.semibold,
-                  fontSize: fontSizes.title,
-                  lineHeight: terminal ? 16 : 24,
-                  ...(terminal ? {} : { letterSpacing: -0.2 }),
+                  ...pageTitleTextStyle,
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
@@ -776,9 +847,11 @@ export function ModelSettings(props: {
             {(item) => (
               <SettingsWideProvider value={wide.set}>
                 <SettingsAnchorProvider value={() => anchor()}>
-                  <SettingsDraftFocusProvider value={{}}>
-                    {runtime.render(item(), { sessionId: null, input: input(item()) })}
-                  </SettingsDraftFocusProvider>
+                  <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
+                    <SettingsDraftFocusProvider value={{}}>
+                      {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                    </SettingsDraftFocusProvider>
+                  </SettingsAnchorHighlightProvider>
                 </SettingsAnchorProvider>
               </SettingsWideProvider>
             )}

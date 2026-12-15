@@ -221,6 +221,7 @@ impl Owner {
             backend,
             applied_role: None,
             compaction_prompt: None,
+            system_prompt: None,
             collaboration_mode: CollaborationMode::Agent,
             tools,
             title,

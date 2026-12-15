@@ -66,6 +66,8 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
 
 会写出一个目录、同样内容的压缩包，以及安装程序：
 
+文件和目录名使用应用名去掉 Windows 文件名禁止字符后的形式，末尾的点和空格也会去掉，`NUL` 这类设备名会加上 `_` 前缀；显示元数据仍使用原始名称。
+
 ```text
 .nsh\out\<Name>\
   <Name>.exe             可执行文件，带应用图标：Rust 应用是用它的 crate 构建的自有 runner；TSX 应用是 nsh 的发布版运行器
@@ -192,7 +194,7 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 | Ctrl+方向键、Home / End、Ctrl+Home / End，加 Shift；Ctrl+Backspace / Delete | 在输入框中按词和行移动、选择、删除，与其他 Windows 应用一致 |
 | Ctrl+Z、Ctrl+Y、Ctrl+X / C / V / A；Shift+Delete、Ctrl+Insert、Shift+Insert | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Ctrl+A / Ctrl+C 选择并复制 可选择的文本 |
 | 方向键；Page Up / Down、Space、Shift+Space；Home / End、Ctrl+Home / End | 滚动有焦点的视图所在或鼠标下方的滚动视图：一行、一页、到开头 / 结尾（输入框有焦点时不滚动） |
-| F11、Alt+F4 | 全屏、关闭窗口（`nsh package` 和 `nsh run` 的应用） |
+| F11、Alt+F4 | 让有键盘焦点的窗口全屏（该窗口可调整大小并可最大化时）、关闭窗口（`nsh package` 和 `nsh run` 的应用） |
 | Ctrl+R、F5 | 重新加载最新的构建（`nsh run`） |
 
 快捷键适用于任何键盘布局（在西里尔或希腊字母布局下，Ctrl+C 是美式布局中输入 C 的那个键）。确认输入法组合文字（中文、日文等）的回车

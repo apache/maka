@@ -145,8 +145,11 @@ enum Phase {
     /// A touch-style drag: `start` is the offset it began at, `moved` how
     /// far the pointer went since (content follows it).
     Drag { start: Offset, moved: Offset },
-    /// The mouse drags the indicator as a scroll bar's thumb, from offset
-    /// `start`.
+    /// The mouse drags the indicator as a scroll bar's thumb, grabbed
+    /// `start` points along its travel ([`thumb_place`]). The place, not
+    /// the offset: a list measuring the rows the drag reaches changes the
+    /// content's length mid-drag, and the thumb stays under the pointer
+    /// only if each move maps the pointer's place to the range of now.
     Thumb { start: f32 },
     /// Wheel or touchpad input: the last at `last` (ms), `total` points
     /// so far; `gesture` for touchpads (begin / end), not mouse wheels.
@@ -300,9 +303,9 @@ pub trait ScrollHost {
     fn report_zoom(&self, scale: f32) {
         let _ = scale;
     }
-    /// Tells the engine that a scroll key moved the view by `key_move`
-    /// (`EngineControl::key_scrolled`), once [`key_scroll`] started its
-    /// animation: a list follows its real end from End on.
+    /// Reports a scroll key to the engine. [`key_scroll`] reports the
+    /// native move; [`desktop_key_scroll`] first delegates a document edge
+    /// so the engine can mount the offset and its rows together.
     fn key_scrolled(&self, key_move: KeyMove) {
         let _ = key_move;
     }
@@ -487,6 +490,17 @@ fn span(viewport: f32, total: f32, offset: f32, before: f32, after: f32) -> Opti
     Some((before + INDICATOR_MARGIN + (track - len) * t, len))
 }
 
+/// Where along its `travel` the thumb of a view scrolled to `offset` of
+/// `range` is: the inverse of [`thumb_scroll`], held to the travel (an
+/// overscroll leaves it at an end).
+pub fn thumb_place(offset: Points, range: Points, travel: Points) -> Points {
+    if range.0 > 0.0 {
+        Points((offset.0 / range.0).clamp(0.0, 1.0) * travel.0)
+    } else {
+        Points(0.0)
+    }
+}
+
 /// How far the offset moves when the thumb moves by `d`: the thumb's
 /// `travel` (`track - length`) spans the whole scroll `range`.
 pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
@@ -500,15 +514,14 @@ pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
 /// A gesture or animation in flight when the core moves the content by
 /// `d` (`ScrollBy`) moves along, so that it continues from the content it
 /// was on.
-fn shifted(phase: Phase, d: Offset, horizontal: bool) -> Phase {
+fn shifted(phase: Phase, d: Offset) -> Phase {
     match phase {
         Phase::Drag { start, moved } => Phase::Drag {
             start: start + d,
             moved,
         },
-        Phase::Thumb { start } => Phase::Thumb {
-            start: start + d.along(horizontal),
-        },
+        // The thumb stays under the pointer: the next move scrolls to
+        // where it points, past the shift.
         Phase::Animate {
             from,
             to,
@@ -996,19 +1009,11 @@ impl ScrollState {
         &'a self,
         value: impl Fn(crate::animation::NodeId) -> f32 + 'a,
     ) -> impl Iterator<Item = (NodeId, Point<Points>)> + 'a {
-        let offset = Points(self.offset() - self.lead());
+        let origin = self.origin();
+        let horizontal = self.horizontal;
         self.sticky.iter().map(move |c| {
             let extra = c.offset.map_or(0.0, &value);
-            let t = sticky_shift(Points(offset.0 + extra), c.start, c.end);
-            let zero = Points(0.0);
-            (
-                c.cell,
-                if self.horizontal {
-                    point(t, zero)
-                } else {
-                    point(zero, t)
-                },
-            )
+            (c.cell, c.shift(origin, horizontal, Points(extra)))
         })
     }
 }
@@ -1651,8 +1656,37 @@ pub fn config(
     }
 }
 
-/// The viewport size changed. Offsets outside the new extent settle on
-/// the next frame, after the rest of the mount batch is applied.
+/// `ScrollContent`. Content that shrank below the offset pulls it back on
+/// the next frame, once the rest of the batch (the `ScrollBy` that keeps
+/// the visible content in place) is applied.
+pub fn content(host: &impl ScrollHost, content: Size<Points>) {
+    let Some(zooms) = host.scroll_mut(|s, _| {
+        s.content = content;
+        s.zooms()
+    }) else {
+        return;
+    };
+    if zooms {
+        // Centered content moves with its size.
+        host.relayout();
+    }
+    resized(host);
+    host.redraw();
+}
+
+/// Whether the offset of `s` in a viewport of `size` lies past the far end
+/// of its content.
+fn past_end(s: &ScrollState, size: Size<Points>) -> bool {
+    let (p, (min, max)) = (s.pos(), s.range(size));
+    p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5
+}
+
+/// The scroll view's frame changed size. A viewport that grew past the
+/// end of the content (scrolled to the bottom, then the window made
+/// taller) pulls the offset back on the next frame, as content that
+/// shrank does ([`content`]); otherwise the space below the content stays
+/// empty until the next scroll. Waits for the frame rather than clamping
+/// now: a `ScrollContent` later in the batch may grow the content with it.
 pub fn resized(host: &impl ScrollHost) {
     let past = host.scroll(|s, size| {
         let (mx, my) = s.max_f(size);
@@ -1661,37 +1695,12 @@ pub fn resized(host: &impl ScrollHost) {
         } else {
             s.x.0 < 0.0 || s.x.0 > mx
         };
-        let (min, max) = s.limits(size);
-        cross || s.offset() < min || s.offset() > max + 0.5
+        let (min, _) = s.limits(size);
+        cross || s.offset() < min || past_end(s, size)
     });
     if past == Some(true) {
         ensure_ticking(host);
     }
-}
-
-/// `ScrollContent`. Content that shrank below the offset pulls it back on
-/// the next frame, once the rest of the batch (the `ScrollBy` that keeps
-/// the visible content in place) is applied.
-pub fn content(host: &impl ScrollHost, content: Size<Points>) {
-    let Some((past, zooms)) = host.scroll_mut(|s, size| {
-        s.content = content;
-        let (p, (min, max)) = (s.pos(), s.range(size));
-        (
-            p.x > max.x.max(min.x) + 0.5 || p.y > max.y.max(min.y) + 0.5,
-            s.zooms(),
-        )
-    }) else {
-        return;
-    };
-    if zooms {
-        // Centered content moves with its size.
-        host.relayout();
-    }
-    if past {
-        ensure_ticking(host);
-    }
-    resized(host);
-    host.redraw();
 }
 
 /// `ScrollBy`: the core keeps the visible content in place (items above
@@ -1707,7 +1716,7 @@ pub fn scroll_by(host: &impl ScrollHost, delta: Point<Points>) {
         } else {
             Offset::default().with(s.horizontal, if s.horizontal { dx } else { dy })
         };
-        s.live.phase = shifted(s.live.phase, d, s.horizontal);
+        s.live.phase = shifted(s.live.phase, d);
         s.live.report = true;
         (s.pos(), d)
     }) else {
@@ -1852,7 +1861,13 @@ pub fn command(host: &impl ScrollHost, command: &Command) {
     if animated {
         animate_to(host, target, ANIMATION, false, true);
     } else {
+        // A programmatic scroll ends with `onScrollEnd` whether it animates
+        // or not, when the offset changed.
+        let from = host.scroll(|s, _| s.pos());
         moved_to(host, target);
+        if from.is_some_and(|from| from != target) {
+            emit(host, EventKind::ScrollEnd);
+        }
     }
     report(host);
 }
@@ -2139,8 +2154,11 @@ pub fn hovered(host: &impl ScrollHost) {
 /// The mouse grabbed the view's indicator ([`ScrollState::grabs_thumb`]).
 pub fn thumb_begin(host: &impl ScrollHost) {
     interrupt(host);
-    let grabbed = host.scroll_mut(|s, _| {
-        s.live.phase = Phase::Thumb { start: s.offset() };
+    let grabbed = host.scroll_mut(|s, size| {
+        let travel = s.thumb(size).map_or(Points(0.0), |(_, travel)| travel);
+        let (_, max) = s.limits(size);
+        let start = thumb_place(Points(s.offset()), Points(max), travel).0;
+        s.live.phase = Phase::Thumb { start };
         s.live.shown = host.now();
         s.live.alpha = 1.0;
         s.live.dark = host.dark();
@@ -2154,7 +2172,9 @@ pub fn thumb_begin(host: &impl ScrollHost) {
 
 /// The grabbed indicator was dragged by `moved` since it was grabbed: the
 /// content moves the other way, so the thumb follows the pointer (a
-/// content drag moves the content with it).
+/// content drag moves the content with it). It goes to the offset of the
+/// thumb's place in the range and travel of now, which a list measuring
+/// its rows changes mid-drag.
 pub fn thumb_move(host: &impl ScrollHost, moved: Point<Points>) {
     let (dx, dy) = (moved.x.0, moved.y.0);
     let Phase::Thumb { start } = phase(host) else {
@@ -2170,8 +2190,8 @@ pub fn thumb_move(host: &impl ScrollHost, moved: Point<Points>) {
         } else {
             dx
         };
-        let d = thumb_scroll(Points(d), Points(max), travel).0;
-        Some((start + d).clamp(min, max.max(min)))
+        let to = thumb_scroll(Points(start + d), Points(max), travel).0;
+        Some(to.clamp(min, max.max(min)))
     }) else {
         return;
     };
@@ -2442,6 +2462,9 @@ pub const KEY_LINE: Points = Points(40.0);
 const KEY_PAGE: f32 = 0.875;
 /// Duration of keyboard scrolls (ms); repeats retarget the running one.
 const KEY_ANIMATION: f64 = 200.0;
+/// How many viewports away Home and End jump rather than animate
+/// ([`key_scroll`]).
+pub(crate) const KEY_JUMP_PAGES: f32 = 3.0;
 
 /// Where a scroll key moves along an axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2516,6 +2539,22 @@ fn key_target(m: KeyMove, base: f32, viewport: f32, min: f32, max: f32) -> f32 {
     .clamp(min, max)
 }
 
+/// Scrolls by a key on an NSH desktop surface. Vertical document edges go
+/// through the engine so it can mount the destination before exposing it.
+pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
+    if matches!(m, KeyMove::Start | KeyMove::End)
+        && host
+            .scroll(|s, _| !s.horizontal && !s.behavior.zooms())
+            .unwrap_or(false)
+    {
+        interrupt(host);
+        report(host);
+        host.key_scrolled(m);
+    } else {
+        key_scroll(host, m, flip);
+    }
+}
+
 /// Scrolls the view by the key move `m`, animated; a repeat continues
 /// from where the running scroll goes. With `flip`, a move by points goes
 /// the other way in a mirrored view (Left and Right follow what they show
@@ -2545,7 +2584,21 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
         );
     }
     interrupt(host);
-    animate_along(host, to, KEY_ANIMATION, false, true);
+    // Home and End from far away jump: an animation would fly through
+    // content that is not made yet (culled views, estimated text), blank
+    // for each of its frames. The core makes what shows at the edge in
+    // the batch its report brings (`edge_pin.rs`).
+    let far = matches!(moved, KeyMove::Start | KeyMove::End)
+        && (to - base).abs() > KEY_JUMP_PAGES * viewport;
+    if far {
+        if let Some(to) = host.scroll(|s, _| s.pos().with(s.horizontal, to)) {
+            moved_to(host, to);
+            emit(host, EventKind::ScrollEnd);
+            report(host);
+        }
+    } else {
+        animate_along(host, to, KEY_ANIMATION, false, true);
+    }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it. The key's own move,
     // as the backends with a key scroll of their own report it.
@@ -2911,12 +2964,14 @@ mod tests {
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: None,
+                ..Default::default()
             },
             crate::StickyCell {
                 cell: 2,
                 start: Points(100.0),
                 end: Points(300.0),
                 offset: Some(7),
+                ..Default::default()
             },
         ];
         // Below a 56 pt header: the second sticks 56 further in.
@@ -2925,6 +2980,36 @@ mod tests {
             .map(|(c, p)| (c, p.y.0))
             .collect();
         assert_eq!(shifts, [(1, 50.0), (2, 106.0)]);
+    }
+
+    #[test]
+    fn pinned_sticky_cells_anchor_the_viewport_in_two_axes() {
+        let mut s = scroll_state((320.0, 2000.0), false);
+        s.x = Points(12.0);
+        s.y = Points(150.0);
+        s.behavior.content_inset = crate::EdgeInsets {
+            left: Points(5.0),
+            top: Points(10.0),
+            ..Default::default()
+        };
+        s.sticky = vec![
+            crate::StickyCell {
+                cell: 1,
+                pinned: true,
+                ..Default::default()
+            },
+            crate::StickyCell {
+                cell: 2,
+                start: Points(100.0),
+                end: Points(300.0),
+                ..Default::default()
+            },
+        ];
+        let shifts: Vec<_> = s.sticky_shifts_with(|_| 0.0).collect();
+        // The bar counters both the offset and the leading content inset;
+        // an ordinary sticky cell still moves only along the scroll axis.
+        assert_eq!(shifts[0], (1, pt(7.0, 140.0)));
+        assert_eq!(shifts[1], (2, pt(0.0, 40.0)));
     }
 
     #[test]
@@ -3083,7 +3168,6 @@ mod tests {
                 moved: y(5.0),
             },
             y(30.0),
-            false,
         );
         assert_eq!(
             drag,
@@ -3100,14 +3184,15 @@ mod tests {
             momentum: false,
             end: true,
         };
-        let Phase::Animate { from, to, .. } = shifted(anim, y(-20.0), false) else {
+        let Phase::Animate { from, to, .. } = shifted(anim, y(-20.0)) else {
             panic!()
         };
         assert_eq!((from, to), (y(-20.0), y(80.0)));
-        assert_eq!(shifted(Phase::Idle, y(5.0), false), Phase::Idle);
+        assert_eq!(shifted(Phase::Idle, y(5.0)), Phase::Idle);
+        // The thumb stays where the pointer holds it.
         assert_eq!(
-            shifted(Phase::Thumb { start: 10.0 }, y(30.0), false),
-            Phase::Thumb { start: 40.0 }
+            shifted(Phase::Thumb { start: 10.0 }, y(30.0)),
+            Phase::Thumb { start: 10.0 }
         );
     }
 
@@ -3610,6 +3695,8 @@ mod tests {
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
         events: std::cell::RefCell<Vec<EventKind>>,
+        settles: std::cell::Cell<u32>,
+        viewport: std::cell::Cell<Size<Points>>,
     }
 
     impl TestHost {
@@ -3625,6 +3712,8 @@ mod tests {
                 reports: Default::default(),
                 key_moves: Default::default(),
                 events: Default::default(),
+                settles: std::cell::Cell::new(0),
+                viewport: std::cell::Cell::new(sz(300.0, 500.0)),
             }
         }
 
@@ -3636,10 +3725,10 @@ mod tests {
 
     impl ScrollHost for TestHost {
         fn scroll<R>(&self, f: impl FnOnce(&ScrollState, Size<Points>) -> R) -> Option<R> {
-            Some(f(&self.state.borrow(), sz(300.0, 500.0)))
+            Some(f(&self.state.borrow(), self.viewport.get()))
         }
         fn scroll_mut<R>(&self, f: impl FnOnce(&mut ScrollState, Size<Points>) -> R) -> Option<R> {
-            Some(f(&mut self.state.borrow_mut(), sz(300.0, 500.0)))
+            Some(f(&mut self.state.borrow_mut(), self.viewport.get()))
         }
         fn now(&self) -> f64 {
             self.clock.get()
@@ -3660,6 +3749,9 @@ mod tests {
         fn key_scrolled(&self, key_move: KeyMove) {
             self.key_moves.borrow_mut().push(key_move);
         }
+        fn settled(&self) {
+            self.settles.set(self.settles.get() + 1);
+        }
         fn moved(&self, _: Point<Points>) {}
         fn pulled(&self, _: Points) {}
         fn relayout(&self) {}
@@ -3679,6 +3771,42 @@ mod tests {
             self.wakes.borrow_mut().push(ms);
             true
         }
+    }
+
+    #[test]
+    fn a_viewport_that_grew_past_the_end_pulls_the_offset_back() {
+        // Scrolled to the bottom of 2000 points in a 500 point viewport.
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.y = Points(1500.0);
+        let host = TestHost::new(s);
+        // A shrinking or same-size viewport leaves it where it is.
+        resized(&host);
+        assert_eq!(host.ticks_started.get(), 0);
+        // The window grows 300 points taller: the bottom is now at 1200.
+        host.viewport.set(sz(300.0, 800.0));
+        resized(&host);
+        assert_eq!(host.ticks_started.get(), 1);
+        host.tick(16.0);
+        assert_eq!(host.state.borrow().pos(), Offset::new(0.0, 1200.0));
+        assert_eq!(host.reports.borrow().last().unwrap(), "scroll 0 1200");
+    }
+
+    #[test]
+    fn an_instant_scroll_to_ends_and_settles_when_the_offset_changed() {
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        let to = |y: f32| Command::ScrollTo {
+            x: Points(0.0),
+            y: Points(y),
+            animated: false,
+        };
+        command(&host, &to(100.0));
+        assert_eq!(host.state.borrow().pos(), Offset::new(0.0, 100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
+        // The same offset again changes nothing and ends nothing.
+        command(&host, &to(100.0));
+        assert_eq!(*host.events.borrow(), [EventKind::ScrollEnd]);
+        assert_eq!(host.settles.get(), 1);
     }
 
     #[test]
@@ -3809,6 +3937,33 @@ mod tests {
     }
 
     #[test]
+    fn the_thumb_stays_under_the_pointer_when_the_content_grows_mid_drag() {
+        // A list measures the rows a thumb drag reaches taller than it
+        // guessed: its content doubles mid-drag. The thumb, grabbed half
+        // way down, stays where the pointer holds it (10 points further),
+        // not where the old offset plus the move would put it in the
+        // longer range (near a quarter of the way).
+        let mut s = scroll_state((300.0, 10_000.0), false);
+        s.y = Points(5000.0);
+        let host = TestHost::new(s);
+        let place = |host: &TestHost| {
+            host.scroll(|s, size| {
+                let (_, travel) = s.thumb(size).unwrap();
+                let (_, max) = s.limits(size);
+                thumb_place(s.y, Points(max), travel).0
+            })
+            .unwrap()
+        };
+        let grabbed = place(&host);
+        thumb_begin(&host);
+        host.state.borrow_mut().content = sz(300.0, 20_000.0);
+        thumb_move(&host, pt(0.0, 10.0));
+        let now = place(&host);
+        assert!((now - (grabbed + 10.0)).abs() < 0.5, "{grabbed} -> {now}");
+        thumb_end(&host);
+    }
+
+    #[test]
     fn a_key_scroll_tells_the_host_every_key_move() {
         let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
         key_scroll(&host, KeyMove::End, false);
@@ -3831,6 +3986,44 @@ mod tests {
         key_scroll(&host, KeyMove::Points(KEY_LINE), true);
         assert_eq!(host.state.borrow().goal(), 1000.0 - KEY_LINE.0);
         assert_eq!(*host.key_moves.borrow(), [KeyMove::Points(KEY_LINE)]);
+    }
+
+    #[test]
+    fn desktop_document_keys_wait_for_the_batch_that_moves_the_view() {
+        let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
+        desktop_key_scroll(&host, KeyMove::End, false);
+        assert_eq!(*host.key_moves.borrow(), [KeyMove::End]);
+        assert_eq!(host.state.borrow().y, Points::ZERO);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+
+        desktop_key_scroll(&host, KeyMove::Pages(1.0), false);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { .. }
+        ));
+    }
+
+    #[test]
+    fn home_and_end_jump_from_far_and_animate_from_near() {
+        // Far: no frames fly through content not made yet.
+        let host = TestHost::new(scroll_state((300.0, 100_000.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        let (y, phase_idle) = {
+            let s = host.state.borrow();
+            (s.y.0, !matches!(s.live.phase, Phase::Animate { .. }))
+        };
+        assert!(phase_idle);
+        assert!(y > 90_000.0, "{y}");
+        key_scroll(&host, KeyMove::Start, false);
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(*host.key_moves.borrow(), [KeyMove::End, KeyMove::Start]);
+        // Near: it animates as any key scroll.
+        let host = TestHost::new(scroll_state((300.0, 1500.0), false));
+        key_scroll(&host, KeyMove::End, false);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { .. }
+        ));
     }
 
     #[test]

@@ -337,8 +337,15 @@ impl<A> Goal<A> {
         };
         self.report = Some(report);
     }
+    pub fn elapsed_seconds(&self) -> u64 {
+        (self.elapsed_ms
+            + self
+                .active_since
+                .map_or(0, |start| now_ms().saturating_sub(start)))
+            / 1000
+    }
     pub fn reserve(&mut self) -> Result<bool, Error> {
-        self.limit_budget();
+        let remaining = self.limit_budget();
         if self.status != Status::Active || self.pending.is_some() {
             return Err(invalid("Goal is not ready to continue"));
         }
@@ -349,8 +356,23 @@ impl<A> Goal<A> {
         self.iterations += 1;
         self.report = None;
         let iteration = self.iterations.to_string();
+        let elapsed_seconds = self.elapsed_seconds().to_string();
+        let budget_clause = match self.arm.token_budget.zip(remaining) {
+            Some((budget, remaining)) => {
+                let budget = budget.to_string();
+                let remaining = remaining.to_string();
+                maka_agent_facts::i18n::goal::continuation_budget_remaining(
+                    self.arm.language,
+                    &budget,
+                    &remaining,
+                )
+            }
+            None => String::new(),
+        };
         let content = maka_agent_facts::i18n::goal::continuation_prompt(
             self.arm.language,
+            &budget_clause,
+            &elapsed_seconds,
             &iteration,
             &self.note,
             &self.arm.objective,
@@ -406,11 +428,16 @@ impl<A> Goal<A> {
         }
         .into();
     }
-    fn limit_budget(&mut self) {
-        if self.status == Status::Active
-            && let Err(limit) = self.token_allowance()
-        {
-            self.budget_limited(limit);
+    fn limit_budget(&mut self) -> Option<u64> {
+        if self.status != Status::Active {
+            return None;
+        }
+        match self.token_allowance() {
+            Ok(remaining) => remaining,
+            Err(limit) => {
+                self.budget_limited(limit);
+                None
+            }
         }
     }
 }

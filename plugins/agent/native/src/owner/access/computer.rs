@@ -343,13 +343,9 @@ impl NativeCallAccess for BoundCall {
                 return Err(ToolError::Failed("Native source changed".into()));
             }
             let owner = self.access.owner().map_err(ToolError::Failed)?;
-            crate::workspace::validate(
-                &owner.workspace_roots,
-                &current.workspace,
-                &owner.managed_worktrees,
-            )
-            .await
-            .map_err(ToolError::Failed)?;
+            crate::workspace::validate(&current.workspace, &owner.managed_worktrees)
+                .await
+                .map_err(ToolError::Failed)?;
             Ok(current)
         })
     }
@@ -427,6 +423,9 @@ impl NativeCallAccess for BoundCall {
             }
             Ok(reference)
         })
+    }
+    fn resources_only(&self) -> bool {
+        self.access.resources_only()
     }
     fn authorize_session_read<'a>(
         &'a self,

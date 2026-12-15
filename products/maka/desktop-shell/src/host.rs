@@ -24,9 +24,9 @@ use maka_event_log::root::RootLocation;
 use maka_host_runtime::application::host::{Client as HostClient, discovery, startup};
 use maka_workbench::bindings::{Bindings, HostFilesystem};
 use nsh_engine::EngineConfig;
+use std::path::PathBuf;
 #[cfg(not(windows))]
-use std::path::Path;
-use std::{path::PathBuf, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::runtime::Handle;
 #[cfg(not(windows))]
 use uuid::Uuid;
@@ -35,6 +35,7 @@ use uuid::Uuid;
 #[cfg(not(windows))]
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 /// How long quitting waits for the Host connection to close.
+#[cfg(not(windows))]
 pub const DETACH_LIMIT: Duration = Duration::from_secs(5);
 
 /// The workbench on one Host: its bindings, the engine configuration made
@@ -65,57 +66,32 @@ impl Connection {
             "desktop",
         )
         .await?;
-        Ok(Self::mount(
-            client,
-            directory,
-            #[cfg(not(windows))]
-            endpoint,
-            #[cfg(not(windows))]
-            epoch,
+        let mut media_roots = vec![root.canonical_path().join("plugin-data")];
+        if let Some(cache) = maka_workbench::note_asset_cache_dir() {
+            media_roots.push(cache);
+        }
+        let bindings =
+            Bindings::with_host_filesystem(client, runtime.clone(), HostFilesystem::Native);
+        bindings.attach_ssh_onboarding(std::sync::Arc::new(
+            crate::ssh_onboarding::DesktopSshOnboarding::new(root.canonical_path()),
+        ));
+        let mut config = maka_workbench::configuration_with_media_roots(
+            bindings.registry(None),
             runtime,
-            HostFilesystem::Native,
-        ))
-    }
-
-    #[cfg(windows)]
-    pub async fn admit_wsl(
-        host: HostClient,
-        root: &str,
-        directory: PathBuf,
-        runtime: Handle,
-    ) -> Result<Self, String> {
-        let (client, directory) =
-            maka_workbench::host::admit_in(host, root, directory, "desktop").await?;
-        Ok(Self::mount(
-            client,
-            directory,
-            runtime,
-            HostFilesystem::Remote,
-        ))
-    }
-
-    fn mount(
-        client: maka_app_client::Client,
-        directory: PathBuf,
-        #[cfg(not(windows))] endpoint: PathBuf,
-        #[cfg(not(windows))] epoch: Uuid,
-        runtime: Handle,
-        filesystem: HostFilesystem,
-    ) -> Self {
-        let bindings = Bindings::with_host_filesystem(client, runtime.clone(), filesystem);
-        let mut config = maka_workbench::configuration(bindings.registry(None), runtime);
+            media_roots,
+        );
         config.context = config.context.with(bindings.reload());
         config.data_dir = Some(directory);
         config.assets = Some(bindings.assets());
         config.chunk_loader = Some(bindings.chunk_loader());
-        Self {
+        Ok(Self {
             bindings,
             config,
             #[cfg(not(windows))]
             endpoint,
             #[cfg(not(windows))]
             epoch,
-        }
+        })
     }
 }
 
@@ -130,14 +106,6 @@ pub async fn runs(endpoint: &Path, epoch: Uuid) -> bool {
     }
 }
 
-#[cfg(windows)]
-pub struct Initial {
-    pub connection: Connection,
-    pub root: PathBuf,
-    pub endpoint: PathBuf,
-    pub epoch: uuid::Uuid,
-}
-
 /// Connects to the initial Host named by `target`, using the finite startup
 /// helper when the caller handed off only a Root and launcher.
 #[cfg(not(windows))]
@@ -145,28 +113,15 @@ pub async fn connect_initial(
     target: crate::Target,
     runtime: Handle,
 ) -> Result<(Connection, Root), String> {
-    let (connection, root, _, _) = connect_resolved(&target, runtime).await?;
+    let (host, root, endpoint, _) = connect_resolved(&target).await?;
+    let connection = Connection::admit(host, endpoint, &root, runtime).await?;
     let root = Root::new(target.root, root.root_id().to_owned(), target.launcher);
     Ok((connection, root))
 }
 
-/// Connects to the initial Host named by `target`, using the finite startup
-/// helper when the caller handed off only a Root and launcher.
-#[cfg(windows)]
-pub async fn connect_initial(target: crate::Target, runtime: Handle) -> Result<Initial, String> {
-    let (connection, root, endpoint, epoch) = connect_resolved(&target, runtime).await?;
-    Ok(Initial {
-        connection,
-        root: root.canonical_path().to_path_buf(),
-        endpoint,
-        epoch,
-    })
-}
-
-async fn connect_resolved(
+pub(crate) async fn connect_resolved(
     target: &crate::Target,
-    runtime: Handle,
-) -> Result<(Connection, RootLocation, PathBuf, uuid::Uuid), String> {
+) -> Result<(HostClient, RootLocation, PathBuf, uuid::Uuid), String> {
     let (host, endpoint, epoch) = match &target.host {
         crate::TargetHost::Connected { endpoint, epoch } => {
             let host = HostClient::connect(endpoint, Some(*epoch)).await?;
@@ -202,15 +157,7 @@ async fn connect_resolved(
             });
         }
     };
-    let connection = Connection::admit(
-        host,
-        #[cfg(not(windows))]
-        endpoint.clone(),
-        &root,
-        runtime,
-    )
-    .await?;
-    Ok((connection, root, endpoint, epoch))
+    Ok((host, root, endpoint, epoch))
 }
 
 /// The explicit desktop quit reaches the exact Host even after a desktop reconnect.

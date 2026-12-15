@@ -151,6 +151,11 @@ pub enum Error {
     /// Status only; provider error bodies can contain credentials.
     #[error("provider HTTP request failed with status {0}")]
     Http(u16),
+    #[error("provider rate limited the request")]
+    RateLimited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
 /// Pure request policy is separate from credential resolution. Host can freeze

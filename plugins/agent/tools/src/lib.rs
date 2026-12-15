@@ -22,7 +22,7 @@ mod cell;
 mod code_executor;
 pub use cell::{
     CellAdmission, CellChange, CellContent, CellFuture, CellObservation, CellPersistence,
-    CodeCells, ObservedCell,
+    ChildToolOutput, CodeCells, ObservedCell,
 };
 pub use code_executor::CodeExecutor;
 pub use maka_tool_catalog::*;

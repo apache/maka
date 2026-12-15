@@ -20,7 +20,7 @@
 // The window around the workbench on a graphical desktop: the headers along
 // the top edge are its title bar, and the application menu holds the
 // workbench's commands. Terminals keep their own title and menus.
-import { computed, effect, host, platform } from 'nsh';
+import { cleanup, computed, effect, host, platform } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
 import { tr } from './locale';
@@ -28,6 +28,13 @@ import { tr } from './locale';
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
+/**
+ * Horizontal offset for macOS traffic lights so they align with sidebar row icons (12 + 8 pt)
+ * and stay clear of the collapsed content panel's left border (`PANEL_INSET`).
+ * Omit `y` so NSH centers them vertically against the real AppKit button height (16 pt on
+ * macOS 15, 14 pt on macOS 26+).
+ */
+export const WINDOW_CONTROLS_OFFSET = { x: 20 } as const;
 /** Dedicated top chrome bar height on Windows/Linux where native window controls live. */
 export const TOP_CHROME_HEIGHT = 38;
 /** Height of inner panel headers (conversation Header / Stage tab bar) below the top chrome bar. */
@@ -94,26 +101,49 @@ export function headerShowsSidebarToggle(browser: {
 export interface TopChromeSidebarTarget {
   shown(): boolean;
   toggle(): void;
+  hover?(entered: boolean, unmounted?: boolean): void;
 }
 
-/** Routes the global top chrome bar's sidebar toggle to the active workspace surface. */
+/** Routes the global top chrome bar's sidebar toggle and hover-peek to the active workspace surface. */
 export function createTopChromeSidebar(options: {
   mode(): 'conversations' | 'rooms';
   blocked(): boolean;
   rooms(): TopChromeSidebarTarget | null;
   conversations(): TopChromeSidebarTarget | null;
-  computersDrawer(): TopChromeSidebarTarget | null;
   fallback: TopChromeSidebarTarget;
 }): TopChromeSidebarTarget {
   const target = () => {
     if (options.mode() === 'rooms') return options.rooms() ?? options.fallback;
-    return options.computersDrawer() ?? options.conversations() ?? options.fallback;
+    return options.conversations() ?? options.fallback;
   };
+  let hovered: ((entered: boolean, unmounted?: boolean) => void) | null = null;
+  const releaseHover = (unmounted = false) => {
+    const previous = hovered;
+    if (!previous) return;
+    hovered = null;
+    previous(false, unmounted);
+  };
+  effect(() => {
+    const current = target().hover ?? null;
+    if (hovered && hovered !== current) releaseHover();
+  });
+  cleanup(() => releaseHover());
   return {
     shown: () => target().shown(),
     toggle() {
       if (options.blocked()) return;
       target().toggle();
+    },
+    hover(entered, unmounted = false) {
+      const current = target().hover ?? null;
+      if (!entered) {
+        releaseHover(unmounted);
+        return;
+      }
+      if (hovered && hovered !== current) releaseHover();
+      if (!current) return;
+      hovered = current;
+      current(true);
     },
   };
 }
@@ -183,7 +213,7 @@ export function applicationMenu(actions: MenuActions) {
     const quit = {
       label: tr('Quit Maka'),
       shortcut: 'mod+q',
-      onSelect: () => host.post('terminal.exit'),
+      onSelect: () => host.post('desktop.quit'),
     };
     const updateItem = (): MenuItem | false => {
       switch (updateMenuState()) {

@@ -75,6 +75,7 @@ export function activate() {
             agentSession: input.agentSessionId,
             active: input.active,
             visible: input.visible,
+            foreground: () => true,
             browser: () => ({
               navigationDocked: true,
               previewDocked: false,

@@ -776,6 +776,7 @@ impl Owner {
                         parent_session_id: Some(source_session.clone()),
                         backend: None,
                         compaction_prompt: None,
+                        system_prompt: None,
                         applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: basis.allowed_tools.clone(),
@@ -860,6 +861,7 @@ impl Owner {
                 MessageDisposition::Followup
             },
             submitted_intent: None,
+            from_channel: false,
         };
         self.enqueue_background(
             &session_id,
@@ -913,6 +915,17 @@ impl Retry {
 
     pub(in crate::owner) fn at(self) -> Instant {
         self.at
+    }
+
+    pub(in crate::owner) fn delay(self) -> Duration {
+        self.delay
+    }
+
+    pub(in crate::owner) fn wake_now(self, now: Instant) -> Self {
+        Self {
+            at: self.at.min(now),
+            delay: self.delay,
+        }
     }
 
     fn ready(self, now: Instant) -> bool {

@@ -60,6 +60,8 @@ mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
 pub(super) use replay_cache::PromptHandoffs;
 mod summary_repair;
+#[cfg(test)]
+mod tests;
 mod tool_projection;
 mod wire_prefix;
 pub(super) use compacted::CoveredPrefix;
@@ -68,6 +70,94 @@ use materialize::FrozenMaterializer;
 
 const PROTOCOL: &str = "maka.native-model-input";
 const VERSION: u32 = 2;
+const REPLAY_BATCH_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+enum ProjectScanBase {
+    Request {
+        sequence: u64,
+        run: RunId,
+        request: Box<RequestSpec>,
+    },
+    Compacted {
+        id: FactId,
+        run: RunId,
+        baseline: ContentRef,
+    },
+    Snapshot {
+        sequence: u64,
+        run: RunId,
+    },
+}
+
+async fn scan_snapshot_base_plan(
+    reader: &HistorySource<'_>,
+) -> Result<
+    (
+        Option<ProjectScanBase>,
+        std::collections::BTreeMap<u64, (RunId, u64)>,
+        Option<u64>,
+    ),
+    RunError,
+> {
+    let mut base = None;
+    let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
+    let mut before = None;
+    let mut min_seen = None;
+    'scan: loop {
+        let (items, next) = reader.previous_page(before, 256).await?;
+        for item in items.into_iter().rev() {
+            min_seen = Some(item.sequence);
+            order
+                .entry(item.admission_sequence)
+                .or_insert((item.recorded.run, item.recorded.revision));
+            match &item.recorded.fact {
+                Fact::RunAdmitted { .. } => {
+                    let source = reader.run_source(item.recorded.run).await?;
+                    if !matches!(source.spec.origin, RunOrigin::Local) {
+                        if !matches!(source.spec.backend, BackendSpec::Historical {}) {
+                            return Err(unsupported("historical-installation-backend"));
+                        }
+                        base = Some(ProjectScanBase::Snapshot {
+                            sequence: item.sequence,
+                            run: item.recorded.run,
+                        });
+                        break 'scan;
+                    }
+                }
+                Fact::StepPrepared {
+                    step,
+                    adjudications,
+                    ..
+                } if !adjudications.is_empty() => {
+                    let request = reader.request(item.recorded.run, *step).await?;
+                    if !request.adjudications.is_empty() {
+                        base = Some(ProjectScanBase::Request {
+                            sequence: item.sequence,
+                            run: item.recorded.run,
+                            request: Box::new(request),
+                        });
+                        break 'scan;
+                    }
+                }
+                Fact::ContextCompacted { baseline } => {
+                    base = Some(ProjectScanBase::Compacted {
+                        id: item.recorded.id,
+                        run: item.recorded.run,
+                        baseline: baseline.clone(),
+                    });
+                    break 'scan;
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = next else {
+            break;
+        };
+        before = Some(next);
+    }
+    Ok((base, order, min_seen))
+}
 
 pub(in crate::owner) fn validate_native_compaction_producer(
     enabled: bool,
@@ -91,12 +181,14 @@ pub(super) struct DriverModel {
     pub resources: ModelPreparationResources,
     pub execution: ExecutionIdentity,
     pub cancellation: CancellationToken,
+    pub activation_stop: CancellationToken,
     pub cleanup: Evidence,
     pub workers: TaskTracker,
     pub original_cleanup: original::OriginalModelCleanup,
     pub conversation: Arc<std::sync::Mutex<Option<maka_model::Conversation>>>,
     pub replay_cache: replay_cache::ReplayCache,
     pub handoffs: Arc<PromptHandoffs>,
+    pub video_view_enabled: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -105,6 +197,15 @@ pub(super) struct DriverModel {
 pub(super) enum PrepareStepFor {
     Publication,
     Dispatch,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayFrozenFields {
+    #[serde(default)]
+    notifications: Vec<FrozenNotification>,
+    #[serde(default)]
+    recovered_cells: Vec<FrozenCellKnowledge>,
 }
 
 #[derive(Default)]
@@ -130,6 +231,8 @@ struct InheritedHistory {
     previous_checkpoint_id: Option<String>,
     last_mcp_tools: LastMcpTools,
 }
+
+type PreloadedContents = Arc<BTreeMap<ContentRef, Arc<[u8]>>>;
 
 struct CompactedTailState {
     baseline: ContentRef,
@@ -247,7 +350,7 @@ struct FrozenSystem {
     sources: Vec<SourceRevision>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FrozenNotification {
     cell: maka_agent_facts::cells::CellId,
@@ -534,6 +637,16 @@ struct ItemContinuation {
 }
 
 impl DriverModel {
+    pub(super) fn media_projection(
+        &self,
+        modalities: maka_agent_facts::configuration::InputModalities,
+    ) -> preparation::MediaProjection {
+        preparation::MediaProjection::new(
+            modalities,
+            self.video_view_enabled && !modalities.video && modalities.image,
+        )
+    }
+
     async fn summary_instruction(
         &self,
         view: &RunView,
@@ -734,7 +847,6 @@ impl DriverModel {
             let candidate_prefix = if preflight.is_none()
                 && !matches!(mode, Preparation::Prefix { .. })
                 && view.terminal.is_none()
-                && view.cells.is_empty()
                 && view.external.is_none()
             {
                 self.replay_cache
@@ -901,7 +1013,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.allows_image_input(),
+                                self.media_projection(model.input_modalities()),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -944,7 +1056,7 @@ impl DriverModel {
                             notification_through,
                             notice,
                             knowledge.as_ref(),
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             &mut messages,
                         )
                         .await?;
@@ -1118,6 +1230,21 @@ impl DriverModel {
             } else {
                 None
             };
+            let inherited_wire = if !summary && matches!(target, PrepareStepFor::Dispatch) {
+                self.replay_cache
+                    .inherited_wire
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(|| {
+                        (matches!(mode, Preparation::Initial) && view.run == self.execution.run_id)
+                            .then(|| self.handoffs.take(&view.spec.owner, &view.spec.session_id))
+                            .flatten()
+                            .and_then(|handoff| handoff.wire)
+                    })
+            } else {
+                None
+            };
             let reusable_wire = if let Some(snapshot) = &shared_snapshot
                 && !summary
                 && preflight.is_none()
@@ -1136,8 +1263,8 @@ impl DriverModel {
                     previous_checkpoint_id.as_deref(),
                     model,
                 )?;
-                let prior = match (&mode, cached_wire) {
-                    (Preparation::ToolContinuation { attempt }, Some(cached)) => {
+                let prior = match (&mode, cached_wire, inherited_wire) {
+                    (Preparation::ToolContinuation { attempt }, Some(cached), _) => {
                         match cached.take() {
                             Some((previous, _metadata)) => previous
                                 .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
@@ -1145,31 +1272,95 @@ impl DriverModel {
                             None => None,
                         }
                     }
+                    (Preparation::Initial, _, Some(cached)) => match cached.take() {
+                        Some((previous, _metadata)) => {
+                            let encoding = maka_model::WireEncoding::new(
+                                settings.language,
+                                settings.provider,
+                                settings.options,
+                                &definitions,
+                            )?;
+                            previous
+                                .extend(
+                                    &view.spec.owner,
+                                    &view.spec.session_id,
+                                    encoding.codec(),
+                                    snapshot,
+                                )
+                                .await?
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
-                #[cfg(test)]
-                if matches!(mode, Preparation::ToolContinuation { .. }) {
-                    let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
-                    if prior.is_some() {
-                        stats.wire_hits += 1;
-                    } else {
-                        stats.wire_misses += 1;
-                    }
-                }
-                if prior.is_some()
-                    || matches!(
-                        mode,
-                        Preparation::Initial | Preparation::ToolContinuation { .. }
-                    )
-                {
-                    snapshot.prepare_chat_wire(&mut prompt, &settings, &definitions, prior, &self.cancellation)
+                let prepared = if matches!(
+                    mode,
+                    Preparation::Initial | Preparation::ToolContinuation { .. }
+                ) {
+                    if let Some(wire) = snapshot
+                        .prepare_chat_wire(
+                            &mut prompt,
+                            &settings,
+                            &definitions,
+                            prior,
+                            &self.cancellation,
+                        )
                         .await?
-                        .map(|wire| (scope, wire))
+                        && let Some(logical_root) = snapshot.prefix_identity(wire.messages()).await?
+                    {
+                        Some((scope, wire, logical_root))
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                #[cfg(test)]
+                match mode {
+                    Preparation::ToolContinuation { .. } => {
+                        let hit = prepared
+                            .as_ref()
+                            .is_some_and(|(_, wire, _)| wire.reused_messages() > 0);
+                        let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                        if hit {
+                            stats.wire_hits += 1;
+                        } else {
+                            stats.wire_misses += 1;
+                        }
+                        replay_cache::record_session_prefix_stat(
+                            &self.execution.session_id,
+                            |s| {
+                                if hit {
+                                    s.wire_hits += 1;
+                                } else {
+                                    s.wire_misses += 1;
+                                }
+                            },
+                        );
+                    }
+                    Preparation::Initial => {
+                        let reused = prepared
+                            .as_ref()
+                            .map_or(0, |(_, wire, _)| wire.reused_messages());
+                        if reused > 0 {
+                            let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                            stats.inherited_wire_hits += 1;
+                            stats.inherited_wire_reused_messages = reused;
+                            replay_cache::record_session_prefix_stat(
+                                &self.execution.session_id,
+                                |s| {
+                                    s.inherited_wire_hits += 1;
+                                    s.inherited_wire_reused_messages = reused;
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
                 }
+                prepared
             } else {
                 drop(cached_wire);
+                drop(inherited_wire);
                 None
             };
             let needs_responses_confirm = self
@@ -1256,6 +1447,7 @@ impl DriverModel {
                 .await?;
                 }
             }
+            let shared_snapshot = shared_snapshot.filter(|_| !prompt.has_rewritten_media());
             let shared = shared_snapshot.is_some();
             let (prompt_content, chunks, media, layout, cleanup) = match shared_snapshot {
                 Some(snapshot) => snapshot.freeze(&self.resources, &self.cancellation).await?,
@@ -1266,8 +1458,9 @@ impl DriverModel {
                     &self.cancellation,
                 )
                 .await?,
-            }.into_parts();
-            retain_prompt &= media.is_empty();
+            }
+            .into_parts();
+            retain_prompt &= shared || media.is_empty();
             if !shared {
                 let cleanup_evidence = self.cleanup.clone();
                 self.workers.spawn(async move {
@@ -1335,7 +1528,7 @@ impl DriverModel {
                 "resumeModel": summary_options.resume_model,
                 "routeIdentity": request.route_identity,
                 "requestCompression": model.provider.request_compression,
-                "modelInputPolicy": {"vision": model.allows_image_input(), "imageInput": model.provider.image_input},
+                "modelInputPolicy": {"modalities": model.input_modalities(), "imageInput": model.provider.image_input},
                 "breakdown": request.context_breakdown,
                 "estimatedInputTokens":request.estimated_input_tokens,
                 "modelContext": request_context,
@@ -1406,9 +1599,17 @@ impl DriverModel {
                 protocol: PROTOCOL.into(),
                 protocol_version: VERSION,
             };
-            let next_wire = reusable_wire.map(|(scope, wire)| {
-                wire_prefix::StepWirePrefix::new(scope, wire, source_evidence, &spec, &frozen.layout)
-            }).transpose()?;
+            let next_wire = reusable_wire
+                .map(|(scope, wire, logical_root)| {
+                    wire_prefix::StepWirePrefix::new(
+                        scope,
+                        wire,
+                        source_evidence,
+                        &spec,
+                        logical_root,
+                    )
+                })
+                .transpose()?;
             let step_launch = match (summary, matches!(target, PrepareStepFor::Dispatch), bound_config) {
                 (false, true, Some(config)) => Some(Box::new(PreparedStepLaunch {
                     step: spec.step,
@@ -1716,7 +1917,7 @@ impl DriverModel {
                                 reader,
                                 claim.source.execution.run_id,
                                 view.spec.language,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                             )
@@ -1727,7 +1928,7 @@ impl DriverModel {
                             self.canonical_messages(
                                 target,
                                 &before,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 view.spec.language,
                                 &mut messages,
                             )
@@ -1745,7 +1946,6 @@ impl DriverModel {
                     && !matches!(input, RunInput::Continuation { .. })
                     && view.run == self.execution.run_id
                     && view.terminal.is_none()
-                    && view.cells.is_empty()
                     && view.external.is_none()
                     && view.replans.is_empty();
                 let target_digest = prompt_prefix_eligible
@@ -1790,7 +1990,7 @@ impl DriverModel {
                             reader,
                             view,
                             prefix_attempt,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             &mut ignored_system,
                             &mut messages,
                             prev.covered_through,
@@ -1804,7 +2004,12 @@ impl DriverModel {
                         )
                         .await?;
                     tail = replayed_tail;
-                    Some((prev.covered_through, recorded_after, allowed_attempts))
+                    Some((
+                        prev.covered_through,
+                        recorded_after,
+                        allowed_attempts,
+                        prev.last_mcp_tools,
+                    ))
                 } else {
                     system = self.cached_spec_system(view).await?;
                     if !matches!(input, RunInput::Continuation { .. }) {
@@ -1827,12 +2032,12 @@ impl DriverModel {
                         )
                         .await?;
                     }
-                    let (checkpoint, replayed_tail, _, compacted_tail) = self
+                    let (checkpoint, replayed_tail, last_mcp_tools, compacted_tail) = self
                         .project_history(
                             target,
                             reader,
                             prefix_attempt,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             view.spec.language,
                             &mut messages,
                         )
@@ -1846,12 +2051,14 @@ impl DriverModel {
                                 compacted.covered_through,
                                 compacted.recorded,
                                 compacted.allowed_attempts,
+                                last_mcp_tools,
                             ))
                     })
                 };
                 if prompt_prefix_eligible
                     && let Some(target_digest) = target_digest
-                    && let Some((covered_through, recorded_after, allowed_attempts)) = seed_state
+                    && let Some((covered_through, recorded_after, allowed_attempts, last_mcp_tools)) =
+                        seed_state
                 {
                     self.seed_prompt_prefix(
                         view,
@@ -1865,7 +2072,7 @@ impl DriverModel {
                         &tail,
                         recorded_after,
                         allowed_attempts,
-                        None,
+                        last_mcp_tools,
                     )
                     .await?;
                 }
@@ -1897,7 +2104,7 @@ impl DriverModel {
                         reader,
                         view,
                         prefix_attempt,
-                        model.allows_image_input(),
+                        model.input_modalities(),
                         &mut system,
                         &mut messages,
                         after,
@@ -1911,7 +2118,6 @@ impl DriverModel {
                     && !matches!(input, RunInput::Continuation { .. })
                     && view.run == self.execution.run_id
                     && view.terminal.is_none()
-                    && view.cells.is_empty()
                     && view.external.is_none()
                     && view.replans.is_empty();
                 let target_digest = prompt_prefix_eligible
@@ -1956,7 +2162,7 @@ impl DriverModel {
                                 reader,
                                 view,
                                 prefix_attempt,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                                 0,
@@ -2013,7 +2219,7 @@ impl DriverModel {
                                         reader,
                                         claim.source.execution.run_id,
                                         view.spec.language,
-                                        model.allows_image_input(),
+                                        model.input_modalities(),
                                         &mut system,
                                         &mut messages,
                                     )
@@ -2023,7 +2229,7 @@ impl DriverModel {
                                     self.canonical_messages(
                                         target,
                                         &source_evidence.cut,
-                                        model.allows_image_input(),
+                                        model.input_modalities(),
                                         view.spec.language,
                                         &mut messages,
                                     )
@@ -2036,7 +2242,7 @@ impl DriverModel {
                             reader,
                             view,
                             input,
-                            model.allows_image_input(),
+                            model.input_modalities(),
                             false,
                             Some(&mut last_mcp_tools),
                             &mut messages,
@@ -2048,7 +2254,7 @@ impl DriverModel {
                                 reader,
                                 view,
                                 prefix_attempt,
-                                model.allows_image_input(),
+                                model.input_modalities(),
                                 &mut system,
                                 &mut messages,
                                 0,
@@ -2200,7 +2406,7 @@ impl DriverModel {
                     && prev.source.current_revision <= source_evidence.current_revision
                     && prev.source.current.through_sequence
                         <= source_evidence.current.through_sequence
-                    && prev.allows_image_input == model.allows_image_input()
+                    && prev.input_modalities == model.input_modalities()
                     && prev.language == view.spec.language
                     && target_digest == Some(prev.target_digest.as_str())
                     && (if verified_from_snapshot {
@@ -2276,6 +2482,14 @@ impl DriverModel {
                 stats.last_prompt_start_after = None;
                 stats.last_prompt_covered_through = None;
             }
+            let hit = restored.is_some();
+            replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                if hit {
+                    s.prompt_hits += 1;
+                } else {
+                    s.prompt_misses += 1;
+                }
+            });
         }
         Ok(restored)
     }
@@ -2289,11 +2503,23 @@ impl DriverModel {
         }
     }
 
-    /// Keep this Run's last prompt prefix for the next Run of the session.
+    /// Keep this Run's last prompt and wire prefixes for the next Run of the session.
     pub(super) fn hand_off_prompt_prefix(&self) {
-        if let Some(prefix) = self.replay_cache.prompt_prefix.lock().unwrap().take() {
-            self.handoffs.put(prefix);
-        }
+        let prompt = self.replay_cache.prompt_prefix.lock().unwrap().take();
+        let wire = self
+            .replay_cache
+            .wire
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|cached| {
+                let (step_wire, permit) = cached.take()?;
+                let handoff = step_wire.into_handoff();
+                let bytes = handoff.heap_bytes();
+                self.resources
+                    .retain_idle_with_permit(handoff, bytes, Some(permit))
+            });
+        self.handoffs.put(prompt, wire);
     }
 
     /// Rebuild the history before a new Run from the previous Run's last prompt
@@ -2308,15 +2534,19 @@ impl DriverModel {
         target_digest: &str,
         cut: &maka_agent_state::session_history::HistoryCut,
     ) -> Result<Option<InheritedHistory>, RunError> {
-        let Some((prev, permit)) = self.handoffs.take(&view.spec.owner, &view.spec.session_id)
-        else {
+        let Some(handoff) = self.handoffs.take(&view.spec.owner, &view.spec.session_id) else {
+            return Ok(None);
+        };
+        if let Some(wire) = handoff.wire {
+            *self.replay_cache.inherited_wire.lock().unwrap() = Some(wire);
+        }
+        let Some((prev, permit)) = handoff.prompt.and_then(|prefix| prefix.take()) else {
             return Ok(None);
         };
         if prev.run == view.run
-            || prev.baseline.is_some()
             || !prev.stable_when_sealed
             || prev.target_digest != target_digest
-            || prev.allows_image_input != model.allows_image_input()
+            || prev.input_modalities != model.input_modalities()
             || prev.language != view.spec.language
             || prev.pinned != self.pinned_digest()?
             || prev.source.current.through_sequence > cut.through_sequence
@@ -2324,32 +2554,15 @@ impl DriverModel {
             return Ok(None);
         }
         let reader = HistorySource::live(&self.state, cut);
-        // A late fact of an earlier Run would be replayed inside that Run, ahead of
-        // the previous Run's messages. The prefix's own boundary must still exist.
-        let mut before = None;
-        let mut boundary = false;
-        loop {
-            let (items, next) = reader.previous_page(before, 256).await?;
-            let mut reached = false;
-            for item in &items {
-                if item.sequence <= prev.source.cut.through_sequence {
-                    reached = true;
-                } else if item.recorded.run != prev.run {
-                    return Ok(None);
-                }
-                boundary |= item.sequence == prev.source.current.through_sequence;
-            }
-            match next {
-                Some(next) if !reached => before = Some(next),
-                _ => break,
-            }
-        }
-        if !boundary
-            || self
-                .history
-                .capture_at(prev.source.current.through_sequence)
-                .await?
-                != prev.source.current
+        if !self
+            .history
+            .verify_single_run_tail(
+                cut,
+                prev.source.cut.through_sequence,
+                prev.run,
+                &prev.source.current,
+            )
+            .await?
         {
             return Ok(None);
         }
@@ -2380,6 +2593,7 @@ impl DriverModel {
         };
         let replay_cache::StepPromptPrefix {
             source,
+            covered_through,
             previous_checkpoint_id,
             recorded,
             last_emitted_attempt,
@@ -2395,10 +2609,10 @@ impl DriverModel {
             &reader,
             &prev_view,
             None,
-            model.allows_image_input(),
+            model.input_modalities(),
             &mut None,
             &mut builder,
-            0,
+            covered_through,
             source.current_revision,
             source.current_revision,
             recorded,
@@ -2415,6 +2629,9 @@ impl DriverModel {
                 .lock()
                 .unwrap()
                 .inherited_hits += 1;
+            replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                s.inherited_hits += 1;
+            });
         }
         Ok(Some(InheritedHistory {
             builder,
@@ -2442,9 +2659,7 @@ impl DriverModel {
         allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
         last_mcp_tools: LastMcpTools,
     ) -> Result<(), RunError> {
-        if !tail.cells.is_empty()
-            || tail.compaction_request.is_some()
-            || !recorded_after.cells.is_empty()
+        if tail.compaction_request.is_some()
             || !recorded_after.unfinished_provider_calls.is_empty()
             || view.attempts.iter().any(|(id, a)| {
                 allowed_attempts.contains(id)
@@ -2457,7 +2672,6 @@ impl DriverModel {
                     || t.prohibited_before_host.is_some()
                     || matches!(t.decision, Some(ToolDecision::Rejected { .. }))
             })
-            || messages.has_media()
         {
             return Ok(());
         }
@@ -2496,7 +2710,7 @@ impl DriverModel {
                 baseline: view.baseline.clone(),
                 covered_through,
                 target_digest,
-                allows_image_input: model.allows_image_input(),
+                input_modalities: model.input_modalities(),
                 language: view.spec.language,
                 system: system.cloned(),
                 previous_checkpoint_id: previous_checkpoint_id.map(str::to_owned),
@@ -2533,17 +2747,17 @@ impl DriverModel {
             let source = self.request_source(&frozen)?;
             async move { source.capture().await }
         });
-        let model = original
+        let mut model = original
             .await
             .map_err(|error| RunError::Internal(error.to_string()))??;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         if !same_adapter(binding.source(), &frozen.adapter)
             || preparation::route_identity(&model.provider)? != frozen.route_identity
         {
             return Err(unsupported("frozen-tool-model-route-changed"));
         }
-        let provenance: Value = self.decode(view.run, &request.provenance).await?;
-        validate_model_input_policy(&provenance, &model)?;
         let surface: CompositionSurface =
             self.decode(view.run, &request.composition.surface).await?;
         let recovery: FrozenRecovery = self
@@ -2592,7 +2806,7 @@ impl DriverModel {
         through: u64,
         notification: &maka_agent_state::cells::PendingNotification,
         knowledge: Option<&FrozenCellKnowledge>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<Vec<ContentRef>, RunError> {
         let (message, mut dependencies) = preparation::project_cell_notification_from(
@@ -2605,7 +2819,7 @@ impl DriverModel {
             },
             notification,
             view.spec.language,
-            vision,
+            self.media_projection(modalities),
             &self.resources,
             &self.cancellation,
         )
@@ -2624,7 +2838,7 @@ impl DriverModel {
                 knowledge.cell,
                 &knowledge.children,
                 view.spec.language,
-                vision,
+                self.media_projection(modalities),
                 &self.resources,
                 &self.cancellation,
             )
@@ -2711,7 +2925,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         input: &'a RunInput,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         steering: bool,
         last_mcp_tools: Option<&'a mut LastMcpTools>,
         messages: &'a mut preparation::PromptBuilder,
@@ -2777,7 +2991,7 @@ impl DriverModel {
                                 reader.media_source(scope.clone().into()),
                                 projected_content.as_ref(),
                                 view.spec.language,
-                                vision,
+                                self.media_projection(modalities),
                                 steering,
                                 None,
                                 &self.resources,
@@ -2807,7 +3021,7 @@ impl DriverModel {
                                     reader.media_source(scope.clone().into()),
                                     projected_content.as_ref(),
                                     view.spec.language,
-                                    vision,
+                                    self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
                                     &self.resources,
@@ -2859,6 +3073,39 @@ impl DriverModel {
             None => Ok(None),
         }
     }
+    fn decode_replay_frozen_bytes(
+        protocol: &str,
+        protocol_version: u32,
+        bytes: &[u8],
+    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+        if protocol != PROTOCOL || protocol_version != VERSION {
+            return Err(unsupported("frozen-input-protocol-version"));
+        }
+        let fields: ReplayFrozenFields = serde_json::from_slice(bytes)
+            .map_err(|_| unsupported("frozen-input-manifest-schema"))?;
+        Ok((fields.notifications, fields.recovered_cells))
+    }
+
+    async fn replay_frozen_fields(
+        &self,
+        reader: &HistorySource<'_>,
+        run: RunId,
+        request: &RequestSpec,
+    ) -> Result<(Vec<FrozenNotification>, Vec<FrozenCellKnowledge>), RunError> {
+        if request.protocol != PROTOCOL || request.protocol_version != VERSION {
+            return Err(unsupported("frozen-input-protocol-version"));
+        }
+        let fields: ReplayFrozenFields =
+            reader
+                .decode(run, &request.request)
+                .await
+                .map_err(|error| match error {
+                    RunError::Json(_) => unsupported("frozen-input-manifest-schema"),
+                    other => other,
+                })?;
+        Ok((fields.notifications, fields.recovered_cells))
+    }
+
     async fn frozen_input(
         &self,
         reader: &HistorySource<'_>,
@@ -3064,7 +3311,7 @@ impl DriverModel {
                 reader,
                 source_run,
                 original.spec.language,
-                model.allows_image_input(),
+                model.input_modalities(),
                 &mut system,
                 &mut messages,
             )
@@ -3153,13 +3400,13 @@ impl DriverModel {
         &'a self,
         target: ReplayTarget<'a>,
         cut: &'a maka_agent_state::session_history::HistoryCut,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
         Box::pin(async move {
             let reader = HistorySource::live(&self.state, cut);
-            self.project_history(target, &reader, None, vision, language, messages)
+            self.project_history(target, &reader, None, modalities, language, messages)
                 .await
                 .map(|(previous, _, last_mcp, _)| (previous, last_mcp))
         })
@@ -3170,27 +3417,11 @@ impl DriverModel {
         target: ReplayTarget<'a>,
         reader: &'a HistorySource<'_>,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         language: maka_agent_facts::language::Language,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<ProjectedHistory, RunError>> {
         Box::pin(async move {
-            enum Base {
-                Request {
-                    sequence: u64,
-                    run: RunId,
-                    request: Box<RequestSpec>,
-                },
-                Compacted {
-                    id: FactId,
-                    run: RunId,
-                    baseline: ContentRef,
-                },
-                Snapshot {
-                    sequence: u64,
-                    run: RunId,
-                },
-            }
             struct Frame<'reader, 'source: 'reader> {
                 reader: std::borrow::Cow<'reader, HistorySource<'source>>,
                 covered: u64,
@@ -3222,7 +3453,7 @@ impl DriverModel {
                                 target,
                                 snapshot,
                                 reader.source_path(),
-                                vision,
+                                modalities,
                                 language,
                                 messages,
                             )
@@ -3237,70 +3468,49 @@ impl DriverModel {
                             ));
                         }
                     }
-                    let mut base = None;
-                    let mut order = std::collections::BTreeMap::<u64, (RunId, u64)>::new();
-                    let mut before = None;
-                    let mut min_seen = None;
-                    'scan: loop {
-                        let (items, next) = reader.previous_page(before, 256).await?;
-                        for item in items.into_iter().rev() {
-                            min_seen = Some(item.sequence);
-                            order
-                                .entry(item.admission_sequence)
-                                .or_insert((item.recorded.run, item.recorded.revision));
-                            match &item.recorded.fact {
-                                Fact::RunAdmitted { .. } => {
-                                    let source = reader.run_source(item.recorded.run).await?;
-                                    if !matches!(source.spec.origin, RunOrigin::Local) {
-                                        if !matches!(
-                                            source.spec.backend,
-                                            BackendSpec::Historical {}
-                                        ) {
-                                            return Err(unsupported(
-                                                "historical-installation-backend",
-                                            ));
-                                        }
-                                        base = Some(Base::Snapshot {
-                                            sequence: item.sequence,
-                                            run: item.recorded.run,
-                                        });
-                                        break 'scan;
-                                    }
-                                }
-                                Fact::StepPrepared {
-                                    step,
-                                    adjudications,
-                                    ..
-                                } if !adjudications.is_empty() => {
-                                    let request = reader.request(item.recorded.run, *step).await?;
-                                    if !request.adjudications.is_empty() {
-                                        base = Some(Base::Request {
-                                            sequence: item.sequence,
-                                            run: item.recorded.run,
-                                            request: Box::new(request),
-                                        });
-                                        break 'scan;
-                                    }
-                                }
-                                Fact::ContextCompacted { baseline } => {
-                                    base = Some(Base::Compacted {
-                                        id: item.recorded.id,
-                                        run: item.recorded.run,
-                                        baseline: baseline.clone(),
-                                    });
-                                    break 'scan;
-                                }
-                                _ => {}
+                    let (base, mut order, min_seen) = if let Some((history, cut)) = reader.as_live()
+                    {
+                        let plan = history.project_base_plan(cut).await?;
+                        let (base, min_seen) = match plan.base {
+                            maka_agent_state::session_history::ProjectBase::None => (None, None),
+                            maka_agent_state::session_history::ProjectBase::Compacted {
+                                sequence,
+                                id,
+                                run,
+                                baseline,
+                            } => (
+                                Some(ProjectScanBase::Compacted { id, run, baseline }),
+                                Some(sequence),
+                            ),
+                            maka_agent_state::session_history::ProjectBase::Request {
+                                sequence,
+                                run,
+                                request,
+                            } => (
+                                Some(ProjectScanBase::Request {
+                                    sequence,
+                                    run,
+                                    request,
+                                }),
+                                Some(sequence),
+                            ),
+                            maka_agent_state::session_history::ProjectBase::Snapshot {
+                                sequence,
+                                run,
+                            } => (Some(ProjectScanBase::Snapshot { sequence, run }), Some(sequence)),
+                            maka_agent_state::session_history::ProjectBase::UnsupportedNonLocal {
+                                ..
+                            } => {
+                                return Err(unsupported("historical-installation-backend"));
                             }
-                        }
-                        let Some(next) = next else {
-                            break;
                         };
-                        before = Some(next);
-                    }
+                        (base, plan.order, min_seen)
+                    } else {
+                        scan_snapshot_base_plan(reader).await?
+                    };
                     let (covered, previous_checkpoint_id, compacted_baseline) = match base {
                         None => (None, None, None),
-                        Some(Base::Request {
+                        Some(ProjectScanBase::Request {
                             sequence,
                             run,
                             request,
@@ -3314,7 +3524,7 @@ impl DriverModel {
                                 None,
                             )
                         }
-                        Some(Base::Compacted { id, run, baseline }) => {
+                        Some(ProjectScanBase::Compacted { id, run, baseline }) => {
                             let capture = self
                                 .append_compacted(
                                     reader, run, &baseline, target, language, messages,
@@ -3323,32 +3533,39 @@ impl DriverModel {
                             let through = capture.current.through_sequence;
                             // A proactive summary can cover an earlier sequence than the
                             // ContextCompacted adoption fact; collect any tail items between.
-                            let mut cursor = min_seen;
-                            while let Some(bound) = cursor {
-                                if bound <= through.saturating_add(1) {
-                                    break;
+                            if let Some((history, cut)) = reader.as_live() {
+                                if min_seen.is_some_and(|bound| bound > through.saturating_add(1)) {
+                                    order = history.run_order_after(cut, through).await?;
                                 }
-                                let (items, next) = reader.previous_page(Some(bound), 256).await?;
-                                let mut done = false;
-                                for item in items.into_iter().rev() {
-                                    if item.sequence <= through {
-                                        done = true;
+                            } else {
+                                let mut cursor = min_seen;
+                                while let Some(bound) = cursor {
+                                    if bound <= through.saturating_add(1) {
                                         break;
                                     }
-                                    order
-                                        .entry(item.admission_sequence)
-                                        .or_insert((item.recorded.run, item.recorded.revision));
+                                    let (items, next) =
+                                        reader.previous_page(Some(bound), 256).await?;
+                                    let mut done = false;
+                                    for item in items.into_iter().rev() {
+                                        if item.sequence <= through {
+                                            done = true;
+                                            break;
+                                        }
+                                        order
+                                            .entry(item.admission_sequence)
+                                            .or_insert((item.recorded.run, item.recorded.revision));
+                                    }
+                                    if done {
+                                        break;
+                                    }
+                                    cursor = next;
                                 }
-                                if done {
-                                    break;
-                                }
-                                cursor = next;
                             }
                             let anchor = (frames.is_empty() && run == self.execution.run_id)
                                 .then_some(baseline);
                             (Some(through), Some(id.to_string()), anchor)
                         }
-                        Some(Base::Snapshot { sequence, run }) => {
+                        Some(ProjectScanBase::Snapshot { sequence, run }) => {
                             let nested = reader.nested(run).await?;
                             frames.push(Frame {
                                 reader: current,
@@ -3377,84 +3594,200 @@ impl DriverModel {
                 let single_current_run = frames.is_empty()
                     && compacted_baseline.is_some()
                     && order.values().all(|(run, _)| *run == self.execution.run_id);
-                for (admission, (run, through)) in order {
-                    let after = match covered {
-                        Some(covered) if admission <= covered => {
-                            reader.run_revision_through(run, covered).await?
-                        }
-                        _ => 0,
-                    };
-                    if after >= through {
-                        continue;
-                    }
-                    let source = reader.run_source(run).await?;
-                    if matches!(source.spec.backend, BackendSpec::Historical {}) {
-                        continue;
-                    }
-                    let view = reader.view(run).await?;
-                    if !covered.is_some_and(|covered| admission <= covered) {
-                        let input: RunInput = reader.decode(run, &view.spec.input).await?;
-                        self.project_message_input(
-                            reader,
-                            &view,
-                            &input,
-                            vision,
-                            false,
-                            Some(&mut last_mcp_tools),
-                            messages,
-                        )
-                        .await?;
-                    }
-                    let attempt = (run == self.execution.run_id)
-                        .then_some(prefix_attempt)
-                        .flatten();
-                    if single_current_run && run == self.execution.run_id {
-                        let (knowledge, recorded, allowed_attempts) = self
-                            .semantic_tail_from(
-                                target,
-                                reader,
-                                &view,
-                                attempt,
-                                vision,
-                                &mut None,
-                                messages,
-                                after,
-                                0,
-                                after,
-                                recovered::RecordedInputs::default(),
-                                None,
-                                std::collections::BTreeSet::new(),
-                                replay::FailureNote::Include,
-                                None,
+                if let Some((history, cut)) = reader.as_live() {
+                    const REPLAY_BATCH_RUNS: usize = 16;
+                    let ordered: Vec<(u64, RunId, u64)> = order
+                        .into_iter()
+                        .map(|(admission, (run, through))| (admission, run, through))
+                        .collect();
+                    let mut idx = 0;
+                    while idx < ordered.len() {
+                        let end = (idx + REPLAY_BATCH_RUNS).min(ordered.len());
+                        let mut batch = history
+                            .runs_replay_batch(
+                                cut,
+                                covered,
+                                ordered[idx..end].to_vec(),
+                                REPLAY_BATCH_BUDGET,
                             )
                             .await?;
-                        tail = knowledge;
-                        compacted_tail =
-                            compacted_baseline
-                                .as_ref()
-                                .map(|baseline| CompactedTailState {
-                                    baseline: baseline.clone(),
-                                    covered_through: after,
-                                    revision: view.revision,
-                                    recorded,
-                                    allowed_attempts,
+                        idx += batch.consumed.max(1);
+                        let raw_steps: Vec<_> = batch
+                            .entries
+                            .iter_mut()
+                            .map(|entry| std::mem::take(&mut entry.steps))
+                            .collect();
+                        let decoded_steps: Vec<BTreeMap<StepId, replay_cache::ReplayStep>> =
+                            if raw_steps.iter().any(|steps| !steps.is_empty()) {
+                                tokio::task::spawn_blocking(move || {
+                                    raw_steps
+                                        .into_iter()
+                                        .map(|steps| {
+                                            let mut map = BTreeMap::new();
+                                            for (step_id, step_data) in steps {
+                                                map.insert(
+                                                    step_id,
+                                                    Self::decode_batched_step(&step_data)?,
+                                                );
+                                            }
+                                            Ok::<_, RunError>(map)
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()
+                                })
+                                .await
+                                .map_err(|error| {
+                                    RunError::Internal(format!(
+                                        "replay batch decode task failed: {error}"
+                                    ))
+                                })??
+                            } else {
+                                vec![BTreeMap::new(); batch.entries.len()]
+                            };
+                        for (entry, mut step_cache) in batch.entries.into_iter().zip(decoded_steps)
+                        {
+                            let run = entry.run;
+                            let after = entry.after_revision;
+                            let view = entry.view;
+                            if let Some(input_bytes) = entry.input_bytes {
+                                let input: RunInput =
+                                    serde_json::from_slice(&input_bytes).map_err(RunError::Json)?;
+                                self.project_message_input(
+                                    reader,
+                                    &view,
+                                    &input,
+                                    modalities,
+                                    false,
+                                    Some(&mut last_mcp_tools),
+                                    messages,
+                                )
+                                .await?;
+                            }
+                            let facts: Vec<Arc<RecordedFact>> =
+                                entry.facts.into_iter().map(Arc::new).collect();
+                            let mut tool_calls = entry.tool_calls;
+                            let preloaded = (!entry.inline_contents.is_empty())
+                                .then(|| Arc::new(entry.inline_contents));
+                            let attempt = (run == self.execution.run_id)
+                                .then_some(prefix_attempt)
+                                .flatten();
+                            let (knowledge, recorded, allowed_attempts) = self
+                                .semantic_tail_with_caches(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    modalities,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    0,
+                                    after,
+                                    recovered::RecordedInputs::default(),
+                                    None,
+                                    std::collections::BTreeSet::new(),
+                                    replay::FailureNote::Include,
+                                    Some((0, facts.as_slice())),
+                                    &mut step_cache,
+                                    &mut tool_calls,
+                                    preloaded.as_ref(),
+                                )
+                                .await?;
+                            if single_current_run && run == self.execution.run_id {
+                                tail = knowledge;
+                                compacted_tail = compacted_baseline.as_ref().map(|baseline| {
+                                    CompactedTailState {
+                                        baseline: baseline.clone(),
+                                        covered_through: after,
+                                        revision: view.revision,
+                                        recorded,
+                                        allowed_attempts,
+                                    }
                                 });
-                    } else {
-                        let knowledge = self
-                            .semantic_tail(
-                                target,
+                            } else if run == self.execution.run_id {
+                                tail = knowledge;
+                            }
+                        }
+                    }
+                } else {
+                    for (admission, (run, through)) in order {
+                        let after = match covered {
+                            Some(covered) if admission <= covered => {
+                                reader.run_revision_through(run, covered).await?
+                            }
+                            _ => 0,
+                        };
+                        if after >= through {
+                            continue;
+                        }
+                        let source = reader.run_source(run).await?;
+                        if matches!(source.spec.backend, BackendSpec::Historical {}) {
+                            continue;
+                        }
+                        let view = reader.view(run).await?;
+                        if !covered.is_some_and(|covered| admission <= covered) {
+                            let input: RunInput = reader.decode(run, &view.spec.input).await?;
+                            self.project_message_input(
                                 reader,
                                 &view,
-                                attempt,
-                                vision,
-                                &mut None,
+                                &input,
+                                modalities,
+                                false,
+                                Some(&mut last_mcp_tools),
                                 messages,
-                                after,
-                                replay::FailureNote::Include,
                             )
                             .await?;
-                        if run == self.execution.run_id {
+                        }
+                        let attempt = (run == self.execution.run_id)
+                            .then_some(prefix_attempt)
+                            .flatten();
+                        if single_current_run && run == self.execution.run_id {
+                            let (knowledge, recorded, allowed_attempts) = self
+                                .semantic_tail_from(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    modalities,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    0,
+                                    after,
+                                    recovered::RecordedInputs::default(),
+                                    None,
+                                    std::collections::BTreeSet::new(),
+                                    replay::FailureNote::Include,
+                                    None,
+                                )
+                                .await?;
                             tail = knowledge;
+                            compacted_tail =
+                                compacted_baseline
+                                    .as_ref()
+                                    .map(|baseline| CompactedTailState {
+                                        baseline: baseline.clone(),
+                                        covered_through: after,
+                                        revision: view.revision,
+                                        recorded,
+                                        allowed_attempts,
+                                    });
+                        } else {
+                            let knowledge = self
+                                .semantic_tail(
+                                    target,
+                                    reader,
+                                    &view,
+                                    attempt,
+                                    modalities,
+                                    &mut None,
+                                    messages,
+                                    after,
+                                    replay::FailureNote::Include,
+                                )
+                                .await?;
+                            if run == self.execution.run_id {
+                                tail = knowledge;
+                            }
                         }
                     }
                 }
@@ -3489,7 +3822,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         mut source_run: RunId,
         language: maka_agent_facts::language::Language,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
     ) -> BoxFuture<'a, Result<(Option<String>, LastMcpTools), RunError>> {
@@ -3628,7 +3961,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             &input,
-                            vision,
+                            modalities,
                             false,
                             Some(&mut last_mcp_tools),
                             messages,
@@ -3641,7 +3974,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             after,
@@ -3664,7 +3997,7 @@ impl DriverModel {
                     inherit_prior_skills(&self.state, &history, cut.clone(), system).await?;
                 }
                 let (previous, mut last_mcp_tools) = self
-                    .canonical_messages(target, &cut, vision, language, messages)
+                    .canonical_messages(target, &cut, modalities, language, messages)
                     .await?;
                 for (prior, input) in ancestry.into_iter().rev() {
                     merge_input_skills(system, &input)?;
@@ -3672,7 +4005,7 @@ impl DriverModel {
                         reader,
                         &prior,
                         &input,
-                        vision,
+                        modalities,
                         false,
                         Some(&mut last_mcp_tools),
                         messages,
@@ -3684,7 +4017,7 @@ impl DriverModel {
                             reader,
                             &prior,
                             None,
-                            vision,
+                            modalities,
                             system,
                             messages,
                             0,
@@ -3707,7 +4040,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         after_revision: u64,
@@ -3720,7 +4053,7 @@ impl DriverModel {
                     reader,
                     view,
                     prefix_attempt,
-                    vision,
+                    modalities,
                     system,
                     messages,
                     after_revision,
@@ -3747,7 +4080,7 @@ impl DriverModel {
         reader: &'a HistorySource<'_>,
         view: &'a RunView,
         prefix_attempt: Option<ModelAttemptId>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         covered_through: u64,
@@ -3760,6 +4093,96 @@ impl DriverModel {
         prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
     ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
         Box::pin(async move {
+            let mut step_cache = BTreeMap::new();
+            let mut tool_calls = BTreeMap::new();
+            let mut preloaded: Option<Arc<BTreeMap<ContentRef, Arc<[u8]>>>> = None;
+            let mut batch_facts: Option<Vec<Arc<RecordedFact>>> = None;
+            let has_warm_history =
+                self.live_replay(reader, view.run) && self.replay_cache.has_history();
+            if recorded_after == 0
+                && prefetched.is_none()
+                && !has_warm_history
+                && view.revision > 64
+                && let Some((history, cut)) = reader.as_live()
+            {
+                let mut batch = history
+                    .runs_replay_batch(
+                        cut,
+                        None,
+                        vec![(0, view.run, view.revision)],
+                        REPLAY_BATCH_BUDGET,
+                    )
+                    .await?;
+                if let Some(entry) = batch.entries.pop() {
+                    step_cache = Self::decode_batched_steps(entry.steps).await?;
+                    tool_calls = entry.tool_calls;
+                    if !entry.inline_contents.is_empty() {
+                        preloaded = Some(Arc::new(entry.inline_contents));
+                    }
+                    batch_facts = Some(
+                        entry
+                            .facts
+                            .into_iter()
+                            .take_while(|fact| fact.revision <= view.revision)
+                            .map(Arc::new)
+                            .collect(),
+                    );
+                }
+            }
+            let effective_prefetched = match batch_facts.as_deref() {
+                Some(facts) => Some((0, facts)),
+                None => prefetched,
+            };
+            self.semantic_tail_with_caches(
+                target,
+                reader,
+                view,
+                prefix_attempt,
+                modalities,
+                system,
+                messages,
+                covered_through,
+                recorded_after,
+                start_after,
+                base_recorded,
+                last_emitted_attempt,
+                allowed_attempts,
+                failure_note,
+                effective_prefetched,
+                &mut step_cache,
+                &mut tool_calls,
+                preloaded.as_ref(),
+            )
+            .await
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Incremental semantic replay extends an exact prior frontier and reuses per-run step and tool-call caches"
+    )]
+    fn semantic_tail_with_caches<'a>(
+        &'a self,
+        target: ReplayTarget<'a>,
+        reader: &'a HistorySource<'_>,
+        view: &'a RunView,
+        prefix_attempt: Option<ModelAttemptId>,
+        modalities: maka_agent_facts::configuration::InputModalities,
+        system: &'a mut Option<SystemPrompt>,
+        messages: &'a mut preparation::PromptBuilder,
+        covered_through: u64,
+        recorded_after: u64,
+        start_after: u64,
+        base_recorded: recovered::RecordedInputs,
+        last_emitted_attempt: Option<ModelAttemptId>,
+        allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+        failure_note: replay::FailureNote,
+        prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
+        step_cache: &'a mut BTreeMap<StepId, replay_cache::ReplayStep>,
+        tool_calls: &'a mut BTreeMap<ToolKey, maka_agent_facts::model::ModelToolCall>,
+        preloaded: Option<&'a PreloadedContents>,
+    ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
+        Box::pin(async move {
             let recorded = self
                 .recorded_inputs_from(
                     reader,
@@ -3768,6 +4191,8 @@ impl DriverModel {
                     recorded_after,
                     base_recorded,
                     prefetched,
+                    step_cache,
+                    tool_calls,
                 )
                 .await?;
             let mut replay = replay::TailReplay::new(
@@ -3776,10 +4201,13 @@ impl DriverModel {
                 reader,
                 view,
                 prefix_attempt,
-                vision,
+                modalities,
                 system,
                 messages,
                 recorded,
+                step_cache,
+                tool_calls,
+                preloaded,
                 failure_note,
             )
             .with_prefix_state(last_emitted_attempt, allowed_attempts);
@@ -3813,7 +4241,7 @@ impl DriverModel {
         through: u64,
         original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
         evidence: maka_agent_facts::tool_output::AcceptedToolResult,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
         inline_return: Option<&[u8]>,
     ) -> Result<maka_model::prompt::ToolOutput, RunError> {
         use maka_agent_facts::tool_output::AcceptedToolResult;
@@ -3834,7 +4262,7 @@ impl DriverModel {
                 result: Some(result),
                 ..
             } => {
-                self.returned_projection(reader, view, through, &result, inline_return, vision)
+                self.returned_projection(reader, view, through, &result, inline_return, modalities)
                     .await?
             }
             AcceptedToolResult::Operation {
@@ -3880,7 +4308,7 @@ impl DriverModel {
                     cell,
                     &evidence,
                     language,
-                    vision,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -3907,7 +4335,7 @@ impl DriverModel {
                     cell,
                     &knowledge.children,
                     language,
-                    vision,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4329,11 +4757,11 @@ impl DriverModel {
                 if cancellation.is_cancelled() {
                     return Err(RunError::Cancelled);
                 }
-                let prepared = match live_model {
+                let mut prepared = match live_model {
                     Some(prepared) => prepared,
                     None => source.capture().await?,
                 };
-                validate_model_input_policy(&provenance, &prepared)?;
+                validate_model_input_policy(&provenance, &mut prepared)?;
                 let binding = executor.binding(&prepared.provider)?;
                 if !same_adapter(binding.source(), &frozen.adapter) {
                     return Err(unsupported("model-adapter-changed"));
@@ -4949,7 +5377,9 @@ impl DriverModel {
         {
             return Err(unsupported("recovery-contract-version"));
         }
-        let model = self.request_source(frozen)?.capture().await?;
+        let mut model = self.request_source(frozen)?.capture().await?;
+        let provenance: Value = self.decode(view.run, &request.provenance).await?;
+        validate_model_input_policy(&provenance, &mut model)?;
         let binding = self.executor.binding(&model.provider)?;
         let Some(contract) = recovery.contract.as_ref() else {
             return Err(unsupported("provider-effects-or-unproved-adapter"));
@@ -5225,21 +5655,43 @@ async fn flush_assistant(
     Ok(())
 }
 
-fn validate_model_input_policy(
+fn validate_provider_input_policy(
     provenance: &Value,
-    model: &maka_agent_engine::PreparedModel,
+    provider: &mut maka_model::ProviderConfig,
 ) -> Result<(), RunError> {
     let original = provenance
         .get("modelInputPolicy")
         .ok_or_else(|| unsupported("original-model-input-policy"))?;
-    if original
-        != &json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input})
-    {
+    if original.get("modalities").is_some() {
+        if original
+            != &json!({"modalities": provider.input_modalities, "imageInput": provider.image_input})
+        {
+            return Err(super::driver::source_authority_changed(
+                "original model input policy changed",
+            ));
+        }
+        return Ok(());
+    }
+    // Pre-audio/video frozen requests recorded {"vision": capabilities.vision != Some(false), "imageInput": ...};
+    // preserve that exact original authority without granting audio/video modalities or Files API transport.
+    let legacy_vision = provider.capabilities.vision != Some(false);
+    if original != &json!({"vision": legacy_vision, "imageInput": provider.image_input}) {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",
         ));
     }
+    provider.input_modalities.image = legacy_vision;
+    provider.input_modalities.audio = false;
+    provider.input_modalities.video = false;
+    provider.media_transport = Default::default();
     Ok(())
+}
+
+fn validate_model_input_policy(
+    provenance: &Value,
+    model: &mut maka_agent_engine::PreparedModel,
+) -> Result<(), RunError> {
+    validate_provider_input_policy(provenance, &mut model.provider)
 }
 
 fn same_adapter(current: &SourceRevision, original: &SourceRevision) -> bool {
@@ -6161,5 +6613,140 @@ fn format_retry_diagnostic(error: &RunError, now_unix_ms: u64) -> String {
     {
         Some(ts) => format!("{base} (the service asks to retry after {ts})"),
         None => format!("{base} (the service asks to retry after more than 15 minutes)"),
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use maka_agent_facts::configuration::{
+        InputModalities, MediaTransportCapabilities, ModelCapabilities,
+    };
+    use maka_model::{ProviderConfig, ProviderKind};
+
+    fn sample_provider(
+        vision: Option<bool>,
+        modalities: InputModalities,
+        media_transport: MediaTransportCapabilities,
+    ) -> ProviderConfig {
+        ProviderConfig {
+            adapter: None,
+            connection_id: Some("conn-1".into()),
+            kind: ProviderKind::OpenaiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-6.3-astra".into(),
+            auth: maka_model::ProviderAuth::ApiKey("sk-test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            capabilities: ModelCapabilities {
+                vision,
+                ..Default::default()
+            },
+            image_input: None,
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: modalities,
+            media_transport,
+        }
+    }
+
+    #[test]
+    fn legacy_vision_policy_matches_capabilities_vision_and_survives_compaction_redispatch() {
+        let legacy_provenance = json!({
+            "modelInputPolicy": { "vision": true, "imageInput": null }
+        });
+        let legacy_route_baseline = preparation::route_identity(&sample_provider(
+            None,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            },
+            MediaTransportCapabilities::default(),
+        ))
+        .unwrap();
+
+        // Upgraded provider has explicit text-only modalities (image=false) + vision=None,
+        // plus newly enabled OpenAI Files API media_transport.
+        let mut adopted_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut adopted_provider).unwrap();
+        assert_eq!(
+            adopted_provider.input_modalities,
+            InputModalities {
+                image: true,
+                audio: false,
+                video: false,
+                pdf: false,
+            }
+        );
+        assert_eq!(
+            adopted_provider.media_transport,
+            MediaTransportCapabilities::default()
+        );
+        assert_eq!(
+            preparation::route_identity(&adopted_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Second dispatch after compaction keeps the original legacy provenance untouched,
+        // so fresh provider capture validates and reproduces the exact same route_identity.
+        let mut redispatch_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: true,
+                pdf: false,
+            },
+            MediaTransportCapabilities {
+                files_api: true,
+                server_video_read: true,
+                inline_video_file: false,
+            },
+        );
+        validate_provider_input_policy(&legacy_provenance, &mut redispatch_provider).unwrap();
+        assert_eq!(
+            preparation::route_identity(&redispatch_provider).unwrap(),
+            legacy_route_baseline
+        );
+
+        // Mismatched legacy vision (false vs capabilities.vision=None -> true) is rejected.
+        let mismatched = json!({
+            "modelInputPolicy": { "vision": false, "imageInput": null }
+        });
+        assert!(validate_provider_input_policy(&mismatched, &mut redispatch_provider).is_err());
+
+        // New modalities-format policy remains strict without relaxing to legacy semantics.
+        let modern_provenance = json!({
+            "modelInputPolicy": {
+                "modalities": { "image": false, "audio": false, "video": false, "pdf": false },
+                "imageInput": null
+            }
+        });
+        let mut audio_provider = sample_provider(
+            None,
+            InputModalities {
+                image: false,
+                audio: true,
+                video: false,
+                pdf: false,
+            },
+            MediaTransportCapabilities::default(),
+        );
+        assert!(validate_provider_input_policy(&modern_provenance, &mut audio_provider).is_err());
     }
 }

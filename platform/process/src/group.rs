@@ -101,6 +101,16 @@ impl Group {
     pub fn reaped(&self) -> bool {
         self.status.is_some()
     }
+    fn root_is_exited(&self) -> bool {
+        matches!(
+            waitid(
+                WaitId::Pid(self.pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ),
+            Ok(Some(_))
+        )
+    }
+
     pub fn interrupt(&mut self) -> io::Result<bool> {
         if self.status.is_some() {
             return Ok(false);
@@ -108,6 +118,8 @@ impl Group {
         match rustix::process::kill_process_group(self.pid, Signal::TERM) {
             Ok(()) => Ok(true),
             Err(rustix::io::Errno::SRCH) => Ok(false),
+            // macOS can reject signalling a group whose root is already a zombie.
+            Err(rustix::io::Errno::PERM) if self.root_is_exited() => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
@@ -143,17 +155,7 @@ impl Group {
                 // macOS can reject signalling a group whose root is already a
                 // zombie. This is only a signal result; wait still reaps the
                 // root and independently confirms that every group member left.
-                Err(rustix::io::Errno::PERM)
-                    if matches!(
-                        waitid(
-                            WaitId::Pid(self.pid),
-                            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-                        ),
-                        Ok(Some(_))
-                    ) =>
-                {
-                    false
-                }
+                Err(rustix::io::Errno::PERM) if self.root_is_exited() => false,
                 Err(error) => return Err(error.into()),
             };
             self.signalled = true;

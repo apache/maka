@@ -185,11 +185,25 @@ pub struct ScrollbarProps {
     pub accessibility_label: Prop<Option<SharedString>>,
 }
 
-/// A thumb's drag, from the grant to the release.
+/// A thumb's drag, from the grant to the release. It holds the thumb's
+/// place on the rail, not the target's offset: a list that measures the
+/// rows it scrolls to changes its content's length mid-drag, and the
+/// offset of the same place on the rail changes with it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Drag {
-    /// The target's offset along the axis when it started.
+    /// Where the thumb started along the rail when it started.
     from: f32,
+    /// Where the pointer has put the thumb's start along the rail since.
+    at: f32,
+}
+
+impl Drag {
+    fn at(position: f32) -> Self {
+        Self {
+            from: position,
+            at: position,
+        }
+    }
 }
 
 /// The bar's fade toward shown (`1`) or hidden (`0`), as `gpui-base`'s
@@ -353,14 +367,30 @@ impl Ctl {
         self.metrics.set(Some(ScrollEvent { offset: to, ..now }));
     }
 
+    /// Converts `motion.idle` (milliseconds) into a `Duration`; returns
+    /// `None` when `idle` is `+Infinity` or overflows `Duration` so the bar
+    /// stays shown instead of panicking.
+    fn idle_delay(idle: f64) -> Option<Duration> {
+        if idle.is_nan() || idle <= 0.0 {
+            return Some(Duration::ZERO);
+        }
+        Duration::try_from_secs_f64(idle / 1000.0).ok()
+    }
+
     /// Something kept the bar shown: it hides `motion.idle` after the last.
     fn touch(self) {
         if !self.active.get_untracked() {
             self.active.set(true);
         }
-        let idle = self.motion.get_untracked().idle.max(0.0);
-        let delay = Duration::from_secs_f64(idle / 1000.0);
-        if self.deadline.replace(Some(now() + delay)).is_none() {
+        let Some(delay) = Self::idle_delay(self.motion.get_untracked().idle) else {
+            self.deadline.replace(None);
+            return;
+        };
+        let Some(deadline) = now().checked_add(delay) else {
+            self.deadline.replace(None);
+            return;
+        };
+        if self.deadline.replace(Some(deadline)).is_none() {
             self.hide_after(delay);
         }
     }
@@ -464,31 +494,42 @@ impl Ctl {
     fn press_track(self, at: Point<Points>) {
         let along = at.along(self.axis).0 - self.rail_origin.get().along(self.axis).0;
         let thumb = untracked(|| self.thumb());
-        let offset = self.offset_at(along - thumb / 2.0);
-        self.drag.set(Some(Drag { from: offset }));
-        self.scroll_to(offset);
+        let travel = untracked(|| (self.rail.get() - thumb).max(0.0));
+        let position = (along - thumb / 2.0).clamp(0.0, travel);
+        self.drag.set(Some(Drag::at(position)));
+        self.scroll_to(self.offset_at(position));
     }
 
     /// A press on the thumb: a drag moves it by the pointer's offset.
     fn press_thumb(self) {
-        let from = untracked(|| self.along()).map_or(0.0, |(_, _, o)| o);
-        self.drag.set(Some(Drag {
-            from: from.clamp(0.0, untracked(|| self.range())),
-        }));
+        let position = untracked(|| self.position());
+        self.drag.set(Some(Drag::at(position)));
     }
 
-    /// The drag moved `delta` points along the axis.
+    /// The drag moved `delta` points along the axis: the thumb goes as far
+    /// from where it started, under the pointer, and the target to the
+    /// offset of that place on the rail.
     fn drag_by(self, delta: f32) {
         let Some(drag) = self.drag.get_untracked() else {
             return;
         };
-        let (travel, range) =
-            untracked(|| ((self.rail.get() - self.thumb()).max(0.0), self.range()));
+        let travel = untracked(|| (self.rail.get() - self.thumb()).max(0.0));
         if travel <= 0.0 {
             return;
         }
-        let offset = (drag.from + delta * range / travel).clamp(0.0, range);
-        self.scroll_to(offset);
+        let at = (drag.from + delta).clamp(0.0, travel);
+        self.drag.set(Some(Drag { at, ..drag }));
+        self.scroll_to(self.offset_at(at));
+    }
+
+    /// The target's content changed its length mid-drag (a list measured
+    /// the rows the drag scrolled to): the same offset is another place on
+    /// the rail now, so the target goes to the offset of the place the
+    /// pointer holds the thumb at, and the thumb stays under it.
+    fn hold_drag(self) {
+        if let Some(drag) = self.drag.get_untracked() {
+            self.scroll_to(self.offset_at(drag.at));
+        }
     }
 
     fn release(self) {
@@ -552,6 +593,13 @@ pub fn Scrollbar(props: ScrollbarProps, _cx: Scope<NoEvent>) -> impl IntoElement
             }
         }
         ctl.metrics.set(Some(e));
+        let resized = before.is_some_and(|b| {
+            b.content_size.along(ctl.axis) != e.content_size.along(ctl.axis)
+                || b.size.along(ctl.axis) != e.size.along(ctl.axis)
+        });
+        if resized {
+            ctl.hold_drag();
+        }
         // A move (not the first report, nor a resize) shows the bar.
         if before.is_some_and(|b| b.offset != e.offset) {
             ctl.touch();

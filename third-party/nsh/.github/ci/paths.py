@@ -102,7 +102,10 @@ WORKFLOWS = {
     # out.
     "ios.yml": {
         "packages": ["nsh-platform-ios", "nsh-ios-host", "nsh-ios-app", "nsh-extra"],
-        "files": [],
+        "files": [
+            "examples/gallery/fonts/**",
+            "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+        ],
         "target_os": "ios",
     },
     "android.yml": {
@@ -118,11 +121,12 @@ WORKFLOWS = {
             "nsh-cli", "nsh-platform-web", "nsh-platform-apple", "nsh-platform-ios",
             "nsh-extra",
         ],
-        # `nsh test` runs the examples' tests.
+        # `nsh test` runs the examples' tests; the web runtime's unit tests run
+        # under Node's WASI.
         "files": [
             "examples/counter/**", "examples/gallery/**", "examples/gallery-rs/**",
             "examples/rust-exports/**", "examples/post-editor/**", "examples/tasks-rs/**",
-            "examples/extra/**",
+            "examples/extra/**", ".github/ci/wasi-test.mjs",
         ],
     },
 }

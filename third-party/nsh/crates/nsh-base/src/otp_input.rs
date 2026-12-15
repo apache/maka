@@ -161,14 +161,18 @@ pub enum OtpInputEvent {
 /// The methods of an [`OtpInput`]'s ref.
 pub struct OtpInputApi {
     field: ElementRef,
+    disabled: Prop<bool>,
 }
 
 #[methods]
 impl OtpInputApi {
     /// Takes the keyboard focus (showing the software keyboard), as a
-    /// press on the input does (`gpui-base`'s `OtpState::focus`).
+    /// press on the input does (`gpui-base`'s `OtpState::focus`). A disabled
+    /// input stays unfocused.
     pub fn focus(&self) {
-        self.field.focus();
+        if !self.disabled.get_untracked() {
+            self.field.focus();
+        }
     }
 }
 
@@ -296,7 +300,27 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     let focused = signal(false);
     let blink = Blink::new();
     let field_ref = element_ref();
-    cx.methods(OtpInputApi { field: field_ref });
+    let disabled = props.disabled;
+    cx.methods(OtpInputApi {
+        field: field_ref,
+        disabled,
+    });
+
+    // Turning disabled while focused drops the keyboard focus, hides the
+    // caret and stops blinking immediately so no platform can leave a stale
+    // focus or running blink animation behind.
+    effect(move || {
+        if disabled.get() {
+            untracked(move || {
+                blink.stop();
+                if focused.get() {
+                    focused.set(false);
+                    field_ref.blur();
+                    cx.emit(OtpInputEvent::Blur);
+                }
+            });
+        }
+    });
 
     // A code the app sets (or the own one) is the code edits apply to and
     // the field's text, unless it is a change the user made coming back:
@@ -335,8 +359,23 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             task.cancel();
         }
         let before = field.get_untracked();
-        let (deleted, inserted) = diff(&before, text);
         let shown = typed.get();
+        if disabled.get_untracked() {
+            if shown != before {
+                field.set(shown);
+            } else if shown != text {
+                // The binding's last value is the code already: go through
+                // `text` first, then back in a run of its own, so the field
+                // does not drift from the displayed code.
+                field.set(text.to_owned());
+                let task = spawn(async move {
+                    field.set(typed.get());
+                });
+                correction.replace(Some(task));
+            }
+            return;
+        }
+        let (deleted, inserted) = diff(&before, text);
         let next = edit(
             &shown,
             deleted,
@@ -378,19 +417,19 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             field.set(text.to_owned());
             let task = spawn(async move {
                 field.set(next.clone());
-                field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                if !disabled.get_untracked() {
+                    field_ref.set_selection(utf16_len(&next), utf16_len(&next));
+                }
             });
             correction.replace(Some(task));
         }
     };
 
     let (groups, group_class, group_style) = (props.groups, props.group_class, props.group_style);
-    let per_group = computed(move || {
+    let group_of = move |ix: usize| {
         let length = parts.length.get() as usize;
-        length
-            .div_ceil(group_count(length, groups.get() as usize))
-            .max(1)
-    });
+        group_index(ix, length, group_count(length, groups.get() as usize))
+    };
     // A terminal shows its own cursor at the input (`caret(false)`, no
     // width): on the cell that takes the next digit, where it goes.
     let group_frames = signal(Vec::new());
@@ -399,8 +438,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         let cell = parts
             .frames
             .with(|f: &Vec<Bounds<Points>>| f.get(ix).copied())?;
-        let group =
-            group_frames.with(|f: &Vec<Bounds<Points>>| f.get(ix / per_group.get()).copied())?;
+        let group = group_frames.with(|f: &Vec<Bounds<Points>>| f.get(group_of(ix)).copied())?;
         let metrics = text_metrics("", "0");
         let (width, height) = (metrics.width, metrics.height);
         let middle = |size: Points, step: Points| {
@@ -413,10 +451,9 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     });
     let cells = dynamic(move || {
         let length = parts.length.get() as usize;
-        let per_group = per_group.get();
         let mut rows: Vec<Vec<AnyElement>> = Vec::new();
         for ix in 0..length {
-            if ix % per_group == 0 {
+            if rows.len() <= group_of(ix) {
                 rows.push(Vec::new());
             }
             rows.last_mut().expect("a group").push(parts.cell(ix));
@@ -481,12 +518,18 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                     OtpInputValidationType::Alphanumeric => AutoCapitalize::Characters,
                 })
                 .masked(props.masked)
-                .disabled(props.disabled)
+                // A disabled field takes no edits either (the platforms' text
+                // fields stay editable under a disabled view).
+                .readonly(disabled)
+                .disabled(disabled)
                 .optional_label(props.accessibility_label)
                 .accessibility_described_by_target(props.accessibility_described_by)
                 .value(move || field.get())
                 .on_change(move |text: &str| changed(text))
                 .on_selection_change(move |selection: &Selection| {
+                    if disabled.get_untracked() {
+                        return;
+                    }
                     // The caret stays at the end: nothing is edited in the
                     // middle. A caret past the end is at the end of an
                     // edit not reported yet (AppKit tells of the caret
@@ -499,14 +542,21 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                     }
                 })
                 .on_focus(move || {
+                    if disabled.get_untracked() {
+                        field_ref.blur();
+                        return;
+                    }
                     focused.set(true);
                     blink.start(BLINK);
                     cx.emit(OtpInputEvent::Focus);
                 })
                 .on_blur(move || {
+                    let was_focused = focused.get_untracked();
                     focused.set(false);
                     blink.stop();
-                    cx.emit(OtpInputEvent::Blur);
+                    if was_focused {
+                        cx.emit(OtpInputEvent::Blur);
+                    }
                 }),
         )
 }
@@ -601,7 +651,12 @@ impl Cells {
                     // blinks natively.
                     Some(
                         when(
-                            move || !self.terminal && self.focused.get() && self.active() == ix,
+                            move || {
+                                !self.terminal
+                                    && self.focused.get()
+                                    && !self.disabled.get()
+                                    && self.active() == ix
+                            },
                             move || {
                                 view()
                                     .app_class(self.caret_class)
@@ -621,6 +676,19 @@ impl Cells {
 /// `OtpInput::resolved_groups`): at least one, at most one per cell.
 fn group_count(length: usize, requested: usize) -> usize {
     requested.max(1).min(length.max(1))
+}
+
+/// The group cell `ix` of `length` falls in when they are split into `count`
+/// groups as evenly as they go: the first `length % count` groups take one
+/// cell more, so 4 cells in 3 groups are 2 + 1 + 1, never 2 + 2 + 0.
+fn group_index(ix: usize, length: usize, count: usize) -> usize {
+    let count = count.max(1);
+    let (base, extra) = (length / count, length % count);
+    let wide = extra * (base + 1);
+    match ix < wide {
+        true => ix / (base + 1),
+        false => extra + (ix - wide) / base.max(1),
+    }
 }
 
 /// `c` as an ASCII digit: itself, or a full-width digit's (`０`–`９`, an
@@ -700,7 +768,9 @@ pub(crate) fn utf16_len(text: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{OtpInputValidationType, alphanumeric, diff, digit, echoed, group_count};
+    use super::{
+        OtpInputValidationType, alphanumeric, diff, digit, echoed, group_count, group_index,
+    };
 
     fn edit(shown: &str, deleted: usize, inserted: &str, length: usize) -> String {
         super::edit(
@@ -792,6 +862,23 @@ mod tests {
         assert_eq!(diff("1２", "13"), (1, "3"));
         // A secure field typed in again starts over.
         assert_eq!(diff("1234", "5"), (4, "5"));
+    }
+
+    #[test]
+    fn cells_split_evenly_over_the_groups() {
+        let split = |length: usize, groups: usize| {
+            let count = group_count(length, groups);
+            let mut sizes = vec![0; count];
+            for ix in 0..length {
+                sizes[group_index(ix, length, count)] += 1;
+            }
+            sizes
+        };
+        assert_eq!(split(4, 3), vec![2, 1, 1]);
+        assert_eq!(split(5, 4), vec![2, 1, 1, 1]);
+        assert_eq!(split(6, 2), vec![3, 3]);
+        assert_eq!(split(7, 3), vec![3, 2, 2]);
+        assert_eq!(split(6, 6), vec![1; 6]);
     }
 
     #[test]

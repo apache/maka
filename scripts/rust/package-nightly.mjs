@@ -40,6 +40,7 @@ import { licenseLines } from '../asf-license-headers.mjs';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
 import { buildCli, rustTarget, stageDesktopBundle } from './build-cli.mjs';
 import { buildV8 } from './build-v8.mjs';
+import { updaterArchiveMap } from './nightly-manifest.mjs';
 import { packV8 } from './v8-prebuilt.mjs';
 
 const run = promisify(execFile);
@@ -286,6 +287,7 @@ export function renderInnoSetupScript({
   setupBaseName,
   version,
   iconPath,
+  wizardSmallImagePath = null,
   channel = 'nightly',
 }) {
   assertChannel(channel, version);
@@ -317,12 +319,20 @@ export function renderInnoSetupScript({
     'OutputBaseFilename=' + esc(setupBaseName),
     'Compression=lzma2',
     'SolidCompression=yes',
-    'WizardStyle=modern',
+    'WizardStyle=modern dynamic',
     'CloseApplications=force',
     'ChangesEnvironment=yes',
     'UninstallDisplayIcon={app}\\maka-desktop-shell.exe',
     isRelease ? 'UninstallDisplayName=Maka' : 'UninstallDisplayName=Maka (Nightly)',
     ...(iconPath ? ['SetupIconFile=' + esc(iconPath)] : []),
+    ...(wizardSmallImagePath
+      ? [
+          'WizardSmallImageFile=' + esc(wizardSmallImagePath),
+          'WizardSmallImageFileDynamicDark=' + esc(wizardSmallImagePath),
+          'WizardSmallImageBackColor=clNone',
+          'WizardSmallImageBackColorDynamicDark=clNone',
+        ]
+      : []),
     '',
     '[Tasks]',
     'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked',
@@ -366,6 +376,18 @@ export function renderInnoSetupScript({
     "  if (Length(Paths) > 0) and (Paths[1] = ';') then Delete(Paths, 1, 1);",
     "  if (Length(Paths) > 0) and (Paths[Length(Paths)] = ';') then Delete(Paths, Length(Paths), 1);",
     "  RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Paths);",
+    'end;',
+    '',
+    'procedure InitializeWizard();',
+    'var ExtraOffset: Integer;',
+    'begin',
+    '  { TNewCheckListBox derives checkbox indent from the unscaled 13px OBM_CHECKBOXES bitmap,',
+    '    while native UXTheme paints DPI-scaled checkboxes; compensate Offset at >100% DPI. }',
+    '  ExtraOffset := ScaleX(13) - 13;',
+    '  if ExtraOffset > 0 then begin',
+    '    WizardForm.TasksList.Offset := WizardForm.TasksList.Offset + ExtraOffset;',
+    '    WizardForm.RunList.Offset := WizardForm.RunList.Offset + ExtraOffset;',
+    '  end;',
     'end;',
     '',
     'procedure CurStepChanged(CurStep: TSetupStep);',
@@ -576,6 +598,7 @@ export async function packageNightly({
 
       const issPath = join(stage, 'Maka.iss');
       const iconPath = join(repositoryRoot, 'products/maka/desktop-shell/maka.ico');
+      const wizardSmallImagePath = join(repositoryRoot, 'assets/logo.png');
       const setupBaseName = installerName.replace(/\.exe$/iu, '');
       await writeFile(
         issPath,
@@ -585,6 +608,7 @@ export async function packageNightly({
           setupBaseName,
           version,
           iconPath: existsSync(iconPath) ? iconPath : null,
+          wizardSmallImagePath,
           channel,
         }),
         'utf8',
@@ -881,7 +905,7 @@ export async function packNightlyNpmLaunchers({
 }
 
 export async function smokeTestBuiltBinaries({ binary, shell, worker }) {
-  for (const exe of [binary, shell, worker]) {
+  for (const exe of [binary, ...(shell ? [shell] : []), worker]) {
     await run(exe, ['--version'], { timeout: 15_000, windowsHide: true });
   }
   const stage = await mkdtemp(join(tmpdir(), 'maka-smoke-'));
@@ -914,6 +938,49 @@ export async function smokeTestBuiltBinaries({ binary, shell, worker }) {
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
+}
+
+async function stageHeadlessLinux(binary, stage) {
+  const dir = join(stage, 'maka');
+  await mkdir(dir, { recursive: true });
+  // The desktop Cargo build uses the same output names in the shared target directory.
+  for (const [src, name] of [
+    [binary, 'maka'],
+    [join(dirname(binary), 'maka-python-worker'), 'maka-python-worker'],
+  ]) {
+    const dst = join(dir, name);
+    await copyFile(src, dst, constants.COPYFILE_FICLONE);
+    await chmod(dst, 0o755);
+  }
+}
+
+async function packageHeadlessLinux({ stage, archiveName, notices, output, repositoryRoot }) {
+  const dir = join(stage, 'maka');
+  const cli = join(dir, 'maka');
+  const worker = join(dir, 'maka-python-worker');
+  for (const dst of [cli, worker]) {
+    const { stdout } = await run('readelf', ['-d', dst], {
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    const needed = Array.from(stdout.matchAll(/\(NEEDED\)[^\n]*\[([^\]]+)\]/gu), ([, lib]) => lib);
+    console.log(`${dst} DT_NEEDED: ${needed.join(', ')}`);
+    const baseline =
+      /^(?:lib(?:c|m|pthread|rt|dl|util|resolv|gcc_s|stdc\+\+)|ld-linux-(?:x86-64|aarch64))\.so\.\d+$/u;
+    for (const soname of needed) {
+      if (!baseline.test(soname)) {
+        throw new Error(`Headless Linux runtime ${dst} requires ${soname}`);
+      }
+    }
+  }
+  await copyLegal(repositoryRoot, notices, dir);
+  await run(cli, ['host', 'init', '--root', join(stage, 'root')], { timeout: 30_000 });
+  await run(cli, ['terminal-shell', '--help'], { timeout: 15_000 });
+  await smokeTestBuiltBinaries({ binary: cli, worker });
+  const outDir = resolve(output);
+  await mkdir(outDir, { recursive: true });
+  const archive = join(outDir, archiveName);
+  await run('tar', ['-czf', archive, '-C', stage, 'maka']);
+  return archive;
 }
 
 async function assembleNotices(repositoryRoot, v8NoticesText, outPath) {
@@ -992,15 +1059,45 @@ export async function buildAndPackageNightly({
       version,
     });
 
-    const { binary } = await buildCli({
+    const buildOptions = {
       profile: 'dist',
       target: triple,
       repositoryRoot,
       env: buildEnv,
-    });
+    };
 
     const noticesPath = join(stage, 'THIRD_PARTY_NOTICES.txt');
     await assembleNotices(repositoryRoot, v8.notices, noticesPath);
+    let headlessArchive;
+    let binary;
+    if (info.os === 'linux') {
+      const headless = await buildCli({ ...buildOptions, headless: true });
+      const headlessStage = join(stage, 'headless');
+      await stageHeadlessLinux(headless.binary, headlessStage);
+      const platform = `linux-${triple.split('-')[0]}-headless`;
+      const [desktop, archive] = await Promise.allSettled([
+        buildCli(buildOptions),
+        packageHeadlessLinux({
+          stage: headlessStage,
+          archiveName: updaterArchiveMap(channel, version)[platform],
+          notices: noticesPath,
+          output,
+          repositoryRoot,
+        }),
+      ]);
+      if (desktop.status === 'rejected' && archive.status === 'rejected') {
+        throw new AggregateError(
+          [desktop.reason, archive.reason],
+          'Linux distribution build failed',
+        );
+      }
+      if (desktop.status === 'rejected') throw desktop.reason;
+      if (archive.status === 'rejected') throw archive.reason;
+      binary = desktop.value.binary;
+      headlessArchive = archive.value;
+    } else {
+      ({ binary } = await buildCli(buildOptions));
+    }
 
     const produced = await packageNightly({
       target,
@@ -1012,6 +1109,7 @@ export async function buildAndPackageNightly({
       repositoryRoot,
       smoke: true,
     });
+    if (headlessArchive) produced.push(headlessArchive);
 
     let npmPackage = null;
     if (npmOutput) {

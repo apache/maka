@@ -46,6 +46,7 @@ import {
   isDark,
   radius,
   textTooltip,
+  PILL,
 } from './ui';
 
 export type ViewerImage = { uri: string; width: number; height: number; title: string };
@@ -65,7 +66,7 @@ const darkControlStyle = () =>
   ({
     ...controlStyle(),
     height: 36,
-    borderRadius: 18,
+    borderRadius: radius(PILL),
     alignItems: 'center',
   }) as const;
 const darkHoverStyle = { backgroundColor: DARK.line };
@@ -112,7 +113,7 @@ function createImageCanvas(
   image: () => GalleryImage,
   options: {
     inline?: boolean;
-    loaded?(size: ImageSize): void;
+    loaded?(size: ImageSize, resolvedUri?: string): void;
     failed(message: string): void;
   },
 ) {
@@ -272,7 +273,8 @@ function createImageCanvas(
               const originalUri = item().uri;
               const isHostAsset =
                 originalUri.startsWith('asset:/tool-image/') ||
-                originalUri.startsWith('asset:/attachment-image/');
+                originalUri.startsWith('asset:/attachment-image/') ||
+                originalUri.startsWith('asset:/remote-image/');
               const host = isHostAsset ? useHost() : null;
               const needsResolve = host !== null && typeof host.resolveImageUri === 'function';
               const resolved = signal<string | null>(needsResolve ? null : originalUri);
@@ -304,7 +306,7 @@ function createImageCanvas(
                       const unknown = !size();
                       measured.set({ uri: originalUri, ...dimensions });
                       if (unknown) reset(initialScale());
-                      options.loaded?.(dimensions);
+                      options.loaded?.(dimensions, resolved() ?? originalUri);
                     }}
                     onError={(reason) => {
                       if (alive && image().uri === originalUri) options.failed(reason.message);
@@ -335,7 +337,7 @@ function createImageCanvas(
 export function PreviewImageCanvas(props: {
   uri: string;
   title: string;
-  onLoad(size: ImageSize): void;
+  onLoad(size: ImageSize, resolvedUri?: string): void;
   onError(message: string): void;
 }) {
   const { Canvas } = createImageCanvas(() => ({ uri: props.uri, title: props.title }), {
@@ -405,25 +407,26 @@ export function ImageViewer(props: {
     alive = false;
     unbind();
   });
-  const headerStyle = {
-    position: 'absolute',
-    flexDirection: 'row',
-    gap: 16,
-    alignItems: 'center',
-    pointerEvents: 'box-none',
-    ...(ownTitleBar
-      ? {
-          top: 0,
-          left: 0,
-          right: 0,
-          minHeight: windowTitleBarHeight,
-          paddingTop: 6,
-          paddingBottom: 6,
-          paddingLeft: 16 + controlsLeft(true),
-          paddingRight: 16 + controlsRight(true),
-        }
-      : { top: 16, left: 16, right: 16 }),
-  } as const;
+  const headerStyle = () =>
+    ({
+      position: 'absolute',
+      flexDirection: 'row',
+      gap: 16,
+      alignItems: 'center',
+      pointerEvents: 'box-none',
+      ...(ownTitleBar
+        ? {
+            top: 0,
+            left: 0,
+            right: 0,
+            minHeight: windowTitleBarHeight,
+            paddingTop: 6,
+            paddingBottom: 6,
+            paddingLeft: 16 + controlsLeft(true),
+            paddingRight: 16 + controlsRight(true),
+          }
+        : { top: 16, left: 16, right: 16 }),
+    }) as const;
   return (
     <WindowDialog
       animation="none"
@@ -455,7 +458,7 @@ export function ImageViewer(props: {
             ]}
           />
         </If>
-        <View style={headerStyle}>
+        <View style={headerStyle()}>
           <View style={[{ flex: 1, gap: 4 }, { pointerEvents: 'none' }]}>
             <Text style={[{ ...captionTextStyle, color: DARK.text }, { numberOfLines: 1 }]}>
               {image().title}
@@ -551,7 +554,7 @@ export function ImageViewer(props: {
               justifyContent: 'center',
               gap: 4,
               padding: 4,
-              borderRadius: 24,
+              borderRadius: radius(24),
               backgroundColor: DARK.raised,
             }}
           >

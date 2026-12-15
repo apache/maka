@@ -187,13 +187,9 @@ impl Owner {
         ) {
             return rejected(CompactRejection::BackendUnavailable);
         }
-        if workspace::validate(
-            &self.workspace_roots,
-            &session.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .is_err()
+        if workspace::validate(&session.configuration.workspace, &self.managed_worktrees)
+            .await
+            .is_err()
         {
             return rejected(CompactRejection::WorkspaceChanged);
         }
@@ -374,9 +370,6 @@ impl super::driver::NativeDriver {
             ),
             contents,
         );
-        let statement =
-            self.state
-                .checkpoint_handoff(self.access.claim(), view.into(), baseline, admission)?;
         let _ordered = owner.runs.ordered(session).await;
         if metadata.archived
             || metadata.configuration.permission_basis() != view.spec.permission_basis
@@ -385,6 +378,10 @@ impl super::driver::NativeDriver {
                 "Session workspace or availability changed before model handoff".into(),
             ));
         }
+        let statement = self
+            .state
+            .checkpoint_handoff(self.access.claim(), view.into(), baseline, admission)
+            .await?;
         owner
             .store
             .write_session_metadata_with(

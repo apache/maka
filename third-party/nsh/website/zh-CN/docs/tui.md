@@ -91,6 +91,7 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 **原始按键事件。** 与桌面一致，获得焦点的自定义视图也能直接听到按键：`onKeyDown` / `onKeyUp`（Rust 视图的
 `on_key_down` / `on_key_up`）收到 `KeyEvent`，其中 `key` 是终端报告的逻辑按键（`a`、`A`、`ArrowLeft`、`Enter`），
 并带有终端报告的 `modifiers` 和 `repeat`。`code` 始终为空：终端不报告硬件按键身份，宿主也绝不根据按键输入的字符推断。
+`timestamp` 是宿主读到按键的时间，与触摸使用同一时钟：终端不随输入发送时间，因此宿主读到之前的延迟仍包含在内。
 `defaultPrevented` 是捕获规则（`capture_keys`）的决定，与应用 keymap 使用同一套规范快捷键匹配；被捕获的按键会被标记，
 不执行终端的默认行为，但监听者仍能听到。应用自己的快捷键保持优先，文本框和 Minibuffer 保留自己的按键。dialog（`Modal`）是
 键盘边界；sheet 是同一窗口内的浮层，其中的按键跟随声明它的视图，门户（overlay）同理，与桌面一致。

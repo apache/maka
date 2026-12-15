@@ -1553,6 +1553,172 @@ impl Motion {
     }
 }
 
+/// A settable animated value crossing between JS and Rust (TS:
+/// `AnimatedValue`).
+///
+/// Accepted by `#[class]` methods, `#[export]` functions and Rust component
+/// props via [`super::JsValue`], and returned back to JS as an
+/// `AnimatedValue`. While alive, it keeps the JS object (or Rust animation
+/// node) from being released so engine tasks and `ModuleCx` calls can update
+/// it directly with [`Self::set`] and [`Self::stop`] without crossing QuickJS
+/// per frame.
+#[derive(Clone)]
+pub struct AnimatedRef {
+    id: crate::animation::NodeId,
+    /// Retained JS `AnimatedValue` object when received from JS.
+    handle: Option<Rc<dyn super::CallbackHandle>>,
+    /// Kept Rust animation node when created from a Rust [`AnimatedValue`].
+    node: Option<LiveNode>,
+}
+
+impl AnimatedRef {
+    /// The node's id in the animation graph (0 if created from a disposed
+    /// Rust [`AnimatedValue`]).
+    pub fn id(&self) -> crate::animation::NodeId {
+        self.id
+    }
+
+    /// Sets the value at once, stopping any running animation on it.
+    ///
+    /// Takes effect on the engine thread (inside a `ModuleCx` call, an `async`
+    /// member, a `CallCx::start` task, or a Rust component) and batches with
+    /// other updates in the same turn. For a JS-created [`AnimatedValue`],
+    /// calling this outside the core panics, as other core actions do.
+    pub fn set(&self, value: f32) {
+        if self.id == 0 {
+            return;
+        }
+        let op = AnimationOp::Set {
+            node: self.id,
+            value,
+        };
+        if let Some(node) = &self.node {
+            node.act(op);
+        } else {
+            super::ambient::act(Action::Animation(op));
+        }
+    }
+
+    /// Stops any running animation on the value where it is.
+    ///
+    /// For a JS-created [`AnimatedValue`], calling this outside the core
+    /// panics, as other core actions do.
+    pub fn stop(&self) {
+        if self.id == 0 {
+            return;
+        }
+        let op = AnimationOp::Stop { node: self.id };
+        if let Some(node) = &self.node {
+            node.act(op);
+        } else {
+            super::ambient::act(Action::Animation(op));
+        }
+    }
+}
+
+impl From<AnimatedValue> for AnimatedRef {
+    fn from(value: AnimatedValue) -> Self {
+        match value.0.live() {
+            Some(node) => Self {
+                id: node.id(),
+                handle: None,
+                node: Some(node),
+            },
+            None => Self {
+                id: 0,
+                handle: None,
+                node: None,
+            },
+        }
+    }
+}
+
+impl PartialEq for AnimatedRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for AnimatedRef {}
+
+impl fmt::Debug for AnimatedRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AnimatedRef").field(&self.id).finish()
+    }
+}
+
+// SAFETY: only reports its retained JS handle when this is the sole Rc owner,
+// matching `Callback`'s `Trace` contract so QuickJS's cycle collector can
+// reclaim cycles without freeing shared handles.
+unsafe impl super::Trace for AnimatedRef {
+    fn trace(&self, tracer: &mut super::Tracer<'_>) {
+        if let Some(handle) = &self.handle
+            && Rc::strong_count(handle) == 1
+        {
+            tracer.mark(&**handle);
+        }
+    }
+}
+
+impl super::JsValue for AnimatedRef {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "import(\"nsh\").AnimatedValue".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        let id = value
+            .host()
+            .animated_value(value.raw())
+            .ok_or_else(|| value.expected("an AnimatedValue"))?;
+        let handle = value.host().retain(value.raw());
+        Ok(Self {
+            id,
+            handle,
+            node: None,
+        })
+    }
+
+    fn to_js<'a>(
+        &self,
+        host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        if let Some(handle) = &self.handle
+            && let Some(raw) = handle.value(host)
+        {
+            return Ok(super::JsOwned::new(host, raw));
+        }
+        if let Some(node) = &self.node {
+            return Ok(super::JsOwned::new(
+                host,
+                host.wrap_animated_value(self.id, Rc::new(node.clone()))?,
+            ));
+        }
+        Err(super::PropError(
+            "the animated value is no longer alive".into(),
+        ))
+    }
+}
+
+impl super::Ret for AnimatedValue {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "import(\"nsh\").AnimatedValue".into()
+    }
+
+    fn into_js<'a>(
+        self,
+        _host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Err(super::PropError(
+            "an AnimatedValue is returned from a function with `cx` or an `async` one, where Rust's reactive graph runs"
+                .into(),
+        ))
+    }
+
+    fn boxed(self) -> Box<dyn super::call::ToJs> {
+        Box::new(AnimatedRef::from(self))
+    }
+}
+
 /// A timing a component's prop takes (TS `{ duration?: number; easing?:
 /// Easing; delay?: number; frameRate?: number }`): the options of
 /// `AnimatedValue.timing` in `nsh/animated`, with its defaults (300 ms,
@@ -2167,5 +2333,57 @@ mod tests {
         // An easing's curve: both ends.
         let curve = super::super::sample_easing(Easing::EaseInOut, 5);
         assert_eq!((curve[0], curve[4], curve.len()), (0.0, 1.0, 5));
+    }
+
+    #[test]
+    fn animated_ref_keeps_rust_node_alive_and_declares_as_animated_value() {
+        let mut types = super::super::TsTypes::default();
+        assert_eq!(
+            <AnimatedRef as super::super::JsValue>::ts_type(&mut types),
+            "import(\"nsh\").AnimatedValue"
+        );
+        assert_eq!(
+            <AnimatedValue as super::super::Ret>::ts_type(&mut types),
+            "import(\"nsh\").AnimatedValue"
+        );
+
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let executor = Rc::new(Executor::default());
+        let (owner, (id, kept)) = super::super::reactive::create_root(|| {
+            let v = AnimatedValue::new(&executor, 0.5);
+            let r = AnimatedRef::from(v);
+            (r.id(), r)
+        });
+        assert_ne!(id, 0);
+        let _ = ops(&executor);
+
+        // Disposing the owner does not release the node while `AnimatedRef` holds it.
+        owner.dispose();
+        assert!(
+            ops(&executor)
+                .iter()
+                .all(|op| !matches!(op, AnimationOp::Release { .. }))
+        );
+
+        kept.set(0.75);
+        kept.stop();
+        assert_eq!(
+            ops(&executor),
+            vec![
+                AnimationOp::Set {
+                    node: id,
+                    value: 0.75,
+                },
+                AnimationOp::Stop { node: id },
+            ]
+        );
+
+        // Dropping the last `AnimatedRef` releases the node once.
+        let clone = kept.clone();
+        drop(kept);
+        assert!(ops(&executor).is_empty());
+        drop(clone);
+        assert_eq!(ops(&executor), vec![AnimationOp::Release { node: id }]);
     }
 }

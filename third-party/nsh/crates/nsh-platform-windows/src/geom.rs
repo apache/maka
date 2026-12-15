@@ -181,6 +181,16 @@ impl Mat4 {
         self.m[0][3] == 0.0 && self.m[1][3] == 0.0 && self.m[3][3] == 1.0
     }
 
+    /// True when it maps the plane z = 0 by pure 2D translation only (no
+    /// scale, rotation, skew, or perspective).
+    pub(crate) fn is_pure_translation(&self) -> bool {
+        self.is_affine()
+            && self.m[0][0] == 1.0
+            && self.m[0][1] == 0.0
+            && self.m[1][0] == 0.0
+            && self.m[1][1] == 1.0
+    }
+
     /// The plane's affine map as Direct2D's 3x2 matrix (exact when
     /// [`Mat4::is_affine`]; otherwise the perspective is dropped).
     pub(crate) fn to_3x2(self) -> Matrix3x2 {

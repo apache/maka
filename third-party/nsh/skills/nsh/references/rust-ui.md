@@ -373,7 +373,7 @@ fn header(routes: Signal<Vec<Route>>, title: impl IntoReactive<SharedString>) ->
         .child(text(title).font_weight(FontWeight::SEMIBOLD))
 }
 
-fn inbox(routes: Signal<Vec<Route>>) -> Screen {
+fn inbox(routes: Signal<Vec<Route>>) -> NavPage {
     nav_page().title("Inbox").header(header(routes, "Inbox")).child(
         scroll().flex_1().children((1..=5).map(move |id| {
             view()
@@ -384,7 +384,7 @@ fn inbox(routes: Signal<Vec<Route>>) -> Screen {
     )
 }
 
-fn message(routes: Signal<Vec<Route>>, id: u32) -> Screen {
+fn message(routes: Signal<Vec<Route>>, id: u32) -> NavPage {
     let title = format!("Message {id}");
     nav_page()
         .title(title.clone())

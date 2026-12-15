@@ -71,6 +71,19 @@ pub(crate) fn name(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn presentation_key(key: &str) -> Result<(), Error> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-:/@".contains(&c))
+    {
+        return Err(Error::Declaration(format!(
+            "invalid tool presentation key: {key:?}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn content_hash(value: &str) -> bool {
     value.strip_prefix("sha256-").is_some_and(|hash| {
         hash.len() == 64

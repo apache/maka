@@ -36,6 +36,14 @@ pub struct MenuButtonItem {
     /// What it shows and what VoiceOver says; a section's is its title
     /// (none when empty).
     pub label: SharedString,
+    /// A second line under an action's label, in the system's secondary
+    /// text (a setting's current value, what a command acts on): on iOS
+    /// `UIMenuElement.subtitle`, on macOS 14.4 and later
+    /// `NSMenuItem.subtitle`. Android, Windows, Linux, the web and earlier
+    /// macOS show the label alone, as do a submenu's and a section's
+    /// titles.
+    #[prop(skip_none)]
+    pub subtitle: Option<SharedString>,
     /// Its icon, an SF Symbol's name (`"gearshape"`), on iOS; the desktops
     /// show none.
     #[prop(skip_none)]
@@ -119,6 +127,13 @@ impl MenuButtonItem {
         self
     }
 
+    /// A second line under its label, on Apple platforms
+    /// ([`MenuButtonItem::subtitle`]).
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
     /// Its icon, an SF Symbol's name ([`MenuButtonItem::icon`]).
     pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
         self.icon = Some(name.into());
@@ -154,8 +169,10 @@ impl MenuButtonItem {
 /// The props of [`MenuButton`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct MenuButtonProps {
-    /// The menu's items, in order. New items change the menu the next time
-    /// it opens; one open keeps the items it opened with.
+    /// The menu's items, in order, top to bottom wherever the menu opens
+    /// (on iOS 15, a menu opening upward lists them from the bottom). New
+    /// items change the menu the next time it opens; one open keeps the
+    /// items it opened with.
     #[prop(default)]
     pub items: Prop<Vec<MenuButtonItem>>,
     /// The menu's title, above its items on iOS and Android (an account's
@@ -258,9 +275,9 @@ pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl In
 }
 
 /// The items as the iOS and Android components read them (`MenuButton`'s,
-/// and `ContextMenu`'s with `items`): `[{ id, label, icon?, svg?,
-/// checked?, disabled?, destructive?, items?, inline?, singleSelection?
-/// }]`.
+/// and `ContextMenu`'s with `items`): `[{ id, label, subtitle?, icon?,
+/// svg?, checked?, disabled?, destructive?, items?, inline?,
+/// singleSelection? }]`.
 pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
     items
         .iter()
@@ -268,6 +285,9 @@ pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
             let mut entry = serde_json::Map::new();
             entry.insert("id".into(), item.id.as_ref().into());
             entry.insert("label".into(), item.label.as_ref().into());
+            if let Some(subtitle) = &item.subtitle {
+                entry.insert("subtitle".into(), subtitle.as_ref().into());
+            }
             if let Some(icon) = &item.icon {
                 entry.insert("icon".into(), icon.as_ref().into());
             }
@@ -335,6 +355,9 @@ fn desktop_entries(
                 .on_select(move || select(id.clone()));
             if let Some(checked) = item.checked {
                 action = action.checked(checked);
+            }
+            if let Some(subtitle) = &item.subtitle {
+                action = action.subtitle(subtitle.to_string());
             }
             entries.push(Entry::Item(action));
         } else if item.inline {
@@ -411,6 +434,23 @@ mod tests {
         assert_eq!(
             menu_json(&items),
             json!([{ "id": "copy", "label": "Copy", "icon": "doc.on.doc", "svg": svg }])
+        );
+    }
+
+    /// An action's subtitle reaches the platforms, and an item without one
+    /// says nothing of it.
+    #[test]
+    fn a_subtitle_reaches_the_platforms() {
+        let items = [
+            MenuButtonItem::new("model", "Model").subtitle("Fast"),
+            MenuButtonItem::new("new", "New chat"),
+        ];
+        assert_eq!(
+            menu_json(&items),
+            json!([
+                { "id": "model", "label": "Model", "subtitle": "Fast" },
+                { "id": "new", "label": "New chat" },
+            ])
         );
     }
 

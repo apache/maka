@@ -105,6 +105,11 @@ pub struct Model {
     pub main_output_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "RequestCompression::is_none")]
     pub request_compression: RequestCompression,
+    #[serde(
+        default,
+        skip_serializing_if = "maka_agent_facts::configuration::MediaTransportCapabilities::is_default"
+    )]
+    pub media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
 }
 
 impl Model {

@@ -37,14 +37,16 @@ fn initialize(standalone_relay: bool) -> Result<(), maka_host_runtime::HostError
         util::SubscriberInitExt,
     };
     // Upstream relay diagnostics can contain arbitrary response and health text.
-    let mut targets = Targets::new().with_default(LevelFilter::WARN);
+    let mut targets = Targets::new()
+        .with_default(LevelFilter::WARN)
+        .with_target("maka::startup", LevelFilter::INFO);
     if !standalone_relay {
         targets = targets
             .with_target("iroh::socket::transports::relay", LevelFilter::OFF)
             .with_target("iroh_relay", LevelFilter::OFF);
     }
     tracing_subscriber::fmt()
-        .with_max_level(LevelFilter::WARN)
+        .with_max_level(LevelFilter::INFO)
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .finish()

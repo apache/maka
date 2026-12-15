@@ -21,6 +21,18 @@ export function supportsFileSearch(os: string) {
   return os === 'macos' || os === 'windows';
 }
 
+export type FileTrashMessageKey = 'Move to Trash' | 'Move {name} ({path}) to the Trash?';
+
+export type Translate = (
+  key: FileTrashMessageKey,
+  params?: Readonly<Record<string, string | number>>,
+) => string;
+
+export interface FileTrashDescriptor {
+  readonly title: string;
+  readonly confirm: string;
+}
+
 export function pathLabel(path: string, os: string) {
   const windows = os === 'windows';
   const slash = Math.max(path.lastIndexOf('/'), windows ? path.lastIndexOf('\\') : -1);
@@ -32,5 +44,35 @@ export function pathLabel(path: string, os: string) {
         ? path.slice(0, slash + 1)
         : parent
       : parent.replace(/^\/Users\/[^/]+/, '~'),
+  };
+}
+
+export function isSameOrChildPath(candidate: string, target: string, os: string): boolean {
+  if (os === 'windows') {
+    const normalizedCandidate = candidate.replace(/\//g, '\\').toLowerCase();
+    const normalizedTarget = target.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    return (
+      normalizedCandidate === normalizedTarget ||
+      normalizedCandidate.startsWith(`${normalizedTarget}\\`)
+    );
+  }
+  const normalizedTarget = target.replace(/\/+$/, '');
+  return candidate === normalizedTarget || candidate.startsWith(`${normalizedTarget}/`);
+}
+
+export function fileTrashDescriptor(
+  path: string,
+  os: string,
+  translate: Translate,
+): FileTrashDescriptor | null {
+  if (os !== 'macos') return null;
+  const { title, detail } = pathLabel(path, os);
+  const location = detail || path;
+  return {
+    title: translate('Move to Trash'),
+    confirm: translate('Move {name} ({path}) to the Trash?', {
+      name: title,
+      path: location,
+    }),
   };
 }

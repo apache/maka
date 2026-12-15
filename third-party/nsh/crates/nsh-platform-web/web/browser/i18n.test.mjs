@@ -87,6 +87,30 @@ test("addTranslations merges locales, updates keys, and notifies the engine", ()
   assert.equal(calls.length, 2);
 });
 
+test("an argument whose name has a hyphen is filled", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "Hello, %{first-name}!" } });
+  assert.equal(t("greet", { "first-name": "Ada" }), "Hello, Ada!");
+});
+
+test("an argument whose name has letters outside ASCII is filled", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "Hello, %{naïve}!" } });
+  assert.equal(t("greet", { "naïve": "Ada" }), "Hello, Ada!");
+});
+
+test("a pattern without an argument stays as it was typed", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "Hello, %{name}!" } });
+  assert.equal(t("greet"), "Hello, %{name}!");
+});
+
+test("two patterns in one text are both filled", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "%{first} and %{second}" } });
+  assert.equal(t("greet", { first: "Ada", second: "Grace" }), "Ada and Grace");
+});
+
 test("the browser serves every export of nsh-js's nsh/i18n", async () => {
   const source = await readFile(new URL("../../../nsh-js/src/i18n.rs", import.meta.url), "utf8");
   const start = source.indexOf("pub(crate) const EXPORTS: &[Item] = &[");

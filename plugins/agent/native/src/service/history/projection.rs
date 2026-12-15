@@ -112,6 +112,7 @@ fn base(
             citation_anchor: None,
             has_references: false,
             quotes: Vec::new(),
+            recommendations: None,
             final_output: false,
             reply_info: None,
             final_answer: false,
@@ -300,6 +301,21 @@ fn user(
     row.chunk.message_id = message_id;
     row.chunk.origin = origin;
     row.chunk.quotes = quotes(content.quotes.as_deref().unwrap_or_default());
+    row.chunk.recommendations = content
+        .turn_recommendations
+        .as_ref()
+        .filter(|rec| !rec.is_empty())
+        .map(|rec| wire::HistoryTurnRecommendations {
+            tools: rec.tools.iter().map(|tool| tool.name.clone()).collect(),
+            skills: rec
+                .skills
+                .iter()
+                .map(|skill| wire::HistoryRecommendedSkill {
+                    reference: skill.reference.clone(),
+                    name: skill.name.clone(),
+                })
+                .collect(),
+        });
     let has_references = content
         .quotes
         .as_ref()
@@ -484,7 +500,7 @@ pub(super) async fn project(
     reader: &data::DataSource,
     item: &HistoryItem,
     address: &wire::HistoryRowAddress,
-    views: &mut std::collections::BTreeMap<RunId, maka_agent_state::fold::RunView>,
+    views: &mut std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>,
     run: RunProjection<'_>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Row>, String> {
@@ -613,12 +629,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     let original = views[&item.recorded.run]
                         .attempts
@@ -769,12 +785,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     views[&item.recorded.run]
                         .tools
@@ -856,12 +872,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     match views[&item.recorded.run]
                         .cells
@@ -934,12 +950,12 @@ pub(super) async fn project(
                 return Ok(result);
             }
             if let std::collections::btree_map::Entry::Vacant(e) = views.entry(item.recorded.run) {
-                e.insert(
+                e.insert(std::sync::Arc::new(
                     reader
                         .view_at(item.recorded.run)
                         .await
                         .map_err(|error| error.to_string())?,
-                );
+                ));
             }
             let view = &views[&item.recorded.run];
             let state = view
@@ -1162,7 +1178,7 @@ pub(super) async fn project(
                             .map_err(|error| error.to_string())?;
                         views
                             .entry(item.recorded.run)
-                            .or_insert(view)
+                            .or_insert_with(|| std::sync::Arc::new(view))
                             .cells
                             .get(&event.cell())
                     }
@@ -1227,11 +1243,6 @@ pub(super) async fn project(
             result.push(row);
         }
         _ => {}
-    }
-    for row in &mut result {
-        if row.chunk.role == Role::ToolResult {
-            super::media::describe_source(reader, item, row, stop).await?;
-        }
     }
     Ok(result)
 }

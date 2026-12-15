@@ -583,7 +583,7 @@ pub(crate) const MOBILE_EXPORTS: &[Item] = &[
         "Icon",
         Export::Value(|cx| reactive::new_function(cx, c"Icon", icon, 1)),
         Ts::function(
-            "A `TabBar` tab's icon (its `icon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. With both props, the symbol\nis a loading and error fallback. Icon describes the icon without rendering a view.",
+            "A `TabBar` tab's icon (its `icon` or `selectedIcon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. With both props, the symbol\nis a loading and error fallback. Icon describes the icon without rendering a view.",
             &[
                 "(props: { symbol: string; svg?: string } | { svg: string; symbol?: string }): TabIcon",
             ],

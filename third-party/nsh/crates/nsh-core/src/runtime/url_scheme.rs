@@ -248,14 +248,14 @@ impl Links {
     /// Starts taking the core's links, once.
     fn start(self: &Rc<Self>, cx: &CallCx<'_>) {
         if !self.started.replace(true) {
-            cx.start(deliver(Rc::downgrade(self)));
+            cx.listen(deliver(Rc::downgrade(self)));
         }
     }
 
     /// Starts taking the core's address moves, once.
     fn start_changes(self: &Rc<Self>, cx: &CallCx<'_>) {
         if !self.changes_started.replace(true) {
-            cx.start(deliver_changes(Rc::downgrade(self)));
+            cx.listen(deliver_changes(Rc::downgrade(self)));
         }
     }
 }

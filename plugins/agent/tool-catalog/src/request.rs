@@ -39,6 +39,7 @@ pub enum BoundTool {
     Input {
         handler: Arc<dyn ToolPreparer>,
         schema: serde_json::Value,
+        description: Option<String>,
     },
     Provider(ProviderTool),
 }
@@ -100,7 +101,11 @@ impl ToolCatalog {
                 let entry = entries.get(&name).expect("selected entry");
                 let mut projected = (**entry).clone();
                 let handler = match projection {
-                    BoundTool::Input { handler, schema } => {
+                    BoundTool::Input {
+                        handler,
+                        schema,
+                        description,
+                    } => {
                         let schema = crate::input::inline_refs(schema);
                         if schema != projected.definition.input_schema {
                             projected.validator = Arc::new(
@@ -111,6 +116,11 @@ impl ToolCatalog {
                                     .map_err(|e| ToolError::Failed(e.to_string()))?,
                             );
                             Arc::make_mut(&mut projected.definition).input_schema = schema;
+                        }
+                        if let Some(description) = description
+                            && description != projected.definition.description
+                        {
+                            Arc::make_mut(&mut projected.definition).description = description;
                         }
                         Some(handler)
                     }

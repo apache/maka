@@ -215,7 +215,37 @@ pub fn Root() -> impl IntoElement {
 
 ## 字体特性
 
-`fontVariant` 用于开启字体的 OpenType 特性：`"tabular-nums"`、`"proportional-nums"`、`"lining-nums"`、`"oldstyle-nums"` 和 `"small-caps"`（Rust 中的 `.tabular_nums()`、`.small_caps()` 等；[文字](./text.md#文字样式)）。字体本身必须包含这些特性；系统字体都包含。
+`fontVariant` 用于开启字体的 OpenType 特性：`"tabular-nums"`、`"proportional-nums"`、`"lining-nums"`、`"oldstyle-nums"` 和 `"small-caps"`（Rust 中的 `.tabular_nums()`、`.small_caps()` 等；[文字](./text.md#文字样式)）。字体本身必须包含这些特性，不同字体的支持情况各异。
+
+对于已有高级属性的特性，优先使用 `fontVariant` 及其类（如 `tabular-nums`）。通过 `fontFeatureSettings` 可以单独设置 OpenType 特性，例如连字和风格集：
+
+```tsx
+<Text style={{ fontFeatureSettings: '"liga" off, "ss01" 2' }}>Office</Text>
+```
+
+Rust 中通过 `FontFeatureSettings::new` 传入类型化列表：
+
+```rust
+use nsh_core::{FontFeatureSettings, prelude::*};
+
+text("Office").font_feature_settings(
+    FontFeatureSettings::new(&[(*b"liga", 0), (*b"ss01", 2)]).unwrap(),
+)
+```
+
+Tailwind：`font-features-['liga'_off,'ss01'_2]` 或 `font-features-[normal]`。
+
+- 标签必须由四个 ASCII 字母、数字或下划线（`[A-Za-z0-9_]{4}`）组成，用单引号或双引号包围，支持 CSS 字符串转义。
+- 省略数值或使用 `on` 表示 1，`off` 表示 0。数值范围为 0 到 2,147,483,647。
+- 不支持 CSS 注释。输入和规范化后的 CSS 值均不得超过 1,024 字节（Rust 构造函数也检查规范化后的长度）。重复标签以最后一次设置为准。无效或超出限制的设置会被拒绝。
+- 设置沿文字树继承。`normal` 清除继承的显式设置，但不清除 `fontVariant`。显式标签覆盖同名的 variant 标签，其余 variant 标签仍然生效。
+- NSH 在进程生命周期内保留每种不同的设置。建议复用少量设置，不要持续生成新的组合。
+- 对于频繁变化的数字，优先使用 `tabular-nums`。Web 上显式特性需要测量整个字符串，无法复用单个数字和相邻字符对的宽度。
+
+NSH 在 macOS、iOS、Android、Linux、Windows、GPUI 和 Web 上支持这些设置；终端忽略它们。实际字形和度量取决于字体和文字排版引擎。标签语法限于原生特性字符串解析器能够识别的形式。浏览器与原生平台的排版效果可能不同，回退字体也是如此。
+
+在 macOS 和 iOS 的文字排版中，非零 `letterSpacing` 优先于 `"kern" 0`。
+在 Windows 上，`fontFeatureSettings` 适用于文字和输入框的占位文字，但不适用于原生 RichEdit 输入框中的可编辑文字。
 
 ## 相关内容
 

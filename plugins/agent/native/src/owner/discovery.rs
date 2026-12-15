@@ -503,20 +503,21 @@ impl Owner {
         let source = self.session(&target.session_id).await?;
         check_target(&source, target)?;
         let catalog = match profile {
-            DiscoveryWorkerTools::ReadOnly => &self.mcp_projects.base.tools,
+            DiscoveryWorkerTools::ReadOnly => self.mcp_projects.base_ready().await,
             DiscoveryWorkerTools::Session => {
-                &basis
-                    .mcp_catalog
-                    .as_ref()
-                    .ok_or("discovery_tool_catalog_unavailable")?
-                    .for_new_session()
-                    .tools
+                self.tool_providers.wait_initial_ready().await;
+                self.mcp_projects.for_new_session(
+                    basis
+                        .mcp_catalog
+                        .as_ref()
+                        .ok_or("discovery_tool_catalog_unavailable")?,
+                )
             }
         };
         let editing = basis.model.as_ref().and_then(|model| model.editing_tools);
         let mut names = self
             .select_catalog_tools(
-                catalog,
+                &catalog.tools,
                 None,
                 source.configuration.tools.as_deref(),
                 editing,
@@ -525,7 +526,7 @@ impl Owner {
         if profile == DiscoveryWorkerTools::ReadOnly {
             names.retain(|name| self.read_only_discovery_tool(name));
         }
-        if catalog.contains(MEMORY) {
+        if catalog.tools.contains(MEMORY) {
             names.push(MEMORY.into());
         }
         let names =
@@ -993,6 +994,7 @@ impl Owner {
                             job.approval.thinking_level,
                         )),
                         compaction_prompt: None,
+                        system_prompt: None,
                         applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: Some(allowed_tools.clone()),
@@ -1074,6 +1076,7 @@ impl Owner {
             submitted_placement: Placement::CurrentTurn,
             disposition: MessageDisposition::TurnStarted,
             submitted_intent: None,
+            from_channel: false,
         };
         self.enqueue_background(
             &job.worker,

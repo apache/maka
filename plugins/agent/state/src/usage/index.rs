@@ -111,8 +111,10 @@ fn insert_model(
         .as_ref()
         .map(|q| intern_usage_json(c, &json(q)?))
         .transpose()?;
-    c.prepare_cached("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,model_id,provider_id,purpose,binding_id,quote_id,origin_json) VALUES(?1,?2,'model',?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?
-        .execute(params![id,source,ns_id,run.map(|r|r.to_string()),integer(sequence)?,at.0,evidence.model_id,evidence.quote.as_ref().map(|q|q.provider_id.as_str()),json(&evidence.purpose)?,binding_id,quote_id,json(origin)?])?;
+    let origin_raw = json(origin)?;
+    let origin_enc = maka_event_log::content::encode(origin_raw.as_bytes())?;
+    c.prepare_cached("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,model_id,provider_id,purpose,binding_id,quote_id,origin_json,origin_encoding) VALUES(?1,?2,'model',?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")?
+        .execute(params![id,source,ns_id,run.map(|r|r.to_string()),integer(sequence)?,at.0,evidence.model_id,evidence.quote.as_ref().map(|q|q.provider_id.as_str()),json(&evidence.purpose)?,binding_id,quote_id,origin_enc.payload.as_ref(),origin_enc.encoding])?;
     Ok(())
 }
 fn insert_tool(
@@ -141,8 +143,10 @@ fn insert_tool(
     let binding_id = binding
         .map(|b| intern_usage_json(c, &json(b)?))
         .transpose()?;
-    c.prepare_cached("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,name,binding_id,origin_json) VALUES(?1,?2,'tool',?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(request) DO NOTHING")?
-        .execute(params![id,source,ns_id,standalone_session,run.map(|r|r.to_string()),integer(sequence)?,at.0,name,binding_id,json(origin)?])?;
+    let origin_raw = json(origin)?;
+    let origin_enc = maka_event_log::content::encode(origin_raw.as_bytes())?;
+    c.prepare_cached("INSERT INTO agent_usage_calls(request,source,kind,namespace_id,standalone_session,run,admission_sequence,started_at,name,binding_id,origin_json,origin_encoding) VALUES(?1,?2,'tool',?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(request) DO NOTHING")?
+        .execute(params![id,source,ns_id,standalone_session,run.map(|r|r.to_string()),integer(sequence)?,at.0,name,binding_id,origin_enc.payload.as_ref(),origin_enc.encoding])?;
     Ok(())
 }
 #[derive(Default)]
@@ -379,7 +383,7 @@ fn provider_tool(
     let id = tool_id(run, key);
     let name: String = c
         .prepare_cached(
-            "SELECT json_extract(body,'$.call.name') FROM agent_tools WHERE run=?1 AND key=?2",
+            "SELECT json_extract(maka_content_text(body,body_encoding),'$.call.name') FROM agent_tools WHERE run=?1 AND key=?2",
         )?
         .query_row(params![run.to_string(), crate::fold::tool_key(key)], |r| {
             r.get(0)

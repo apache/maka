@@ -13,7 +13,7 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "webview", "websocket", "updater", "svg", "net", "sound"]
+default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "webview", "websocket", "updater", "svg", "net", "sound", "webp"]
 # JS apps (the bundle in the package). Without it the runner runs a Rust
 # app only (`run_rust`) and links no QuickJS.
 js = ["nsh-platform-linux/js", "nsh-engine/js-core"]
@@ -43,6 +43,9 @@ svg = ["nsh-platform-linux/svg"]
 net = ["nsh-platform-linux/net"]
 # Sounds, with GStreamer loaded at run time (nothing of it to build).
 sound = ["nsh-platform-linux/sound"]
+# WebP images decoded by the runtime (image-webp); without it only GDK
+# reads one, with the system's gdk-pixbuf loader.
+webp = ["nsh-platform-linux/webp"]
 
 [dependencies]
 log.workspace = true

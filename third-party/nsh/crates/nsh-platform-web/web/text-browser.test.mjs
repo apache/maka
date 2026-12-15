@@ -24,6 +24,84 @@ for (const candidate of candidates) {
   } catch {}
 }
 
+test('measurement and caret geometry follow explicit font features and reset them', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-caret-features-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, measureWidth, measureDrawnText, textClusterBoxes };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><body><script type="module">
+      import { Player, measureWidth, measureDrawnText, textClusterBoxes } from '${module}';
+      try {
+        const player = Object.create(Player.prototype);
+        const field = document.createElement('input');
+        field.style.cssText = 'font: 48px Arial; width: 900px; padding:0; border:0';
+        field.value = 'AVAVAVAVH';
+        document.body.append(field);
+        field.setSelectionRange(field.value.length, field.value.length);
+        const probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute; font:48px Arial; white-space:pre';
+        probe.textContent = field.value;
+        document.body.append(probe);
+        const widths = [];
+        for (const features of ['"kern" 0', '"kern" 1', 'normal']) {
+          field.style.fontFeatureSettings = probe.style.fontFeatureSettings = features;
+          const expected = probe.getBoundingClientRect().width;
+          const x = player.caretBounds(field, field)[0] - field.offsetLeft;
+          if (Math.abs(x - expected) > 1) throw Error(features + ': caret ' + x + ', width ' + expected);
+          widths.push(expected);
+        }
+        if (Math.abs(widths[0] - widths[1]) < 2) throw Error('font did not change geometry');
+        // A plain run's font shorthand resets inherited feature settings.
+        // This is also what happens when the mounter swaps a run's class.
+        document.body.style.fontFeatureSettings = '"kern" 0';
+        probe.style.cssText = 'position:absolute; font:48px Arial; white-space:pre';
+        if (getComputedStyle(probe).fontFeatureSettings !== 'normal') throw Error('font did not reset features');
+        if (Math.abs(probe.getBoundingClientRect().width - widths[2]) > 0.01) throw Error('reset width mismatch');
+        document.body.style.fontFeatureSettings = 'normal';
+        const canvas = document.createElement('canvas').getContext('2d');
+        const systemFont = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        for (const features of ['"tnum" 0', '"tnum" 1', '"liga" 0', 'normal']) {
+          for (const text of ['111.11', 'office']) {
+            probe.style.cssText = 'position:absolute;white-space:pre;font:' + systemFont + ';font-variant-numeric:tabular-nums;font-feature-settings:' + features;
+            probe.textContent = text;
+            const measured = measureWidth(canvas, systemFont, text, 'tabular-nums', features);
+            if (Math.abs(measured - probe.getBoundingClientRect().width) > 0.01) throw Error(features + ': width mismatch');
+          }
+        }
+        // Arial has no smcp and CSS small-caps synthesizes glyphs even with
+        // the OpenType tag off. Explicit smcp overrides omit small-caps from
+        // the font shorthand, as css_font does, for measurement and drawing.
+        const font = '400 20px Arial';
+        probe.style.cssText = 'position:absolute;white-space:pre;font:' + font;
+        probe.textContent = 'mmmmmmmm';
+        const smallCaps = measureWidth(canvas, 'small-caps ' + font, probe.textContent);
+        const explicitCapsOff = measureWidth(canvas, font, probe.textContent, 'normal', '"smcp" 0');
+        if (Math.abs(smallCaps - explicitCapsOff) < 1) throw Error('expected synthesized small caps to change width');
+        if (Math.abs(explicitCapsOff - probe.getBoundingClientRect().width) > 0.01) throw Error('explicit smcp off differs from plain text');
+        // The same hidden span serves width measurements and selection. A
+        // feature-bearing range must use its run's shaping and not leave that
+        // feature behind for the next plain measurement.
+        const kernFont = '400 48px Arial';
+        const text = field.value;
+        const normal = measureDrawnText(kernFont, 'normal', text);
+        const unkerned = measureDrawnText(kernFont, 'normal', text, '"kern" 0');
+        const near = (a,b) => { if (Math.abs(a-b)>0.05) throw Error(a+' != '+b); };
+        near(normal, widths[2]);
+        near(unkerned, widths[0]);
+        near(textClusterBoxes(kernFont, '', 0, text, [[0,text.length]], '"kern" 0')[0][1], unkerned);
+        near(measureDrawnText(kernFont, 'normal', text), normal);
+        near(textClusterBoxes(kernFont, '', 0, text, [[0,text.length]])[0][1], normal);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('tabular digits are measured as wide as the DOM draws them', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-browser-'));
   try {
@@ -36,9 +114,9 @@ test('tabular digits are measured as wide as the DOM draws them', { skip: !chrom
         const font = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
         const canvas = document.createElement('canvas').getContext('2d');
         // A run as the mounter draws it: its class's font, then the variant.
-        const drawn = (text, family = font, numeric = 'tabular-nums') => {
+        const drawn = (text, family = font, numeric = 'tabular-nums', features = 'normal') => {
           const run = document.createElement('span');
-          run.style.cssText = 'position:absolute;white-space:pre;font:' + family + ';font-variant-numeric:' + numeric;
+          run.style.cssText = 'position:absolute;white-space:pre;font:' + family + ';font-variant-numeric:' + numeric + ';font-feature-settings:' + features;
           run.textContent = text;
           document.body.append(run);
           const width = run.getBoundingClientRect().width;
@@ -474,6 +552,69 @@ test('a run in a taller line gets a line box that tall around the same baseline'
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('the line baselines a batch places runs at are measured in one layout, at the font the engine measured', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-line-batch-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, defineClass };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><style>body { margin:0; } .nsh-run { position:absolute; white-space:pre; }</style><script type="module">
+      import { Player, defineClass } from '${module}';
+      try {
+        const player = Object.create(Player.prototype);
+        player.styleClass = (name) => name;
+        player.metricsCache = new Map();
+        player.measure = document.createElement('canvas').getContext('2d');
+        // Run styles as the engine writes them: its font, then what the
+        // font shorthand cannot say, then a line box as tall as the font.
+        const font = '400 20px Arial, sans-serif';
+        const [ascent, descent] = player.domMetrics(font);
+        defineClass('nsh-test-plain', 'font:' + font + ';line-height:' + (ascent + descent) + 'px;');
+        defineClass('nsh-test-tabular', 'font:' + font + ';font-variant-numeric:tabular-nums;line-height:' + (ascent + descent) + 'px;');
+        player.metricsCache.clear();
+        let probes = 0;
+        const probeRuns = player.probeRuns;
+        player.probeRuns = function (lines) { probes++; return probeRuns.call(this, lines); };
+        const el = document.createElement('div');
+        el._animation = {};
+        el.style.cssText = 'position:absolute;left:0;top:0';
+        document.body.append(el);
+        const baseline = (span) => {
+          const mark = document.createElement('i');
+          mark.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
+          span.append(mark);
+          const y = mark.getBoundingClientRect().top;
+          mark.remove();
+          return y;
+        };
+        // [x, y, text, style, start, parts, after, lineHeight]
+        const styles = ['nsh-test-plain', 'nsh-test-tabular'];
+        const runs = [];
+        for (const height of [40, 33.75, 18]) for (const style of [0, 1]) runs.push([0, 10, '12', style, 0, null, null, height]);
+        player.measureBatchBaselines([['t', 1, 0, 0, 0, 0, runs, styles]]);
+        if (probes !== 1) throw Error('probe layouts: ' + probes);
+        // The font's own ascent is the one the engine measured with.
+        if (player.metricsCache.get(font)?.[0] !== ascent) throw Error('ascent ' + player.metricsCache.get(font) + ', not ' + ascent);
+        player.replaceRuns(el, 0, 0, [[0, 10, '12', 0, 0, null, null]], styles, null, null);
+        const own = baseline(el.querySelector('.nsh-run'));
+        if (own !== 10 + ascent) throw Error('own baseline ' + own + ', not ' + (10 + ascent));
+        for (const run of runs) {
+          player.replaceRuns(el, 0, 0, [run], styles, null, null);
+          const span = el.querySelector('.nsh-run');
+          if (span.getBoundingClientRect().height !== run[7]) throw Error(run[7] + ': box ' + span.getBoundingClientRect().height);
+          if (baseline(span) !== own) throw Error(run[7] + '/' + run[3] + ': baseline ' + baseline(span) + ', not ' + own);
+        }
+        if (probes !== 1) throw Error('placing measured again: ' + probes);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-cluster-spacing-'));
   try {
@@ -504,6 +645,60 @@ test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chro
         const familyBase = measureDrawnText(font, 'normal', '👨‍👩‍👧‍👦');
         const box = textClusterBoxes(font, 'normal', 10, '👨‍👩‍👧‍👦after', [[0, 11], [11, 16]]);
         near(box[1][0], familyBase + 10, 'second span start');
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('measureDrawnBatch matches measureDrawnText across CJK, emoji, variants and features', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-batch-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureDrawnText, measureDrawnBatch, textClusterBoxes };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
+      import { measureDrawnText, measureDrawnBatch, textClusterBoxes } from '${module}';
+      try {
+        // Inherited feature settings on body must not leak into plain styles in batch mode.
+        document.body.style.fontFeatureSettings = '"kern" 0';
+        const sys = '400 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        const styles = [
+          [sys, 'normal', 'normal'],
+          ['700 20px Arial', 'tabular-nums', 'normal'],
+          ['400 48px Arial', 'normal', '"kern" 0'],
+          ['400 48px Arial', 'normal', '"kern" 1'],
+          ['small-caps 400 20px Arial', 'normal', 'normal'],
+        ];
+        const samples = [
+          [0, '中'], [0, '文'], [0, 'Hello'], [0, '   '], [0, '👨‍👩‍👧‍👦'], [0, 'cafe\\u0301'],
+          [1, '111.11'], [1, '530.92'], [1, '$1,234.56'],
+          [2, 'AVAVAVAVH'], [3, 'AVAVAVAVH'],
+          [4, 'mmmmmmmm'],
+        ];
+        const texts = samples.map(([, t]) => t);
+        const styleIndices = Uint32Array.from(samples.map(([s]) => s));
+        const out = new Float32Array(samples.length);
+        if (!measureDrawnBatch(styles, texts, styleIndices, out)) throw Error('expected DOM batch');
+        for (let i = 0; i < samples.length; i++) {
+          const [s, text] = samples[i];
+          const [font, numeric, features] = styles[s];
+          const expected = measureDrawnText(font, numeric, text, features);
+          if (Math.abs(out[i] - expected) > 0.01) {
+            throw Error('item ' + i + ' (' + text + '): batch=' + out[i] + ' single=' + expected);
+          }
+        }
+        // Interleaving textClusterBoxes (which sets letterSpacing) and repeated measureDrawnText
+        // with the same font must never retain stale letterSpacing.
+        const kernFont = '400 48px Arial';
+        const plain = measureDrawnText(kernFont, 'normal', 'AVAVAVAVH');
+        textClusterBoxes(kernFont, 'normal', 10, 'AVAVAVAVH', [[0, 9]]);
+        const after = measureDrawnText(kernFont, 'normal', 'AVAVAVAVH');
+        if (Math.abs(after - plain) > 0.01) throw Error('stale letterSpacing: ' + after + ' != ' + plain);
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);

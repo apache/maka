@@ -20,22 +20,27 @@
 import {
   Canvas,
   cleanup,
+  computed,
   context,
   effect,
+  keymap,
   platform,
+  reduceMotion,
   Scroll,
   signal,
   Text,
+  untracked,
   View,
   windowSize,
   type JSX,
 } from 'nsh';
-import type { InputRef, ScrollRef } from 'nsh';
+import type { InputRef, ScrollRef, ViewRef } from 'nsh';
 import { Checkbox, Input, Select, Switch } from 'nsh/base';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
+import { nextSettingsTabKey, rovingTabKey } from './settingsTabsCore';
 import {
   ActionButton,
   Button,
@@ -64,6 +69,7 @@ import {
   quietHoverStyle,
   radius,
   raisedShadow,
+  controlShadow,
   sheetStyle,
   stateLayer,
   textTooltip,
@@ -168,6 +174,7 @@ export function SettingsBody(props: {
   /** Disable centering when an outer layout owns the page's column width (e.g. two-column editor). */
   constrained?: boolean;
   ref?: (node: ScrollRef) => void;
+  onScroll?: () => void;
   accessibilityLabel?: string;
 }) {
   const hasFooter = 'footer' in props;
@@ -176,6 +183,7 @@ export function SettingsBody(props: {
     <View style={{ flex: 1, minHeight: 0 }}>
       <Scroll
         ref={props.ref}
+        onScroll={props.onScroll}
         accessibilityLabel={props.accessibilityLabel}
         style={{ flex: 1, minHeight: 0 }}
       >
@@ -193,6 +201,310 @@ export function SettingsBody(props: {
       <If when={'footerShown' in props ? props.footerShown : hasFooter}>
         <SettingsFooter render={() => props.footer} constrained={constrain()} />
       </If>
+    </View>
+  );
+}
+
+export type SettingsTabItem<K extends string = string> = {
+  key: K;
+  label: string;
+  accessibilityLabel?: string | undefined;
+  count?: number | undefined;
+  disabled?: boolean | undefined;
+};
+
+export type SettingsTabsProps<K extends string = string> = {
+  items: readonly SettingsTabItem<K>[];
+  value: K | null;
+  onChange(key: K): void;
+  disabled?: boolean | undefined;
+  constrained?: boolean | undefined;
+  wide?: boolean | undefined;
+  accessibilityLabel?: string | undefined;
+};
+
+/** Single-row scrollable page-level tab bar with underline indicator and keyboard navigation. */
+export function SettingsTabs<K extends string = string>(props: SettingsTabsProps<K>) {
+  const constrain = () => props.constrained !== false;
+  const tabBarFocused = signal(false);
+  const tabNodes = new Map<string, ViewRef>();
+  const focusableKey = computed(() =>
+    props.disabled ? null : rovingTabKey(props.items, props.value),
+  );
+  let alive = true;
+  let pendingFocusKey: string | null = null;
+  let sawModal = false;
+  let scheduledFocusKey: string | null = null;
+  cleanup(() => {
+    alive = false;
+    pendingFocusKey = null;
+    sawModal = false;
+    scheduledFocusKey = null;
+  });
+
+  const revealTab = (key: string) => {
+    tabNodes.get(key)?.reveal({
+      horizontal: 'nearest',
+      vertical: 'nearest',
+      animated: !reduceMotion(),
+    });
+  };
+
+  const scheduleFocus = (key: string) => {
+    if (scheduledFocusKey === key) return;
+    scheduledFocusKey = key;
+    // NSH ignores focus() while focusable is false; wait for reactive focusable prop flush.
+    queueMicrotask(() => {
+      if (scheduledFocusKey === key) scheduledFocusKey = null;
+      if (!alive || untracked(() => props.disabled) || untracked(() => props.value) !== key) {
+        return;
+      }
+      tabNodes.get(key)?.focus();
+      revealTab(key);
+    });
+  };
+
+  const activateTab = (targetKey: K) => {
+    if (props.disabled) return;
+    const target = props.items.find((item) => item.key === targetKey);
+    if (!target || target.disabled) return;
+    pendingFocusKey = targetKey;
+    sawModal = false;
+    props.onChange(targetKey);
+    if (untracked(() => props.value) === targetKey) {
+      pendingFocusKey = null;
+      sawModal = false;
+      tabNodes.get(targetKey)?.focus();
+      revealTab(targetKey);
+      scheduleFocus(targetKey);
+      return;
+    }
+    if (untracked(hasOpenModalSurface)) {
+      sawModal = true;
+      return;
+    }
+    queueMicrotask(() => {
+      if (
+        !alive ||
+        pendingFocusKey !== targetKey ||
+        untracked(() => props.value) === targetKey ||
+        untracked(hasOpenModalSurface)
+      ) {
+        return;
+      }
+      pendingFocusKey = null;
+      sawModal = false;
+    });
+  };
+
+  effect(() => {
+    const current = props.value;
+    const disabled = Boolean(props.disabled);
+    const modalOpen = hasOpenModalSurface();
+    if (current !== null) revealTab(current);
+    if (disabled) {
+      pendingFocusKey = null;
+      sawModal = false;
+      return;
+    }
+    if (pendingFocusKey === null) return;
+    if (current === pendingFocusKey) {
+      pendingFocusKey = null;
+      sawModal = false;
+      scheduleFocus(current);
+    } else if (modalOpen) {
+      sawModal = true;
+    } else if (sawModal) {
+      const dismissedKey = pendingFocusKey;
+      // createSettingsDiscard().discard() unmounts the dialog before invoking exit()
+      // without batch(); defer clearing so a synchronous tab switch right after dismissal
+      // still restores focus to the newly activated tab.
+      queueMicrotask(() => {
+        if (
+          !alive ||
+          pendingFocusKey !== dismissedKey ||
+          untracked(() => props.value) === dismissedKey ||
+          untracked(hasOpenModalSurface)
+        ) {
+          return;
+        }
+        pendingFocusKey = null;
+        sawModal = false;
+      });
+    }
+  });
+
+  effect(() => {
+    if (!tabBarFocused() || props.disabled || hasOpenModalSurface() || props.items.length <= 1) {
+      return;
+    }
+    const opts = { when: 'notEditing' } as const;
+    for (const [stroke, key] of [
+      ['left', 'ArrowLeft'],
+      ['right', 'ArrowRight'],
+      ['home', 'Home'],
+      ['end', 'End'],
+    ] as const) {
+      cleanup(
+        keymap.bind(
+          stroke,
+          () => {
+            const next = nextSettingsTabKey(props.items, props.value, key);
+            if (next !== null) activateTab(next as K);
+          },
+          opts,
+        ),
+      );
+    }
+  });
+
+  const indicatorHeight = () => (terminal ? 0 : Math.max(2, lineWidth()));
+  const baselineHeight = () => (terminal ? 1 : lineWidth());
+
+  return (
+    <View
+      style={{
+        ...(constrain()
+          ? settingsColumnStyle(Boolean(props.wide))
+          : { paddingHorizontal: settingsGutter }),
+        ...(terminal ? { paddingBottom: 8 } : {}),
+      }}
+    >
+      <View
+        role="tablist"
+        accessibilityLabel={props.accessibilityLabel}
+        ref={() => {
+          // NSH does not dispatch onFocusOut when a focused subtree unmounts.
+          cleanup(() => tabBarFocused.set(false));
+        }}
+        onFocusIn={() => tabBarFocused.set(true)}
+        onFocusOut={() => {
+          tabBarFocused.set(false);
+          if (!untracked(hasOpenModalSurface)) {
+            pendingFocusKey = null;
+            sawModal = false;
+          }
+        }}
+        style={{ position: 'relative' }}
+      >
+        <View
+          style={[
+            {
+              position: 'absolute',
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: baselineHeight(),
+              backgroundColor: C.lineSoft,
+            },
+            { pointerEvents: 'none' },
+          ]}
+        />
+        <Scroll
+          horizontal
+          scrollbar={false}
+          focusable={false}
+          style={{ flexShrink: 0 }}
+          contentStyle={{
+            flexDirection: 'row',
+            alignItems: 'stretch',
+            gap: terminal ? 8 : 4,
+            paddingHorizontal: terminal ? 0 : Math.max(0, inset - 10),
+          }}
+        >
+          <Each of={props.items} key={(item) => item.key}>
+            {(item) => {
+              const active = () => props.value === item().key;
+              const itemDisabled = () => Boolean(props.disabled || item().disabled);
+              return (
+                <View onFocusIn={() => revealTab(item().key)}>
+                  <Button
+                    role="tab"
+                    ref={(node) => {
+                      const key = item().key;
+                      tabNodes.set(key, node);
+                      if (untracked(() => props.value) === key) revealTab(key);
+                      cleanup(() => {
+                        if (tabNodes.get(key) === node) tabNodes.delete(key);
+                      });
+                    }}
+                    surface="quiet"
+                    focusable={focusableKey() === item().key}
+                    accessibilityLabel={item().accessibilityLabel ?? item().label}
+                    disabled={itemDisabled()}
+                    selected={active()}
+                    onPress={() => activateTab(item().key)}
+                    style={{
+                      position: 'relative',
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      minHeight: terminal ? 16 : touch ? 40 : 36,
+                      paddingHorizontal: terminal ? 4 : 10,
+                      paddingTop: terminal ? 0 : 6,
+                      paddingBottom: terminal ? 0 : 8,
+                      borderRadius: terminal ? 0 : radius(6),
+                      backgroundColor: terminal && active() ? C.cardRaised : 'transparent',
+                      ...interactiveTransition(),
+                    }}
+                    focusVisibleStyle={
+                      terminal && active() ? { backgroundColor: C.pressed } : quietFocusStyle()
+                    }
+                    disabledStyle={controlDisabledStyle}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text
+                        style={[
+                          {
+                            fontSize: fontSizes.secondary,
+                            lineHeight: terminal ? 16 : 20,
+                            fontWeight: fontWeights.medium,
+                            color: active() ? C.text : C.muted,
+                          },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        {item().label}
+                      </Text>
+                      <If when={item().count !== undefined}>
+                        <Text
+                          style={[
+                            {
+                              fontSize: fontSizes.caption,
+                              lineHeight: terminal ? 16 : 16,
+                              fontWeight: fontWeights.medium,
+                              color: active() ? C.secondary : C.muted,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {String(item().count)}
+                        </Text>
+                      </If>
+                    </View>
+                    <If when={!terminal && active()}>
+                      <View
+                        style={[
+                          {
+                            position: 'absolute',
+                            left: 10,
+                            right: 10,
+                            bottom: 0,
+                            height: indicatorHeight(),
+                            borderRadius: radius(1),
+                            backgroundColor: C.text,
+                          },
+                          { pointerEvents: 'none' },
+                        ]}
+                      />
+                    </If>
+                  </Button>
+                </View>
+              );
+            }}
+          </Each>
+        </Scroll>
+      </View>
     </View>
   );
 }
@@ -259,7 +571,7 @@ export function SettingsSection(props: {
                   <View
                     style={{
                       backgroundColor: C.raised,
-                      borderRadius: 4,
+                      borderRadius: radius(4),
                       paddingHorizontal: 6,
                       flexShrink: 1,
                     }}
@@ -512,18 +824,21 @@ export function SettingsSwitchControl(props: {
       hitSlop={terminal ? undefined : 6}
       style={{
         flexShrink: 0,
-        borderRadius: terminal ? 0 : 9999,
+        borderRadius: terminal ? 0 : radius(PILL),
         alignItems: 'center',
         justifyContent: 'center',
         cursor: props.disabled || terminal ? undefined : 'pointer',
       }}
-      trackClass="w-[32px] h-[16px] p-[3px] rounded-full flex-row items-center checked:justify-end"
+      trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center checked:justify-end"
       trackStyle={{
+        borderRadius: radius(PILL),
         backgroundColor: props.checked && !props.disabled ? C.accent : C.pressed,
         ...interactiveTransition(),
       }}
-      thumbClass="size-[10px] rounded-full"
+      thumbClass="size-[10px]"
       thumbStyle={{
+        // Inside the track's 3pt padding, so the two corners stay concentric.
+        borderRadius: Math.max(0, radius(PILL) - 3),
         backgroundColor:
           props.checked && !props.disabled ? C.onAccent : isDark() ? C.secondary : C.background,
       }}
@@ -730,7 +1045,7 @@ const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   borderRadius: inputBorderRadius(),
   paddingHorizontal: terminal ? 0 : 10,
   paddingVertical: terminal ? 0 : 4,
-  ...raisedShadow(),
+  ...controlShadow(),
 });
 
 /** Two or three short choices shown side by side; each is a button named by its title. */
@@ -925,7 +1240,7 @@ export function SettingsSearch(props: {
         borderWidth: lineWidth(),
         borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
         borderRadius: inputBorderRadius(),
-        ...raisedShadow(),
+        ...controlShadow(),
         ...interactiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
@@ -1095,7 +1410,7 @@ export function SettingsInput(props: {
                     borderWidth: lineWidth(),
                     borderColor: props.error ? C.danger : focused() ? C.accent : C.line,
                     borderRadius: inputBorderRadius(),
-                    ...raisedShadow(),
+                    ...controlShadow(),
                   }
             }
           >

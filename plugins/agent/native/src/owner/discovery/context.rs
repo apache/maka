@@ -82,10 +82,11 @@ impl Owner {
                             archived_only: false,
                             include_archived: true,
                         },
-                        needs_you_only: false,
+                        activity: maka_agent_state::session_catalog::ActivityFilter::All,
                         room: Some(false),
                         side: maka_agent_state::session_catalog::SideQuestions::Hidden,
                         exclude_incognito: false,
+                        grouped_only: false,
                     },
                     MAX_SESSION_PAGE as u32,
                 )

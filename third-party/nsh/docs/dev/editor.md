@@ -33,7 +33,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `line_break.rs` | Where soft-wrapped text may break, shared with `DiffView`'s soft wrap |
 | `fold.rs` | Where folds can start, by indentation |
 | `fold_set.rs` | Folds as sets of ranges: the app's `foldRanges` normalized and carried through edits, the folded set after an edit, levels, nesting, the outermost folds |
-| `search.rs` | Find and replace on `regex`: matches, replacements with groups, the next and previous match |
+| `search.rs` | Find and replace on the rope with `regex-cursor` (`regex`'s engine reading the rope's chunks): matches, found again after an edit only on its lines when no match can hold a line break; replacements with groups, the next and previous match |
 | `diagnostics.rs` | `Mark<T>`: the app's ranges resolved to byte ranges once (line by line, an ASCII line's columns taken as bytes) and carried through edits (only the marks from the first change on, in order); the gutter's severities by binary search |
 | `highlight.rs` | `Highlighter`: the highlighting pipeline (tokens by line, jobs off the engine thread, guesses, edits), `Syntax` (what highlights a language), the built-in highlighter on syntect (feature `highlight`) |
 | `highlighter.rs` | `EditorHighlighter`, the trait of the app's highlighters, and what crosses it: `EditorText`, `EditorTextEdit`, `EditorTokens`; `EditorToken::from_scope` |
@@ -79,9 +79,12 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 
 ### The display map
 
-`DisplayMap` (`display_map.rs`) lays the text out in display rows: tabs advance to the next stop, widths come from
+`DisplayMap` (`display.rs`) lays the text out in display rows: tabs advance to the next stop, widths come from
 the editor's font as drawn (the app's `fontSize` and `lineHeight` grown by the user's text size, `fontScale`, as the
 core grows every text's: `controller::drawn_font`) measured with the platform's text engine, and large files lay out without measuring every row.
+Vertical sizing (`view::rows_height`) reads `display.rows_height()` directly without triggering `widest_row()`, and
+incremental edits (`edited`, `relayout_lines`) keep `widest` cached unless the edited rows drop a previous maximum or
+cross `EAGER_ROWS` into eager measurement.
 With `softWrap`, a line breaks where the row would overflow at its last break opportunity: between ASCII characters
 after whitespace, as before, so code and Latin text keep their tokens, operators and paths whole; elsewhere at
 Unicode's line break opportunities (UAX #14, from `unicode-linebreak`, as the core's text layout), so CJK text breaks
@@ -138,7 +141,8 @@ is emitted whether or not the app listens; an event with no handler is dropped b
 
 Revisions (`Signal<u64>` in `Ed`) keep a change to the parts that depend on it: `text_rev` (the text or its layout),
 `hl_rev` (highlighting progressed), `sel_rev` (selections), `marks_rev` (diagnostics, decorations, matches),
-`composition_rev` (what an input method composes). `composing` holds where a composition shows; each row and mark
+`current_match_rev` (the search's current match after a caret move, read by the matches' layer alone, so a move
+does not lay out every row in view again), `composition_rev` (what an input method composes). `composing` holds where a composition shows; each row and mark
 painter reads that, so a composing keystroke recomputes only the composing row's content. The state
 itself lives in an `Rc<RefCell<State>>` outside the reactive graph.
 
@@ -344,15 +348,26 @@ again for the echo of a controlled `value`. Building it is the one cost of an ed
 
 `search` is a prop: its matches (at most 10 000) are found again on every change of it and every edit, highlighted
 (`searchMatch`, `currentSearchMatch` for the one the primary selection is on), and reported with `onSearchChange`
-(`{ count, current, error }`). A plain query is escaped into a regular expression, so both kinds run on `regex`:
-Unicode case folding, linear time whatever the query, `^` / `$` at every line's start and end, whole words by word
-boundaries. `findNext` / `findPrevious` (commands) select the next / previous match from the primary selection,
-wrapping; `replace(text)` replaces the current match and selects the next, `replaceAll(text)` replaces every match as
+(`{ count, current, error }`). A plain query is escaped into a regular expression, so both kinds run on `regex`'s
+engine, in `regex-cursor`'s port of it that reads the rope's chunks where they lie (no copy of the whole text, and a
+search stops at its 10 000th match): Unicode case folding, linear time whatever the query, `^` / `$` at every line's
+start and end, whole words by word boundaries. `findNext` / `findPrevious` (commands) select the next / previous
+match from the primary selection, wrapping; `replace(text)` replaces the current match and selects the next, `replaceAll(text)` replaces every match as
 one edit and returns `{ count }` (`EditorReplaceAll`), how many. Replacements expand `$1` and `${name}` for regular expressions. `inSelection` keeps
 the matches inside a scope: what was selected when the search turned to the selection (the carets' lines when nothing
 was), kept while it stays on and carried through edits as marks are (`State::set_search`). The find bar is the app's;
 `findWithSelection` (`cmd+e`) reports the selected text (a caret: its word) with `onFindWithSelection` for it to take
 as its query.
+
+An edit finds again only on the lines it changed when no match of the search can hold a line break, which
+`search::holds_line_break` tells once per query from the regex's syntax tree (`regex-syntax`'s HIR: no literal or
+class with `\n`, so not `\s`, `[^a]`, `\W` or `(?s:.)`). Each match then lies on one line and depends on that line
+alone: a look-around (`^`, `$`, `\b`, `\A`, `\z`) sees one char past either end, a line break or the text's edge,
+which an edit of other lines leaves as it was. The matches before the lines stay, those after them move by the edit's
+length, and when the limit had cut the matches off and fewer are left, the search goes on from the last one
+(`search::Found::edited`). A search that can match a line break, a new query, and an edit of a text the matches were
+not found in just before search the whole text again. The matches are kept before `inSelection` keeps those in its
+scope, so a change of the scope alone searches nothing.
 
 ### Diagnostics and decorations
 
@@ -362,11 +377,15 @@ the linter has not answered yet. A diagnostic underlines its text with a 1 point
 Kit draws it: the spans are cut at its bounds and carry the most serious severity over them (`SpanTags`), so the text
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
-bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text, its `fontFamily` / `fontSize` the font
+bounds), its `lineClass` / `lineStyle` the rows of its lines behind the text (a range ending at a line's start, after the
+break before it, does not reach that line, as its gutter and ruler marks do not), its `fontFamily` / `fontSize` the font
 the text is measured and drawn in (the innermost decoration's family and size, each on its own; fields rather than
-classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations by two
-binary searches over the marks (sorted by start): those starting from the longest mark's length before the row
-(`decoration_reach`) up to its end, so thousands of short ones (semantic tokens) cost a row only its own.
+classes, as the editor's own font is props: the editor must measure it). A row looks for its decorations in two
+buckets (`app_highlight::near`): the short ones (at most `SHORT_LIMIT`, 256 bytes) by two binary searches over the
+marks (sorted by start), those starting from 256 bytes before the row up to its end, and the few long ones before
+those (`decoration_reach`, their indexes, carried through edits with the marks) one by one, so thousands of short
+ones (semantic tokens) cost a row only its own, and a whole-file mark does not make every row look through them all,
+as one reach of the longest mark's length would.
 
 A decoration's `gutter` and `overviewRuler` marks follow GPUI Kit's gutter and overview ruler decorations (#3704) on
 the decorations NSH already has, as Monaco puts both on one decoration: one list keeps one place for a range and its
@@ -398,13 +417,17 @@ either end), worked out again when the selections, the text, the decorations or 
 no other label costs a search per selection. The caret then moves through the text as through any other, rather than
 skipping the range as one atomic unit: the labels stand for text the user edits (a date, a link's source in a Markdown
 notes app), and every command, edit and position stays the buffer's, so copying, undo, search and accessibility read
-the text. Ranges over a line break, empty ones and ones overlapping an earlier label show their text.
+the text. An empty range (`start == end`) inserts its label inline without hiding any text (parameter hints,
+end-of-line diagnostics): touching it with a selection keeps it shown, carets at that offset sit before it, and it is
+skipped only while strictly inside an active replacing label. An end-of-line empty-range label never soft-wraps, so a
+long one extends past the wrap width and forces horizontal scroll. Non-empty ranges over a line break and ones
+overlapping an earlier replacing label show their text.
 
 A diagnostic is LSP's `Diagnostic` with names for its enums: `codeDescription` and `relatedInformation` are data the
 hover hands back (related ranges as the app gave them, as they may be in other documents), and `tags` style its text.
 A tagged diagnostic's text is cut into spans as a decoration's is, in the same pass of `State::row_content`: the row
-finds the tagged diagnostics over it by the same two binary searches (`app_highlight::near`, with `tag_reach`, the
-longest tagged diagnostic's length, kept with the marks), and each span carries the union of their tags
+finds the tagged diagnostics over it by the same lookup (`app_highlight::near`, with `tag_reach`, the long
+diagnostics' indexes, kept with the marks), and each span carries the union of their tags
 (`SpanTags`). The view gives an `unnecessary` span `muted-foreground` and a `deprecated` one a line through, then the
 `unnecessaryText` / `deprecatedText` parts' classes and styles and the span's decorations' over them: one text run
 per span, no view per diagnostic. A hint with a tag draws no mark under it, as language clients show such hints in
@@ -444,8 +467,10 @@ starts a fold that hides them; blank lines inside join it, and the line that end
 indentation (a closing bracket, `end`) stays visible. `foldRanges` replaces them with the app's (`{ startLine, endLine }`,
 an LSP `FoldingRange`'s shape): normalized as the indentation's are (sorted, one per start line, crossing ones
 dropped) and carried through edits (`fold_set::carry`: a range around an edit grows and shrinks with it) until the app sets
-new ones. Where folds can start is computed once per edit, when the gutter first asks, in one pass over the rope's
-chunks (about 4 ms for 200 000 lines).
+new ones. Gutter rendering checks only whether each visible line starts a fold (`fold::can_fold`, peeking ahead to the
+next non-blank line in O(1) without allocating); folding, unfolding, and recursive fold commands scan only the affected
+block (`fold::fold_starting_at`, `fold::fold_for`, `fold::fold_ranges_in`), and only whole-file commands (`foldAll`,
+`foldLevel`) compute `fold::fold_ranges` across the whole rope.
 
 The state keeps every folded range, nested ones included (`State::folded`, as VS Code does); the display map hides the
 outermost ones. Folding a block keeps the folds inside it, so unfolding it shows them folded; an edit that unfolds a
@@ -502,7 +527,7 @@ texts keep the app's values, which the core grows. A row's text is one line, cli
 ## Accessibility
 
 The sink carries `accessibilityLabel`; the rows are real texts, read in order. A decoration's label reads as its
-range's text.
+range's text; an empty-range label emits no accessible node so screen readers skip inline hints (matching Monaco).
 
 ## From GPUI Kit
 
@@ -528,7 +553,7 @@ range's text.
   (parsed from 40 lines before them) until the parse reaches them, which can differ inside a long comment or string.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
-- A label replaces a range on one line; nothing shows a box at a position without replacing text (an inlay hint).
+- An end-of-line empty-range label never soft-wraps; a long one extends past the wrap column and forces horizontal scroll.
 - A block is as tall as the app gives it: its content is not measured, and what does not fit is clipped.
 - The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead
   of it (a scroll bar dragged across a long file) can show part of the text area empty until the rows come.

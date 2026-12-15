@@ -35,7 +35,7 @@ pub struct ToolRequest<T> {
     pub request: T,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Projection {
     Direct,
     RequestEnvelope,

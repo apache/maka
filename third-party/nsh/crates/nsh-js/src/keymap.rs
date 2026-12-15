@@ -129,6 +129,8 @@ fn make(cx: Ctx) -> Raw {
         js::define(cx, obj.raw(), "bind", bind, true)?;
         let label = js::function(cx, c"label", label, 1)?;
         js::define(cx, obj.raw(), "label", label, true)?;
+        let keystrokes_for = js::function(cx, c"keystrokesFor", keystrokes_for, 1)?;
+        js::define(cx, obj.raw(), "keystrokesFor", keystrokes_for, true)?;
         let load = js::function(cx, c"load", load, 1)?;
         js::define(cx, obj.raw(), "load", load, true)?;
         let on_action = js::function(cx, c"onAction", on_action, 2)?;
@@ -227,6 +229,20 @@ native! {
             .map_err(|e| type_error(cx, &format!("keymap.label: {e}")))?;
         let ctrl = crate::env::current(cx).ctrl_for_command;
         js::string(cx, &keystroke.pressed(ctrl).label(os(cx), apple(cx)))
+    }
+}
+
+native! {
+    /// `keystrokesFor(action)`: the keystrokes that run the action at the
+    /// root, in the order they were bound.
+    fn keystrokes_for(cx, _this, args) {
+        let name = js::to_string(cx, args.get(0))?;
+        let keys = with_actions(cx, |a| a.keystrokes_for(&name, &[]));
+        let items = keys
+            .iter()
+            .map(|key| js::string(cx, &key.to_string()))
+            .collect::<R<Vec<V>>>()?;
+        js::new_array(cx, items)
     }
 }
 
@@ -706,6 +722,12 @@ export interface Keymap {
    * that removes it. A handler added while a component renders is removed
    * with the component; the newest handler of an action runs. */
   onAction(name: string, handler: (e: ActionEvent) => void): () => void;
+  /** The keystrokes that run the action `name` (at the root, as `onAction`
+   * handles it), in the order they were bound, as `ActionEvent.keystroke`
+   * writes them (`"cmd+shift+k"`): the platform's defaults, the tables
+   * loaded and the `bind` calls, an empty array when no key runs it. Pass
+   * one to `label` to show it. */
+  keystrokesFor(name: string): string[];
   /** `keystroke` as menus and hints show it where the app runs: `"⇧⌘L"` on
    * Apple platforms (and in a browser on one), `"Ctrl+Shift+L"` elsewhere,
    * for `"mod+shift+l"`; `"⌃⇧L"` in a macOS terminal that cannot report

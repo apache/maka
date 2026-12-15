@@ -148,7 +148,7 @@ impl Branch {
             if let Some(mapping) = &mut remap {
                 add_before.push(Arc::new(Item::map_only(item.map.clone())));
                 let mut new_map = None;
-                if let Some(mapped) = step.map(&mapping.slice_from(map_from))
+                if let Some(mapped) = step.map(&mapping.slice_from_ref(map_from))
                     && tr.step(mapped).is_ok()
                 {
                     let map = tr
@@ -172,7 +172,7 @@ impl Branch {
             }
             if let Some(selection) = &item.selection {
                 let selection = match &remap {
-                    Some(mapping) => selection.map(&mapping.slice_from(map_from)),
+                    Some(mapping) => selection.map(&mapping.slice_from_ref(map_from)),
                     None => selection.clone(),
                 };
                 let mut items = self.items[..end].to_vec();
@@ -298,7 +298,7 @@ impl Branch {
                 let selection = item
                     .selection
                     .as_ref()
-                    .map(|selection| selection.map(&mapping.slice(i_rebased + 1, pos)));
+                    .map(|selection| selection.map(&mapping.slice_ref(i_rebased + 1, pos)));
                 if selection.is_some() {
                     event_count += 1;
                 }
@@ -345,7 +345,7 @@ impl Branch {
                     events += 1;
                 }
             } else if let Some(step) = &item.step {
-                let mapped = step.map(&remap.slice_from(map_from));
+                let mapped = step.map(&remap.slice_from_ref(map_from));
                 let map = mapped.as_ref().map(|step| step.get_map());
                 map_from = map_from.saturating_sub(1);
                 if let Some(map) = &map {
@@ -355,7 +355,7 @@ impl Branch {
                     let selection = item
                         .selection
                         .as_ref()
-                        .map(|selection| selection.map(&remap.slice_from(map_from)));
+                        .map(|selection| selection.map(&remap.slice_from_ref(map_from)));
                     if selection.is_some() {
                         events += 1;
                     }

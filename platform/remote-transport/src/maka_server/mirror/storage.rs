@@ -178,16 +178,9 @@ pub(in crate::maka_server) fn inspect(
     {
         let mut stmt = db.prepare_cached(
             "SELECT s.root_id, s.session_id, s.title, s.kind, s.archived, s.activity, s.updated_at_ms,
-                    COALESCE(m.message_count, 0) AS message_count,
-                    LENGTH(CAST(s.title AS BLOB)) + COALESCE(m.body_bytes, 0) AS content_bytes
-             FROM mirror_sessions s
-             LEFT JOIN (
-                 SELECT root_id, session_id,
-                        COUNT(DISTINCT source_message_id) AS message_count,
-                        SUM(LENGTH(CAST(body_text AS BLOB))) AS body_bytes
-                 FROM mirror_messages
-                 GROUP BY root_id, session_id
-             ) m ON m.root_id = s.root_id AND m.session_id = s.session_id",
+                    s.message_count,
+                    LENGTH(CAST(s.title AS BLOB)) + s.body_bytes AS content_bytes
+             FROM mirror_sessions s",
         )?;
         for row in stmt.query_map([], |row| {
             let kind_val: u8 = row.get(3)?;
@@ -271,19 +264,8 @@ pub(in crate::maka_server) fn preview_policy(
     let (matching_sessions, matching_messages, estimated_content_bytes): (u64, u64, u64) = db
         .query_row(
             "SELECT COUNT(*),
-                    COALESCE(SUM(
-                        (SELECT COUNT(DISTINCT m.source_message_id)
-                         FROM mirror_messages m
-                         WHERE m.root_id = s.root_id AND m.session_id = s.session_id)
-                    ), 0),
-                    COALESCE(SUM(
-                        LENGTH(CAST(s.title AS BLOB)) + COALESCE(
-                            (SELECT SUM(LENGTH(CAST(m.body_text AS BLOB)))
-                             FROM mirror_messages m
-                             WHERE m.root_id = s.root_id AND m.session_id = s.session_id),
-                            0
-                        )
-                    ), 0)
+                    COALESCE(SUM(s.message_count), 0),
+                    COALESCE(SUM(LENGTH(CAST(s.title AS BLOB)) + s.body_bytes), 0)
              FROM mirror_sessions s
              WHERE s.activity = 0
                AND (
@@ -346,11 +328,7 @@ pub(in crate::maka_server) fn prune_by_policy(
     }
 
     let removed_messages: u64 = db.query_row(
-        "SELECT COALESCE(SUM(
-             (SELECT COUNT(DISTINCT m.source_message_id)
-              FROM mirror_messages m
-              WHERE m.root_id = s.root_id AND m.session_id = s.session_id)
-         ), 0)
+        "SELECT COALESCE(SUM(s.message_count), 0)
          FROM mirror_sessions s
          WHERE s.activity = 0
            AND (
@@ -361,6 +339,7 @@ pub(in crate::maka_server) fn prune_by_policy(
         |row| row.get(0),
     )?;
 
+    super::blocks::delete_policy_sessions_fts(db, cutoff_i64, exclude_i64)?;
     let removed_sessions = db.execute(
         "DELETE FROM mirror_sessions
          WHERE activity = 0
@@ -383,21 +362,13 @@ pub(in crate::maka_server) fn purge_root(
     db: &Transaction<'_>,
     root_id: &str,
 ) -> DbResult<(u64, u64, u64)> {
-    let sessions: u64 = db.query_row(
-        "SELECT COUNT(*) FROM mirror_sessions WHERE root_id = ?1",
+    let (sessions, messages): (u64, u64) = db.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(message_count), 0)
+         FROM mirror_sessions WHERE root_id = ?1",
         [root_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let messages: u64 = db.query_row(
-        "SELECT COALESCE(SUM(
-             (SELECT COUNT(DISTINCT m.source_message_id)
-              FROM mirror_messages m
-              WHERE m.root_id = s.root_id AND m.session_id = s.session_id)
-         ), 0)
-         FROM mirror_sessions s WHERE s.root_id = ?1",
-        [root_id],
-        |row| row.get(0),
-    )?;
+    super::blocks::delete_root_fts(db, root_id)?;
     let removed_roots =
         db.execute("DELETE FROM mirror_roots WHERE root_id = ?1", [root_id])? as u64;
     if removed_roots != 0 {
@@ -414,18 +385,18 @@ pub(in crate::maka_server) fn delete_session(
     root_id: &str,
     session_id: &str,
 ) -> DbResult<(u64, u64, Option<String>)> {
-    let title: Option<String> = db
+    let row: Option<(String, u64)> = db
         .query_row(
-            "SELECT title FROM mirror_sessions WHERE root_id = ?1 AND session_id = ?2",
+            "SELECT title, message_count FROM mirror_sessions WHERE root_id = ?1 AND session_id = ?2",
             params![root_id, session_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let messages: u64 = db.query_row(
-        "SELECT COUNT(DISTINCT source_message_id) FROM mirror_messages WHERE root_id = ?1 AND session_id = ?2",
-        params![root_id, session_id],
-        |row| row.get(0),
-    )?;
+    let (title, messages) = match row {
+        Some((title, messages)) => (Some(title), messages),
+        None => (None, 0),
+    };
+    super::blocks::delete_session_fts(db, root_id, session_id)?;
     let removed = db.execute(
         "DELETE FROM mirror_sessions WHERE root_id = ?1 AND session_id = ?2",
         params![root_id, session_id],

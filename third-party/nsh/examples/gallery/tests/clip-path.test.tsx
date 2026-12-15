@@ -7,7 +7,7 @@ test("the clip path panel opens from its corner and the wipe moves", async () =>
   await app.press("label:Styles");
   await app.waitFor("Clip path");
   expect(app.shows("inset(0 0 100% 100% round 16px)")).toBe(true);
-  await app.press("text:+");
+  await app.press("id:clip-toggle");
   await app.waitFor("inset(0 round 16px)");
   expect(app.shows("Open")).toBe(true);
   expect(app.shows("inset(0 70% 0 0)")).toBe(true);

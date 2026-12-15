@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.receipts',
   displayName: 'Operation results',
+  icon: 'check',
   description: 'Look up the result of an operation without repeating it.',
   application: {
     host: native(sdk.nativeImplementations.receiptReader),

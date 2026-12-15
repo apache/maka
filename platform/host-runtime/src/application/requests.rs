@@ -17,7 +17,31 @@
  * under the License.
  */
 
-use super::abi::{HostRequest, ResourceMetadata};
+use super::abi::{HostAttachment, HostRequest, InlineTextAttachment, ResourceMetadata};
+
+const MAX_INLINE_TEXT_ATTACHMENT_BYTES: usize = 256 * 1024;
+
+pub fn materialize_instance_attachments(
+    attachments: BTreeMap<String, HostAttachment>,
+) -> Result<Attachments> {
+    attachments
+        .into_iter()
+        .map(|(target, attachment)| match attachment {
+            HostAttachment::Forward(_) => {
+                Err("instance host calls do not have request attachments".to_string())
+            }
+            HostAttachment::Text(InlineTextAttachment { text }) => {
+                if text.len() > MAX_INLINE_TEXT_ATTACHMENT_BYTES {
+                    return Err("inline text attachment exceeds 256 KiB".to_string());
+                }
+                Ok((
+                    target.clone(),
+                    maka_capabilities::call::immutable_utf8(target, text),
+                ))
+            }
+        })
+        .collect()
+}
 use super::operations::{receipt_reply, receipt_value};
 use super::*;
 
@@ -130,19 +154,29 @@ impl Context {
 impl Context {
     pub fn forward_attachments(
         &self,
-        attachments: BTreeMap<String, String>,
+        attachments: BTreeMap<String, HostAttachment>,
     ) -> Result<Attachments> {
         self.forward(attachments)
     }
-    fn forward(&self, attachments: BTreeMap<String, String>) -> Result<Attachments> {
+    fn forward(&self, attachments: BTreeMap<String, HostAttachment>) -> Result<Attachments> {
         attachments
             .into_iter()
-            .map(|(target, source)| {
-                self.attachments
+            .map(|(target, attachment)| match attachment {
+                HostAttachment::Forward(source) => self
+                    .attachments
                     .get(&source)
                     .cloned()
                     .map(|resource| (target, resource))
-                    .ok_or_else(|| "unknown request resource slot".to_string())
+                    .ok_or_else(|| "unknown request resource slot".to_string()),
+                HostAttachment::Text(InlineTextAttachment { text }) => {
+                    if text.len() > MAX_INLINE_TEXT_ATTACHMENT_BYTES {
+                        return Err("inline text attachment exceeds 256 KiB".to_string());
+                    }
+                    Ok((
+                        target.clone(),
+                        maka_capabilities::call::immutable_utf8(target, text),
+                    ))
+                }
             })
             .collect()
     }

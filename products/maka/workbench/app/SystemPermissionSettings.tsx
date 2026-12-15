@@ -20,6 +20,7 @@
 import { cleanup, computed, effect, Notifications, Text, untracked, View } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
+  RowLine,
   SettingsBody,
   SettingsLede,
   SettingsRow,
@@ -27,6 +28,8 @@ import {
   SettingsProblem,
   SettingsButton,
 } from './SettingsPage';
+import { capabilityTitleKey } from './DesktopLeaseDialog';
+import { desktopLeaseHost, type ActiveDesktopLease } from './desktopLeaseHost';
 import { C, captionTextStyle, fontWeights } from './ui';
 import { SettingsSkeleton } from './Loading';
 import { tr, type MessageKey } from './locale';
@@ -125,7 +128,8 @@ export function SystemPermissionSettings({
   const row = (subject: Subject, grant: Exclude<Grant, 'notifications'>, purpose: MessageKey) => {
     const file = grant === 'files' || grant === 'disk';
     const desktopState = () =>
-      subject === 'desktop' && (grant === 'accessibility' || grant === 'screen_recording')
+      subject === 'desktop' &&
+      (grant === 'accessibility' || grant === 'screen_recording' || grant === 'input_monitoring')
         ? desktop()?.[grant]
         : undefined;
     const value = () =>
@@ -254,6 +258,11 @@ export function SystemPermissionSettings({
   );
   const showDesktopFinder = computed(() => Boolean(desktop()?.canReveal));
   const showHostFinder = computed(() => Boolean(owner.host()?.local && host()?.bundlePath));
+  const showInputMonitoring = computed(() => {
+    const state = desktop()?.input_monitoring;
+    if (!state) return false;
+    return state !== 'missing' || desktopLeaseHost.hasDeclaredCapability('keyMapping');
+  });
   return (
     <SettingsBody>
       <If when={owner.actionError()}>
@@ -274,7 +283,10 @@ export function SystemPermissionSettings({
             <NotificationPermissionRow owner={owner} />
           </If>
           <If when={owner.desktopError()}>
-            <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
+            <View style={{ paddingVertical: 8 }}>
+              <RowLine />
+              <SettingsProblem message={owner.desktopError()} retry={owner.refresh} />
+            </View>
           </If>
           <If when={!owner.desktop() && !owner.desktopError()}>
             <SettingsSkeleton rows={3} />
@@ -287,6 +299,9 @@ export function SystemPermissionSettings({
               'Allow Accessibility to snap to the controls inside windows.',
             )}
             {row('desktop', 'screen_recording', 'Take a screenshot')}
+            <If when={showInputMonitoring()}>
+              {row('desktop', 'input_monitoring', 'permissionSettings.inputMonitoringPurpose')}
+            </If>
           </If>
         </SettingsSection>
       </If>
@@ -326,6 +341,29 @@ export function SystemPermissionSettings({
         >
           {row('desktop', 'files', 'Desktop, Documents and Downloads')}
           {row('desktop', 'disk', 'Access protected data when a task requires it.')}
+        </SettingsSection>
+      </If>
+      <If when={desktopLeaseHost.activeLeases().length > 0}>
+        <SettingsSection title={tr('Active plugin desktop access')}>
+          <Each<ActiveDesktopLease>
+            of={desktopLeaseHost.activeLeases()}
+            key={(lease) => lease.leaseId}
+          >
+            {(lease) => (
+              <SettingsRow
+                strongLabel
+                label={`${lease().pluginName} · ${tr(capabilityTitleKey(lease().capability))}`}
+                description={lease().summary}
+                trailing={
+                  <SettingsButton
+                    label={tr('Revoke')}
+                    tone="danger"
+                    onPress={() => void desktopLeaseHost.revoke(lease().leaseId)}
+                  />
+                }
+              />
+            )}
+          </Each>
         </SettingsSection>
       </If>
     </SettingsBody>

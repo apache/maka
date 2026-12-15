@@ -166,6 +166,7 @@ export function ScanScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={tr('Scan QR Code')}
+      hidesBottomBarWhenPushed
       headerVisible={!showCamera()}
       headerShadowVisible={false}
       statusBar={showCamera() ? { foreground: 'light' } : undefined}
@@ -458,8 +459,11 @@ export function ScanScreen(props: {
   );
 }
 
-function scannerGlassStyle(radius: number) {
-  return { ...glassSurfaceStyle(radius), backgroundColor: token('scanner-glass-bg') };
+function scannerGlassStyle(radius: number, interactive = false) {
+  return {
+    ...glassSurfaceStyle(radius, { interactive }),
+    backgroundColor: token('scanner-glass-bg'),
+  };
 }
 
 function ScannerButton(props: {
@@ -477,7 +481,7 @@ function ScannerButton(props: {
       onPress={props.onPress}
       activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
       style={{
-        ...scannerGlassStyle(22),
+        ...scannerGlassStyle(22, true),
         backgroundColor: token(props.selected ? 'glass-action-bg' : 'scanner-glass-bg'),
         minHeight: spacing.rowMinHeight,
         minWidth: spacing.rowMinHeight,

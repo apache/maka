@@ -34,40 +34,36 @@ pub(super) fn values(
     rows: impl Fn() -> Rows + 'static,
     raw: Memo<Shared<[f64]>>,
     label: impl Fn() -> Option<SankeyValueLabel> + 'static,
-) -> Signal<Option<Shared<[SharedString]>>> {
-    let out = signal(None::<Shared<[SharedString]>>);
-    // A newer run wins over the answers of an older one.
-    let generation = stored(0u64);
-    effect(move || {
-        let (rows, raw, label) = (rows(), raw.get(), label());
-        let run = generation.get() + 1;
-        generation.replace(run);
-        let value = |i: usize| raw.get(i).copied().unwrap_or(0.0);
-        match label {
-            None => out.set(None),
-            Some(SankeyValueLabel::Rust(f)) => {
-                out.set(Some((0..rows.len()).map(|i| f(i, value(i))).collect()))
+) -> Memo<Option<Shared<[SharedString]>>> {
+    let value = |raw: &[f64], i: usize| raw.get(i).copied().unwrap_or(0.0);
+    crate::plot::series::read_rows(
+        rows,
+        move || label().map(|label| (label, raw.get())),
+        move |(label, raw), rows| match label {
+            SankeyValueLabel::Rust(f) => {
+                Some((0..rows.len()).map(|i| f(i, value(raw, i))).collect())
             }
-            Some(SankeyValueLabel::Js(f)) => {
-                let answers: Vec<_> = (0..rows.len())
+            SankeyValueLabel::Js(_) => None,
+        },
+        move |(label, raw), rows| {
+            let answers: Vec<_> = match label {
+                SankeyValueLabel::Js(f) => (0..rows.len())
                     .filter_map(|i| {
                         rows.row(i)
-                            .map(|row| f.call_async((row, value(i), i as u32)))
+                            .map(|row| f.call_async((row, value(&raw, i), i as u32)))
                     })
-                    .collect();
-                spawn(async move {
-                    let mut texts = Vec::with_capacity(answers.len());
-                    for answer in answers {
-                        texts.push(answer.await.unwrap_or_default());
-                    }
-                    if generation.get() == run {
-                        out.set(Some(texts.into()));
-                    }
-                });
+                    .collect(),
+                SankeyValueLabel::Rust(_) => Vec::new(),
+            };
+            async move {
+                let mut texts = Vec::with_capacity(answers.len());
+                for answer in answers {
+                    texts.push(answer.await.unwrap_or_default());
+                }
+                texts.into()
             }
-        }
-    });
-    out
+        },
+    )
 }
 
 /// A label per node of `graph`.
@@ -76,8 +72,8 @@ pub(super) fn labels(
     plot: PlotContext,
     moves: Moves,
     count: Memo<usize>,
-    names: Signal<Option<Shared<[SharedString]>>>,
-    values: Signal<Option<Shared<[SharedString]>>>,
+    names: Memo<Option<Shared<[SharedString]>>>,
+    values: Memo<Option<Shared<[SharedString]>>>,
     has_value: impl Fn() -> bool + Copy + 'static,
     has_name: impl Fn() -> bool + Copy + 'static,
     parts: Parts,
@@ -87,7 +83,7 @@ pub(super) fn labels(
         |i| *i,
         move |i, _| {
             let i = i.get_untracked() as usize;
-            let text_of = move |texts: Signal<Option<Shared<[SharedString]>>>| {
+            let text_of = move |texts: Memo<Option<Shared<[SharedString]>>>| {
                 move || {
                     texts
                         .with(|t| t.as_ref().and_then(|t| t.get(i).cloned()))

@@ -23,6 +23,7 @@ pub mod catalog;
 pub mod codex;
 pub mod compression;
 mod facts;
+pub mod image_generation;
 mod metadata;
 mod usage;
 pub use metadata::{model_metadata, model_request};

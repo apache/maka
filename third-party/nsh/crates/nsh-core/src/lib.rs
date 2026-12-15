@@ -9,6 +9,7 @@
 //! on the engine thread, between the JS host and the platform backend.
 
 mod byte_size;
+mod chunked_slab;
 pub use byte_size::ByteSize;
 pub mod access;
 pub mod actions;
@@ -25,10 +26,10 @@ pub mod desktop;
 mod effects;
 pub mod element;
 pub mod fake;
-mod fenwick;
 pub mod file_dialog;
 pub mod file_type;
 pub mod filesystem;
+pub mod flatten;
 pub mod geometry;
 pub mod gpu;
 mod grid;
@@ -103,6 +104,9 @@ mod text_source;
 pub mod time;
 mod transform;
 pub mod transition;
+/// The URL parser's slot, which a web runtime fills from the browser.
+#[doc(hidden)]
+pub mod url_host;
 pub mod url_scheme;
 pub mod web_resource;
 pub mod websocket;
@@ -111,22 +115,32 @@ pub mod webview;
 // The derive macros name `::nsh_core`, also in this crate's own tests.
 extern crate self as nsh_core;
 
+/// The image header reader's slot (`imagesize`), which a web runtime fills
+/// from a gate of its own.
+#[doc(hidden)]
+pub use image::header as image_header;
+#[doc(hidden)]
+pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
+/// The WOFF and WOFF2 decoder's slot, which a web runtime fills from a gate
+/// of its own.
 #[doc(hidden)]
-pub use text::ApproxPrepared;
+pub use text::woff;
+#[doc(hidden)]
+pub use text::{ApproxPrepared, TextLineBoundary, TextLineBreak};
 
 pub use crate::{
     app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},
     core::{
-        ApplyError, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement, WorkCounts,
-        set_part_requester,
+        ApplyError, CommitPhases, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,
+        WorkCounts, set_part_requester,
     },
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
-        GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
+        Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
         MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Outline,
         Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial, blur_radius,
         compose_color_matrices,
@@ -164,17 +178,18 @@ pub use crate::{
     },
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
-        FamilyName, FontFamily, FontVariant, GridTemplateValue, LineHeight, ObjectPosition,
-        PaintStyle, PositionAxis, PropertyValue, Style, StyleDecl, StyleError, StyleKey,
-        StylePatch, StyleValue, SvgPaint, TextAlign, TextDecoration, TextShadow, TextStyle,
-        TextTransform, TransformOrigin, TransformProperty, VerticalAlign, ViewStyle,
-        css_font_families, font_families, for_each_font_family,
+        FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
+        ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style,
+        StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign,
+        TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty,
+        VerticalAlign, ViewStyle, css_font_families, font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
-        AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, ResolvedTextStyle,
-        SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry, TextLayout, TextLine,
-        TextLink, TextOptions, TextPosition, TextSpan, font_data, font_family, keep_font,
+        AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, PrepareRequest,
+        ResolvedTextStyle, SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry,
+        TextLayout, TextLine, TextLink, TextOptions, TextPosition, TextSpan, font_data,
+        font_family, keep_font,
     },
     text_source::{ListSourceRows, TextSource, TextSourceKind, TextSourceSegment},
     transform::{

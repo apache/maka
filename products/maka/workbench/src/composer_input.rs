@@ -36,8 +36,8 @@ use nsh_base::rich_editor::{
         TransactionOrigin,
     },
     view::{
-        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorPastedFiles, RichEditorStyles,
-        rich_editor,
+        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorEvent, RichEditorPastedFiles,
+        RichEditorStyles, rich_editor,
     },
 };
 use nsh_core::{
@@ -82,6 +82,7 @@ pub(crate) struct ComposerKeyCapture {
 #[derive(Debug)]
 struct Receipt {
     source: String,
+    selection: Option<ComposerSelection>,
     count: u32,
     pending: Option<(String, u32)>,
 }
@@ -110,13 +111,22 @@ impl Events {
             .emit(ComposerInputEvent::Change(ComposerChange { value, count }));
     }
 
+    fn selection_changed(&self, selected: ComposerSelection) {
+        {
+            let mut receipt = self.receipt.lock().expect("composer receipt lock poisoned");
+            if receipt.selection == Some(selected) {
+                return;
+            }
+            receipt.selection = Some(selected);
+        }
+        self.cx.emit(ComposerInputEvent::SelectionChange(selected));
+    }
+
     fn flush_state(&self, state: &EditorState) {
         let projection = model::Projection::new(state.doc());
-        self.changed(projection.source.clone());
-        self.cx.emit(ComposerInputEvent::SelectionChange(selection(
-            state,
-            &projection,
-        )));
+        let selected = selection(state, &projection);
+        self.changed(projection.source);
+        self.selection_changed(selected);
     }
 
     fn apply_value(
@@ -192,7 +202,7 @@ pub(crate) struct ComposerChange {
     pub count: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, JsObject)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, JsObject)]
 pub(crate) struct ComposerSelection {
     pub start: u32,
     pub end: u32,
@@ -211,10 +221,14 @@ pub(crate) struct ComposerKey {
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
 pub(crate) struct ComposerSessionReference {
     pub session_id: String,
+    pub root_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Event)]
 pub(crate) enum ComposerInputEvent {
+    ContentSizeChange {
+        content_size: Size<Points>,
+    },
     #[args(event)]
     Change(ComposerChange),
     #[args(event)]
@@ -263,14 +277,6 @@ impl ComposerInputApi {
     pub fn caret_bounds(&self) -> Option<Bounds<Points>> {
         self.session
             .page_coords_at_pos(self.session.state().selection().head())
-    }
-    pub fn content_height(&self) -> Option<Points> {
-        let state = self.session.state();
-        let first = self.session.coords_at_pos(1)?;
-        let last = self
-            .session
-            .coords_at_pos(state.doc().content().size().checked_sub(1)?)?;
-        Some(last.origin.y + last.size.height - first.origin.y)
     }
     pub fn replace_range(&self, request: ComposerReplacement) -> bool {
         if self.props.read_only.get_untracked() || self.session.composing() {
@@ -336,8 +342,10 @@ impl NodeView for ReferenceView {
             .when(!is_session, |chip| chip.child(icon))
             .child(text(label.clone()).line_height(TOKEN_LINE_HEIGHT));
         let chip = if is_session && props.read_only.get() && props.open_session_references.get() {
-            let (_, id) = model::session_reference(node.attrs()["source"].as_str().unwrap());
+            let (_, root_id, id) =
+                model::session_reference(node.attrs()["source"].as_str().unwrap());
             let session_id = id.to_owned();
+            let root_id = root_id.map(str::to_owned);
             let cx = self.1;
             chip.cursor(Cursor::Pointer)
                 .role(AccessibilityRole::Link)
@@ -346,6 +354,7 @@ impl NodeView for ReferenceView {
                     cx.emit(ComposerInputEvent::OpenSessionReference(
                         ComposerSessionReference {
                             session_id: session_id.clone(),
+                            root_id: root_id.clone(),
                         },
                     ));
                 })
@@ -555,6 +564,7 @@ pub(crate) fn ComposerInput(
     let events = Events {
         receipt: Arc::new(Mutex::new(Receipt {
             source: initial.clone(),
+            selection: None,
             count: props.value_count.get_untracked(),
             pending: None,
         })),
@@ -616,6 +626,7 @@ pub(crate) fn ComposerInput(
     }
     let changed = session.clone();
     let selected = session.clone();
+    let selection_events = events.clone();
     let composing = session.clone();
     let change_events = events.clone();
     let pasted = session.clone();
@@ -624,20 +635,24 @@ pub(crate) fn ComposerInput(
         .editor(session)
         .flex_1()
         .editable(move || !props.read_only.get())
-        .input_read_only(true)
-        .tab_focus_mode(true)
         .placeholder(move || Some(props.placeholder.get().into()))
         .accessibility_label(move || Some(props.accessibility_label.get().into()))
         .styles(move || props.styles.get())
+        .on_content_size_change(move |event: &RichEditorEvent| {
+            let RichEditorEvent::ContentSizeChange { content_size } = event else {
+                return;
+            };
+            cx.emit(ComposerInputEvent::ContentSizeChange {
+                content_size: *content_size,
+            });
+        })
         .on_change(move |_: &_| {
             change_events.changed(model::source(changed.state().doc()));
         })
         .on_selection_change(move |_: &_| {
             let state = selected.state();
-            cx.emit(ComposerInputEvent::SelectionChange(selection(
-                &state,
-                &model::Projection::new(state.doc()),
-            )));
+            selection_events
+                .selection_changed(selection(&state, &model::Projection::new(state.doc())));
         })
         .on_composition_change(move |active: &bool| {
             if !active {

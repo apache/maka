@@ -36,15 +36,62 @@ pub struct ConnectionObservation {
     pub network: crate::network::NetworkConfiguration,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UsageCredentialBasis {
+    Provider {
+        credential: Option<CredentialVersionBasis>,
+        headers: Option<CredentialVersionBasis>,
+    },
+    AccessKey(Option<CredentialVersionBasis>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageFingerprint {
+    connection_id: String,
+    connection_revision: u64,
+    credentials: UsageCredentialBasis,
+    network_proxy: maka_agent_facts::configuration::policy::NetworkProxy,
+    network_proxy_password: Option<CredentialVersionBasis>,
+}
+
+impl UsageFingerprint {
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+}
+
 pub struct UsageObservation {
     pub connection: ConnectionCatalogEntry,
     pub network: crate::network::NetworkConfiguration,
+    network_proxy_password: Option<CredentialVersionBasis>,
     provider: SecretSnapshot,
     headers: SecretSnapshot,
     access_key: SecretSnapshot,
 }
 
 impl UsageObservation {
+    pub fn fingerprint(&self, uses_access_key: bool) -> UsageFingerprint {
+        let credentials = if uses_access_key {
+            UsageCredentialBasis::AccessKey(self.access_key.basis.clone())
+        } else {
+            UsageCredentialBasis::Provider {
+                credential: self.provider.basis.clone(),
+                headers: self.headers.basis.clone(),
+            }
+        };
+        let network_proxy_password = (self.network.proxy.enabled
+            && self.network.proxy.auth_enabled)
+            .then(|| self.network_proxy_password.clone())
+            .flatten();
+        UsageFingerprint {
+            connection_id: self.connection.connection_id.clone(),
+            connection_revision: self.connection.revision,
+            credentials,
+            network_proxy: self.network.proxy.clone(),
+            network_proxy_password,
+        }
+    }
+
     pub fn provider_credential(&self) -> Result<Option<maka_agent_facts::provider::Credential>> {
         self.provider
             .secret
@@ -89,43 +136,55 @@ impl ConfigurationStore {
                 return Ok(None);
             }
             let id = &connection.connection_id;
+            let network = NetworkSnapshot::read(tx)?;
             Ok(Some(UsageObservation {
                 provider: secret(tx, id, ConnectionCredentialKind::Provider)?,
                 headers: secret(tx, id, ConnectionCredentialKind::RequestHeaders)?,
                 access_key: secret(tx, id, ConnectionCredentialKind::Usage)?,
-                network: NetworkSnapshot::read(tx)?.configuration,
+                network_proxy_password: network.password_basis(),
+                network: network.configuration,
                 connection,
             }))
         })
         .await
     }
 
-    /// Publish usage only for the same connection and credentials used on the wire.
-    pub async fn usage_observation_current(
-        &self,
-        observation: &UsageObservation,
-        uses_access_key: bool,
-    ) -> Result<bool> {
-        let target = crate::catalog::basis(&observation.connection);
-        let snapshots = if uses_access_key {
-            [Some(&observation.access_key), None]
-        } else {
-            [Some(&observation.provider), Some(&observation.headers)]
-        };
-        let checks = snapshots
-            .map(|snapshot| snapshot.map(|secret| (secret.locator.clone(), secret.basis.clone())));
+    /// Publish usage only for the same connection, credentials and network proxy used on the wire.
+    pub async fn usage_fingerprint_current(&self, fingerprint: &UsageFingerprint) -> Result<bool> {
+        let fingerprint = fingerprint.clone();
         self.transaction(crate::TransactionMode::Deferred, move |tx| {
-            if crate::catalog::find(tx, &target.connection_id)?
-                .is_none_or(|row| !row.enabled || row.revision != target.revision)
+            if crate::catalog::find(tx, &fingerprint.connection_id)?
+                .is_none_or(|row| !row.enabled || row.revision != fingerprint.connection_revision)
             {
                 return Ok(false);
             }
-            for (locator, basis) in checks.into_iter().flatten() {
-                if vault::status(tx, &locator)?.basis() != basis {
-                    return Ok(false);
+            let check = |kind, expected: &Option<CredentialVersionBasis>| -> Result<bool> {
+                let locator = CredentialLocator::Connection {
+                    connection_id: fingerprint.connection_id.clone(),
+                    kind,
+                };
+                Ok(vault::status(tx, &locator)?.basis() == *expected)
+            };
+            let credentials_current = match &fingerprint.credentials {
+                UsageCredentialBasis::AccessKey(expected) => {
+                    check(ConnectionCredentialKind::Usage, expected)?
                 }
+                UsageCredentialBasis::Provider {
+                    credential,
+                    headers,
+                } => {
+                    check(ConnectionCredentialKind::Provider, credential)?
+                        && check(ConnectionCredentialKind::RequestHeaders, headers)?
+                }
+            };
+            if !credentials_current {
+                return Ok(false);
             }
-            Ok(true)
+            Ok(!NetworkSnapshot::changed_from(
+                &fingerprint.network_proxy,
+                fingerprint.network_proxy_password.as_ref(),
+                tx,
+            )?)
         })
         .await
     }
@@ -153,6 +212,14 @@ impl ConfigurationStore {
             row.enabled_model_ids.contains(&target.model_id)
         })
         .await
+    }
+
+    pub async fn observe_enabled_connection(
+        self: &Arc<Self>,
+        connection_id: String,
+    ) -> Result<Option<ConnectionObservation>> {
+        validation::entity_id(&connection_id).map_err(ConfigError::Invalid)?;
+        self.observe_model_if(connection_id, |_| true).await
     }
 
     async fn observe_model_if(

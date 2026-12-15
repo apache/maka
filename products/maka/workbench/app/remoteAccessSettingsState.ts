@@ -38,9 +38,15 @@ export type ExternalServerStatus = {
 };
 type Status = {
   config: Config;
+  localComputerName: string;
   status: 'disabled' | 'starting' | 'connected' | 'error';
   peerId: string;
   connectedRelays: string[];
+  serverDevices: {
+    rosterId: string;
+    error: string | null;
+    devices: { peerId: string; name: string; allowedOnHost: boolean; grantApplied: boolean }[];
+  } | null;
   sas: { peerId: string; sas: string; at: number } | null;
   inviteState: 'pending' | 'expired' | 'consumed' | null;
   error: string | null;
@@ -63,6 +69,12 @@ type RelayDraft = {
 type Draft = { enabled: boolean; relayOnly: boolean; relays: RelayDraft[] };
 type BuiltinServerBindMode = 'localOnly' | 'network' | 'custom';
 type BuiltinServerTlsMode = 'auto' | 'custom' | 'http';
+export type BuiltinServerAddressKind = 'lan' | 'vpn' | 'public' | 'custom';
+export type BuiltinServerAddress = {
+  host: string;
+  url: string;
+  kind: BuiltinServerAddressKind;
+};
 type BuiltinServerConfig = {
   enabled: boolean;
   apiPort: number;
@@ -70,6 +82,7 @@ type BuiltinServerConfig = {
   bindMode: BuiltinServerBindMode;
   bindIp?: string | null;
   advertiseHost: string | null;
+  extraHosts?: string[];
   allowInsecureHttp: boolean;
   quicPort?: number | null;
   tlsCertPath?: string | null;
@@ -92,6 +105,7 @@ type BuiltinServerStatus = {
   localWebUrl?: string | null;
   localApiUrl?: string | null;
   serverUrl: string | null;
+  reachableAddresses?: BuiltinServerAddress[];
   certSha256: string | null;
   adminToken: string | null;
   error: string | null;
@@ -103,13 +117,12 @@ type BuiltinServerDraft = {
   relayPort: string;
   bindMode: BuiltinServerBindMode;
   bindIp: string;
-  advertiseHost: string;
+  extraHosts: string;
   tlsMode: BuiltinServerTlsMode;
   allowInsecureHttp: boolean;
   quicPort: string;
   tlsCertPath: string;
   tlsKeyPath: string;
-  tlsSans: string;
   webEnabled: boolean;
   webOrigins: string;
   relayAuthAction: 'keep' | 'replace' | 'clear';
@@ -122,6 +135,7 @@ export type BuiltinServerInviteRole = 'host' | 'device' | 'any';
 export type ActiveBuiltinInvite = {
   instanceId?: string;
   serverUrl: string;
+  serverUrls?: string[];
   localApiUrl?: string | null;
   localWebUrl?: string | null;
   token: string;
@@ -296,19 +310,29 @@ export function createRemoteAccessSettings() {
       : hasCustomCert
         ? 'custom'
         : 'auto';
+    const combinedExtraHosts: string[] = [];
+    for (const raw of [
+      config.advertiseHost ?? '',
+      ...(config.extraHosts ?? []),
+      ...(config.tlsSans ?? []),
+    ]) {
+      const trimmed = raw.trim();
+      if (trimmed && !combinedExtraHosts.includes(trimmed)) {
+        combinedExtraHosts.push(trimmed);
+      }
+    }
     return {
       enabled: config.enabled,
       apiPort: String(config.apiPort),
       relayPort: String(config.relayPort),
       bindMode: config.bindMode,
       bindIp: config.bindIp ?? '',
-      advertiseHost: config.advertiseHost ?? '',
+      extraHosts: combinedExtraHosts.join(', '),
       tlsMode,
       allowInsecureHttp: config.allowInsecureHttp,
       quicPort: config.quicPort != null ? String(config.quicPort) : '',
       tlsCertPath: config.tlsCertPath ?? '',
       tlsKeyPath: config.tlsKeyPath ?? '',
-      tlsSans: (config.tlsSans ?? []).join(', '),
       webEnabled: config.webEnabled ?? true,
       webOrigins: (config.webOrigins ?? []).join(', '),
       relayAuthAction: 'keep',
@@ -565,13 +589,14 @@ export function createRemoteAccessSettings() {
         relayPort,
         bindMode: currentDraft.bindMode,
         bindIp: currentDraft.bindMode === 'custom' ? currentDraft.bindIp.trim() : null,
-        advertiseHost:
-          currentDraft.bindMode === 'localOnly' ? null : currentDraft.advertiseHost.trim() || null,
+        advertiseHost: null,
+        extraHosts:
+          currentDraft.bindMode === 'localOnly' ? [] : parseCsvList(currentDraft.extraHosts),
         allowInsecureHttp: currentDraft.bindMode !== 'localOnly' && currentDraft.tlsMode === 'http',
         quicPort: quicRaw ? Number(quicRaw) : null,
         tlsCertPath: certPath,
         tlsKeyPath: keyPath,
-        tlsSans: https && currentDraft.tlsMode === 'auto' ? parseCsvList(currentDraft.tlsSans) : [],
+        tlsSans: [],
         webEnabled: currentDraft.webEnabled,
         webOrigins: parseCsvList(currentDraft.webOrigins),
         relayAuthToken,
@@ -642,6 +667,12 @@ export function createRemoteAccessSettings() {
   return {
     status,
     devices,
+    setServerDeviceAccess(rosterId: string, peerId: string, allowed: boolean) {
+      return perform(async (current) => {
+        await host.setServerDeviceAccess(rosterId, peerId, allowed);
+        if (current()) await load(generation);
+      });
+    },
     draft,
     builtinStatus,
     builtinDraft,
@@ -771,6 +802,7 @@ export function createRemoteAccessSettings() {
         const exposeAsHost = attachClientOnly ? false : joinExposeAsHost();
         const result = (await host.joinMakaServer({
           serverUrl: parsed.serverUrl,
+          serverUrls: parsed.serverUrls ?? [],
           inviteToken: parsed.inviteToken,
           certSha256: parsed.certSha256 ?? null,
           displayName: joinDisplayName().trim() || null,
@@ -1112,9 +1144,9 @@ export function createRemoteAccessSettings() {
       const current = builtinDraft();
       if (current) setBuiltinDraft({ ...current, relayPort });
     },
-    setBuiltinAdvertiseHost(advertiseHost: string) {
+    setBuiltinExtraHosts(extraHosts: string) {
       const current = builtinDraft();
-      if (current) setBuiltinDraft({ ...current, advertiseHost });
+      if (current) setBuiltinDraft({ ...current, extraHosts });
     },
     setBuiltinAllowInsecureHttp(allowInsecureHttp: boolean) {
       const current = builtinDraft();

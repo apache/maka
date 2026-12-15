@@ -29,7 +29,7 @@ import {
   message as uiMessage,
 } from './text';
 import { tr } from './locale';
-import { cleanup, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
+import { cleanup, computed, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
@@ -72,6 +72,12 @@ import { FormRequest } from './FormRequest';
 import { ComputerAppRequest } from './ComputerAppRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
 import { computerAppOptions } from './interaction-computer-app';
+import {
+  parseQuickToolsApprovalRows,
+  parseQuickToolsBindingClientId,
+  parseSettingsApprovalChanges,
+} from './settingsApprovalDiff';
+import { getQuickToolsAgentBridge, subscribeQuickToolsAgentBridge } from './quickToolsSettingsBus';
 import {
   formSubmission,
   initialForm,
@@ -260,6 +266,12 @@ export function InteractionComposer({
     const current = detailRequest();
     return current?.kind === 'service_approval' ? current : null;
   };
+  const settingsChanges = computed(() => {
+    const current = approvalRequest();
+    if (!current || current.service !== 'settings' || current.toolName !== 'SettingsUpdate')
+      return null;
+    return parseSettingsApprovalChanges(current.method);
+  });
   const permissionsRequest = () => {
     const current = detailRequest();
     return current?.kind === 'permissions' ? current : null;
@@ -284,6 +296,35 @@ export function InteractionComposer({
     const current = request();
     return current?.kind === 'system_permission' ? current : null;
   };
+  const quickToolsBridge = signal(getQuickToolsAgentBridge());
+  cleanup(subscribeQuickToolsAgentBridge((next) => quickToolsBridge.set(next)));
+  const quickToolsApproval = () => {
+    const current = approvalRequest();
+    return current &&
+      current.service === 'quick_tools' &&
+      current.toolName === 'QuickToolsSettingsUpdate'
+      ? current
+      : null;
+  };
+  const quickToolsTargetState = (): 'ready' | 'reconnecting' | 'other_desktop' | 'other_client' => {
+    const current = quickToolsApproval();
+    if (!current) return 'other_client';
+    const targetClientId = parseQuickToolsBindingClientId(current.binding);
+    const bridge = quickToolsBridge();
+    if (!bridge) return 'other_client';
+    if (!targetClientId || bridge.clientId !== targetClientId) return 'other_desktop';
+    return bridge.connected ? 'ready' : 'reconnecting';
+  };
+  const quickToolsChanges = computed(() => {
+    const current = quickToolsApproval();
+    if (!current) return null;
+    const bridge = quickToolsBridge();
+    return parseQuickToolsApprovalRows(current.method, {
+      translate: (key, values) => tr(key as Parameters<typeof tr>[0], values),
+      formatShortcut: (value) => keymap.label(value),
+      resolveCommandTitle: bridge ? (key) => bridge.resolveCommandTitle(key) : undefined,
+    });
+  });
   // A cancel answer has a kind of its own; it applies to its request kind.
   const cancels = (answer: InteractionAnswer) =>
     (answer.kind === 'computer_app_cancel' && !!computerAppRequest()) ||
@@ -298,6 +339,7 @@ export function InteractionComposer({
   };
   const responseIdentity = () =>
     sessionApprovalRequest() ||
+    approvalRequest() ||
     formRequest() ||
     capabilityRequest() ||
     computerAppRequest() ||
@@ -662,6 +704,7 @@ export function InteractionComposer({
     if (
       [
         'session_approval',
+        'service_approval',
         'form',
         'client_capability',
         'computer_app',
@@ -728,7 +771,11 @@ export function InteractionComposer({
     return current
       ? {
           session_approval: tr('Review child decision'),
-          service_approval: tr('Review tool call'),
+          service_approval: settingsChanges()
+            ? tr('Review settings changes')
+            : quickToolsChanges()
+              ? tr('Review quick tools changes')
+              : tr('Review tool call'),
           permissions: tr('Review additional access'),
           question: tr('A question for you'),
           form: tr('Form request'),
@@ -831,10 +878,199 @@ export function InteractionComposer({
                     >
                       {approvalRequest()?.toolName}
                     </Text>
-                    <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
-                      {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
-                    </Text>
+                    <If when={!settingsChanges() && !quickToolsChanges()}>
+                      <Text style={[{ ...codeTextStyle, color: C.muted }, { userSelect: 'text' }]}>
+                        {`${approvalRequest()?.service}.${approvalRequest()?.method}`}
+                      </Text>
+                    </If>
                   </View>
+                  <If when={settingsChanges()}>
+                    <View
+                      style={{
+                        gap: 8,
+                        padding: 12,
+                        backgroundColor: C.panel,
+                        borderRadius: radius(8),
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Proposed changes')}
+                      </Text>
+                      <View style={{ gap: 8 }}>
+                        <Each of={settingsChanges() ?? []} key={(item) => item.field}>
+                          {(item) => (
+                            <View style={{ gap: 2, minWidth: 0 }}>
+                              <Text
+                                style={[
+                                  {
+                                    ...codeTextStyle,
+                                    color: C.text,
+                                    fontWeight: fontWeights.medium,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().field}
+                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.muted,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().before}
+                                </Text>
+                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.text,
+                                      fontWeight: fontWeights.medium,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().after}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                  </If>
+                  <If when={quickToolsChanges()}>
+                    <View
+                      style={{
+                        gap: 8,
+                        padding: 12,
+                        backgroundColor: C.panel,
+                        borderRadius: radius(8),
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('Proposed changes')}
+                      </Text>
+                      <View style={{ gap: 10 }}>
+                        <Each of={quickToolsChanges() ?? []} key={(item) => item.field}>
+                          {(item) => (
+                            <View style={{ gap: 3, minWidth: 0 }}>
+                              <Text
+                                style={[
+                                  {
+                                    ...bodyTextStyle,
+                                    color: C.text,
+                                    fontWeight: fontWeights.medium,
+                                    flexShrink: 1,
+                                    maxWidth: '100%',
+                                  },
+                                  { userSelect: 'text' },
+                                ]}
+                              >
+                                {item().label}
+                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <If when={item().swatchBefore}>
+                                  <View
+                                    style={{
+                                      width: 12,
+                                      height: 12,
+                                      borderRadius: radius(999),
+                                      backgroundColor: item().swatchBefore,
+                                      borderWidth: 1,
+                                      borderColor: C.secondary,
+                                    }}
+                                  />
+                                </If>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.muted,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().before}
+                                </Text>
+                                <Text style={{ ...captionTextStyle, color: C.muted }}>→</Text>
+                                <If when={item().swatchAfter}>
+                                  <View
+                                    style={{
+                                      width: 12,
+                                      height: 12,
+                                      borderRadius: radius(999),
+                                      backgroundColor: item().swatchAfter,
+                                      borderWidth: 1,
+                                      borderColor: C.secondary,
+                                    }}
+                                  />
+                                </If>
+                                <Text
+                                  style={[
+                                    {
+                                      ...codeTextStyle,
+                                      color: C.text,
+                                      fontWeight: fontWeights.medium,
+                                      flexShrink: 1,
+                                      maxWidth: '100%',
+                                    },
+                                    { userSelect: 'text' },
+                                  ]}
+                                >
+                                  {item().after}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                    <If when={!record()?.outcome && quickToolsTargetState() !== 'ready'}>
+                      <Text
+                        style={{
+                          ...bodyTextStyle,
+                          color:
+                            quickToolsTargetState() === 'reconnecting' ? C.warning : C.secondary,
+                        }}
+                      >
+                        {quickToolsTargetState() === 'reconnecting'
+                          ? tr('Waiting for the desktop app to reconnect…')
+                          : quickToolsTargetState() === 'other_desktop'
+                            ? tr('This request targets another desktop device.')
+                            : tr('This request targets a connected Maka desktop device.')}
+                      </Text>
+                    </If>
+                  </If>
                   <Text style={{ ...bodyTextStyle, color: C.secondary }}>
                     {tr(
                       'Approve this original call only. This does not grant access to future calls.',

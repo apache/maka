@@ -21,9 +21,22 @@
 //! else followed. Consecutive dynamic children share one `insert`, placed
 //! before the next static child.
 //!
+//! **Static subtrees** (views and texts whose props are literals and whose
+//! children are such elements or text) are packed into one literal
+//! description, `[tag, props, ...children]`, declared once at the top of
+//! the module (`nsh:rt`'s `template`, identical ones shared), and each
+//! place that renders one makes an instance (`clone`): the runtime decodes
+//! the description's styles and props once, and every instance is one op
+//! for the core (`Op::CreateTemplate`) rather than one per node and prop.
+//! The runtime makes the nodes one by one, as without templates, when a
+//! prop needs it (`dom.rs` `packs`), so the compiler only leaves out
+//! what never packs (handlers, refs, platform props).
+//!
 //! **Components** are called (untracked) with a props object: static props
 //! are values, the others getters (`get title() { return … }`), children
-//! the `children` getter; spreads keep getters (`merge`).
+//! the `children` getter; spreads keep getters (`merge`). A spread whose
+//! value changes (`{...props()}`) is passed as a function, which `merge`
+//! (and a host element's `spread`) reads through on every access.
 //!
 //! The code is generated as JS text with holes, parsed, and the app's own
 //! expressions are moved into the holes: they keep their spans (the source
@@ -114,9 +127,10 @@ const HELPERS: &[&str] = &[
     "cond",
     "each",
     "merge",
-    "setup",
     "metaUrl",
     "ref",
+    "template",
+    "clone",
 ];
 
 /// Prefix of generated names; apps do not use it.
@@ -155,7 +169,8 @@ fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
 }
 
 /// Compiles the JSX of `program` (TypeScript already removed; `scoping`
-/// its scopes). `prologue` is JS run first (the entry's setup). Errors come
+/// its scopes). `prologue` is JS run first (the entry's imports of the
+/// modules that set the runtime up). Errors come
 /// back rendered with a code frame of `source`.
 pub(crate) fn transform<'a>(
     allocator: &'a Allocator,
@@ -176,15 +191,13 @@ pub(crate) fn transform<'a>(
         vars: Cell::new(0),
         components: &modules.components,
         primitives: imported_primitives(program),
+        templates: Vec::new(),
+        template_ids: HashMap::new(),
     };
     compiler.visit_program(program);
+    let templates = std::mem::take(&mut compiler.templates);
     if let Some(err) = compiler.errors.into_iter().next() {
         return Err(err.render_with_source_code(source.to_owned()));
-    }
-    let mut head = String::new();
-    if let Some(prologue) = prologue {
-        compiler.used[helper("setup")] = true;
-        head.push_str(prologue);
     }
     let imports: Vec<String> = HELPERS
         .iter()
@@ -192,13 +205,18 @@ pub(crate) fn transform<'a>(
         .filter(|(_, used)| *used)
         .map(|(name, _)| format!("{name} as _${name}"))
         .collect();
-    if imports.is_empty() {
+    if imports.is_empty() && prologue.is_none() {
         return Ok(());
     }
-    let text = format!(
-        "import {{ {} }} from \"nsh:rt\";\n{head}",
-        imports.join(", ")
-    );
+    let mut text = String::new();
+    if !imports.is_empty() {
+        text = format!("import {{ {} }} from \"nsh:rt\";\n", imports.join(", "));
+    }
+    text.push_str(prologue.unwrap_or_default());
+    // Literals only: declared before the module's own code runs.
+    for (i, desc) in templates.iter().enumerate() {
+        text.push_str(&format!("\nconst {HOLE}t{i} = _$template({desc});"));
+    }
     let text = allocator.alloc_str(&text);
     let parsed = Parser::new(allocator, text, SourceType::mjs()).parse();
     if let Some(err) = parsed.diagnostics.into_iter().next() {
@@ -272,10 +290,11 @@ fn key(name: &str) -> String {
     if ident { name.to_owned() } else { quote(name) }
 }
 
-/// JSX text as React and Solid render it (Babel's algorithm): lines
-/// trimmed except at the text's ends, whitespace-only lines dropped, the
-/// rest joined with a space; entities decoded. One line keeps its spaces
-/// (`{a} {b}`).
+/// JSX text as React and Solid render it (Babel's algorithm): ASCII spaces
+/// and tabs trimmed around line breaks except at the text's ends, lines of
+/// only ASCII spaces/tabs dropped, the rest joined with a space; entities
+/// decoded. Non-ASCII whitespace (such as `\u{00A0}` and `\u{3000}`) is
+/// preserved. One line keeps its spaces (`{a} {b}`).
 fn clean_text(raw: &str) -> Option<String> {
     let lines: Vec<&str> = raw.split(['\n', '\r']).collect();
     let last_non_empty = lines
@@ -287,10 +306,10 @@ fn clean_text(raw: &str) -> Option<String> {
         let line = line.replace('\t', " ");
         let mut t: &str = &line;
         if i != 0 {
-            t = t.trim_start();
+            t = t.trim_start_matches(' ');
         }
         if i != lines.len() - 1 {
-            t = t.trim_end();
+            t = t.trim_end_matches(' ');
         }
         if t.is_empty() {
             continue;
@@ -350,10 +369,10 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Whether cleaned JSX text is only spacing: what is left of whitespace
-/// written on one line between children (`<Text>a</Text> <Text>b</Text>`).
+/// Whether cleaned JSX text is only spacing: what is left of ASCII spaces or
+/// tabs written on one line between children (`<Text>a</Text> <Text>b</Text>`).
 fn is_spacing(text: &str) -> bool {
-    text.trim().is_empty()
+    text.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 /// How many values `children` give (text that is not only whitespace,
@@ -384,15 +403,25 @@ fn without_wrappers(e: Expression<'_>) -> Expression<'_> {
     }
 }
 
-/// The part of `span` (`raw`'s, the source text) without the whitespace
+/// ASCII whitespace treated as JSX layout formatting (`clean_text` splits on
+/// `\n` / `\r` and trims `' '` / `'\t'`, preserving non-ASCII whitespace).
+fn is_jsx_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// The part of `span` (`raw`'s, the source text) without the JSX whitespace
 /// around it: what a label points at.
 fn trimmed_span(span: Span, raw: &str) -> Span {
     if span.size() as usize != raw.len() {
         return span;
     }
-    let lead = (raw.len() - raw.trim_start().len()) as u32;
-    let trail = (raw.len() - raw.trim_end().len()) as u32;
-    Span::new(span.start + lead, span.end - trail)
+    let trimmed_start = raw.trim_start_matches(is_jsx_whitespace);
+    if trimmed_start.is_empty() {
+        return span;
+    }
+    let lead = (raw.len() - trimmed_start.len()) as u32;
+    let trimmed = trimmed_start.trim_end_matches(is_jsx_whitespace);
+    Span::new(span.start + lead, span.start + lead + trimmed.len() as u32)
 }
 
 /// Whether an expression's value may change: it calls something or reads a
@@ -443,6 +472,21 @@ fn is_dynamic(e: &Expression<'_>) -> bool {
     f.0
 }
 
+/// What a spread (`{...e}`) passes to `merge` or `spread`: `e`, or
+/// `() => e` when it may change (`{...props()}`, `{...p.inner}`), which
+/// the runtime calls on every read, as Solid's compiler and `mergeProps`
+/// do. Read once, its value would be what the props were when the
+/// element was made.
+fn spread_source<'a>(e: Expression<'a>, g: &mut Gen<'a>) -> String {
+    let dynamic = is_dynamic(&e);
+    let hole = g.hole(e);
+    if dynamic {
+        format!("() => {hole}")
+    } else {
+        hole
+    }
+}
+
 fn is_function(e: &Expression<'_>) -> bool {
     matches!(
         e.without_parentheses(),
@@ -453,6 +497,96 @@ fn is_function(e: &Expression<'_>) -> bool {
 /// `onPress`, `onChange`: an event handler prop.
 fn is_event(name: &str) -> bool {
     name.len() > 2 && name.starts_with("on") && name.as_bytes()[2].is_ascii_uppercase()
+}
+
+/// Whether a template may hold prop `name` (the runtime decides the
+/// rest, `dom.rs` `packs`): not a handler, a ref, platform props, children
+/// or what a component places.
+fn packable(name: &str) -> bool {
+    !is_event(name)
+        && !name.starts_with('$')
+        && !matches!(
+            name,
+            "ref"
+                | "children"
+                | "component"
+                | "componentSlot"
+                | "ios"
+                | "android"
+                | "macos"
+                | "windows"
+                | "desktop"
+                | "web"
+                | "tooltip"
+                | "selectionMenu"
+                | "panActivation"
+        )
+}
+
+/// A JS number literal of `value`.
+fn number(value: f64) -> String {
+    // Rust prints every finite f64 as a decimal JS reads back as it.
+    format!("{value}")
+}
+
+/// The literal of constant expression `e` (literals, arrays and plain
+/// objects of them), written afresh: a template's description is declared
+/// apart from the code it is in. `None` for anything else.
+fn constant(e: &Expression<'_>) -> Option<String> {
+    use oxc::ast::ast::{ArrayExpressionElement, ObjectPropertyKind, PropertyKey, PropertyKind};
+    Some(match e.without_parentheses() {
+        Expression::StringLiteral(s) => quote(&s.value),
+        Expression::NumericLiteral(n) if n.value.is_finite() => number(n.value),
+        Expression::BooleanLiteral(b) => b.value.to_string(),
+        Expression::NullLiteral(_) => "null".to_owned(),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+            quote(t.quasis.first()?.value.cooked.as_deref()?)
+        }
+        Expression::UnaryExpression(u)
+            if u.operator == oxc::syntax::operator::UnaryOperator::UnaryNegation =>
+        {
+            match u.argument.without_parentheses() {
+                Expression::NumericLiteral(n) if n.value.is_finite() => number(-n.value),
+                _ => return None,
+            }
+        }
+        Expression::ArrayExpression(a) => {
+            let mut items = Vec::with_capacity(a.elements.len());
+            for item in &a.elements {
+                match item {
+                    ArrayExpressionElement::SpreadElement(_)
+                    | ArrayExpressionElement::Elision(_) => {
+                        return None;
+                    }
+                    item => items.push(constant(item.as_expression()?)?),
+                }
+            }
+            format!("[{}]", items.join(", "))
+        }
+        Expression::ObjectExpression(o) => {
+            let mut entries = Vec::with_capacity(o.properties.len());
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return None;
+                };
+                if p.kind != PropertyKind::Init || p.method || p.shorthand || p.computed {
+                    return None;
+                }
+                let name = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.to_string(),
+                    PropertyKey::StringLiteral(s) => s.value.to_string(),
+                    _ => return None,
+                };
+                // `__proto__: …` sets the prototype, not a key.
+                if name == "__proto__" {
+                    return None;
+                }
+                entries.push(format!("{}: {}", key(&name), constant(&p.value)?));
+            }
+            format!("{{ {} }}", entries.join(", "))
+        }
+        _ => return None,
+    })
 }
 
 /// What a tag names.
@@ -500,6 +634,11 @@ struct Compiler<'a, 's> {
     primitives: HashMap<String, Compiled>,
     /// The module's path in the app: `import.meta.url` becomes its URL.
     meta_path: Option<&'s str>,
+    /// The descriptions of the module's static subtrees, declared at its
+    /// top (`{HOLE}t<index>`).
+    templates: Vec<String>,
+    /// Their indexes, by description: identical subtrees share one.
+    template_ids: HashMap<String, usize>,
 }
 
 /// Whether `e` is `import.meta.url`.
@@ -739,6 +878,9 @@ impl<'a> Compiler<'a, '_> {
     fn element(&mut self, el: JSXElement<'a>, g: &mut Gen<'a>) -> String {
         match self.tag(&el.opening_element.name) {
             Some(Tag::Host(core)) => {
+                if let Some(instance) = self.static_template(&el) {
+                    return instance;
+                }
                 let mut body = String::new();
                 let v = self.host(el, core, g, &mut body);
                 format!("(() => {{ {body}return {v}; }})()")
@@ -747,6 +889,111 @@ impl<'a> Compiler<'a, '_> {
             Some(Tag::If) => self.if_(el, g),
             Some(Tag::Each) => self.each(el, g),
             None => "undefined".to_owned(),
+        }
+    }
+
+    /// An instance of `el`'s template when it is a static subtree worth one
+    /// (more than a bare element: a prop or a child).
+    fn static_template(&mut self, el: &JSXElement<'a>) -> Option<String> {
+        let (desc, weight) = self.static_desc(el, 0)?;
+        if weight < 2 {
+            return None;
+        }
+        let next = self.templates.len();
+        let index = *self.template_ids.entry(desc.clone()).or_insert(next);
+        if index == next {
+            self.templates.push(desc);
+        }
+        // The declarations call it (`transform`).
+        self.use_helper("template");
+        let clone = self.use_helper("clone");
+        Some(format!("{clone}({HOLE}t{index})"))
+    }
+
+    /// `el`'s description when it is a static subtree, `[tag, props,
+    /// ...children]`, and its weight (its nodes and props); `None`
+    /// otherwise. Reports nothing: what is not static compiles as usual,
+    /// which reports what is wrong with it.
+    fn static_desc(&self, el: &JSXElement<'a>, depth: u32) -> Option<(String, usize)> {
+        // As deep as the runtime unwraps (`dom.rs` `MAX_DEPTH`).
+        if depth > 64 {
+            return None;
+        }
+        let core = self.static_host(&el.opening_element.name)?;
+        let mut weight = 1;
+        let mut props = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        for attr in &el.opening_element.attributes {
+            let JSXAttributeItem::Attribute(a) = attr else {
+                return None;
+            };
+            let JSXAttributeName::Identifier(id) = &a.name else {
+                return None;
+            };
+            let name = id.name.as_str();
+            if !packable(name) || names.contains(&name) {
+                return None;
+            }
+            names.push(name);
+            let value = match &a.value {
+                None => "true".to_owned(),
+                Some(JSXAttributeValue::StringLiteral(s)) => quote(&s.value),
+                Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                    constant(c.expression.as_expression()?)?
+                }
+                Some(_) => return None,
+            };
+            props.push(format!("{}: {value}", key(name)));
+            weight += 1;
+        }
+        let mut desc = format!("[{}, ", quote(core));
+        if props.is_empty() {
+            desc.push_str("null");
+        } else {
+            desc.push_str(&format!("{{ {} }}", props.join(", ")));
+        }
+        let shows_text = core == "text";
+        for child in &el.children {
+            match child {
+                JSXChild::Text(t) => match clean_text(&t.value) {
+                    None => {}
+                    // Spacing shows only in a text (`host_children`).
+                    Some(text) if !shows_text && is_spacing(&text) => {}
+                    Some(text) if shows_text => {
+                        desc.push_str(", ");
+                        desc.push_str(&quote(&text));
+                        weight += 1;
+                    }
+                    Some(_) => return None,
+                },
+                JSXChild::Element(child) => {
+                    let (child, w) = self.static_desc(child, depth + 1)?;
+                    desc.push_str(", ");
+                    desc.push_str(&child);
+                    weight += w;
+                }
+                JSXChild::ExpressionContainer(c)
+                    if matches!(c.expression, JSXExpression::EmptyExpression(_)) => {}
+                _ => return None,
+            }
+        }
+        desc.push(']');
+        Some((desc, weight))
+    }
+
+    /// The core tag of a primitive a template packs (a view or a text),
+    /// without reporting anything.
+    fn static_host(&self, name: &JSXElementName<'a>) -> Option<&'static str> {
+        let JSXElementName::IdentifierReference(r) = name else {
+            return None;
+        };
+        let name = r.name.as_str();
+        if self.binding(name) != Some(true) {
+            return None;
+        }
+        match self.primitives.get(name) {
+            Some(Compiled::Host(core @ ("view" | "text"))) => Some(core),
+            _ => None,
         }
     }
 
@@ -819,7 +1066,8 @@ impl<'a> Compiler<'a, '_> {
                     let mut e = s.unbox().argument;
                     self.visit_expression(&mut e);
                     let spread = self.use_helper("spread");
-                    body.push_str(&format!("{spread}({v}, {});", g.hole(e)));
+                    let source = spread_source(e, g);
+                    body.push_str(&format!("{spread}({v}, {source});"));
                 }
             }
         }
@@ -858,7 +1106,7 @@ impl<'a> Compiler<'a, '_> {
                 },
                 _ => continue,
             };
-            let text = text.trim();
+            let text = text.trim_matches(is_jsx_whitespace);
             let shown: String = text.chars().take(24).collect();
             let more = if shown.len() < text.len() { "…" } else { "" };
             self.error(
@@ -996,7 +1244,14 @@ impl<'a> Compiler<'a, '_> {
                     let el = el.unbox();
                     match self.tag(&el.opening_element.name) {
                         Some(Tag::Host(core)) => {
-                            let cv = self.host(el, core, g, body);
+                            let cv = match self.static_template(&el) {
+                                Some(instance) => {
+                                    let cv = self.var();
+                                    body.push_str(&format!("const {cv} = {instance};"));
+                                    cv
+                                }
+                                None => self.host(el, core, g, body),
+                            };
                             items.push(Item::Static(cv));
                         }
                         Some(Tag::Component(callee)) => {
@@ -1103,6 +1358,8 @@ impl<'a> Compiler<'a, '_> {
     fn component(&mut self, el: JSXElement<'a>, callee: &str, g: &mut Gen<'a>) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut props: Vec<String> = Vec::new();
+        // A spread that is a function: even alone, it goes through `merge`.
+        let mut function_source = false;
         let opening = el.opening_element.unbox();
         for attr in opening.attributes {
             match attr {
@@ -1155,7 +1412,8 @@ impl<'a> Compiler<'a, '_> {
                         parts.push(format!("{{ {} }}", props.join(", ")));
                         props.clear();
                     }
-                    parts.push(g.hole(e));
+                    function_source |= is_dynamic(&e);
+                    parts.push(spread_source(e, g));
                 }
             }
         }
@@ -1180,7 +1438,7 @@ impl<'a> Compiler<'a, '_> {
         if !props.is_empty() || parts.is_empty() {
             parts.push(format!("{{ {} }}", props.join(", ")));
         }
-        let props = if parts.len() == 1 {
+        let props = if parts.len() == 1 && !function_source {
             parts.pop().expect("one")
         } else {
             let merge = self.use_helper("merge");
@@ -1229,10 +1487,12 @@ impl<'a> Compiler<'a, '_> {
                             // expression is: `else={label()}` follows `label`
                             // (an element is made once, as before).
                             let kept = name == "else"
-                                && !matches!(
-                                    c.expression,
-                                    JSXExpression::JSXElement(_) | JSXExpression::JSXFragment(_)
-                                );
+                                && !c.expression.as_expression().is_some_and(|e| {
+                                    matches!(
+                                        e.without_parentheses(),
+                                        Expression::JSXElement(_) | Expression::JSXFragment(_)
+                                    )
+                                });
                             match self.expression(c.expression) {
                                 Some(e) if kept => self.value(e, g, Mode::Value),
                                 Some(e) => g.hole(e),
@@ -1361,10 +1621,9 @@ impl<'a> Compiler<'a, '_> {
 fn lone_function_child(children: &[JSXChild<'_>]) -> bool {
     let mut meaningful = children.iter().filter(|c| !is_blank_child(c));
     match (meaningful.next(), meaningful.next()) {
-        (Some(JSXChild::ExpressionContainer(c)), None) => matches!(
-            c.expression,
-            JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_)
-        ),
+        (Some(JSXChild::ExpressionContainer(c)), None) => {
+            c.expression.as_expression().is_some_and(is_function)
+        }
         _ => false,
     }
 }
@@ -1427,9 +1686,10 @@ mod tests {
             SourceType::tsx(),
             source,
             None,
-            None,
+            crate::compile::Instrumentation::Build { hot_key: None },
             Some("App.tsx"),
             &crate::compile::NativeModules::new(&[nsh_base::registry().into()]),
+            None,
         )
         .map(|c| c.code)
     }
@@ -1566,7 +1826,14 @@ mod tests {
             "{code}"
         );
         assert!(code.contains("_$component(If, { when: true })"), "{code}");
-        assert!(code.contains(r#"_$element("text")"#), "{code}");
+        assert!(
+            code.contains("export const primitive = _$clone(__nsh_ht0);"),
+            "{code}"
+        );
+        assert!(
+            code.contains(r#"_$template([ "text", null, "core" ])"#),
+            "{code}"
+        );
         // A primitive used as a value is a component.
         assert!(code.contains("_$component(C, {})"), "{code}");
         assert!(
@@ -1673,7 +1940,10 @@ mod tests {
             code.contains("_$merge({ get title() { return s(); }, n: 1 }, rest, {"),
             "{code}"
         );
-        assert!(code.contains("get footer() { return (() => {"), "{code}");
+        assert!(
+            code.contains("get footer() { return _$clone(__nsh_ht0); }"),
+            "{code}"
+        );
         // Among siblings, what changes is a function of its own; a lone
         // child is the getter's.
         assert!(
@@ -1688,6 +1958,55 @@ mod tests {
             .unwrap(),
         );
         assert!(code.contains("get children() { return s(); }"), "{code}");
+    }
+
+    /// A spread that may change (a call, a member) is a function `merge`
+    /// reads through, alone too; a name or a literal is passed as it is.
+    #[test]
+    fn spreads_that_change_are_functions() {
+        let code = flat(&compile(
+            r#"declare const Card: any, props: () => object, p: { inner: object }, rest: object, s: () => number;
+            export const a = <Card {...props()} />;
+            export const b = <Card {...p.inner} />;
+            export const c = <Card n={1} {...props()} {...rest} />;
+            export const d = <Card {...rest} />;
+            export const e = <Card {...{ n: s() }} />;
+            export const f = <Card {...{ n: 1 }} />;"#,
+        )
+        .unwrap());
+        for expected in [
+            "const a = _$component(Card, _$merge(() => props()));",
+            "const b = _$component(Card, _$merge(() => p.inner));",
+            "const c = _$component(Card, _$merge({ n: 1 }, () => props(), rest));",
+            "const d = _$component(Card, rest);",
+            "const e = _$component(Card, _$merge(() => ({ n: s() })));",
+            "const f = _$component(Card, { n: 1 });",
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
+    }
+
+    /// The same on a host element: `spread` calls the function in its
+    /// effect, so what it reads is followed.
+    #[test]
+    fn host_spreads_that_change_are_functions() {
+        let code = flat(
+            &compile(
+                r#"import { View } from "nsh";
+            declare const props: () => object, p: { inner: object }, rest: object;
+            export const a = <View {...props()} />;
+            export const b = <View {...p.inner} />;
+            export const c = <View {...rest} />;"#,
+            )
+            .unwrap(),
+        );
+        for expected in [
+            "_$spread(__nsh_hv0, () => props());",
+            "_$spread(__nsh_hv1, () => p.inner);",
+            "_$spread(__nsh_hv2, rest);",
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
     }
 
     #[test]
@@ -1811,7 +2130,11 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(code.contains(r#"(" ")"#), "{code}");
+        // A static subtree: the spacing is a raw text of its template.
+        assert!(
+            code.contains(r#"[ "text", null, [ "text", null, "a" ], " ", [ "text", null, "b" ] ]"#),
+            "{code}"
+        );
     }
 
     #[test]
@@ -1837,11 +2160,50 @@ mod tests {
         assert!(
             code.contains(
                 "})())(() => { const __nsh_hx = __nsh_hw(); \
-                 return __nsh_hx ? __nsh_hl = __nsh_hx : __nsh_hl; }); }, () => (() => {"
+                 return __nsh_hx ? __nsh_hl = __nsh_hx : __nsh_hl; }); }, () => _$clone(__nsh_ht0)"
             ),
             "{code}"
         );
         assert!(code.contains("))(() => user());"), "{code}");
+    }
+
+    #[test]
+    fn parenthesized_function_child_of_if_hands_it_an_accessor_of_when() {
+        for (child, prefix) in [
+            (
+                "{((u) => <Text>{u().name}</Text>)}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {",
+            ),
+            (
+                "{(((u) => <Text>{u().name}</Text>))}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {",
+            ),
+            (
+                "{(function(u) { return <Text>{u().name}</Text>; })}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return (function(u) { return (() => {",
+            ),
+            (
+                "{((function(u) { return <Text>{u().name}</Text>; }))}",
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return (function(u) { return (() => {",
+            ),
+        ] {
+            let code = flat(
+                &compile(&format!(
+                    r#"import {{ Text }} from "nsh";
+            declare const user: () => {{ name: string }} | null;
+            export const a = <If when={{user()}}>{child}</If>;"#
+                ))
+                .unwrap(),
+            );
+            assert!(code.contains(prefix), "{child}: {code}");
+            assert!(
+                code.contains(
+                    "(() => { const __nsh_hx = __nsh_hw(); \
+                     return __nsh_hx ? __nsh_hl = __nsh_hx : __nsh_hl; }); }))(() => user());"
+                ),
+                "{child}: {code}"
+            );
+        }
     }
 
     #[test]
@@ -1900,9 +2262,56 @@ mod tests {
             code.contains("_$cond(() => on(), () => \"on\", () => () => label())"),
             "{code}"
         );
-        // An element is made once, as before.
+        // An element is made once, as before (a static one from its
+        // template).
         assert!(
-            code.contains("_$cond(() => on(), () => \"on\", () => (() => {"),
+            code.contains("_$cond(() => on(), () => \"on\", () => _$clone(__nsh_ht0))"),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn parenthesized_if_else_unwraps_jsx_and_keeps_dynamic_expressions() {
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            declare const on: () => boolean, label: () => string;
+            export const a = <If when={on()} else={(<Text>off</Text>)}>on</If>;
+            export const b = <If when={on()} else={((<Text>off</Text>))}>on</If>;
+            export const c = <If when={on()} else={(<><Text>off</Text></>)}>on</If>;
+            export const d = <If when={on()} else={(label())}>on</If>;"#,
+            )
+            .unwrap(),
+        );
+        // Parenthesized JSX elements and fragments are still made once,
+        // without an extra reactive closure.
+        assert!(
+            code.contains(
+                r#"export const a = _$cond(() => on(), () => "on", () => _$clone(__nsh_ht0));"#
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains(
+                r#"export const b = _$cond(() => on(), () => "on", () => _$clone(__nsh_ht0));"#
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains(
+                r#"export const c = _$cond(() => on(), () => "on", () => [_$clone(__nsh_ht0)]);"#
+            ),
+            "{code}"
+        );
+        assert!(!code.contains("() => () => _$clone"), "{code}");
+        assert!(!code.contains("() => () => ["), "{code}");
+        // The three share one template.
+        assert!(!code.contains("__nsh_ht1"), "{code}");
+        // A parenthesized dynamic expression still keeps its reactive wrapper.
+        assert!(
+            code.contains(
+                r#"export const d = _$cond(() => on(), () => "on", () => () => label());"#
+            ),
             "{code}"
         );
     }
@@ -1921,7 +2330,7 @@ mod tests {
             .unwrap(),
         );
         assert!(
-            code.contains("_$cond(() => on(), () => \"on\", () => (() => {"),
+            code.contains("_$cond(() => on(), () => \"on\", () => _$clone(__nsh_ht0))"),
             "{code}"
         );
         assert!(
@@ -1981,5 +2390,252 @@ mod tests {
             clean_text("a &amp; b &#65;&#x42;").as_deref(),
             Some("a & b AB")
         );
+    }
+
+    #[test]
+    fn jsx_text_preserves_non_ascii_whitespace() {
+        assert_eq!(
+            clean_text("\n  \u{3000}\u{3000}段落\n").as_deref(),
+            Some("\u{3000}\u{3000}段落")
+        );
+        assert_eq!(
+            clean_text("hello\n  \u{00A0}").as_deref(),
+            Some("hello \u{00A0}")
+        );
+        assert_eq!(clean_text("\n  \u{00A0}  \n").as_deref(), Some("\u{00A0}"));
+        assert_eq!(
+            clean_text("\u{3000}\r\n  world\r\n").as_deref(),
+            Some("\u{3000} world")
+        );
+        assert_eq!(
+            clean_text("a\n\t\u{00A0}\t\nb").as_deref(),
+            Some("a \u{00A0} b")
+        );
+        assert_eq!(clean_text("\n\t  \n  "), None);
+
+        assert!(is_spacing(" "));
+        assert!(is_spacing("  \t "));
+        assert!(!is_spacing("\n"));
+        assert!(!is_spacing("\r"));
+        assert!(!is_spacing("\u{00A0}"));
+        assert!(!is_spacing("\u{3000}"));
+        assert!(!is_spacing(" \u{00A0} "));
+
+        let code = compile(
+            "import { Text } from \"nsh\";\n\
+             declare const onPress: () => void;\n\
+             export const a = <Text>\n  \u{3000}\u{3000}段落\n</Text>;\n\
+             export const b = <Text>hello\n  \u{00A0}</Text>;\n\
+             export const c = <Text onPress={onPress}>\n  \u{3000}段落\n  \u{00A0}\n</Text>;",
+        )
+        .unwrap();
+        assert!(
+            code.contains("\"\u{3000}\u{3000}段落\""),
+            "expected fullwidth spaces preserved: {code}"
+        );
+        assert!(
+            code.contains("\"hello \\xA0\""),
+            "expected NBSP preserved without dangling space: {code}"
+        );
+        assert!(
+            code.contains("_$text(\"\u{3000}段落 \\xA0\")"),
+            "expected dynamic host text to preserve non-ASCII whitespace: {code}"
+        );
+
+        // Non-ASCII whitespace inside a non-Text host is not ignorable layout
+        // spacing: report it as unshown text without panicking on its label span.
+        for (raw, expected) in [
+            ("\u{00A0}", "\u{00A0}"),
+            ("\u{3000}", "\u{3000}"),
+            ("\n  \u{3000}\n  ", "\u{3000}"),
+        ] {
+            let err = error(&format!(
+                "import {{ View }} from \"nsh\";\nexport const a = <View>{raw}</View>;"
+            ));
+            assert!(
+                err.contains("text in <View> is not shown"),
+                "expected unshown text error for {raw:?}: {err}"
+            );
+            assert!(
+                err.contains(&format!("<Text>{expected}</Text>")),
+                "expected suggestion to keep {expected:?}: {err}"
+            );
+        }
+    }
+
+    /// Static subtrees of views and texts become one template each,
+    /// identical ones shared, declared before the module's code; what
+    /// changes, handles or holds a component stays as it was.
+    #[test]
+    fn static_subtrees_are_templates() {
+        let code = flat(
+            &compile(
+                r#"import { View, Text } from "nsh";
+            declare const on: () => boolean, f: () => void;
+            export const card = <View testID="card" class="p-2" style={{ padding: 8, margin: -2, transform: [{ rotate: "45deg" }], fontFamily: `Inter` }}>
+                <Text numberOfLines={2}>Hello &amp; welcome</Text>
+                <View accessible />
+            </View>;
+            export const again = <View testID="card" class="p-2" style={{ padding: 8, margin: -2, transform: [{ rotate: "45deg" }], fontFamily: `Inter` }}>
+                <Text numberOfLines={2}>Hello &amp; welcome</Text>
+                <View accessible />
+            </View>;
+            export const mixed = <View>
+                <Text>static</Text>
+                <Text>{on() ? "a" : "b"}</Text>
+            </View>;
+            export const bare = <View />;
+            export const handled = <View onPress={f}><Text>x</Text></View>;
+            export const named = <View style={{ ["padding"]: 1 }} />;"#,
+            )
+            .unwrap(),
+        );
+        assert!(
+            code.contains(
+                r#"const __nsh_ht0 = _$template([ "view", { testID: "card", class: "p-2", style: { padding: 8, margin: -2, transform: [{ rotate: "45deg" }], fontFamily: "Inter" } }, [ "text", { numberOfLines: 2 }, "Hello & welcome" ], ["view", { accessible: true }] ]);"#
+            ),
+            "{code}"
+        );
+        assert!(
+            code.contains("export const card = _$clone(__nsh_ht0);"),
+            "{code}"
+        );
+        assert!(
+            code.contains("export const again = _$clone(__nsh_ht0);"),
+            "{code}"
+        );
+        // A static child among dynamic ones is an instance appended as an
+        // element is.
+        assert!(
+            code.contains(r#"const __nsh_ht1 = _$template([ "text", null, "static" ]);"#),
+            "{code}"
+        );
+        assert!(
+            code.contains("const __nsh_hv1 = _$clone(__nsh_ht1);"),
+            "{code}"
+        );
+        assert!(code.contains("_$append(__nsh_hv0, __nsh_hv1);"), "{code}");
+        // A bare element gains nothing from a template.
+        assert!(
+            code.contains(r#"export const bare = (() => { const __nsh_hv"#),
+            "{code}"
+        );
+        // A handler keeps the element out of templates, not its children.
+        assert!(code.contains(r#"_$prop(__nsh_hv"#), "{code}");
+        assert!(
+            code.contains(r#"_$template([ "text", null, "x" ])"#),
+            "{code}"
+        );
+        // A computed key is no literal.
+        assert!(
+            code.contains(r#"_$prop(__nsh_hv6, "style", { ["padding"]: 1 });"#),
+            "{code}"
+        );
+        assert!(!code.contains("__nsh_ht3"), "{code}");
+        // The declarations come before the module's code.
+        assert!(
+            code.find("const __nsh_ht2").unwrap() < code.find("export const card").unwrap(),
+            "{code}"
+        );
+    }
+
+    /// The literals a template is written with: numbers, strings and
+    /// what they nest in, nothing that reads or runs anything.
+    #[test]
+    fn template_literals() {
+        let source = |e: &str| -> Option<String> {
+            let allocator = Allocator::default();
+            let e = Parser::new(&allocator, e, SourceType::mjs())
+                .parse_expression()
+                .unwrap();
+            constant(&e)
+        };
+        assert_eq!(source("-0.5").as_deref(), Some("-0.5"));
+        assert_eq!(source("1e21").as_deref(), Some("1000000000000000000000"));
+        assert_eq!(source("0x10").as_deref(), Some("16"));
+        assert_eq!(source("'a\"b'").as_deref(), Some(r#""a\"b""#));
+        assert_eq!(
+            source("{ 'a-b': [1, null, true], c: `d` }").as_deref(),
+            Some(r#"{ "a-b": [1, null, true], c: "d" }"#)
+        );
+        for not in [
+            "x",
+            "f()",
+            "{ a }",
+            "{ ...a }",
+            "{ [a]: 1 }",
+            "{ get a() { return 1; } }",
+            "{ __proto__: null }",
+            "{ '__proto__': null }",
+            "[1, , 2]",
+            "[...a]",
+            "`${a}`",
+            "-x",
+            "!0",
+        ] {
+            assert_eq!(source(not), None, "{not}");
+        }
+    }
+
+    fn fn_body<'a>(src: &'a str, head: &str) -> &'a str {
+        let start = src.find(head).expect("function");
+        let end = start + src[start..].find("\n}\n").expect("end of function") + 3;
+        &src[start..end]
+    }
+
+    fn string_literals(body: &str) -> std::collections::BTreeSet<&str> {
+        assert!(
+            body.matches('"').count().is_multiple_of(2),
+            "unbalanced quotation marks"
+        );
+        body.split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .collect()
+    }
+
+    #[test]
+    fn packed_props_stay_in_step() {
+        use std::collections::BTreeSet;
+        let dom = include_str!("../../nsh-js/src/dom.rs");
+        let compiler = string_literals(fn_body(include_str!("jsx.rs"), "fn packable("));
+        let not_prop_names: BTreeSet<&str> = ["on", "style", "class"].into();
+        let runtime: BTreeSet<&str> = string_literals(fn_body(dom, "fn packs("))
+            .difference(&not_prop_names)
+            .copied()
+            .collect();
+        let set_prop = string_literals(fn_body(dom, "fn set_prop("));
+        let runtime_only: BTreeSet<&str> = [
+            "contentClass",
+            "contentStyle",
+            "headerLeftItems",
+            "headerRightItems",
+            "pan",
+            "pinch",
+            "pullValue",
+            "rotation",
+            "scrollValue",
+            "stickyHeaderOffset",
+            "uniforms",
+        ]
+        .into();
+        assert!(runtime.contains("tooltip"));
+        assert!(compiler.contains("ref"));
+        assert!(set_prop.contains("selectionMenu") && set_prop.contains("panActivation"));
+        for name in &compiler {
+            assert!(
+                runtime.contains(name),
+                "packable denies {name}, packs does not"
+            );
+        }
+        let only_runtime: BTreeSet<&str> = runtime.difference(&compiler).copied().collect();
+        assert_eq!(only_runtime, runtime_only, "packs and packable disagree");
+        for name in set_prop.difference(&not_prop_names) {
+            assert!(
+                runtime.contains(name),
+                "set_prop handles {name}, packs allows it"
+            );
+        }
     }
 }

@@ -61,8 +61,8 @@ class FakeElement {
 
   focus() {}
   scrollIntoView() {}
-  contains() {
-    return true;
+  contains(node: unknown) {
+    return node != null;
   }
 }
 
@@ -125,7 +125,19 @@ function openSelect(options = OPTIONS) {
     return matches[0].dataset.value;
   };
 
-  return { press, highlighted };
+  return { press, highlighted, trigger, content };
+}
+
+function pressTriggerAsSafari(trigger: FakeElement, content: FakeElement) {
+  let prevented = false;
+  trigger.dispatch('mousedown', {
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  if (!prevented) content.dispatch('focusout', { relatedTarget: null });
+  trigger.dispatch('click');
+  return prevented;
 }
 
 test('pressing the same letter repeatedly steps through matching options and wraps around', () => {
@@ -186,4 +198,30 @@ test('pressing a letter that no option starts with leaves the highlight unchange
 
   press('z', 601);
   expect(highlighted()).toBe('guide-canvas.tsx');
+});
+
+test('a press on the trigger of an open Select, as Safari reports it, leaves the list closed', () => {
+  const { trigger, content } = openSelect();
+
+  pressTriggerAsSafari(trigger, content);
+
+  expect(content.hidden).toBe(true);
+});
+
+test('focusout with no related target closes an open list even without a press on the trigger', () => {
+  const { content } = openSelect();
+
+  content.dispatch('focusout', { relatedTarget: null });
+
+  expect(content.hidden).toBe(true);
+});
+
+test('a mousedown on the trigger of a closed Select is not prevented', () => {
+  const { trigger, content } = openSelect();
+  trigger.dispatch('click');
+  expect(content.hidden).toBe(true);
+
+  const prevented = pressTriggerAsSafari(trigger, content);
+
+  expect(prevented).toBe(false);
 });

@@ -622,10 +622,6 @@ function makaAdapter(
           connections,
           defaultTarget: { slug: connections[0].slug, modelId: lanes[0].model },
           chatDefaults: { sandboxMode: 'danger-full-access' },
-          projectDirectoryRoots: lanes.map((lane) => ({
-            label: lane.logicalLane,
-            path: lane.workspace,
-          })),
         }),
       );
       const host = await startChild(

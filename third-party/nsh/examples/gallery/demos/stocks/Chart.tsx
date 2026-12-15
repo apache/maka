@@ -2,7 +2,7 @@ import { Canvas, type CanvasRenderingContext2D, computed, effect, signal, Text, 
 import { createAnimatedValue } from "nsh";
 import { colors, Legend, radius, Segmented } from "../../ui";
 import { type Candle, compact, OPEN, price, SESSION, type Stock, signed, time, toneOf } from "./market";
-import { alpha, calm, dashed, grid, hatch, pulse, scrub } from "./parts";
+import { alpha, calm, dashed, grid, pulse, scrub } from "./parts";
 
 export type Period = "intraday" | "1m" | "5m" | "15m" | "1D";
 const periods: { value: Period; label: string }[] = [
@@ -107,7 +107,11 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
   const live = pulse(props.running);
   // The live point's ring, built once: redraws reuse the same animated nodes.
   const ringAlpha = live.interpolate({ inputRange: [0, 1], outputRange: [0.45, 0] });
-  const ringRadius = live.interpolate({ inputRange: [0, 1], outputRange: [3, 13] });
+  const ringScale = live.interpolate({ inputRange: [0, 1], outputRange: [3 / 13, 1] });
+  // Where the live point is: its ring is a view over the canvas, so the
+  // pulse animates natively instead of redrawing the chart every frame.
+  const liveX = createAnimatedValue(0);
+  const liveY = createAnimatedValue(0);
   // The minutes are one array mutated in place: every run is a change.
   const data = computed(() => candles(props.stock, period()), { equals: false });
   const step = () => bodies[period()] + 2;
@@ -174,7 +178,6 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     const now = X(d.length - 1);
     const last = d[d.length - 1].c;
     const tone = toneOf(last - prevClose());
-    hatch(cx, now + 4, pad.top, pad.left + plotW - now - 4, f.mainH, grid(), 7);
     dashed(cx, pad.left, pad.left + plotW, Y(prevClose()), colors.faint);
     // The price area and line.
     const fill = cx.createLinearGradient(0, pad.top, 0, pad.top + f.mainH);
@@ -209,12 +212,9 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     }
     // The live point, pulsing natively.
     const ly = Y(last);
+    liveX.set(now);
+    liveY.set(ly);
     cx.fillStyle = tone;
-    cx.globalAlpha = ringAlpha;
-    cx.beginPath();
-    cx.arc(now, ly, ringRadius, 0, Math.PI * 2);
-    cx.fill();
-    cx.globalAlpha = 1;
     cx.beginPath();
     cx.arc(now, ly, 3, 0, Math.PI * 2);
     cx.fill();
@@ -279,23 +279,25 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
 
   return (
     <View style={{ gap: 10 }}>
-      <Segmented options={periods} value={period()} onChange={(v) => period.set(v)} size="small" />
-      <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14, rowGap: 6 }}>
-        <If
-          when={intraday()}
-          else={
-            <Each of={averages}>
-              {(a) => {
-                const v = () => average(data(), cursor() ?? data().length - 1, a().n);
-                return <Legend color={a().color} label={`MA${a().n}`} value={v() === null ? "–" : p(v()!)} />;
-              }}
-            </Each>
-          }
-        >
-          <Legend color={toneOf(focus().c - prevClose())} label="Price" value={p(focus().c)} />
-          <Legend color={colors.warn} label="Avg" value={p(focus().a)} />
-          <Legend color={colors.faint} label="Vol" value={compact(focus().v)} />
-        </If>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: 16, rowGap: 10 }}>
+        <Segmented options={periods} value={period()} onChange={(v) => period.set(v)} size="small" />
+        <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14, rowGap: 6 }}>
+          <If
+            when={intraday()}
+            else={
+              <Each of={averages}>
+                {(a) => {
+                  const v = () => average(data(), cursor() ?? data().length - 1, a().n);
+                  return <Legend color={a().color} label={`MA${a().n}`} value={v() === null ? "–" : p(v()!)} />;
+                }}
+              </Each>
+            }
+          >
+            <Legend color={toneOf(focus().c - prevClose())} label="Price" value={p(focus().c)} />
+            <Legend color={colors.warn} label="Avg" value={p(focus().a)} />
+            <Legend color={colors.faint} label="Vol" value={compact(focus().v)} />
+          </If>
+        </View>
       </View>
       <View style={{ height: props.height ?? HEIGHT }}>
         <Canvas
@@ -367,6 +369,23 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             cx.fillText(p(last), width - 4, ly);
           }}
         />
+        <If when={intraday()}>
+          <View
+            style={{
+              pointerEvents: "none",
+              position: "absolute",
+              top: -13,
+              left: -13,
+              width: 26,
+              height: 26,
+              borderRadius: 13,
+              backgroundColor: toneOf(data()[data().length - 1].c - prevClose()),
+              opacity: ringAlpha,
+              translate: [liveX, liveY],
+              scale: ringScale,
+            }}
+          />
+        </If>
         {/* The crosshair over the canvas, moved by animated values. */}
         <View style={{ pointerEvents: "none", position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: shown }}>
           <View

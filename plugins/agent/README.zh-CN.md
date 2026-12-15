@@ -56,6 +56,8 @@
 
 用户可控的记忆接口（[`api/src/contract/memory.rs`](api/src/contract/memory.rs) 中的 `memories`、`memory`、`memoryHistory`、`changeMemory`、`memorySource` 与 `memoryEvidence`）在个人或项目作用域内管理持久化记忆。更新采用版本 CAS；抑制（Suppress）记录会将其从常规读取与历史展示中隐藏，同时保留底层审计记录。模型侧读取需同时具备有效执行权限并开启偏好设置中的 `memory.enabled` 与 `memory.agentReadEnabled`（关闭模型读取不影响用户管理）。客户端可通过 `changeMemory.add_evidence` 为断言绑定经校验的会话原文片段；会话创建参数 `create.incognito` 则声明由派生会话继承的不可变记忆隐私边界。
 
+自动压缩和模型标记的 Run 共用后台提取队列。
+
 ## 主动发现
 
 启用 Bot 和定时任务后，Bot 可以提议发现计划。新计划默认只读，用户批准工作区、模型和所选工具。Host 按绑定的服务或内置工具的用途确定类别，新建调查会话只获得当前工具上限内已批准的具体工具。一次性复查沿用这份清单，扩大范围需要用户批准。

@@ -40,7 +40,7 @@ enum Resource {
 
 #[derive(Debug, Clone, Default)]
 pub struct Resources {
-    files: BTreeMap<String, Resource>,
+    files: Arc<BTreeMap<String, Resource>>,
     incomplete: bool,
 }
 
@@ -70,10 +70,35 @@ impl EmbeddedText {
 }
 
 impl Resources {
+    pub(crate) fn from_package_files(
+        files: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> Result<Self, ScanError> {
+        let mut map = BTreeMap::new();
+        for (path, bytes) in files {
+            if path == "SKILL.md" || path.split('/').any(|part| part.starts_with('.')) {
+                continue;
+            }
+            if !valid_path(&path) {
+                continue;
+            }
+            let resource = match String::from_utf8(bytes) {
+                Ok(content) => Resource::Text {
+                    hash: maka_agent_facts::artifact::content_digest(content.as_bytes()),
+                    content: content.into(),
+                },
+                Err(_) => Resource::Unavailable(DiscoveryFailure::ReadFailed),
+            };
+            map.insert(path, resource);
+        }
+        Ok(Self {
+            files: Arc::new(map),
+            incomplete: false,
+        })
+    }
     pub(crate) fn embedded(
         files: &[(&str, Option<&'static EmbeddedText>)],
     ) -> Result<Self, ScanError> {
-        let mut result = Self::default();
+        let mut map = BTreeMap::new();
         for (path, text) in files {
             if !valid_path(path) {
                 return Err(ScanError::Unavailable);
@@ -82,11 +107,14 @@ impl Resources {
                 Some(text) => Resource::Embedded(text),
                 None => Resource::Unavailable(DiscoveryFailure::ReadFailed),
             };
-            if result.files.insert((*path).into(), resource).is_some() {
+            if map.insert((*path).into(), resource).is_some() {
                 return Err(ScanError::Unavailable);
             }
         }
-        Ok(result)
+        Ok(Self {
+            files: Arc::new(map),
+            incomplete: false,
+        })
     }
     pub(crate) fn capture(
         reader: &Reader<'_>,
@@ -103,13 +131,18 @@ impl Resources {
             .collect::<Option<Vec<_>>>()
             .ok_or(ScanError::Unavailable)?
             .join("/");
-        let mut result = Self::default();
-        result.walk(reader, &root, cancellation)?;
-        Ok(result)
+        let mut files = BTreeMap::new();
+        let mut incomplete = false;
+        Self::walk(&mut files, &mut incomplete, reader, &root, cancellation)?;
+        Ok(Self {
+            files: Arc::new(files),
+            incomplete,
+        })
     }
 
     fn walk(
-        &mut self,
+        files: &mut BTreeMap<String, Resource>,
+        incomplete: &mut bool,
         reader: &Reader<'_>,
         root: &str,
         cancellation: &CancellationToken,
@@ -135,7 +168,7 @@ impl Resources {
                 return Err(ScanError::Cancelled);
             }
             if read.is_err() {
-                self.incomplete = true;
+                *incomplete = true;
             }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             for entry in entries {
@@ -177,7 +210,7 @@ impl Resources {
                         Ok(None) => Resource::Unavailable(DiscoveryFailure::ReadFailed),
                     },
                 };
-                self.files.insert(relative, resource);
+                files.insert(relative, resource);
             }
         }
         Ok(())

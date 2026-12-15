@@ -6,7 +6,7 @@ function App() {
   const status = signal("idle"), submitted = signal("no");
   return <View>
     <Input testID="name" value={value()} placeholder="Name" style={{ width: 240, height: 16 }}
-      onChange={(text) => { value.set(text); changes.set(changes() + 1); }}
+      onChange={({ value: text }) => { value.set(text); changes.set(changes() + 1); }}
       onSelectionChange={(range) => selection.set(`${range.start}:${range.end}`)}
       onFocus={() => status.set("editing")} onBlur={() => status.set("idle")}
       onSubmit={() => submitted.set(value())} />

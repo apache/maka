@@ -110,19 +110,19 @@ test('downloads pages list the latest approved Apache source release', () => {
     const html = page(`${locale}/downloads/index.html`);
     assert.ok(
       html.includes(
-        'https://www.apache.org/dyn/closer.lua/incubator/maka/0.2.2-incubating/apache-maka-0.2.2-incubating-src.tar.gz',
+        'https://www.apache.org/dyn/closer.lua/incubator/maka/0.3.0-incubating/apache-maka-0.3.0-incubating-src.tar.gz',
       ),
       locale,
     );
     assert.ok(
       html.includes(
-        'https://downloads.apache.org/incubator/maka/0.2.2-incubating/apache-maka-0.2.2-incubating-src.tar.gz.sha512',
+        'https://downloads.apache.org/incubator/maka/0.3.0-incubating/apache-maka-0.3.0-incubating-src.tar.gz.sha512',
       ),
       locale,
     );
     assert.ok(
       html.includes(
-        'https://downloads.apache.org/incubator/maka/0.2.2-incubating/apache-maka-0.2.2-incubating-src.tar.gz.asc',
+        'https://downloads.apache.org/incubator/maka/0.3.0-incubating/apache-maka-0.3.0-incubating-src.tar.gz.asc',
       ),
       locale,
     );

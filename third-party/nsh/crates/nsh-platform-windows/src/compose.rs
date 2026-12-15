@@ -627,6 +627,17 @@ impl Portal {
         &self.outer
     }
 
+    /// Commits the composition after WebView2 took the target
+    /// (`SetRootVisualTarget`): the page shows only once the device
+    /// commits, and a window that draws no new frame (a static page,
+    /// nothing animating) would otherwise never commit it.
+    pub(crate) fn commit(&self) {
+        // SAFETY: a plain call on the live device, on its thread.
+        if let Err(err) = unsafe { self._composition.device.Commit() } {
+            log::warn!("compose: commit failed: {err}");
+        }
+    }
+
     /// Puts the visuals at `p` (committed by [`Composition::arrange`]).
     pub(crate) fn place(&self, p: &Placement) {
         if self.applied.replace(Some(*p)) == Some(*p) {

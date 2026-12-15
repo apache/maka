@@ -20,6 +20,11 @@ mod product;
 
 fn main() {
     product::bundle();
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Windows MSVC defaults to a 1 MiB main-thread stack (vs 8 MiB on Linux/macOS),
+        // which unoptimized debug CLI async call chains can exhaust.
+        println!("cargo:rustc-link-arg-bin=maka=/STACK:8388608");
+    }
     println!("cargo:rerun-if-env-changed=MAKA_NATIVE_PACKAGE_VERSION");
     if let Ok(version) = std::env::var("MAKA_NATIVE_PACKAGE_VERSION") {
         assert!(

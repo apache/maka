@@ -66,10 +66,8 @@ impl Configuration {
     pub(super) fn validate_product_methods(
         &self,
         previous: &Self,
-        catalogue: &Catalogue,
+        resolved: &super::super::transport::Endpoints,
     ) -> Result<()> {
-        use maka_plugin_core::contract::Interface;
-
         let Self::PublicHost {
             endpoints,
             product_methods,
@@ -91,13 +89,10 @@ impl Configuration {
             {
                 return Err("product-managed Host endpoint binding changed; clear its product method ownership before rebinding".into());
             }
-            let binding = catalogue.describe(name)?;
-            let Interface::Service { methods } = &binding.contract.interface else {
-                return Err("product-managed Host endpoint requires a service".into());
-            };
-            // Ownership follows the current contract, not differences from an
-            // older resolved snapshot: product contracts may remove methods too.
-            if !after.grant.methods.iter().eq(methods.keys()) {
+            let methods = resolved.authorized_methods(name)?;
+            // Ownership follows the consumer's authorized contract surface, not
+            // differences from an older snapshot: contracts may remove methods too.
+            if !after.grant.methods.iter().eq(methods.iter()) {
                 return Err("product-managed Host endpoint methods differ from the current service contract; clear its product method ownership for an explicit grant".into());
             }
         }
@@ -114,6 +109,8 @@ pub struct Publication {
     /// The current committed head, not a claim that this incarnation adopted it.
     pub source: DeploymentRef,
     pub configuration: Configuration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_methods: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,6 +126,7 @@ pub struct Opening {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Connect,
+    ConnectInternal,
     ConnectUi {
         owner: Uuid,
         source: DeploymentRef,
@@ -144,12 +142,23 @@ pub enum Request {
         session: Uuid,
     },
     Status,
+    /// Trusted current-account owner only; read-only active-work idle check.
+    IdleStatus {
+        #[serde(default)]
+        allow_observations: bool,
+    },
     /// Trusted current-account owner only; remote and external UI peers cannot read it.
-    Publication,
+    Publication {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_authorized_methods: bool,
+    },
     Quit {
         session: Uuid,
         #[serde(default)]
         ephemeral_only: bool,
+    },
+    CloseSession {
+        session: Uuid,
     },
     /// Current-account owner only. Source/packages remain a separate CAS operation.
     Configure {
@@ -164,6 +173,8 @@ pub enum Request {
         allow_idle_connections: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         refuse_active_sessions: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_observations: bool,
     },
     PrepareAccess {
         principal: String,
@@ -185,9 +196,15 @@ pub enum Request {
     UpdateBuiltinServer(super::remote_access::BuiltinServerConfig),
     BuiltinServerInvite(super::remote_access::BuiltinServerInviteRequest),
     PreparePeerPairing(super::PeerPairingOptions),
+    ListPeerPairings,
     ListPeerAccess,
     RevokePeerAccess {
         peer_id: String,
+    },
+    SetServerDeviceAccess {
+        roster_id: Uuid,
+        peer_id: String,
+        allowed: bool,
     },
     PeerPairingInfo,
     RedeemPeerPairing {
@@ -197,6 +214,12 @@ pub enum Request {
     // Older Hosts must reject this name rather than dispatch unchecked finalization.
     FinalizeAccessForRoot {
         expected_root_id: String,
+    },
+    /// Trusted current-account owner only; binds a co-located Host peer tunnel (e.g. Windows <-> WSL).
+    AttachLocalPeer {
+        root_id: String,
+        name: String,
+        initiator: bool,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -217,6 +240,7 @@ pub enum Response {
         result: Result<()>,
     },
     Status(Status),
+    Idle(Result<bool>),
     Publication(Result<Publication>),
     Configured(Result<()>),
     Retired(Result<bool>),
@@ -224,6 +248,7 @@ pub enum Response {
     PeerAccessRevoked,
     Pairing(Result<super::Pairing>),
     Revoked(Result<bool>),
+    ServerDeviceAccessSet(Result<()>),
     ComputerPermissionRequested(Result<()>),
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),
@@ -237,6 +262,7 @@ pub enum Response {
     PeerPairingInfo(Option<maka_remote_pairing::HostPlatform>),
     PeerPairingReceipt(Result<super::PeerPairingReceipt>),
     Finalized(Result<()>),
+    LocalPeerAttached,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

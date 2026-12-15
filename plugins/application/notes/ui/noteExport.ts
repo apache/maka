@@ -18,6 +18,13 @@
  */
 
 import {
+  escHtml,
+  renderInlineMarkdown,
+  renderMarkdownToHtml,
+  sanitizeExportHref,
+  type InlineMarkdownOptions,
+} from '../../../shared/markdownHtml.ts';
+import {
   extractDocumentTitle,
   formatTimestamp,
   splitFrontmatter,
@@ -28,13 +35,7 @@ import {
   type WebEmbedBlockData,
 } from './markdownCodec.ts';
 
-function escHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+export { sanitizeExportHref };
 
 function safeJson<T>(raw: string): T | null {
   try {
@@ -44,57 +45,8 @@ function safeJson<T>(raw: string): T | null {
   }
 }
 
-/**
- * Restrict exported anchor href targets to safe protocols (http, https, mailto,
- * fragment, or relative path). Rejects script schemes like javascript:/vbscript:/data:.
- */
-export function sanitizeExportHref(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  if (
-    trimmed.startsWith('#') ||
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('./') ||
-    trimmed.startsWith('../')
-  ) {
-    return trimmed;
-  }
-  const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
-  if (!schemeMatch) {
-    // Relative path without explicit scheme; reject control chars.
-    return /[\u0000-\u001f]/.test(trimmed) ? null : trimmed;
-  }
-  const scheme = schemeMatch[1]!.toLowerCase();
-  if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') {
-    return trimmed;
-  }
-  return null;
-}
-
-function sanitizeExportImgSrc(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('data:image/')) return trimmed;
-  return sanitizeExportHref(trimmed);
-}
-
-function formatTextEmphases(raw: string): string {
-  let out = escHtml(raw);
-  out = out.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-  out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/__(.+?)__/g, '<strong>$1</strong>');
-  out = out.replace(/~~(.+?)~~/g, '<del>$1</del>');
-  out = out.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '<em>$1</em>');
-  out = out.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '<em>$1</em>');
-  return out;
-}
-
 const NOTE_ASSET_IMAGE_URI_RE = /^note-asset:\/\/[a-f0-9]{64}\.[a-z0-9]+$/i;
 
-/**
- * Extract the exact set of `note-asset://` image URIs rendered by `buildNoteExportHtml`
- * (including callouts, excluding fenced/inline code) via the same parser & renderer pass.
- */
 export function extractExportImageAssetUris(markdown: string): string[] {
   const uris = new Set<string>();
   buildNoteExportHtml({
@@ -104,76 +56,6 @@ export function extractExportImageAssetUris(markdown: string): string[] {
     },
   });
   return [...uris];
-}
-
-/**
- * Tokenize raw unescaped inline Markdown (code spans, inline math, images,
- * links, wikilinks) BEFORE HTML escaping so URLs with `&` are escaped strictly once
- * and link protocols are validated before emitting `href`.
- */
-function renderInlineMarkdown(
-  raw: string,
-  assetDataUris: ReadonlyMap<string, string>,
-  renderMathSvg?: (tex: string, display: boolean) => string | null,
-  onImageAssetUri?: (uri: string) => void,
-): string {
-  const tokenRe =
-    /(`[^`]+`)|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
-  let out = '';
-  let lastIdx = 0;
-  let match: RegExpExecArray | null = tokenRe.exec(raw);
-  while (match !== null) {
-    if (match.index > lastIdx) {
-      out += formatTextEmphases(raw.slice(lastIdx, match.index));
-    }
-    if (match[1]) {
-      out += `<code>${escHtml(match[1].slice(1, -1))}</code>`;
-    } else if (match[2]) {
-      const alt = match[3] ?? '';
-      const rawUrl = (match[4] ?? '').trim();
-      if (rawUrl.startsWith('note-asset://')) onImageAssetUri?.(rawUrl);
-      const resolved = assetDataUris.get(rawUrl) ?? rawUrl;
-      const safeSrc = sanitizeExportImgSrc(resolved);
-      if (safeSrc) {
-        out += `<img src="${escHtml(safeSrc)}" alt="${escHtml(alt)}" />`;
-      } else {
-        out += escHtml(alt || rawUrl);
-      }
-    } else if (match[5]) {
-      const label = match[6] ?? '';
-      const rawUrl = (match[7] ?? '').trim();
-      const safeHref = sanitizeExportHref(rawUrl);
-      if (safeHref) {
-        out += `<a href="${escHtml(safeHref)}">${formatTextEmphases(label)}</a>`;
-      } else {
-        out += formatTextEmphases(label);
-      }
-    } else if (match[8]) {
-      const target = match[9] ?? '';
-      const label = target.split('|').at(-1)?.trim() ?? target;
-      out += `<span class="wikilink">${escHtml(label)}</span>`;
-    } else if (match[10]) {
-      // Unescape CommonMark punctuation escapes written by serializeDocToMarkdown
-      // (while leaving raw TeX escapes like \alpha or \{ intact).
-      const rawTex = match[11] ?? '';
-      const tex = rawTex.replace(
-        /\\([\\*_`\[\]~<>|])|\\&(?=[A-Za-z0-9#])|\\!(?=\[)/g,
-        (m, ch: string | undefined) => ch ?? m[1]!,
-      );
-      const svg = renderMathSvg?.(tex, false) ?? null;
-      if (svg) {
-        out += `<span class="inline-math">${svg}</span>`;
-      } else {
-        out += `<code>${escHtml(match[10])}</code>`;
-      }
-    }
-    lastIdx = match.index + match[0].length;
-    match = tokenRe.exec(raw);
-  }
-  if (lastIdx < raw.length) {
-    out += formatTextEmphases(raw.slice(lastIdx));
-  }
-  return out;
 }
 
 function renderCanvasSvg(data: CanvasBlockData): string {
@@ -209,328 +91,57 @@ export interface NoteExportOptions {
 }
 
 export function buildNoteExportHtml(options: NoteExportOptions): string {
-  const assets = options.assetDataUris ?? new Map<string, string>();
   const { body } = splitFrontmatter(options.markdown);
   const title = options.title || extractDocumentTitle(options.markdown, 'Untitled Note');
-  const rootLines = body.replace(/\r\n/g, '\n').split('\n');
-
-  const collectListContinuation = (
-    blockLines: string[],
-    startIdx: number,
-    minIndent: number,
-  ): { cont: string[]; nextIdx: number } => {
-    const cont: string[] = [];
-    const indentPrefix = ' '.repeat(minIndent);
-    const stripIndent = new RegExp(`^ {0,${minIndent}}`);
-    let inFence: { ch: string; len: number } | null = null;
-    let idx = startIdx;
-    while (idx < blockLines.length) {
-      const raw = blockLines[idx]!;
-      if (inFence) {
-        const dedented = raw.replace(stripIndent, '');
-        cont.push(dedented);
-        const closeRe = new RegExp(`^ {0,3}${inFence.ch}{${inFence.len},}[ \\t]*$`);
-        if (closeRe.test(dedented)) inFence = null;
-        idx += 1;
-        continue;
-      }
-      if (raw.trim().length === 0) {
-        let peek = idx + 1;
-        while (peek < blockLines.length && blockLines[peek]!.trim().length === 0) peek += 1;
-        if (peek < blockLines.length && blockLines[peek]!.startsWith(indentPrefix)) {
-          while (idx < peek) {
-            cont.push('');
-            idx += 1;
-          }
-          continue;
-        }
-        break;
-      }
-      if (raw.startsWith(indentPrefix)) {
-        const dedented = raw.slice(minIndent);
-        const open = dedented.match(/^ {0,3}(`{3,}|~{3,})/);
-        if (open) {
-          const marker = open[1]!;
-          inFence = { ch: marker[0]!, len: marker.length };
-        }
-        cont.push(dedented);
-        idx += 1;
-        continue;
-      }
-      break;
-    }
-    return { cont, nextIdx: idx };
+  const inlineOptions: InlineMarkdownOptions = {
+    assetDataUris: options.assetDataUris,
+    renderMathSvg: options.renderMathSvg,
+    onImageAssetUri: options.onImageAssetUri,
+    enableWikilinks: true,
+    allowHttpImages: true,
+    allowSvgDataUris: true,
   };
 
-  const renderBlockLines = (lines: string[], depth = 0): string => {
-    const htmlParts: string[] = [];
-
-    const renderMathBlock = (tex: string) => {
-      const svg = options.renderMathSvg?.(tex, true) ?? null;
-      if (svg) {
-        htmlParts.push(`<div class="math-block">${svg}</div>`);
-      } else {
-        htmlParts.push(`<pre class="code-block"><code>${escHtml(tex)}</code></pre>`);
+  const renderedBody = renderMarkdownToHtml(body, {
+    ...inlineOptions,
+    renderMermaidSvg: options.renderMermaidSvg,
+    renderCustomFence: (lang, raw) => {
+      if (lang === 'maka-callout') {
+        const parsed = safeJson<CalloutBlockData>(raw);
+        const tone = parsed?.tone ?? 'info';
+        return `<aside class="callout callout-${escHtml(tone)}">${renderInlineMarkdown(parsed?.text ?? raw, inlineOptions)}</aside>`;
       }
-    };
-
-    let i = 0;
-    while (i < lines.length) {
-      const line = lines[i]!;
-
-      // Multi-line display math block: $$ ... $$
-      if (line.trim() === '$$') {
-        let closeIdx = -1;
-        for (let j = i + 1; j < lines.length; j += 1) {
-          if (lines[j]!.trim() === '$$') {
-            closeIdx = j;
-            break;
-          }
-        }
-        if (closeIdx > i) {
-          const tex = lines
-            .slice(i + 1, closeIdx)
-            .join('\n')
-            .trim();
-          renderMathBlock(tex);
-          i = closeIdx + 1;
-          continue;
-        }
-        // Unclosed $$ falls through to paragraph handling so the loop always advances.
+      if (lang === 'maka-canvas') {
+        const parsed = safeJson<CanvasBlockData>(raw);
+        return parsed ? renderCanvasSvg(parsed) : '';
       }
-
-      // Single-line display math: $$expr$$
-      const singleMath = line.trim().match(/^\$\$(.+?)\$\$$/);
-      if (singleMath && singleMath[1]!.trim().length > 0 && !singleMath[1]!.includes('$$')) {
-        renderMathBlock(singleMath[1]!.trim());
-        i += 1;
-        continue;
+      if (lang === 'maka-code-ref') {
+        const parsed = safeJson<CodeRefBlockData>(raw);
+        const refLabel = parsed
+          ? `${parsed.path}:${parsed.startLine ?? 1}-${parsed.endLine ?? 40}`
+          : raw;
+        return `<div class="live-card"><strong>Code Reference:</strong> <code>${escHtml(refLabel)}</code></div>`;
       }
-
-      // Fenced code blocks & live blocks
-      const fence = line.match(/^ {0,3}(`{3,}|~{3,})\s*([^\s]*)/);
-      if (fence) {
-        const marker = fence[1]!;
-        const lang = (fence[2] ?? '').trim().toLowerCase();
-        const closeRe = new RegExp(`^ {0,3}${marker[0]!}{${marker.length},}[ \\t]*$`);
-        const codeLines: string[] = [];
-        i += 1;
-        while (i < lines.length && !closeRe.test(lines[i]!)) {
-          codeLines.push(lines[i]!);
-          i += 1;
-        }
-        if (i < lines.length) i += 1;
-        const raw = codeLines.join('\n');
-
-        if (lang === 'mermaid') {
-          const svg = options.renderMermaidSvg?.(raw) ?? null;
-          if (svg) {
-            htmlParts.push(`<div class="diagram-block">${svg}</div>`);
-          } else {
-            htmlParts.push(`<pre class="code-block"><code>${escHtml(raw)}</code></pre>`);
-          }
-        } else if (lang === 'math' || lang === 'latex' || lang === 'tex') {
-          renderMathBlock(raw);
-        } else if (lang === 'maka-callout') {
-          const parsed = safeJson<CalloutBlockData>(raw);
-          const tone = parsed?.tone ?? 'info';
-          htmlParts.push(
-            `<aside class="callout callout-${escHtml(tone)}">${renderInlineMarkdown(parsed?.text ?? raw, assets, options.renderMathSvg, options.onImageAssetUri)}</aside>`,
-          );
-        } else if (lang === 'maka-canvas') {
-          const parsed = safeJson<CanvasBlockData>(raw);
-          htmlParts.push(parsed ? renderCanvasSvg(parsed) : '');
-        } else if (lang === 'maka-code-ref') {
-          const parsed = safeJson<CodeRefBlockData>(raw);
-          const refLabel = parsed
-            ? `${parsed.path}:${parsed.startLine ?? 1}-${parsed.endLine ?? 40}`
-            : raw;
-          htmlParts.push(
-            `<div class="live-card"><strong>Code Reference:</strong> <code>${escHtml(refLabel)}</code></div>`,
-          );
-        } else if (lang === 'maka-web') {
-          const parsed = safeJson<WebEmbedBlockData>(raw);
-          if (parsed?.url) {
-            const safeHref = sanitizeExportHref(parsed.url);
-            const label = escHtml(parsed.title || parsed.url);
-            htmlParts.push(
-              safeHref
-                ? `<div class="live-card"><a href="${escHtml(safeHref)}">${label}</a></div>`
-                : `<div class="live-card">${label}</div>`,
-            );
-          }
-        } else if (lang === 'maka-video') {
-          const parsed = safeJson<VideoBlockData>(raw);
-          if (parsed) {
-            const markers = (parsed.markers ?? [])
-              .map((m) => `<li><code>@${formatTimestamp(m.time)}</code> ${escHtml(m.label)}</li>`)
-              .join('');
-            htmlParts.push(
-              `<div class="live-card"><strong>Video:</strong> ${escHtml(parsed.title || parsed.src)}${markers ? `<ul>${markers}</ul>` : ''}</div>`,
-            );
-          }
-        } else {
-          htmlParts.push(
-            `<pre class="code-block"><code${lang ? ` class="language-${escHtml(lang)}"` : ''}>${escHtml(raw)}</code></pre>`,
-          );
-        }
-        continue;
+      if (lang === 'maka-web') {
+        const parsed = safeJson<WebEmbedBlockData>(raw);
+        if (!parsed?.url) return '';
+        const safeHref = sanitizeExportHref(parsed.url);
+        const label = escHtml(parsed.title || parsed.url);
+        return safeHref
+          ? `<div class="live-card"><a href="${escHtml(safeHref)}">${label}</a></div>`
+          : `<div class="live-card">${label}</div>`;
       }
-
-      // Blank line
-      if (!line.trim()) {
-        i += 1;
-        continue;
+      if (lang === 'maka-video') {
+        const parsed = safeJson<VideoBlockData>(raw);
+        if (!parsed) return '';
+        const markers = (parsed.markers ?? [])
+          .map((m) => `<li><code>@${formatTimestamp(m.time)}</code> ${escHtml(m.label)}</li>`)
+          .join('');
+        return `<div class="live-card"><strong>Video:</strong> ${escHtml(parsed.title || parsed.src)}${markers ? `<ul>${markers}</ul>` : ''}</div>`;
       }
-
-      // Heading
-      const heading = line.match(/^(#{1,6})\s+(.+)$/);
-      if (heading) {
-        const level = heading[1]!.length;
-        htmlParts.push(
-          `<h${level}>${renderInlineMarkdown(heading[2]!.trim(), assets, options.renderMathSvg, options.onImageAssetUri)}</h${level}>`,
-        );
-        i += 1;
-        continue;
-      }
-
-      // Horizontal rule
-      if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) {
-        htmlParts.push('<hr />');
-        i += 1;
-        continue;
-      }
-
-      // Markdown table
-      if (
-        line.includes('|') &&
-        i + 1 < lines.length &&
-        /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1]!)
-      ) {
-        const splitRow = (r: string) =>
-          r
-            .trim()
-            .replace(/^\|/, '')
-            .replace(/\|$/, '')
-            .split(/(?<!\\)\|/)
-            .map((c) => c.trim().replace(/\\\|/g, '|'));
-        const headers = splitRow(line);
-        i += 2;
-        const bodyRows: string[][] = [];
-        while (i < lines.length && lines[i]!.includes('|') && lines[i]!.trim().length > 0) {
-          bodyRows.push(splitRow(lines[i]!));
-          i += 1;
-        }
-        const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h, assets, options.renderMathSvg, options.onImageAssetUri)}</th>`).join('')}</tr></thead>`;
-        const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c, assets, options.renderMathSvg, options.onImageAssetUri)}</td>`).join('')}</tr>`).join('')}</tbody>`;
-        htmlParts.push(`<table>${thead}${tbody}</table>`);
-        continue;
-      }
-
-      const renderNestedBlocks = (nested: string[]): string => {
-        if (nested.length === 0) return '';
-        if (depth < 12) return renderBlockLines(nested, depth + 1);
-        // Past the recursion cap, emit literal escaped text so nothing is lost and
-        // fenced code examples inside deep containers never trigger asset/image parsing.
-        return `<pre class="code-block"><code>${escHtml(nested.join('\n'))}</code></pre>`;
-      };
-
-      // Blockquote
-      if (line.trimStart().startsWith('>')) {
-        const qLines: string[] = [];
-        while (i < lines.length && lines[i]!.trimStart().startsWith('>')) {
-          qLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
-          i += 1;
-        }
-        htmlParts.push(`<blockquote>${renderNestedBlocks(qLines)}</blockquote>`);
-        continue;
-      }
-
-      // Unordered or task list
-      const ulStart = line.match(/^( {0,3})([-*+])( +)(.*)$/);
-      if (ulStart) {
-        const items: string[] = [];
-        while (i < lines.length) {
-          const itemMatch = lines[i]!.match(/^( {0,3})([-*+])( +)(.*)$/);
-          if (!itemMatch) break;
-          const minIndent = itemMatch[1]!.length + itemMatch[2]!.length + itemMatch[3]!.length;
-          const rawItem = itemMatch[4]!;
-          const { cont, nextIdx } = collectListContinuation(lines, i + 1, minIndent);
-          const contHtml = renderNestedBlocks(cont);
-          const task = rawItem.match(/^\[([ xX])\]\s+(.*)$/);
-          if (task) {
-            const checked = task[1]!.toLowerCase() === 'x';
-            items.push(
-              `<li class="task-item"><input type="checkbox" disabled${checked ? ' checked' : ''} /> ${renderInlineMarkdown(task[2]!, assets, options.renderMathSvg, options.onImageAssetUri)}${contHtml}</li>`,
-            );
-          } else {
-            items.push(
-              `<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg, options.onImageAssetUri)}${contHtml}</li>`,
-            );
-          }
-          i = nextIdx;
-          if (i < lines.length && lines[i]!.trim().length === 0) {
-            let peek = i + 1;
-            while (peek < lines.length && lines[peek]!.trim().length === 0) peek += 1;
-            if (peek < lines.length && /^ {0,3}[-*+] +/.test(lines[peek]!)) {
-              i = peek;
-            }
-          }
-        }
-        htmlParts.push(`<ul>${items.join('')}</ul>`);
-        continue;
-      }
-
-      // Ordered list
-      const olStart = line.match(/^( {0,3})(\d+)\.( +)(.*)$/);
-      if (olStart) {
-        const startNum = Number.parseInt(olStart[2]!, 10);
-        const items: string[] = [];
-        while (i < lines.length) {
-          const itemMatch = lines[i]!.match(/^( {0,3})(\d+)\.( +)(.*)$/);
-          if (!itemMatch) break;
-          const minIndent = itemMatch[1]!.length + itemMatch[2]!.length + 1 + itemMatch[3]!.length;
-          const rawItem = itemMatch[4]!;
-          const { cont, nextIdx } = collectListContinuation(lines, i + 1, minIndent);
-          const contHtml = renderNestedBlocks(cont);
-          items.push(
-            `<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg, options.onImageAssetUri)}${contHtml}</li>`,
-          );
-          i = nextIdx;
-          if (i < lines.length && lines[i]!.trim().length === 0) {
-            let peek = i + 1;
-            while (peek < lines.length && lines[peek]!.trim().length === 0) peek += 1;
-            if (peek < lines.length && /^ {0,3}\d+\. +/.test(lines[peek]!)) {
-              i = peek;
-            }
-          }
-        }
-        const startAttr = startNum !== 1 ? ` start="${startNum}"` : '';
-        htmlParts.push(`<ol${startAttr}>${items.join('')}</ol>`);
-        continue;
-      }
-
-      // Paragraph — always consume the starting line first so unrecognized lines (e.g. unclosed $$) advance.
-      const paraLines: string[] = [lines[i]!];
-      i += 1;
-      while (
-        i < lines.length &&
-        lines[i]!.trim().length > 0 &&
-        !/^(#{1,6}\s| {0,3}`{3,}| {0,3}~{3,}|>| {0,3}[-*+] +| {0,3}\d+\. +)/.test(lines[i]!) &&
-        lines[i]!.trim() !== '$$' &&
-        !/^\$\$(.+?)\$\$$/.test(lines[i]!.trim())
-      ) {
-        paraLines.push(lines[i]!);
-        i += 1;
-      }
-      htmlParts.push(
-        `<p>${renderInlineMarkdown(paraLines.join(' '), assets, options.renderMathSvg, options.onImageAssetUri)}</p>`,
-      );
-    }
-    return htmlParts.join('\n');
-  };
-
-  const renderedBody = renderBlockLines(rootLines);
+      return null;
+    },
+  });
 
   return `<!doctype html>
 <html lang="en">

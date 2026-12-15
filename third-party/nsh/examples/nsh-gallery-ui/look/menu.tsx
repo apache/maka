@@ -15,12 +15,19 @@ const pointer = platform.desktop;
 
 /**
  * Whether a menu is a popup at its trigger, as `nsh/base` presents it: on
- * the desktops, and on an iPad while its window is regular in width (UIKit's
- * horizontal size class); a sheet elsewhere. Read it in a getter or a
- * binding: an iPad's window can be resized across it.
+ * the desktops, and on a tablet (an iPad, an Android tablet, a touch
+ * tablet's browser) while its window is regular in width; a sheet
+ * elsewhere. Read it in a getter or a binding: a tablet's window can be
+ * resized across it.
  */
 export function menuIsPopup(): boolean {
-  return pointer || (platform.os === "ios" && platform.idiom === "pad" && !platform.catalyst && horizontalSizeClass() === "regular");
+  return (
+    pointer ||
+    (platform.idiom === "pad" &&
+      !platform.catalyst &&
+      horizontalSizeClass() === "regular" &&
+      (platform.os === "ios" || platform.os === "android" || platform.os === "web"))
+  );
 }
 
 /** A menu row's height, corners and type: compact with a pointer, a

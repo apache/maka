@@ -176,6 +176,8 @@ pub struct ManagedInstance {
     pub instance: InstanceId,
     pub path: Vec<String>,
     pub package: PackageRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default)]
     pub presentation: crate::package::PackagePresentation,
     #[serde(default)]
@@ -183,6 +185,16 @@ pub struct ManagedInstance {
     pub structural: bool,
     pub disabled: bool,
     pub parent_disabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removable: bool,
+    #[serde(
+        default,
+        rename = "desktopCapabilities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub desktop_capabilities: Vec<crate::package::DesktopCapability>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contributions: BTreeMap<String, crate::package::UiContribution>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -241,6 +253,12 @@ pub struct UiInstance {
     pub binding_basis: String,
     pub imports: BTreeMap<String, usize>,
     pub contributions: BTreeMap<String, crate::package::UiContribution>,
+    #[serde(
+        default,
+        rename = "desktopCapabilities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub desktop_capabilities: Vec<crate::package::DesktopCapability>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

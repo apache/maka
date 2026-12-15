@@ -36,16 +36,24 @@ import type { Host } from '../../../../products/maka/workbench/app/host';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   extractDocumentTitle,
+  extractFrontmatterStatus,
   extractWikiLinks,
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
 } from './markdownCodec';
+import {
+  createWorkspaceMarkdownCache,
+  normalizeNoteStatus,
+  upsertWorkspaceMarkdownEntry,
+} from './noteFilters.ts';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
 
 export interface PersonalNote {
   id: string;
   title: string;
   uri: string;
+  status?: string;
+  priority?: string;
   tags: string[];
   links: string[];
   revision: string;
@@ -65,10 +73,13 @@ export interface CollectionDocSummary {
 }
 
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
+  const normalizedStatus = normalizeNoteStatus(s.status);
   return {
     id: s.id,
     title: s.title,
     uri: s.uri,
+    ...(normalizedStatus ? { status: normalizedStatus } : {}),
+    ...(s.priority ? { priority: s.priority } : {}),
     tags: [...s.tags],
     links: [...s.links],
     revision: s.revision,
@@ -79,10 +90,14 @@ function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote
 
 function docToPersonal(doc: NoteDocument): PersonalNote {
   const meta = parseFrontmatterMeta(doc.content);
+  const rawStatus = extractFrontmatterStatus(doc.content);
+  const normalizedStatus = normalizeNoteStatus(rawStatus);
   return {
     id: doc.id,
     title: doc.title,
     uri: doc.uri,
+    ...(normalizedStatus ? { status: normalizedStatus } : {}),
+    ...(meta.priority ? { priority: meta.priority } : {}),
     tags: meta.tags,
     links: extractWikiLinks(doc.content),
     revision: doc.revision,
@@ -98,12 +113,19 @@ function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
 /**
  * Host-backed Personal Notes store talking directly to the Rust `maka.notes.Notes` service.
  * Notes are durable UTF-8 `.md` files on the Host state root, visible to Agents via
- * NoteList/NoteRead/NoteWrite and synced live via `watch`.
+ * NoteSearch/NoteRead/NotePatch and synced live via `watch`.
  */
 export const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)(\?.*)?$/i;
 
 export function formatNoteUri(id: string): string {
-  return `note://${id.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+  const encoded = id
+    .replace(/%/g, '%25')
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/\s/g, (ch) => encodeURIComponent(ch));
+  return `note://${encoded}`;
 }
 
 export function parseNoteUri(uri: string): string {
@@ -189,6 +211,17 @@ export function createPersonalNotesStore(host: Host) {
             } else {
               contentCache.delete(event.toId);
             }
+          } else if (event.kind === 'folder_moved') {
+            for (const moved of event.movedNotes) {
+              activeVault.migratePersonalId(moved.fromId, moved.toId);
+              const prev = contentCache.get(moved.fromId);
+              contentCache.delete(moved.fromId);
+              if (prev && prev.revision === moved.revision) {
+                contentCache.set(moved.toId, prev);
+              } else {
+                contentCache.delete(moved.toId);
+              }
+            }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
             if (cached && cached.revision !== event.revision) {
@@ -246,7 +279,7 @@ export function createPersonalNotesStore(host: Host) {
     const id = cleanFolder
       ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
       : undefined;
-    const attempt = await host.settingsMutation('notes', 'create', {
+    const attempt = await host.mutation('notes', 'create', {
       ...(id ? { id } : {}),
       title,
       ...(content !== undefined ? { content } : {}),
@@ -264,7 +297,7 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const createFolder = async (path: string): Promise<string> => {
-    const attempt = await host.settingsMutation('notes', 'createFolder', { path });
+    const attempt = await host.mutation('notes', 'createFolder', { path });
     const out = unwrapMutationReply<ServiceMethods['notes']['createFolder']['output']>(attempt);
     if (!out?.path) throw new Error('Unable to create note folder on Host.');
     const next = new Set(folders());
@@ -277,7 +310,7 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const deleteFolder = async (path: string): Promise<boolean> => {
-    const attempt = await host.settingsMutation('notes', 'deleteFolder', { path });
+    const attempt = await host.mutation('notes', 'deleteFolder', { path });
     const out = unwrapMutationReply<ServiceMethods['notes']['deleteFolder']['output']>(attempt);
     if (out?.deleted) {
       folders.set(folders().filter((f) => f !== path));
@@ -286,8 +319,24 @@ export function createPersonalNotesStore(host: Host) {
     return false;
   };
 
+  const moveFolder = async (
+    path: string,
+    targetPath: string,
+  ): Promise<ServiceMethods['notes']['moveFolder']['output']> => {
+    const attempt = await host.mutation('notes', 'moveFolder', { path, targetPath });
+    const out = unwrapMutationReply<ServiceMethods['notes']['moveFolder']['output']>(attempt);
+    if (!out?.path) throw new Error('Unable to move note folder on Host.');
+    for (const item of out.movedNotes) {
+      const cached = contentCache.get(item.fromId);
+      contentCache.delete(item.fromId);
+      if (cached) contentCache.set(item.toId, cached);
+    }
+    await refresh();
+    return out;
+  };
+
   const moveNote = async (id: string, targetId: string): Promise<PersonalNote> => {
-    const attempt = await host.settingsMutation('notes', 'moveNote', { id, targetId });
+    const attempt = await host.mutation('notes', 'moveNote', { id, targetId });
     const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
     if (!out?.note) throw new Error('Unable to move note on Host.');
     contentCache.delete(id);
@@ -303,7 +352,7 @@ export function createPersonalNotesStore(host: Host) {
     content: string,
     expectedRevision?: string,
   ): Promise<NotesEditOutput> => {
-    const attempt = await host.settingsMutation('notes', 'edit', {
+    const attempt = await host.mutation('notes', 'edit', {
       id,
       content,
       ...(expectedRevision ? { expectedRevision } : {}),
@@ -319,7 +368,7 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const deleteNote = async (id: string): Promise<void> => {
-    const attempt = await host.settingsMutation('notes', 'delete', { id });
+    const attempt = await host.mutation('notes', 'delete', { id });
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
     if (!out) throw new Error('Unable to delete note on Host.');
     contentCache.delete(id);
@@ -350,7 +399,7 @@ export function createPersonalNotesStore(host: Host) {
     dataBase64: string,
     filename?: string,
   ): Promise<NotesStoreAssetOutput> => {
-    const attempt = await host.settingsMutation('notes', 'storeAsset', {
+    const attempt = await host.mutation('notes', 'storeAsset', {
       mimeType,
       dataBase64,
       ...(filename ? { filename } : {}),
@@ -360,7 +409,7 @@ export function createPersonalNotesStore(host: Host) {
     if (!VIDEO_ASSET_EXT_RE.test(out.uri)) {
       assetDataUriCache.set(out.uri, `data:${out.mimeType};base64,${dataBase64}`);
     }
-    if (host.localFolderPicker && out.playbackUrl) {
+    if (host.localFolderPicker && !host.wslDistro && out.playbackUrl) {
       assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
     }
     return out;
@@ -380,7 +429,7 @@ export function createPersonalNotesStore(host: Host) {
       return storeAsset(mimeType, bytesToBase64(bytes), filename);
     }
     const began = unwrapMutationReply<ServiceMethods['notes']['beginAssetUpload']['output']>(
-      await host.settingsMutation('notes', 'beginAssetUpload', {
+      await host.mutation('notes', 'beginAssetUpload', {
         mimeType,
         ...(filename ? { filename } : {}),
       }),
@@ -395,7 +444,7 @@ export function createPersonalNotesStore(host: Host) {
       while (offset < bytes.byteLength) {
         const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + chunkBytes));
         unwrapMutationReply(
-          await host.settingsMutation('notes', 'appendAssetChunk', {
+          await host.mutation('notes', 'appendAssetChunk', {
             uploadId: began.uploadId,
             offset,
             dataBase64: bytesToBase64(slice),
@@ -404,28 +453,28 @@ export function createPersonalNotesStore(host: Host) {
         offset += slice.byteLength;
       }
       const out = unwrapMutationReply<NotesStoreAssetOutput>(
-        await host.settingsMutation('notes', 'finishAssetUpload', {
+        await host.mutation('notes', 'finishAssetUpload', {
           uploadId: began.uploadId,
         }),
       );
       if (!out?.uri) throw new Error('Unable to finish note asset upload.');
-      if (host.localFolderPicker && out.playbackUrl) {
+      if (host.localFolderPicker && !host.wslDistro && out.playbackUrl) {
         assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
       }
       return out;
     } catch (reason) {
       void host
-        .settingsMutation('notes', 'abortAssetUpload', { uploadId: began.uploadId })
+        .mutation('notes', 'abortAssetUpload', { uploadId: began.uploadId })
         .catch(() => undefined);
       throw reason;
     }
   };
 
   const importAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
-    const attempt = await host.settingsMutation('notes', 'importAsset', { path });
+    const attempt = await host.mutation('notes', 'importAsset', { path });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
-    if (host.localFolderPicker && out.playbackUrl) {
+    if (host.localFolderPicker && !host.wslDistro && out.playbackUrl) {
       assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
     }
     return out;
@@ -437,11 +486,15 @@ export function createPersonalNotesStore(host: Host) {
    * - Remote Desktop Host: streams raw binary chunks out-of-band from the client machine.
    */
   const importLocalAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
-    if (host.localFolderPicker) {
+    if (host.localFolderPicker && !host.wslDistro) {
       return importAsset(path);
     }
     if (host.uploadLocalNoteAsset) {
-      return host.uploadLocalNoteAsset(path);
+      const out = await host.uploadLocalNoteAsset(path);
+      if (out?.uri && out.playbackUrl) {
+        assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
+      }
+      return out;
     }
     throw new Error('Local file drops are not supported in this environment.');
   };
@@ -487,7 +540,7 @@ export function createPersonalNotesStore(host: Host) {
     if (cached) return cached;
     const id = uri.slice('note-asset://'.length);
     try {
-      if (host.localFolderPicker) {
+      if (host.localFolderPicker && !host.wslDistro) {
         const res = await host.query('notes', 'resolveAsset', { id });
         const url = res?.asset?.playbackUrl;
         if (url) {
@@ -516,7 +569,7 @@ export function createPersonalNotesStore(host: Host) {
     ids?: string[];
     unreferencedOnly?: boolean;
   }): Promise<NotesDeleteAssetsOutput> => {
-    const attempt = await host.settingsMutation('notes', 'deleteAssets', {
+    const attempt = await host.mutation('notes', 'deleteAssets', {
       ids: options.ids ?? [],
       unreferencedOnly: options.unreferencedOnly ?? false,
     });
@@ -637,6 +690,7 @@ export function createPersonalNotesStore(host: Host) {
     createNote,
     createFolder,
     deleteFolder,
+    moveFolder,
     moveNote,
     editNote,
     deleteNote,
@@ -661,29 +715,56 @@ export interface WorkspaceMarkdownFile {
   label: string;
   title: string;
   meta: NoteFrontmatterMeta;
+  rawStatus?: string | null;
   links: string[];
 }
 
 const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
 const WORKSPACE_CACHE_TTL_MS = 15_000;
 
-interface WorkspaceCacheEntry {
-  fetchedAt: number;
-  files: WorkspaceMarkdownFile[];
-  inflight?: Promise<WorkspaceMarkdownFile[]>;
-}
-
-const workspaceMarkdownCache = new Map<string, WorkspaceCacheEntry>();
+const workspaceMarkdownCache =
+  createWorkspaceMarkdownCache<WorkspaceMarkdownFile>(WORKSPACE_CACHE_TTL_MS);
 
 export function invalidateWorkspaceMarkdownCache(sessionId?: string | null) {
-  if (sessionId) workspaceMarkdownCache.delete(sessionId);
-  else workspaceMarkdownCache.clear();
+  workspaceMarkdownCache.invalidate(sessionId);
 }
 
 function titleFromMarkdownPath(label: string): string {
   const filename = label.split(/[\\/]/).at(-1) || label;
   return filename.replace(MD_EXT_RE, '') || filename;
 }
+
+export function buildWorkspaceMarkdownFile(
+  path: WorkspacePath,
+  label: string,
+  rawContent: string,
+): WorkspaceMarkdownFile {
+  return {
+    path,
+    label,
+    title: extractDocumentTitle(rawContent, titleFromMarkdownPath(label)),
+    meta: parseFrontmatterMeta(rawContent),
+    rawStatus: normalizeNoteStatus(extractFrontmatterStatus(rawContent)),
+    links: extractWikiLinks(rawContent),
+  };
+}
+
+/**
+ * Incrementally update one saved workspace Markdown file in the session cache
+ * without triggering a full-repository rescan or racing against in-flight scans.
+ */
+export function updateWorkspaceMarkdownCacheEntry(
+  sessionId: string,
+  path: WorkspacePath,
+  label: string,
+  rawContent: string,
+): WorkspaceMarkdownFile {
+  const updated = buildWorkspaceMarkdownFile(path, label, rawContent);
+  workspaceMarkdownCache.applyIncrementalUpdate(sessionId, updated);
+  return updated;
+}
+
+export { upsertWorkspaceMarkdownEntry };
 
 /**
  * Stream the entire workspace's Markdown files via `agent.fileCandidates`
@@ -767,6 +848,7 @@ async function scanWorkspaceMarkdownFiles(
       const [label, path] = fileList[i]!;
       let title = titleFromMarkdownPath(label);
       let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
+      let rawStatus: string | null = null;
       let links: string[] = [];
       try {
         const sub = await host.readFile({ sessionId, path });
@@ -776,6 +858,7 @@ async function scanWorkspaceMarkdownFiles(
             const raw = view.rows.originalText();
             title = extractDocumentTitle(raw, title);
             meta = parseFrontmatterMeta(raw);
+            rawStatus = normalizeNoteStatus(extractFrontmatterStatus(raw));
             links = extractWikiLinks(raw);
           }
         } finally {
@@ -784,7 +867,7 @@ async function scanWorkspaceMarkdownFiles(
       } catch {
         // Keep filename fallback if an individual file is unreadable.
       }
-      results[i] = { path, label, title, meta, links };
+      results[i] = { path, label, title, meta, rawStatus, links };
     }
   };
   await Promise.all(
@@ -802,29 +885,9 @@ export async function listWorkspaceMarkdownFiles(
   sessionId: string,
   query = '',
 ): Promise<WorkspaceMarkdownFile[]> {
-  const now = Date.now();
-  let entry = workspaceMarkdownCache.get(sessionId);
-  let files: WorkspaceMarkdownFile[];
-
-  if (entry && now - entry.fetchedAt < WORKSPACE_CACHE_TTL_MS && !entry.inflight) {
-    files = entry.files;
-  } else if (entry?.inflight) {
-    files = await entry.inflight;
-  } else {
-    const inflight = scanWorkspaceMarkdownFiles(host, sessionId).then(
-      (scanned) => {
-        workspaceMarkdownCache.set(sessionId, { fetchedAt: Date.now(), files: scanned });
-        return scanned;
-      },
-      (err) => {
-        workspaceMarkdownCache.delete(sessionId);
-        throw err;
-      },
-    );
-    entry = { fetchedAt: now, files: entry?.files ?? [], inflight };
-    workspaceMarkdownCache.set(sessionId, entry);
-    files = await inflight;
-  }
+  const files = await workspaceMarkdownCache.getOrScan(sessionId, () =>
+    scanWorkspaceMarkdownFiles(host, sessionId),
+  );
 
   const q = query.trim().toLowerCase();
   if (!q) return files;

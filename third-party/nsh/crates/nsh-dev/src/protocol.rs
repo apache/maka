@@ -45,6 +45,48 @@ pub const DEFAULT_PORT: u16 = 8790;
 /// files and screenshots travel inside a single JSON message.
 pub(crate) const MAX_MESSAGE_SIZE: usize = 64 << 20;
 
+/// An extension package a development build runs on top of the app
+/// (`nsh run --extension`, `docs/dev/extensions.md`): a host gives it to the
+/// engine as an installed one, its module named `ext/<id>.js`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DevExtension {
+    /// Its id.
+    pub id: String,
+    /// Its version string.
+    pub version: String,
+    /// Its build number.
+    pub build: u64,
+    /// The host API it is built for (`"1.4"`).
+    pub api: String,
+    /// Its module, as JS source.
+    pub source: String,
+    /// The source map of `source` (JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_map: Option<String>,
+}
+
+impl DevExtension {
+    /// Extension `id` at `version` and `build`, built for host API `api`,
+    /// its module `source`.
+    pub fn new(
+        id: impl Into<String>,
+        version: impl Into<String>,
+        build: u64,
+        api: impl Into<String>,
+        source: impl Into<String>,
+    ) -> DevExtension {
+        DevExtension {
+            id: id.into(),
+            version: version.into(),
+            build,
+            api: api.into(),
+            source: source.into(),
+            source_map: None,
+        }
+    }
+}
+
 /// A build a host runs ([`ClientMessage::Hello`]).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunningBuild {
@@ -205,6 +247,13 @@ pub struct TestEnvironment {
     /// Whether the user asked for less motion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduced_motion: Option<bool>,
+    /// The text size relative to the default (`fontScale()`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "float::option_f64"
+    )]
+    pub font_scale: Option<f64>,
     /// The safe area insets in points: top, right, bottom, left.
     #[serde(
         default,
@@ -273,6 +322,12 @@ pub enum ClockChange {
         #[serde(deserialize_with = "float::f64")]
         unix_ms: f64,
     },
+    /// A test holds it from now on: only the test's explicit steps move it
+    /// (`clock.pause`). The app's platform decides whether it can: one that
+    /// cannot answers with an error.
+    Pause,
+    /// Lets the steps and the waits move it again (`clock.resume`).
+    Resume,
 }
 
 /// Messages from the server to dev hosts.
@@ -298,6 +353,13 @@ pub enum ServerMessage {
         /// session, and leaves the app as it runs (no test's setup).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         attach: bool,
+        /// The developer asked for automatic reloads (`nsh run
+        /// --auto-reload`): a host that asks before reloading
+        /// ([`ClientMessage::Hello`]'s `reload_prompt`) applies each build
+        /// as it comes instead, and the server starts the session again
+        /// after a change to the app's Rust code without waiting for it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_reload: bool,
     },
     /// What a test session's app starts with (after [`ServerMessage::Hello`],
     /// before the first bundle): the storage it finds, in place of its
@@ -404,6 +466,10 @@ pub enum ServerMessage {
         /// defaults). `None`: none, as an app on its own has.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limits: Option<String>,
+        /// The extension packages it runs on top of the app
+        /// (`nsh run --extension`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extensions: Vec<DevExtension>,
     },
 }
 
@@ -474,6 +540,37 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// The opacity it shows with: its own times every view's around it.
     pub effective_opacity: f32,
+    /// The radii of its corners: top left, top right, bottom right,
+    /// bottom left.
+    #[serde(default)]
+    pub corner_radii: [f32; 4],
+    /// Its border widths: top, right, bottom, left.
+    #[serde(default)]
+    pub border_widths: [f32; 4],
+    /// Its border colors, `0xRRGGBBAA`: top, right, bottom, left.
+    #[serde(default)]
+    pub border_colors: [u32; 4],
+    /// Its resolved shadow layers in CSS order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub box_shadow: Vec<ViewBoxShadow>,
+}
+
+/// A resolved layer of a view's `boxShadow`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct ViewBoxShadow {
+    /// Horizontal offset in points.
+    pub x: f32,
+    /// Vertical offset in points.
+    pub y: f32,
+    /// Blur radius in points.
+    pub blur: f32,
+    /// Spread in points.
+    pub spread: f32,
+    /// Color as `0xRRGGBBAA`.
+    pub color: u32,
+    /// Whether it is drawn inside the box.
+    pub inset: bool,
 }
 
 impl Default for ViewStyle {
@@ -482,6 +579,10 @@ impl Default for ViewStyle {
             background_color: None,
             opacity: 1.0,
             effective_opacity: 1.0,
+            corner_radii: [0.0; 4],
+            border_widths: [0.0; 4],
+            border_colors: [0; 4],
+            box_shadow: Vec::new(),
         }
     }
 }
@@ -528,6 +629,9 @@ pub struct AccessibilityNode {
     /// A toggle button's toggle state (`accessibilityState.pressed`):
     /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
     pub pressed: Option<String>,
+    /// The ARIA token for `accessibilityState.current`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     /// Its `accessibilityState.busy`.
     #[serde(default)]
     pub busy: bool,
@@ -1410,6 +1514,27 @@ mod tests {
             serde_json::to_string(&ServerMessage::RestartReady).unwrap(),
             r#"{"type":"restart_ready"}"#
         );
+        // A server that does not say keeps the prompt; one that does
+        // (`nsh run --auto-reload`) turns it off.
+        let hello: ServerMessage =
+            serde_json::from_str(r#"{"type":"hello","protocol":2,"session":1}"#).unwrap();
+        assert!(matches!(
+            hello,
+            ServerMessage::Hello {
+                auto_reload: false,
+                ..
+            }
+        ));
+        let hello: ServerMessage =
+            serde_json::from_str(r#"{"type":"hello","protocol":2,"session":1,"auto_reload":true}"#)
+                .unwrap();
+        assert!(matches!(
+            hello,
+            ServerMessage::Hello {
+                auto_reload: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1424,6 +1549,7 @@ mod tests {
             window: None,
             application: None,
             limits: None,
+            extensions: Vec::new(),
         };
         // No declaration: the field is left out (older hosts read the same).
         assert_eq!(
@@ -1456,6 +1582,23 @@ mod tests {
                 ..
             } if sets == ["app/native", "app/charts"]
         ));
+    }
+
+    #[test]
+    fn clock_pause_and_resume_travel_as_their_own_changes() {
+        for (change, wire) in [
+            (ClockChange::Pause, r#"{"change":"pause"}"#),
+            (ClockChange::Resume, r#"{"change":"resume"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&change).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<ClockChange>(wire).unwrap(), change);
+            // As the clock step's change, where a host reads it.
+            let step = serde_json::to_value(TestStep::Clock { change }).unwrap();
+            assert_eq!(
+                step["change"],
+                serde_json::from_str::<serde_json::Value>(wire).unwrap()
+            );
+        }
     }
 
     #[test]

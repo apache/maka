@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use nsh_core::{TextGeometry, TextLine, TextPosition, prelude::*};
+use nsh_core::{TextGeometry, TextLine, TextLineBreak, TextPosition, prelude::*};
 
 use crate::rich_editor::state::Affinity;
 
@@ -129,7 +129,6 @@ pub(crate) struct TextGeo {
     /// The text engine's final layout of it (`Text::on_text_layout`),
     /// answering hit testing, caret edges and range boxes directly.
     pub(crate) geometry: Option<TextGeometry>,
-    pub(crate) laid_len: Option<u32>,
 }
 
 /// The geometry of a rendered document.
@@ -143,6 +142,10 @@ pub(crate) struct Geometry {
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
     pub(crate) insets: HashMap<u64, Point<Points>>,
+    /// Where a block's own holder sits among its parent's children, when
+    /// its frame is measured in that holder (a `details` summary, beside
+    /// its marker): added to its frame's origin.
+    pub(crate) holders: HashMap<u64, Point<Points>>,
     /// Horizontal scroll offset and visible width of each independently scrolling grid.
     pub(crate) table_scroll: HashMap<u64, (Points, Points)>,
     pub(crate) table_scroll_handles: HashMap<u64, ElementRef>,
@@ -212,6 +215,18 @@ fn from_text_affinity(affinity: nsh_core::Affinity) -> Affinity {
 /// The caret's height in the font's ascender and descender: about one em
 /// for common fonts, whose ascender and descender span some 1.2 em.
 const CARET_EM: f32 = 0.85;
+
+/// A textblock's part of a selection, as [`Geometry::selection_key`]
+/// gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectionKey {
+    start: usize,
+    end: usize,
+    from: usize,
+    to: usize,
+    through: bool,
+    before: bool,
+}
 
 /// A place a point lands on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +304,10 @@ impl Geometry {
             let (parent, frame) = self.frames.get(&current)?;
             at.x += frame.origin.x;
             at.y += frame.origin.y;
+            if let Some(holder) = self.holders.get(&current) {
+                at.x += holder.x;
+                at.y += holder.y;
+            }
             id = match parent {
                 Some(p) => {
                     // A slot is measured in its block's box, its holder's
@@ -438,6 +457,22 @@ impl Geometry {
         out
     }
 
+    /// What [`Self::text_range_rects`] of `from..to` in textblock `id`
+    /// depends on besides the block's layout: its range and the
+    /// selection's part of it. `None` without the block.
+    pub(crate) fn selection_key(&self, id: u64, from: usize, to: usize) -> Option<SelectionKey> {
+        let geo = self.texts.get(&id)?;
+        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size);
+        Some(SelectionKey {
+            start,
+            end,
+            from: from.clamp(start, end.max(start)),
+            to: to.clamp(start, end.max(start)),
+            through: to > end,
+            before: from <= start,
+        })
+    }
+
     /// The boxes of `from..to` in textblock `id`, in its text's box: one
     /// per line it crosses (through a line's end where it goes on), none
     /// when the range misses the block.
@@ -584,7 +619,7 @@ impl Geometry {
                 from_text_affinity(hit.affinity),
             ));
         }
-        let (offset, affinity) = fallback_hit(&geo.lines, local);
+        let (offset, affinity) = fallback_hit(&geo.lines, local)?;
         Some(Hit::Text(
             self.start(geo) + geo.map.to_doc(offset),
             affinity,
@@ -601,25 +636,30 @@ impl Geometry {
     }
 
     /// The start or end of the line `pos` shows on.
-    pub(crate) fn line_edge(&self, pos: usize, affinity: Affinity, end: bool) -> Option<usize> {
+    pub(crate) fn line_edge(
+        &self,
+        pos: usize,
+        affinity: Affinity,
+        end: bool,
+    ) -> Option<(usize, Affinity)> {
         let id = self.text_at(pos)?;
         let geo = self.texts.get(&id)?;
         let t = self.text_offset(geo, pos);
-        let line = &geo.lines[line_of(&geo.lines, t, affinity)?];
-        let edge = if end {
-            // A wrapped line's end is the next one's start: before the
-            // space it broke at.
-            let text_end = line.start + line.text.encode_utf16().count() as u32;
-            let trimmed = line.text.trim_end_matches(['\n', ' ']);
-            if line.end < geo.map.len && trimmed.len() < line.text.len() {
-                line.start + trimmed.encode_utf16().count() as u32
-            } else {
-                text_end.min(line.end)
+        let i = line_of(&geo.lines, t, affinity)?;
+        let boundary = TextGeometry::line_boundary(&geo.lines, i)?;
+        let mut edge = if end { boundary.end } else { boundary.start };
+        if end && boundary.kind == TextLineBreak::Soft {
+            let text = &geo.lines[i].text;
+            let spaces = text.len() - text.trim_end_matches(' ').len();
+            edge.offset = edge.offset.saturating_sub(spaces as u32);
+            if edge.offset <= boundary.start.offset {
+                edge = boundary.start;
             }
-        } else {
-            line.start
-        };
-        Some(self.start(geo) + geo.map.to_doc(edge))
+        }
+        Some((
+            self.start(geo) + geo.map.to_doc(edge.offset),
+            from_text_affinity(edge.affinity),
+        ))
     }
 }
 
@@ -644,8 +684,10 @@ fn fallback_caret_rect(geo: &TextGeo, offset: u32, affinity: Affinity) -> Bounds
     match line_of(&geo.lines, offset, affinity) {
         Some(i) => {
             let line = &geo.lines[i];
+            let end =
+                TextGeometry::line_boundary(&geo.lines, i).map_or(line.start, |b| b.end.offset);
             Bounds::new(
-                Point::new(fallback_x(line, offset), line.y),
+                Point::new(fallback_x(line, end, offset), line.y),
                 Size::new(px(0.0), line.height),
             )
         }
@@ -657,12 +699,12 @@ fn fallback_caret_rect(geo: &TextGeo, offset: u32, affinity: Affinity) -> Bounds
 }
 
 /// Linear fallback x on `line` for content offset `o`.
-fn fallback_x(line: &TextLine, o: u32) -> Points {
-    let count = line.end.saturating_sub(line.start);
+fn fallback_x(line: &TextLine, end: u32, o: u32) -> Points {
+    let count = end - line.start;
     if count == 0 {
         return line.x;
     }
-    let done = o.clamp(line.start, line.end) - line.start;
+    let done = o.clamp(line.start, end) - line.start;
     line.x + line.width * (done as f32 / count as f32)
 }
 
@@ -675,12 +717,15 @@ fn fallback_range_rects(
     if range.start >= range.end {
         return;
     }
-    for line in lines {
+    for (i, line) in lines.iter().enumerate() {
         if line.end <= range.start || line.start >= range.end {
             continue;
         }
-        let x0 = fallback_x(line, range.start.max(line.start));
-        let x1 = fallback_x(line, range.end.min(line.end));
+        let Some(boundary) = TextGeometry::line_boundary(lines, i) else {
+            continue;
+        };
+        let x0 = fallback_x(line, boundary.end.offset, range.start);
+        let x1 = fallback_x(line, boundary.end.offset, range.end);
         if x1 > x0 {
             out.push(Bounds::new(
                 Point::new(x0, line.y),
@@ -691,51 +736,136 @@ fn fallback_range_rects(
 }
 
 /// Linear fallback hit test when a textblock has lines but no `TextGeometry`.
-fn fallback_hit(lines: &[TextLine], local: Point<Points>) -> (u32, Affinity) {
+fn fallback_hit(lines: &[TextLine], local: Point<Points>) -> Option<(u32, Affinity)> {
     let index = lines
         .iter()
         .position(|l| local.y < l.y + l.height)
         .unwrap_or(lines.len() - 1);
     let line = &lines[index];
-    let count = line.end.saturating_sub(line.start);
+    let boundary = TextGeometry::line_boundary(lines, index)?;
+    let count = boundary.end.offset - line.start;
     let share = if line.width > px(0.0) {
         ((local.x - line.x) / line.width).clamp(0.0, 1.0)
     } else {
         0.0
     };
     let offset = line.start + (share * count as f32).round() as u32;
-    let affinity = if offset == line.end && index + 1 < lines.len() {
-        Affinity::Upstream
-    } else {
-        Affinity::Downstream
-    };
-    (offset.min(line.end), affinity)
+    let affinity =
+        if offset == boundary.end.offset && count > 0 && boundary.kind == TextLineBreak::Soft {
+            Affinity::Upstream
+        } else {
+            Affinity::Downstream
+        };
+    Some((offset.min(boundary.end.offset), affinity))
 }
 
 /// The line text offset `t` shows on.
 fn line_of(lines: &[TextLine], t: u32, affinity: Affinity) -> Option<usize> {
-    if lines.is_empty() {
-        return None;
-    }
-    for (i, line) in lines.iter().enumerate() {
-        let last = i + 1 == lines.len();
-        if t < line.end || last {
-            return Some(i);
-        }
-        if t == line.end {
-            // At a wrap: the upper line upstream, else the next one.
-            let next_starts = lines.get(i + 1).is_some_and(|n| n.start == t);
-            if affinity == Affinity::Upstream || !next_starts {
-                return Some(i);
-            }
-        }
-    }
-    Some(lines.len() - 1)
+    TextPosition::new(t, to_text_affinity(affinity)).line(lines)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_hits_and_ranges_stop_before_the_break() {
+        for included in [true, false] {
+            let lines = [
+                TextLine {
+                    text: if included { "ab\r\n" } else { "ab" }.into(),
+                    end: if included { 4 } else { 2 },
+                    width: px(40.0),
+                    height: px(20.0),
+                    ..Default::default()
+                },
+                TextLine {
+                    start: 4,
+                    end: 4,
+                    y: px(20.0),
+                    height: px(20.0),
+                    ..Default::default()
+                },
+            ];
+            let hit = fallback_hit(&lines, Point::new(px(80.0), px(10.0)));
+            assert_eq!(hit, Some((2, Affinity::Downstream)));
+            let mut rects = Vec::new();
+            fallback_range_rects(&lines, 0..2, &mut rects);
+            assert_eq!(rects[0].size.width, px(40.0));
+            assert_eq!(line_of(&lines, 4, Affinity::Downstream), Some(1));
+        }
+        // Wide gap (> 2 UTF-16 units) falls back to `line.start..line.end` instead of failing.
+        let wide_gap = [
+            TextLine {
+                text: "ab".into(),
+                end: 2,
+                width: px(40.0),
+                height: px(20.0),
+                ..Default::default()
+            },
+            TextLine {
+                start: 5,
+                end: 7,
+                y: px(20.0),
+                height: px(20.0),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            fallback_hit(&wide_gap, Point::new(px(80.0), px(10.0))),
+            Some((2, Affinity::Downstream))
+        );
+    }
+
+    #[test]
+    fn line_edges_stay_on_their_own_line() {
+        use Affinity::{Downstream, Upstream};
+        let line = |start, text: &str| TextLine {
+            start,
+            end: start + text.encode_utf16().count() as u32,
+            text: text.into(),
+            ..Default::default()
+        };
+        for (text, gap, end, side) in [
+            ("\n", 0, 0, Downstream),
+            ("", 1, 0, Downstream),
+            ("😀\r\n", 0, 2, Upstream),
+            ("xy  \n", 0, 4, Upstream),
+            ("   \n", 0, 3, Upstream),
+            ("x\u{2028}", 0, 1, Upstream),
+            ("xy  ", 1, 4, Upstream),
+            ("xy  ", 3, 4, Upstream),
+            ("xy ", 0, 2, Upstream),
+            ("xy", 0, 2, Upstream),
+        ] {
+            let middle = line(3, text);
+            let last = line(middle.end + gap, "b");
+            let len = last.end;
+            let mut geo = Geometry::default();
+            geo.texts.insert(
+                1,
+                TextGeo {
+                    start: 1,
+                    lines: vec![line(0, "xy\n"), middle, last],
+                    map: InlineMap {
+                        runs: vec![Run {
+                            doc: 0,
+                            doc_len: len as usize,
+                            text: 0,
+                            text_len: len,
+                            side: 0,
+                        }],
+                        size: len as usize,
+                        len,
+                    },
+                    ..Default::default()
+                },
+            );
+            let edge = geo.line_edge(4, Downstream, true).unwrap();
+            assert_eq!(edge, (4 + end, side), "{text:?}");
+            assert_eq!(geo.line_edge(edge.0, edge.1, false), Some((4, Downstream)));
+        }
+    }
 
     /// A task item's content holds its blocks after the checkbox: their
     /// frames are in the holder, so the holder's offset is part of where
@@ -751,6 +881,24 @@ mod tests {
         geo.insets.insert(1, Point::new(px(24.0), px(0.0)));
         assert_eq!(geo.origin(2), Some(Point::new(px(24.0), px(40.0))));
         // The item itself is in its own parent's box: no inset of its own.
+        assert_eq!(geo.origin(1), Some(Point::new(px(0.0), px(40.0))));
+    }
+
+    /// A `details` summary sits in a holder of its own beside the marker:
+    /// its frame is in the holder, so the holder's place is part of its
+    /// origin, but not of its sibling content's or of its children's twice.
+    #[test]
+    fn a_blocks_own_holder_is_part_of_its_origin() {
+        let mut geo = Geometry::default();
+        let at =
+            |x: f32, y: f32| Bounds::new(Point::new(px(x), px(y)), Size::new(px(100.0), px(20.0)));
+        geo.frames.insert(1, (Some(DOC), at(0.0, 40.0)));
+        // The summary, in its holder; the content, below the summary's row.
+        geo.frames.insert(2, (Some(1), at(0.0, 0.0)));
+        geo.frames.insert(3, (Some(1), at(0.0, 20.0)));
+        geo.holders.insert(2, Point::new(px(12.0), px(0.0)));
+        assert_eq!(geo.origin(2), Some(Point::new(px(12.0), px(40.0))));
+        assert_eq!(geo.origin(3), Some(Point::new(px(0.0), px(60.0))));
         assert_eq!(geo.origin(1), Some(Point::new(px(0.0), px(40.0))));
     }
 

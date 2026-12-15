@@ -173,16 +173,13 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write # 创建 release
-    env:
-      # 构建线上应用所用的 nsh，例如 v0.5.0（仓库变量）；为空时用最新版
-      NSH_VERSION: ${{ vars.NSH_VERSION }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install nsh
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: native-shell/setup-nsh@v1
+        with:
+          # 构建线上应用所用的 nsh，例如 v0.5.0（仓库变量）；为空时用最新版
+          version: ${{ vars.NSH_VERSION }}
 
       - name: Write the keys
         env:

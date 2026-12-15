@@ -36,22 +36,46 @@ impl Owner {
             };
             let mut queue = owner.store.subscribe_topic(maka_event_log::CommitTopic::Queue);
             let mut runs = owner.store.subscribe_topic(maka_event_log::CommitTopic::RunScheduling);
+            let mut completions = owner.store.subscribe_topic(maka_event_log::CommitTopic::MessageCompletions);
             let mut previous_error = None;
             let mut retry: Option<Retry> = None;
+            let mut reconciled = false;
             loop {
                 changes.borrow_and_update();
                 queue.borrow_and_update();
                 runs.borrow_and_update();
+                completions.borrow_and_update();
                 let Some(producer) = owner.producer().await else {
                     return;
                 };
-                let (deadline, error) = match owner.tick_goals().await {
-                    Ok((deadline, errors)) => (deadline, (!errors.is_empty()).then(|| errors.join("\n"))),
-                    Err(error) => {
-                        owner.goals.awake.store(true, Ordering::Release);
-                        (None, Some(error))
+                let mut deadline = None;
+                let mut errors = Vec::new();
+                let mut failed = false;
+                if !reconciled {
+                    match owner.reconcile_removed_goals().await {
+                        Ok(()) => reconciled = true,
+                        Err(error) => {
+                            errors.push(error);
+                            failed = true;
+                        }
                     }
-                };
+                }
+                if reconciled {
+                    match owner.tick_goals().await {
+                        Ok((at, tick_errors)) => {
+                            deadline = at;
+                            errors.extend(tick_errors);
+                        }
+                        Err(error) => {
+                            errors.push(error);
+                            failed = true;
+                        }
+                    }
+                }
+                if failed {
+                    owner.goals.awake.store(true, Ordering::Release);
+                }
+                let error = (!errors.is_empty()).then(|| errors.join("\n"));
                 // A failed tick and a per-Goal error both leave no future deadline,
                 // so retain a bounded retry instead of letting select! sleep forever.
                 retry = if error.is_some() {
@@ -71,6 +95,7 @@ impl Owner {
                     changed = changes.changed() => if changed.is_err() { return; },
                     changed = queue.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
                     changed = runs.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
+                    changed = completions.changed(), if owner.goals.keeps_host_awake() => if changed.is_err() { return; },
                     () = async {
                         if let Some(at) = deadline {
                             tokio::time::sleep(Duration::from_millis(at.saturating_sub(now()))).await;
@@ -209,6 +234,9 @@ impl Owner {
                                 saved.goal.pending = None;
                                 return self.goals.save(saved).await;
                             }
+                            if !self.goal_session_tree_idle(&session).await? {
+                                return Ok(());
+                            }
                             let basis = match self.prepare_goal_continuation(&saved.goal).await {
                                 Ok(basis) => basis,
                                 Err(error) => {
@@ -235,6 +263,7 @@ impl Owner {
                                 submitted_placement: Placement::CurrentTurn,
                                 disposition: MessageDisposition::TurnStarted,
                                 submitted_intent: None,
+                                from_channel: false,
                             };
                             self.enqueue_background(
                                 &session,
@@ -302,7 +331,7 @@ impl Owner {
             }
             return Ok(());
         }
-        if saved.goal.status != Status::Active || !self.goal_session_idle(&session).await? {
+        if saved.goal.status != Status::Active || !self.goal_session_tree_idle(&session).await? {
             return Ok(());
         }
         saved.goal.meter(self.goal_meter(&session).await?)?;

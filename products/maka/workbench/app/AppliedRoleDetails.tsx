@@ -100,7 +100,7 @@ export function AppliedRoleDialog(props: {
   close(): void;
 }) {
   return (
-    <ModalDialog size="form" onCancel={props.close}>
+    <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
       <DialogHeader title={tr('Applied role')} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
         <AppliedRoleDetails role={props.role} backend={props.backend} />

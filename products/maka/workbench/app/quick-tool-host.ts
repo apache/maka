@@ -103,9 +103,13 @@ export function hasQuickPanelContribution(
   );
 }
 
+export interface QuickToolPanelOptions {
+  readonly params?: unknown;
+}
+
 export interface QuickToolPanelHost<T> extends QuickToolSurfaceHost {
   canOpen?(tool: T, viewId: string): boolean;
-  setPanel(panel: { tool: T; viewId: string }): void;
+  setPanel(panel: { tool: T; viewId: string; params?: unknown }): void;
 }
 
 /** Opens an instance-scoped panel inside the launcher, or no-ops if unavailable. */
@@ -113,13 +117,19 @@ export function openQuickToolPanel<T>(
   tool: T,
   viewId: string,
   host: QuickToolPanelHost<NoInfer<T>>,
+  options?: QuickToolPanelOptions,
 ): boolean | Promise<boolean> {
   const id = viewId.trim();
   if (!id) return false;
   return openQuickToolSurface(
     host,
     () => host.canOpen?.(tool, id) !== false,
-    () => host.setPanel({ tool, viewId: id }),
+    () =>
+      host.setPanel({
+        tool,
+        viewId: id,
+        ...(options?.params !== undefined ? { params: options.params } : {}),
+      }),
   );
 }
 

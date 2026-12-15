@@ -1,15 +1,12 @@
 crate	0BSD	Apache-2.0	Apache-2.0 WITH LLVM-exception	BSD-2-Clause	BSD-3-Clause	BSL-1.0	BlueOak-1.0.0	CC0-1.0	CDLA-Permissive-2.0	GPL-2.0-only	ISC	MIT	MIT-0	MPL-2.0	Python-2.0.1	Unicode-3.0	Unicode-DFS-2016	Unlicense	Zlib
 adler2@2.0.1	X	X										X							
-aead@0.5.2		X										X							
 aead@0.6.1		X										X							
-aes-gcm@0.10.3		X										X							
 aes-gcm@0.11.1		X										X							
 aes-kw@0.3.1		X										X							
-aes@0.8.3		X										X							
 aes@0.9.3		X										X							
-agent-client-protocol-derive@5.6.1		X																	
-agent-client-protocol-schema@1.22.0		X																	
-agent-client-protocol@5.6.1		X																	
+agent-client-protocol-derive@5.7.0		X																	
+agent-client-protocol-schema@1.23.1		X																	
+agent-client-protocol@5.7.0		X																	
 ahash@0.8.12		X										X							
 aho-corasick@1.1.5												X						X	
 alacritty_terminal@0.26.0		X																	
@@ -30,7 +27,7 @@ append-only-vec@0.1.10		X										X
 apple-cf@0.9.3		X										X							
 apple-metal@0.8.8		X										X							
 apple-native-keyring-store@1.0.2		X										X							
-apply-patch@0.3.0		X																	
+apply-patch@0.4.0		X																	
 ar_archive_writer@0.5.3			X																
 arc-swap@1.9.3		X										X							
 arcstr@1.2.0		X										X							X
@@ -55,6 +52,7 @@ async-signal@0.2.14		X										X
 async-task@4.7.1		X										X							
 async-trait@0.1.92		X										X							
 asyncband@0.8.0		X																	
+atoi_simd@0.18.1		X										X							
 atoi@2.0.0												X							
 atomic-waker@1.1.2		X										X							
 atspi-common@0.14.0		X										X							
@@ -109,6 +107,7 @@ byteorder@1.5.0												X						X
 bytes@1.12.2												X							
 cairo-rs@0.22.9												X							
 cairo-sys-rs@0.22.9												X							
+calamine@0.40.0												X							
 calendrical_calculations@0.2.4		X																	
 camino@1.2.6		X										X							
 cap-fs-ext@4.0.3		X	X									X							
@@ -120,6 +119,7 @@ castaway@0.2.4												X
 cbc@0.2.1		X										X							
 cc@1.11.3		X										X							
 cexpr@0.6.0		X										X							
+cfb@0.17.0												X							
 cfg_aliases@0.2.2												X							
 cfg-expr@0.20.10		X										X							
 cfg-if@1.0.5		X										X							
@@ -132,7 +132,6 @@ ciborium-io@0.2.2		X
 ciborium-ll@0.2.2		X																	
 ciborium@0.2.2		X																	
 cidr@0.3.2												X							
-cipher@0.4.4		X										X							
 cipher@0.5.2		X										X							
 clang-sys@1.9.1		X																	
 clap_builder@4.6.10		X										X							
@@ -145,6 +144,7 @@ clru@0.6.3												X
 cmake@0.1.58		X										X							
 cmov@0.5.4		X										X							
 cobs@0.3.0		X										X							
+codepage@0.1.3		X										X							
 collection_literals@1.0.3												X							
 color_quant@1.1.0												X							
 colorchoice@1.0.5		X										X							
@@ -195,7 +195,6 @@ cssparser-macros@0.7.1														X
 cssparser@0.36.0														X					
 cssparser@0.38.0														X					
 ctr@0.10.1		X										X							
-ctr@0.9.2		X										X							
 ctutils@0.4.5		X										X							
 cua-cursor-motion@0.54.0												X							
 cua-driver-contract@0.54.0												X							
@@ -213,6 +212,7 @@ data-encoding-macro-internal@0.1.19												X
 data-encoding-macro@0.1.21												X							
 data-encoding@2.11.1												X							
 data-url@0.3.1		X										X							
+debug_unsafe@0.1.4		X										X							
 debugid@0.8.0		X																	
 deno_core@0.413.0												X							
 deno_error_macro@0.7.1												X							
@@ -282,6 +282,7 @@ fancy-regex@0.14.0												X
 fancy-regex@0.16.2												X							
 fancy-regex@0.18.0												X							
 fancy-regex@0.20.2												X							
+fast-float2@0.2.4		X										X							
 fast-glob@1.1.2												X							
 faster-hex@2.0.0												X							
 fastrand@2.5.0		X										X							
@@ -346,8 +347,7 @@ get-size2@0.11.1		X										X
 gethostname@1.1.0		X																	
 getrandom@0.2.17		X										X							
 getrandom@0.3.4		X										X							
-getrandom@0.4.3		X										X							
-ghash@0.5.1		X										X							
+getrandom@0.4.4		X										X							
 ghash@0.6.0		X										X							
 gif@0.14.2		X										X							
 gio-sys@0.22.9												X							
@@ -487,7 +487,6 @@ indoc@2.0.8		X										X
 infer@0.22.0												X							
 inotify-sys@0.1.8											X								
 inotify@0.11.5											X								
-inout@0.1.4		X										X							
 inout@0.2.5		X										X							
 instability@0.3.14												X							
 interpolator@0.5.0		X										X							
@@ -498,12 +497,12 @@ io-lifetimes@2.0.4		X	X									X
 io-lifetimes@3.0.1		X	X									X							
 ipconfig@0.3.4		X										X							
 ipnet@2.12.2		X										X							
-iroh-base@1.5.0		X										X							
-iroh-dns@1.5.0		X										X							
+iroh-base@1.6.0		X										X							
+iroh-dns@1.6.0		X										X							
 iroh-metrics-derive@1.0.1		X										X							
 iroh-metrics@1.0.3		X										X							
-iroh-relay@1.5.0		X										X							
-iroh@1.5.0		X										X							
+iroh-relay@1.6.0		X										X							
+iroh@1.6.0		X										X							
 is_terminal_polyfill@1.70.2		X										X							
 is-docker@0.2.0												X							
 is-macro@0.3.8		X																	
@@ -558,81 +557,82 @@ lru@0.19.2												X
 mac-addr@0.3.0												X							
 mac@0.1.1		X										X							
 mach2@0.6.0		X		X								X							
-maka-acp-native@0.3.0		X																	
-maka-acp@0.3.0		X																	
-maka-agent-api@0.3.0		X																	
-maka-agent-authority@0.3.0		X																	
-maka-agent-engine@0.3.0		X																	
-maka-agent-facts@0.3.0		X																	
-maka-agent-native@0.3.0		X																	
-maka-agent-ports@0.3.0		X																	
-maka-agent-state@0.3.0		X																	
-maka-app-client@0.3.0		X																	
-maka-assistant@0.3.0		X																	
-maka-capabilities@0.3.0		X																	
-maka-cli@0.3.0		X																	
-maka-code-runtime@0.3.0		X																	
-maka-computer-native@0.3.0		X																	
-maka-computer-use@0.3.0		X																	
-maka-config@0.3.0		X																	
-maka-decisions-api-native@0.3.0		X																	
-maka-decisions-api@0.3.0		X																	
-maka-desktop-shell@0.3.0		X																	
-maka-event-log@0.3.0		X																	
-maka-external-agent@0.3.0		X																	
-maka-files-native@0.3.0		X																	
-maka-fs-tools@0.3.0		X																	
-maka-goal@0.3.0		X																	
-maka-host-js@0.3.0		X																	
-maka-host-runtime@0.3.0		X																	
-maka-i18n-build@0.3.0		X																	
-maka-i18n@0.3.0		X																	
-maka-interactions-api@0.3.0		X																	
-maka-interactions-native@0.3.0		X																	
-maka-ios-shell@0.3.0		X																	
-maka-js-runtime@0.3.0		X																	
-maka-mcp@0.3.0		X																	
-maka-model@0.3.0		X																	
-maka-network@0.3.0		X																	
-maka-notes-api@0.3.0		X																	
-maka-notes-native@0.3.0		X																	
-maka-operation-id@0.3.0		X																	
-maka-packages@0.3.0		X																	
-maka-plugin-core@0.3.0		X																	
-maka-presentation@0.3.0		X																	
-maka-process@0.3.0		X																	
-maka-processes-native@0.3.0		X																	
-maka-product-native@0.3.0		X																	
-maka-provider-protocol@0.3.0		X																	
-maka-providers@0.3.0		X																	
-maka-python-runtime@0.3.0		X																	
-maka-remote-client@0.3.0		X																	
-maka-remote-pairing@0.3.0		X																	
-maka-remote-transport@0.3.0		X																	
-maka-sandbox@0.3.0		X																	
-maka-scheduler@0.3.0		X																	
-maka-schema@0.3.0		X																	
-maka-server-web@0.3.0		X																	
-maka-session-import@0.3.0		X																	
-maka-session-state@0.3.0		X																	
-maka-session-title@0.3.0		X																	
-maka-settings-native@0.3.0		X																	
-maka-skills-api@0.3.0		X																	
-maka-skills-native@0.3.0		X																	
-maka-skills@0.3.0		X																	
-maka-terminal-shell@0.3.0		X																	
-maka-tool-catalog@0.3.0		X																	
-maka-tools@0.3.0		X																	
-maka-transport@0.3.0		X																	
-maka-ui-build@0.3.0		X																	
-maka-ui-support@0.3.0		X																	
-maka-updater@0.3.0		X																	
-maka-web-api@0.3.0		X																	
-maka-web@0.3.0		X																	
-maka-workbench@0.3.0		X																	
-maka-workspace-api@0.3.0		X																	
-maka-workspace-support@0.3.0		X																	
-maka-wsl-bridge@0.3.0		X																	
+maka-acp-native@0.4.0		X																	
+maka-acp@0.4.0		X																	
+maka-agent-api@0.4.0		X																	
+maka-agent-authority@0.4.0		X																	
+maka-agent-engine@0.4.0		X																	
+maka-agent-facts@0.4.0		X																	
+maka-agent-native@0.4.0		X																	
+maka-agent-ports@0.4.0		X																	
+maka-agent-state@0.4.0		X																	
+maka-app-client@0.4.0		X																	
+maka-assistant@0.4.0		X																	
+maka-capabilities@0.4.0		X																	
+maka-cli@0.4.0		X																	
+maka-code-runtime@0.4.0		X																	
+maka-computer-native@0.4.0		X																	
+maka-computer-use@0.4.0		X																	
+maka-config@0.4.0		X																	
+maka-decisions-api-native@0.4.0		X																	
+maka-decisions-api@0.4.0		X																	
+maka-desktop-shell@0.4.0		X																	
+maka-docx-preview@0.4.0		X																	
+maka-event-log@0.4.0		X																	
+maka-external-agent@0.4.0		X																	
+maka-files-native@0.4.0		X																	
+maka-fs-tools@0.4.0		X																	
+maka-goal@0.4.0		X																	
+maka-host-js@0.4.0		X																	
+maka-host-runtime@0.4.0		X																	
+maka-i18n-build@0.4.0		X																	
+maka-i18n@0.4.0		X																	
+maka-interactions-api@0.4.0		X																	
+maka-interactions-native@0.4.0		X																	
+maka-ios-shell@0.4.0		X																	
+maka-js-runtime@0.4.0		X																	
+maka-mcp@0.4.0		X																	
+maka-model@0.4.0		X																	
+maka-network@0.4.0		X																	
+maka-notes-api@0.4.0		X																	
+maka-notes-native@0.4.0		X																	
+maka-operation-id@0.4.0		X																	
+maka-packages@0.4.0		X																	
+maka-plugin-core@0.4.0		X																	
+maka-presentation@0.4.0		X																	
+maka-process@0.4.0		X																	
+maka-processes-native@0.4.0		X																	
+maka-product-native@0.4.0		X																	
+maka-provider-protocol@0.4.0		X																	
+maka-providers@0.4.0		X																	
+maka-python-runtime@0.4.0		X																	
+maka-remote-client@0.4.0		X																	
+maka-remote-pairing@0.4.0		X																	
+maka-remote-transport@0.4.0		X																	
+maka-sandbox@0.4.0		X																	
+maka-scheduler@0.4.0		X																	
+maka-schema@0.4.0		X																	
+maka-server-web@0.4.0		X																	
+maka-session-import@0.4.0		X																	
+maka-session-state@0.4.0		X																	
+maka-session-title@0.4.0		X																	
+maka-settings-native@0.4.0		X																	
+maka-skills-api@0.4.0		X																	
+maka-skills-native@0.4.0		X																	
+maka-skills@0.4.0		X																	
+maka-terminal-shell@0.4.0		X																	
+maka-tool-catalog@0.4.0		X																	
+maka-tools@0.4.0		X																	
+maka-transport@0.4.0		X																	
+maka-ui-build@0.4.0		X																	
+maka-ui-support@0.4.0		X																	
+maka-updater@0.4.0		X																	
+maka-web-api@0.4.0		X																	
+maka-web@0.4.0		X																	
+maka-workbench@0.4.0		X																	
+maka-workspace-api@0.4.0		X																	
+maka-workspace-support@0.4.0		X																	
+maka-wsl-bridge@0.4.0		X																	
 manyhow-macros@0.14.1		X										X							
 manyhow@0.14.1		X										X							
 markdown@1.0.0												X							
@@ -671,12 +671,12 @@ n0-error@1.0.3		X										X
 n0-future@0.3.2		X										X							
 n0-watcher@1.0.1		X										X							
 native-tls@0.2.18		X										X							
-netdev@0.47.0												X							
+netdev@0.48.1												X							
 netlink-packet-core@0.9.0												X							
 netlink-packet-route@0.33.0												X							
 netlink-proto@0.13.0												X							
 netlink-sys@0.9.0												X							
-netwatch@0.20.2		X										X							
+netwatch@0.20.3		X										X							
 new_debug_unreachable@1.0.6												X							
 nibble_vec@0.1.0												X							
 nix@0.23.2												X							
@@ -689,29 +689,30 @@ nom@7.1.3												X
 nom@8.0.0												X							
 nonempty@0.12.0												X							
 nonmax@0.5.5		X										X							
-noq-proto@1.5.0		X										X							
-noq-udp@1.5.0		X										X							
-noq@1.5.0		X										X							
+noq-proto@1.7.0		X										X							
+noq-udp@1.7.0		X										X							
+noq@1.7.0		X										X							
 normpath@1.5.2		X										X							
 notify-types@2.3.1		X										X							
 notify@9.0.0								X											
-nsh-base@0.8.0		X																	
-nsh-bundler@0.8.0		X																	
-nsh-core@0.8.0		X																	
-nsh-engine@0.8.0		X																	
-nsh-i18n@0.8.0		X																	
-nsh-js@0.8.0		X																	
-nsh-macros@0.8.0		X																	
-nsh-package@0.8.0		X																	
-nsh-platform-apple@0.8.0		X																	
-nsh-platform-ios@0.8.0		X																	
-nsh-platform-linux@0.8.0		X																	
-nsh-platform-macos@0.8.0		X																	
-nsh-platform-tui@0.8.0		X																	
-nsh-platform-windows@0.8.0		X																	
+nsh-base@0.9.0		X																	
+nsh-bundler@0.9.0		X																	
+nsh-core@0.9.0		X																	
+nsh-engine@0.9.0		X																	
+nsh-extra@0.9.0		X																	
+nsh-i18n@0.9.0		X																	
+nsh-js@0.9.0		X																	
+nsh-macros@0.9.0		X																	
+nsh-package@0.9.0		X																	
+nsh-platform-apple@0.9.0		X																	
+nsh-platform-ios@0.9.0		X																	
+nsh-platform-linux@0.9.0		X																	
+nsh-platform-macos@0.9.0		X																	
+nsh-platform-tui@0.9.0		X																	
+nsh-platform-windows@0.9.0		X																	
 nsh-system-controls@0.2.0		X																	
-nsh-terminal@0.8.0		X																	
-nsh-updater@0.8.0		X																	
+nsh-terminal@0.9.0		X																	
+nsh-updater@0.9.0		X																	
 ntapi@0.4.3		X										X							
 nu-ansi-term@0.50.3												X							
 num_enum_derive@0.7.6		X			X							X							
@@ -747,10 +748,10 @@ objc2-foundation@0.3.2												X
 objc2-image-io@0.3.2		X										X							X
 objc2-io-kit@0.3.2		X										X							X
 objc2-io-surface@0.3.2		X										X							X
+objc2-metal@0.3.2		X										X							X
 objc2-quartz-core@0.2.2												X							
 objc2-quartz-core@0.3.2		X										X							X
 objc2-screen-capture-kit@0.3.2		X										X							X
-objc2-security@0.3.2		X										X							X
 objc2-system-configuration@0.3.2		X										X							X
 objc2-ui-kit@0.3.2		X										X							X
 objc2-user-notifications@0.3.2		X										X							X
@@ -762,7 +763,6 @@ once_cell_polyfill@1.70.2		X										X
 once_cell@1.21.4		X										X							
 onig_sys@69.9.3												X							
 onig@6.5.3												X							
-opaque-debug@0.3.1		X										X							
 open@5.4.5												X							
 openssl-macros@0.1.1		X										X							
 openssl-probe@0.2.1		X										X							
@@ -858,7 +858,6 @@ pnp@0.12.12				X
 polling@3.11.0		X										X							
 poly1305@0.9.1		X										X							
 polycool@0.4.0		X										X							
-polyval@0.6.2		X										X							
 polyval@0.7.3		X										X							
 portable-atomic@1.15.0		X										X							
 portmapper@0.20.2		X										X							
@@ -920,6 +919,7 @@ ref-cast@1.0.27		X										X
 referencing@0.46.10												X							
 referencing@0.63.1												X							
 regex-automata@0.4.19		X										X							
+regex-cursor@0.1.5		X										X							
 regex-lite@0.1.9		X										X							
 regex-syntax@0.8.12		X										X							
 regex@1.13.2		X										X							
@@ -1060,7 +1060,6 @@ slotmap@1.1.1																			X
 smallvec@1.16.4		X										X							
 smawk@0.3.3												X							
 socket2@0.6.5		X										X							
-sorted-index-buffer@0.2.1		X										X							
 sourcemap@9.3.2					X														
 speedate@0.18.0												X							
 spez@0.1.2				X															
@@ -1141,7 +1140,7 @@ tinystr@0.8.5																X
 tinyvec@1.13.3		X										X							X
 tokio-macros@2.7.2												X							
 tokio-native-tls@0.3.1												X							
-tokio-rustls-acme@0.10.0		X										X							
+tokio-rustls-acme@0.11.0		X										X							
 tokio-rustls@0.26.6		X										X							
 tokio-socks@0.5.3												X							
 tokio-stream@0.1.19												X							
@@ -1210,7 +1209,6 @@ uniffi_macros@0.31.0														X
 uniffi_meta@0.31.0														X					
 uniffi_pipeline@0.31.0														X					
 uniffi@0.31.0														X					
-universal-hash@0.5.1		X										X							
 universal-hash@0.6.1		X										X							
 unsafe-libyaml@0.2.11												X							
 untrusted@0.9.0											X								
@@ -1251,6 +1249,9 @@ web-time@1.1.0		X										X
 webpki-root-certs@1.0.11									X										
 webpki-roots@0.26.11									X										
 webpki-roots@1.0.11									X										
+webview2-com-macros@0.8.1												X							
+webview2-com-sys@0.39.1												X							
+webview2-com@0.39.1												X							
 weezl@0.1.12		X										X							
 which@6.0.3												X							
 which@8.0.6												X							

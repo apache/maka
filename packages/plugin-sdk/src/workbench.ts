@@ -287,6 +287,197 @@ export interface UiSystemMetrics {
   snapshot(): Promise<UiSystemMetricsSnapshot>;
 }
 
+export type UiDesktopCapability = 'keyMapping' | 'menuBarItems';
+
+export type UiDesktopLeaseRevokeReason =
+  | 'userRevoked'
+  | 'pluginReleased'
+  | 'ownerDisposed'
+  | 'superseded'
+  | 'connectionClosed'
+  | 'shellShutdown'
+  | 'permissionRevoked'
+  | 'unavailable';
+
+export interface UiDesktopLeaseRequest {
+  readonly capability: UiDesktopCapability;
+  readonly summary: string;
+  readonly details?: readonly string[];
+  readonly scopeDigest?: string;
+}
+
+export interface UiDesktopLease {
+  readonly leaseId: string;
+  readonly capability: UiDesktopCapability;
+  readonly summary: string;
+  readonly details: readonly string[];
+  readonly scopeDigest: string | null;
+  readonly grantedAtMs: number;
+}
+
+export type UiDesktopLeaseRequestResult =
+  | { readonly status: 'granted'; readonly lease: UiDesktopLease }
+  | {
+      readonly status: 'denied';
+      readonly reason:
+        | 'undeclared'
+        | 'invalidRequest'
+        | 'userDenied'
+        | 'permissionRequired'
+        | 'busy'
+        | 'unsupported'
+        | 'disposed';
+    };
+
+export interface UiDesktopLeaseStatus {
+  readonly supported: boolean;
+  readonly declared: boolean;
+  readonly active: boolean;
+  readonly leaseId: string | null;
+  readonly summary: string | null;
+  readonly scopeDigest: string | null;
+  readonly grantedAtMs: number | null;
+}
+
+export interface UiDesktopLeaseRevokedEvent {
+  readonly leaseId: string;
+  readonly capability: UiDesktopCapability;
+  readonly reason: UiDesktopLeaseRevokeReason;
+}
+
+/**
+ * Host-brokered leases for privileged cross-application desktop capabilities.
+ * Requires matching declarations in `application.ui.desktopCapabilities`.
+ * Cooperative API-level scoping in the shared workbench JS isolate; authoritative
+ * lease state and teardown live in Rust `desktop-shell`.
+ */
+export interface UiDesktopLeases {
+  request(input: UiDesktopLeaseRequest): Promise<UiDesktopLeaseRequestResult>;
+  revoke(leaseId?: string): Promise<{ readonly revoked: boolean }>;
+  status(capability: UiDesktopCapability): Promise<UiDesktopLeaseStatus>;
+  onRevoked(listener: (event: UiDesktopLeaseRevokedEvent) => void): () => void;
+}
+
+export type UiKeyMappingStatusCode =
+  | 'inactive'
+  | 'active'
+  | 'hidMappingUnavailable'
+  | 'permissionRequired'
+  | 'secureInput'
+  | 'invalidRules'
+  | 'unavailable'
+  | 'unsupported';
+
+/**
+ * Optional frontmost-application filter (macOS bundle IDs, matched case-insensitively).
+ * When both lists are provided, `frontmostApplicationUnless` takes precedence.
+ */
+export interface UiKeyMappingAppCondition {
+  /** Only match when the frontmost application's bundle ID is in this list. */
+  readonly frontmostApplicationIf?: readonly string[];
+  /** Skip matching when the frontmost application's bundle ID is in this list. */
+  readonly frontmostApplicationUnless?: readonly string[];
+}
+
+export interface UiKeyMappingRule extends UiKeyMappingAppCondition {
+  /**
+   * Source non-modifier, non-CapsLock macOS Carbon virtual key code (ANSI letters/digits,
+   * Return, Delete, Escape, Tab, Space, F1-F12, Home/End/PageUp/PageDown/ForwardDelete, arrows).
+   */
+  readonly fromKey: number;
+  /** Source modifier bitmask: 1=Shift, 2=Control, 4=Option, 8=Command (0..15). */
+  readonly fromModifiers: number;
+  /** Target non-modifier, non-CapsLock macOS Carbon virtual key code. */
+  readonly toKey: number;
+  /** Target modifier bitmask (0..15). */
+  readonly toModifiers: number;
+}
+
+/**
+ * 1:1 remap exclusively for independent left/right modifier keys and CapsLock
+ * (e.g. CapsLock=57 -> LeftControl=59, CapsLock=57 -> Escape=53,
+ * RightCommand=54 -> RightOption=61). Non-modifier keys belong in `rules`.
+ */
+export interface UiKeyMappingModifierRemap extends UiKeyMappingAppCondition {
+  /** Source macOS Carbon virtual key code: independent left/right modifier (54..56, 58..62) or CapsLock (57). */
+  readonly fromKey: number;
+  /** Target macOS Carbon virtual key code (independent left/right modifier or regular key; CapsLock is disallowed). */
+  readonly toKey: number;
+}
+
+/** Target keystroke emitted when a Tap-Hold key is tapped alone. */
+export interface UiKeyMappingKeyAction {
+  /** Target non-modifier, non-CapsLock macOS Carbon virtual key code (e.g. Escape=53). */
+  readonly key: number;
+  /** Optional target modifier bitmask: 1=Shift, 2=Control, 4=Option, 8=Command (0..15). Defaults to 0. */
+  readonly modifiers?: number;
+}
+
+/**
+ * Karabiner-style Tap-Hold rule:
+ * - Tapped alone and released within `aloneTimeoutMs` without interruption -> emits `toIfAlone`.
+ * - Held (or chorded with another key) -> asserts the held virtual modifiers.
+ *
+ * Specify exactly one of `toWhileHeld` (generic 4-bit mask mapped to default left-side
+ * modifiers) or `toWhileHeldKeys` (explicit left/right modifier key codes).
+ */
+export interface UiKeyMappingTapHoldRule extends UiKeyMappingAppCondition {
+  /** Source macOS Carbon virtual key code (CapsLock=57, independent modifier, or regular key). */
+  readonly fromKey: number;
+  /** Optional keystroke emitted when tapped alone within `aloneTimeoutMs`. */
+  readonly toIfAlone?: UiKeyMappingKeyAction;
+  /**
+   * Generic virtual modifier bitmask active while held (1..15, e.g. 2=Control, 15=Hyper).
+   * Each bit maps to its default left-side modifier key. Mutually exclusive with `toWhileHeldKeys`.
+   */
+  readonly toWhileHeld?: number;
+  /**
+   * Side-specific modifier key codes active while held (1..8 distinct keys from
+   * 54, 55, 56, 58, 59, 60, 61, 62; e.g. `[62]` to emit RightControl).
+   * Mutually exclusive with `toWhileHeld`.
+   */
+  readonly toWhileHeldKeys?: readonly number[];
+  /** Maximum tap duration in ms for `toIfAlone` (default 250, valid range 50..2000). */
+  readonly aloneTimeoutMs?: number;
+}
+
+/**
+ * Runtime evaluation precedence: `tapHoldRules` > `modifierRemaps` > `rules`.
+ * Within each array, the first rule whose frontmost-application condition matches wins.
+ */
+export interface UiKeyMappingApplyRequest {
+  readonly leaseId: string;
+  /** Chord rules (`fromKey+fromModifiers -> toKey+toModifiers`) for non-modifier, non-CapsLock keys. Backward compatible with v1. */
+  readonly rules?: readonly UiKeyMappingRule[];
+  /** Optional 1:1 remaps for independent left/right modifier keys and CapsLock. */
+  readonly modifierRemaps?: readonly UiKeyMappingModifierRemap[];
+  /** Optional Karabiner-style Tap-Hold rules (`toIfAlone` + `toWhileHeld`/`toWhileHeldKeys`). */
+  readonly tapHoldRules?: readonly UiKeyMappingTapHoldRule[];
+}
+
+export interface UiKeyMappingStatus {
+  readonly supported: boolean;
+  readonly status: UiKeyMappingStatusCode;
+  readonly ruleCount: number;
+  readonly activeLeaseId: string | null;
+  readonly error?: string;
+}
+
+/**
+ * Lease-gated global keyboard remapping primitive.
+ * Exposed only to local plugins declaring `keyMapping` in `application.ui.desktopCapabilities`.
+ *
+ * Uses the shared canonical virtual key code allowlist across supported platforms.
+ * Platform backends reject unsupported rule features (such as app conditions or
+ * `tapHoldRules` on the Windows MVP backend) with `status: 'invalidRules'` and an
+ * explanatory `error` rather than silently widening rule scope.
+ */
+export interface UiKeyMapping {
+  apply(request: UiKeyMappingApplyRequest): Promise<UiKeyMappingStatus>;
+  status(): Promise<UiKeyMappingStatus>;
+  deactivate(): Promise<UiKeyMappingStatus>;
+}
+
 /**
  * Optional desktop-shell capabilities exposed to UI plugins when running
  * inside a desktop host environment.
@@ -300,6 +491,78 @@ export interface UiDesktop {
   readonly statusItems?: UiStatusItems;
   /** Stateless pull-only read-only desktop system metrics snapshot. */
   readonly systemMetrics?: UiSystemMetrics;
+  /**
+   * Host-brokered leases for privileged desktop capabilities declared in
+   * `application.ui.desktopCapabilities`.
+   */
+  readonly leases?: UiDesktopLeases;
+  /**
+   * Lease-gated global keyboard remapping primitive. Only present on local
+   * hosts when the plugin declares `keyMapping` in `application.ui.desktopCapabilities`.
+   */
+  readonly keyMapping?: UiKeyMapping;
+}
+
+export interface UiThemeColors {
+  readonly background: string;
+  readonly surface: string;
+  readonly raised: string;
+  readonly text: string;
+  readonly secondary: string;
+  readonly muted: string;
+  readonly accent: string;
+  readonly accentHover: string;
+  readonly accentText: string;
+  readonly onAccent: string;
+  readonly action: string;
+  readonly actionHover: string;
+  readonly onAction: string;
+  readonly brand: string;
+  readonly warning: string;
+  readonly danger: string;
+  readonly line: string;
+  readonly lineSoft: string;
+  readonly pressed: string;
+  readonly sidebar: string;
+  readonly success: string;
+  readonly added: string;
+  readonly removed: string;
+  readonly scrim: string;
+  readonly shadow: string;
+  readonly chrome: string;
+  readonly panel: string;
+  readonly sheet: string;
+  readonly card: string;
+  readonly cardRaised: string;
+  readonly floating: string;
+  readonly floatingRaised: string;
+}
+
+export interface UiTheme {
+  isDark(): boolean;
+  /** Semantic palette tokens whose property getters react to appearance and theme changes. */
+  readonly colors: UiThemeColors;
+  radius(n: number): number;
+  lineWidth(): number;
+}
+
+export interface UiToastOptions {
+  readonly tone?: 'danger' | 'warning' | 'info';
+  readonly title?: string;
+  readonly message: string;
+  readonly durationMs?: number;
+}
+
+export interface UiIconProps {
+  readonly size?: number;
+  readonly color?: string | (() => string);
+  readonly filled?: boolean;
+}
+
+export interface UiToolkit<Element = unknown> {
+  readonly theme: UiTheme;
+  icon(name: string, props?: UiIconProps): Element;
+  toast(input: UiToastOptions): void;
 }
 
 export interface UiContext<Host = UiHost, Element = unknown> {
@@ -313,6 +576,8 @@ export interface UiContext<Host = UiHost, Element = unknown> {
   readonly services: Readonly<Record<string, readonly UiService[]>>;
   readonly operations: UiOperations;
   readonly runtime: UiRuntime<Element>;
+  /** Workbench theme, icons, and toast notifications for UI contributions. */
+  readonly ui?: UiToolkit<Element>;
   /** Desktop-shell capabilities, when provided by the host workbench. */
   readonly desktop?: UiDesktop;
   /** JSON returned by this instance's prepareReload, or null on first activation. */
@@ -409,6 +674,10 @@ export interface UiRuntime<Element = unknown> {
   settingsSearch?(page: UiContributionRef): readonly SettingsSearchItem[];
   renderer(presentation: string | null | undefined): UiContributionRef | undefined;
   view<Input>(target: UiTarget, contract: UiViewContract<Input>): UiContributionRef;
+  viewState?<Input>(
+    target: UiTarget,
+    contract: UiViewContract<Input>,
+  ): 'loading' | 'active' | 'unavailable';
   renderView<Input>(
     target: UiTarget,
     contract: UiViewContract<Input>,
@@ -427,6 +696,7 @@ export interface UiRuntime<Element = unknown> {
   render(contribution: UiContributionRef, props: UiContributionProps<Element>): Element;
   openStage(target: UiTarget, options?: StageOpenOptions): void;
   openStageUri(uri: string, sessionId?: string | null): boolean;
+  hasStageHandler(): boolean;
   commandEnabled(contribution: UiContributionRef, context: UiCommandContext): boolean;
   invoke(
     contribution: UiContributionRef,
@@ -434,7 +704,7 @@ export interface UiRuntime<Element = unknown> {
     current?: () => boolean,
   ): Promise<boolean>;
   handleStages(
-    handler: (contribution: UiContributionRef, options?: StageOpenOptions) => void,
+    handler: (contribution: UiContributionRef, options?: StageOpenOptions) => boolean | void,
   ): () => void;
   locale(): string;
   setLocale(locale: string): void;

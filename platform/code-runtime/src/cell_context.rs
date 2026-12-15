@@ -18,11 +18,11 @@
  */
 
 use crate::CellDiagnostic;
-use maka_agent_facts::tools::ToolError;
+use maka_agent_facts::{attachment::StorageRef, tool_output::ImageOutput, tools::ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Notify;
@@ -69,6 +69,155 @@ impl NotificationGate {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AuthorizedImageKey {
+    session_id: String,
+    relative_path: String,
+    mime_type: String,
+    kind: u8,
+}
+
+fn kind_tag(kind: maka_agent_facts::artifact::ArtifactKind) -> u8 {
+    match kind {
+        maka_agent_facts::artifact::ArtifactKind::Image => 1,
+        maka_agent_facts::artifact::ArtifactKind::Audio => 2,
+        maka_agent_facts::artifact::ArtifactKind::Video => 3,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageAuthorizationError {
+    Rejected(String),
+    Unavailable(String),
+}
+
+/// Canonical Run/session verifier consulted on cache miss; must only run on
+/// dedicated interpreter or blocking threads.
+pub trait ImageAuthorizer: Send + Sync {
+    fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError>;
+
+    fn verify_media(
+        &self,
+        image: &ImageOutput,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> Result<(), ImageAuthorizationError> {
+        if maka_agent_facts::artifact::ArtifactKind::from_mime(&image.mime_type) != expected_kind {
+            return Err(ImageAuthorizationError::Rejected(format!(
+                "Cell media MIME {} does not match requested output kind",
+                image.mime_type
+            )));
+        }
+        self.verify(image)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct AuthorizedImages {
+    cache: Arc<Mutex<BTreeSet<AuthorizedImageKey>>>,
+    verifier: Option<Arc<dyn ImageAuthorizer>>,
+}
+
+impl AuthorizedImages {
+    pub fn with_verifier(verifier: Arc<dyn ImageAuthorizer>) -> Self {
+        Self {
+            cache: Arc::default(),
+            verifier: Some(verifier),
+        }
+    }
+
+    pub fn authorize(&self, image: &ImageOutput) {
+        self.authorize_media(
+            &image.reference,
+            &image.mime_type,
+            maka_agent_facts::artifact::ArtifactKind::Image,
+        );
+    }
+
+    pub fn authorize_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        kind: maka_agent_facts::artifact::ArtifactKind,
+    ) {
+        if let StorageRef::SessionFile {
+            session_id,
+            relative_path,
+        } = reference
+        {
+            self.cache.lock().unwrap().insert(AuthorizedImageKey {
+                session_id: session_id.clone(),
+                relative_path: relative_path.clone(),
+                mime_type: maka_agent_facts::attachment::normalize_media_mime(mime_type),
+                kind: kind_tag(kind),
+            });
+        }
+    }
+
+    pub fn contains(&self, image: &ImageOutput) -> bool {
+        self.contains_media(
+            &image.reference,
+            &image.mime_type,
+            maka_agent_facts::artifact::ArtifactKind::Image,
+        )
+    }
+
+    pub fn contains_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> bool {
+        let StorageRef::SessionFile {
+            session_id,
+            relative_path,
+        } = reference
+        else {
+            return false;
+        };
+        self.cache.lock().unwrap().contains(&AuthorizedImageKey {
+            session_id: session_id.clone(),
+            relative_path: relative_path.clone(),
+            mime_type: maka_agent_facts::attachment::normalize_media_mime(mime_type),
+            kind: kind_tag(kind),
+        })
+    }
+
+    pub fn verify(&self, image: &ImageOutput) -> Result<(), ImageAuthorizationError> {
+        self.verify_media(
+            &image.reference,
+            &image.mime_type,
+            maka_agent_facts::artifact::ArtifactKind::Image,
+            "image",
+        )
+    }
+
+    pub fn verify_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+        kind_label: &str,
+    ) -> Result<(), ImageAuthorizationError> {
+        if self.contains_media(reference, mime_type, expected_kind) {
+            return Ok(());
+        }
+        let Some(verifier) = &self.verifier else {
+            return Err(ImageAuthorizationError::Rejected(format!(
+                "{kind_label}() ref must be a Host {kind_label} returned by a tool in this session"
+            )));
+        };
+        let probe = ImageOutput {
+            mime_type: mime_type.to_owned(),
+            reference: reference.clone(),
+            detail: None,
+        };
+        verifier.verify_media(&probe, expected_kind)?;
+        self.authorize_media(reference, mime_type, expected_kind);
+        Ok(())
+    }
+}
+
 pub use maka_agent_facts::cells::CellOutput;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -94,6 +243,7 @@ struct Inner {
     notification_ready: Notify,
     metadata: Vec<ToolMetadata>,
     notification_gate: NotificationGate,
+    authorized_images: AuthorizedImages,
     timeout: crate::timeout::TimeoutClock,
 }
 
@@ -117,6 +267,33 @@ impl CellContext {
         metadata: Vec<ToolMetadata>,
         notification_gate: NotificationGate,
     ) -> Result<Self, CellDiagnostic> {
+        Self::with_controls(
+            store,
+            metadata,
+            notification_gate,
+            AuthorizedImages::default(),
+        )
+    }
+
+    pub fn with_authorized_images(
+        store: CellStore,
+        metadata: Vec<ToolMetadata>,
+        authorized_images: AuthorizedImages,
+    ) -> Result<Self, CellDiagnostic> {
+        Self::with_controls(
+            store,
+            metadata,
+            NotificationGate::default(),
+            authorized_images,
+        )
+    }
+
+    fn with_controls(
+        store: CellStore,
+        metadata: Vec<ToolMetadata>,
+        notification_gate: NotificationGate,
+        authorized_images: AuthorizedImages,
+    ) -> Result<Self, CellDiagnostic> {
         let draft = store.0.draft();
         Ok(Self(Arc::new(Inner {
             draft,
@@ -133,8 +310,24 @@ impl CellContext {
             notification_ready: Notify::new(),
             metadata,
             notification_gate,
+            authorized_images,
             timeout: Default::default(),
         })))
+    }
+
+    pub fn authorize_image(&self, image: &ImageOutput) {
+        self.0.authorized_images.authorize(image);
+    }
+
+    pub fn authorize_media(
+        &self,
+        reference: &StorageRef,
+        mime_type: &str,
+        kind: maka_agent_facts::artifact::ArtifactKind,
+    ) {
+        self.0
+            .authorized_images
+            .authorize_media(reference, mime_type, kind);
     }
 
     pub fn metadata(&self) -> &[ToolMetadata] {
@@ -172,7 +365,19 @@ impl CellContext {
     }
 
     pub fn fail(&self, error: ToolError) {
-        self.0.state.lock().unwrap().failure.get_or_insert(error);
+        let mut state = self.0.state.lock().unwrap();
+        let replace = match &state.failure {
+            None => true,
+            Some(ToolError::OutcomeUnknown(_) | ToolError::OperationUnknown { .. }) => !matches!(
+                error,
+                ToolError::OutcomeUnknown(_) | ToolError::OperationUnknown { .. }
+            ),
+            Some(_) => false,
+        };
+        if replace {
+            state.failure = Some(error);
+        }
+        drop(state);
         self.yield_output();
     }
 
@@ -225,17 +430,50 @@ impl CellContext {
     }
 
     pub fn emit(&self, output: CellOutput) -> Result<(), CellDiagnostic> {
-        if let CellOutput::Media { content, .. } = &output
-            && !matches!(
-                content,
+        let verification = match &output {
+            CellOutput::Image { image } => Some(self.0.authorized_images.verify(image)),
+            CellOutput::Audio { audio } => Some(self.0.authorized_images.verify_media(
+                &audio.reference,
+                &audio.mime_type,
+                maka_agent_facts::artifact::ArtifactKind::Audio,
+                "audio",
+            )),
+            CellOutput::Video { video } => Some(self.0.authorized_images.verify_media(
+                &video.reference,
+                &video.mime_type,
+                maka_agent_facts::artifact::ArtifactKind::Video,
+                "video",
+            )),
+            CellOutput::Text { .. } | CellOutput::Media { .. } => None,
+        };
+        if let Some(Err(error)) = verification {
+            return Err(match error {
+                ImageAuthorizationError::Rejected(message) => {
+                    CellDiagnostic::new(crate::CellDiagnosticKind::ExecutionError, message)
+                }
+                ImageAuthorizationError::Unavailable(message) => {
+                    self.fail(ToolError::Persistence(message.clone()));
+                    CellDiagnostic::new(crate::CellDiagnosticKind::ExecutionError, message)
+                }
+            });
+        }
+        if let CellOutput::Media { content, .. } = &output {
+            let allowed = match content {
                 maka_agent_facts::capability::ContentBlock::Image { .. }
-                    | maka_agent_facts::capability::ContentBlock::Audio { .. }
-            )
-        {
-            return Err(CellDiagnostic::new(
-                crate::CellDiagnosticKind::ExecutionError,
-                "expected image or audio content",
-            ));
+                | maka_agent_facts::capability::ContentBlock::Audio { .. } => true,
+                maka_agent_facts::capability::ContentBlock::Resource {
+                    mime_type: Some(mime),
+                    blob: Some(_),
+                    ..
+                } if mime.starts_with("video/") => true,
+                _ => false,
+            };
+            if !allowed {
+                return Err(CellDiagnostic::new(
+                    crate::CellDiagnosticKind::ExecutionError,
+                    "expected image, audio, or video content",
+                ));
+            }
         }
         let mut state = self.0.state.lock().unwrap();
         if state.deduplicate_images
@@ -351,6 +589,8 @@ fn cell_output_bytes(output: &CellOutput) -> usize {
     let payload = match output {
         CellOutput::Text { text } => text.len(),
         CellOutput::Image { image } => image.mime_type.len().saturating_add(256),
+        CellOutput::Audio { audio } => audio.mime_type.len().saturating_add(256),
+        CellOutput::Video { video } => video.mime_type.len().saturating_add(256),
         CellOutput::Media { content, .. } => match content {
             maka_agent_facts::capability::ContentBlock::Text { text } => text.len(),
             maka_agent_facts::capability::ContentBlock::Image { data, mime_type }

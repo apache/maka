@@ -29,6 +29,20 @@ pub(crate) struct Sdk {
     pub(crate) build_tools: PathBuf,
 }
 
+/// Where Android Studio installs the SDK by default on this platform.
+fn default_sdk_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
+    } else {
+        let sub = if cfg!(target_os = "macos") {
+            "Library/Android/sdk"
+        } else {
+            "Android/Sdk"
+        };
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(sub))
+    }
+}
+
 impl Sdk {
     pub(crate) fn find() -> anyhow::Result<Sdk> {
         let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
@@ -36,13 +50,7 @@ impl Sdk {
             .find_map(env::var_os)
             .map(PathBuf::from)
             // Android Studio's default place.
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Android/Sdk"))
-                } else {
-                    env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Android/sdk"))
-                }
-            })
+            .or_else(default_sdk_root)
             .filter(|p| p.exists())
             .context("Android SDK not found: set ANDROID_HOME")?;
         let ndk = match env::var_os("ANDROID_NDK_HOME") {
@@ -75,6 +83,22 @@ impl Sdk {
         };
         self.ndk.join("toolchains/llvm/prebuilt").join(host)
     }
+}
+
+/// The directory of the NDK's own libclang (for bindgen's `LIBCLANG_PATH`),
+/// when the NDK carries one: in `bin` on Windows, in `lib` elsewhere.
+fn ndk_libclang_dir(toolchain: &Path) -> Option<PathBuf> {
+    let library = if cfg!(windows) {
+        "libclang.dll"
+    } else if cfg!(target_os = "macos") {
+        "libclang.dylib"
+    } else {
+        "libclang.so"
+    };
+    ["bin", "lib"]
+        .into_iter()
+        .map(|dir| toolchain.join(dir))
+        .find(|dir| dir.join(library).exists())
 }
 
 /// The highest version-named subdirectory of `dir`.
@@ -132,7 +156,7 @@ pub(crate) fn build(release: bool, dev: bool, abis: &[String]) -> anyhow::Result
     for abi in abis {
         let triple = triple(abi)?;
         let so = cargo_lib(&sdk, triple, abi, release, dev)?;
-        check_alignment(&sdk, &so)?;
+        check_elf(&sdk, &so)?;
         let dest = out.join("lib").join(abi);
         fs::create_dir_all(&dest)?;
         // Unchanged files keep their times: `nsh run` rebuilds and
@@ -154,7 +178,7 @@ pub(crate) fn build(release: bool, dev: bool, abis: &[String]) -> anyhow::Result
             &so,
             &dest,
         )?;
-        check_alignment(&sdk, &dest)?;
+        check_elf(&sdk, &dest)?;
     }
     let java_dir = root().join("crates/nsh-platform-android/java");
     let mut sources = Vec::new();
@@ -184,21 +208,52 @@ fn strip(sdk: &Sdk, how: &str, library: &Path, to: &Path) -> anyhow::Result<()> 
     )
 }
 
-/// Check the linked ELF, before it is copied into a runtime or an AAR.
-fn check_alignment(sdk: &Sdk, library: &Path) -> anyhow::Result<()> {
+/// Check the linked ELF, before it is copied into a runtime or an AAR: its
+/// LOAD alignment and its packed relocations (`nsh-platform-android/build.rs`).
+fn check_elf(sdk: &Sdk, library: &Path) -> anyhow::Result<()> {
     let output = Command::new(sdk.toolchain().join("bin/llvm-objdump"))
         .arg("-p")
         .arg(library)
         .output()
-        .with_context(|| format!("inspect ELF alignment of {}", library.display()))?;
+        .with_context(|| format!("inspect ELF headers of {}", library.display()))?;
     if !output.status.success() {
         bail!(
             "llvm-objdump failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    check_load_alignment(&String::from_utf8(output.stdout)?)
-        .with_context(|| format!("{} is not 16 KB aligned", library.display()))
+    let headers = String::from_utf8(output.stdout)?;
+    check_load_alignment(&headers)
+        .with_context(|| format!("{} is not 16 KB aligned", library.display()))?;
+    check_packed_relocations(&headers)
+        .with_context(|| format!("{} has unpacked relocations", library.display()))
+}
+
+/// The dynamic section of `headers` (`llvm-objdump -p`) points the loader
+/// at Android's packed relocation table (`ANDROID_RELA`, `ANDROID_REL` on
+/// 32-bit ARM and x86) rather than a plain `RELA` / `REL` one, whose 24 or
+/// 8 bytes per relocation made up megabytes of the library.
+fn check_packed_relocations(headers: &str) -> anyhow::Result<()> {
+    let tags: Vec<&str> = headers
+        .lines()
+        .skip_while(|line| !line.starts_with("Dynamic Section:"))
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    if tags.is_empty() {
+        bail!("no dynamic section found");
+    }
+    if let Some(tag) = tags.iter().find(|tag| matches!(**tag, "RELA" | "REL")) {
+        bail!("the dynamic section has a plain {tag} table; expected ANDROID_{tag}");
+    }
+    if !tags
+        .iter()
+        .any(|tag| matches!(*tag, "ANDROID_RELA" | "ANDROID_REL"))
+    {
+        bail!("the dynamic section has no ANDROID_RELA or ANDROID_REL table");
+    }
+    Ok(())
 }
 
 fn check_load_alignment(headers: &str) -> anyhow::Result<()> {
@@ -278,16 +333,10 @@ fn ndk_cargo(sdk: &Sdk, triple: &str, subcommand: &str) -> Command {
         );
     // The C dependencies' bindgen runs against the NDK's own libclang,
     // rather than against whichever libclang the machine answers with
-    // first — but newer NDKs ship no libclang at all (r27 dropped it),
-    // and setting LIBCLANG_PATH cuts clang-sys's own discovery off. Only
-    // point it here when this NDK actually carries the library.
-    let ndk_libclang = bin.join(if cfg!(windows) {
-        "libclang.dll"
-    } else {
-        "libclang.so"
-    });
-    if ndk_libclang.exists() {
-        cmd.env("LIBCLANG_PATH", &bin);
+    // first. Setting LIBCLANG_PATH cuts clang-sys's own discovery off, so
+    // only point it here when this NDK actually carries the library.
+    if let Some(dir) = ndk_libclang_dir(&toolchain) {
+        cmd.env("LIBCLANG_PATH", dir);
     }
     // bindgen splits this variable like a shell: quoted, with forward slashes,
     // so that the backslashes and spaces of a Windows path survive.
@@ -627,7 +676,7 @@ fn zip_dir(dir: &Path, archive: &Path) -> anyhow::Result<()> {
 mod tests {
     use std::{fs, io::Read as _};
 
-    use super::{AAR_KEEP_RULES, check_load_alignment, make_aar};
+    use super::{AAR_KEEP_RULES, check_load_alignment, check_packed_relocations, make_aar};
 
     #[test]
     fn load_segments_support_16_kb_pages() {
@@ -651,6 +700,44 @@ mod tests {
     fn missing_or_invalid_load_headers_fail_the_check() {
         for headers in ["", "LOAD off 0x0000", "LOAD off 0x0000 align 2**invalid"] {
             assert!(check_load_alignment(headers).is_err(), "{headers}");
+        }
+    }
+
+    /// `llvm-objdump -p` of NDK 29 libraries linked with and without
+    /// `--pack-dyn-relocs=android`, 64- and 32-bit.
+    #[test]
+    fn relocations_are_packed() {
+        let packed = "libnsh.so: file format elf64-littleaarch64\n\
+            \n\
+            Dynamic Section:\n\
+            \x20 SONAME         libnsh.so\n\
+            \x20 ANDROID_RELA   0x0000000000000420\n\
+            \x20 ANDROID_RELASZ 0x0000000000000038\n\
+            \x20 RELAENT        0x0000000000000018\n\
+            \x20 JMPREL         0x0000000000000458\n\
+            \x20 PLTREL         0x0000000000000007\n\
+            \n\
+            Version References:\n\
+            \x20 required from libc.so:\n";
+        check_packed_relocations(packed).unwrap();
+        check_packed_relocations(&packed.replace("ANDROID_RELA", "ANDROID_REL")).unwrap();
+        let plain = "Dynamic Section:\n\
+            \x20 RELA         0x0000000000000420\n\
+            \x20 RELASZ       0x0000000000000120\n\
+            \x20 RELAENT      0x0000000000000018\n\
+            \x20 RELACOUNT    0x000000000000000b\n\
+            \x20 JMPREL       0x0000000000000540\n";
+        let error = check_packed_relocations(plain).unwrap_err();
+        assert!(error.to_string().contains("plain RELA table"), "{error}");
+        let error = check_packed_relocations(&plain.replace("RELA", "REL")).unwrap_err();
+        assert!(error.to_string().contains("plain REL table"), "{error}");
+        // Only the dynamic section counts, and it must be there.
+        for headers in [
+            "",
+            "LOAD off 0x0000 align 2**14\n",
+            "Dynamic Section:\n  JMPREL 0x0\n",
+        ] {
+            assert!(check_packed_relocations(headers).is_err(), "{headers}");
         }
     }
 

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { signal, Text, View } from 'nsh';
+import { effect, keymap, signal, Text, View } from 'nsh';
 import { Input, TextView, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
@@ -40,7 +40,9 @@ export interface MathBlockCallbacks {
 export function createMathBlockView(callbacks?: MathBlockCallbacks) {
   return function MathBlockView(props: RichNodeViewProps) {
     const editing = signal(false);
+    const focused = signal(false);
     const draft = signal('');
+    let cancelled = false;
     const source = () =>
       typeof props.node.attrs.source === 'string' ? props.node.attrs.source : '';
 
@@ -51,14 +53,37 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
     };
 
     const openEditor = () => {
+      cancelled = false;
+      focused.set(false);
       draft.set(source());
       editing.set(true);
     };
 
     const commit = () => {
+      focused.set(false);
       props.updateAttributes({ source: draft() });
       editing.set(false);
     };
+
+    effect(() => {
+      if (!editing() || !focused()) return;
+      const unbindSave = keymap.bind('mod+enter', () => commit(), {
+        when: 'always',
+        overFocused: true,
+      });
+      const unbindCancel = keymap.bind(
+        'escape',
+        () => {
+          cancelled = true;
+          editing.set(false);
+        },
+        { when: 'always', overFocused: true },
+      );
+      return () => {
+        unbindSave();
+        unbindCancel();
+      };
+    });
 
     return (
       <View
@@ -66,7 +91,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
           marginVertical: 8,
           borderRadius: radius(10),
           borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
+          borderColor: props.selected ? C.accent : C.lineSoft,
           backgroundColor: C.panel,
           overflow: 'hidden',
         }}
@@ -105,6 +130,7 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               </Button>
             </If>
             <Button
+              focusable={editing() ? false : undefined}
               accessibilityLabel={editing() ? tr('Apply formula') : tr('Edit LaTeX source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
@@ -141,6 +167,22 @@ export function createMathBlockView(callbacks?: MathBlockCallbacks) {
               value={draft()}
               onChange={({ value }) => draft.set(value)}
               onSubmit={commit}
+              onFocus={() => focused.set(true)}
+              onBlur={() => {
+                focused.set(false);
+                if (cancelled) {
+                  cancelled = false;
+                  return;
+                }
+                commit();
+              }}
+              onKeyPress={({ key }) => {
+                if (key === 'Escape') {
+                  cancelled = true;
+                  editing.set(false);
+                }
+              }}
+              autoFocus
               multiline
               placeholder="\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
               style={{

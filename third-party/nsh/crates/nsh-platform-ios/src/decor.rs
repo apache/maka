@@ -13,17 +13,21 @@
 //! largest); a `<text>` with different radii is masked.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, ObjectPosition, ResizeMode, ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, ResizeMode,
+    ViewStyle,
     geometry::{px, size},
 };
 use nsh_platform_apple::border_parts::parts_path;
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject};
+use objc2::{
+    MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
+};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
-use objc2_foundation::{NSArray, NSNumber, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CATransaction, kCACornerCurveCircular,
-    kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAGravityResize, kCALineCapRound,
+    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CATransaction,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear,
+    kCAFilterNearest, kCAGravityResize, kCALineCapRound,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -61,6 +65,10 @@ pub(crate) struct Decor {
     /// Holds the children while a shader effect or transition draws them
     /// ([`crate::shader`]), inside [`Decor::content`] when there is one.
     effect: Option<Retained<UIView>>,
+    /// Holds the children, and the paint behind them, inside interactive
+    /// glass's content view ([`crate::visual::hosts_glass`]); the other
+    /// holders go inside it.
+    glass: Option<Retained<UIView>>,
     /// Image content (image views only): clips the picture to the view's
     /// shape.
     image: Option<Retained<CALayer>>,
@@ -71,6 +79,8 @@ pub(crate) struct Decor {
     mode: ResizeMode,
     /// Where the fitted image sits.
     position: ObjectPosition,
+    /// `imageRendering`: how the picture is magnified.
+    rendering: ImageRendering,
     /// The image, kept to switch between plain and tinted display.
     contents: Option<(Retained<CGImage>, CGFloat)>,
     /// `tintColor`: the image layer shows this color through a mask of the
@@ -108,6 +118,7 @@ impl Decor {
         self.effect
             .as_deref()
             .or(self.content.as_deref())
+            .or(self.glass.as_deref())
             .unwrap_or(view)
     }
 
@@ -115,7 +126,11 @@ impl Decor {
     /// shader that draws them masks while its frames show instead (`on`),
     /// or back out of it; that view.
     pub(crate) fn set_effect(&mut self, view: &UIView, on: bool) -> Option<Retained<UIView>> {
-        let parent = self.content.as_deref().unwrap_or(view);
+        let parent = self
+            .content
+            .as_deref()
+            .or(self.glass.as_deref())
+            .unwrap_or(view);
         match (on, &self.effect) {
             (true, None) => {
                 let effect = UIView::new(view.mtm());
@@ -233,12 +248,18 @@ impl Decor {
         self.mode
     }
 
-    /// How an image view fits its image (`objectFit`) and where it places
-    /// it (`objectPosition`).
-    pub(crate) fn set_fit(&mut self, mode: ResizeMode, position: ObjectPosition) {
-        if self.mode != mode || self.position != position {
+    /// How an image view fits its image (`objectFit`), where it places
+    /// it (`objectPosition`) and how it scales its pixels (`imageRendering`).
+    pub(crate) fn set_fit(
+        &mut self,
+        mode: ResizeMode,
+        position: ObjectPosition,
+        rendering: ImageRendering,
+    ) {
+        if self.mode != mode || self.position != position || self.rendering != rendering {
             self.mode = mode;
             self.position = position;
+            self.rendering = rendering;
             quiet(|| self.fit_contents());
         }
     }
@@ -268,6 +289,18 @@ impl Decor {
                 fitted.size.height.0 as CGFloat,
             ),
         );
+        // SAFETY: immutable Core Animation constants.
+        let filter = unsafe {
+            if self.rendering.is_pixelated() {
+                kCAFilterNearest
+            } else {
+                kCAFilterLinear
+            }
+        };
+        picture.setMagnificationFilter(filter);
+        if let Some(mask) = self.tint.as_ref().and_then(|(_, t)| t.mask()) {
+            mask.setMagnificationFilter(filter);
+        }
         picture.setFrame(frame);
         if let Some((_, tint)) = &self.tint {
             let inner = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
@@ -369,6 +402,114 @@ impl Decor {
         self.apply_quietly(view, kind, style, background, mtm);
     }
 
+    /// Like [`Decor::apply`] once `view` was resized in a UIKit animation
+    /// (a layout animation). UIKit moves the view's own layer only: the
+    /// extra layers drawn at its size (shadows, gradients, shapes, masks,
+    /// the content view) would take the new size at once while the view
+    /// grows into it, so a shadow's or a border's edge would show where the
+    /// view ends up, not where it is. They move from what they show now to
+    /// their new geometry on the view's own animation's timing (its curve
+    /// or spring, duration and delay), so they stay on its edges.
+    pub(crate) fn apply_along(
+        &mut self,
+        view: &UIView,
+        kind: Kind,
+        style: &ViewStyle,
+        background: Color,
+        mtm: MainThreadMarker,
+    ) {
+        let layer = view.layer();
+        let Some(timing) = frame_animation(&layer) else {
+            self.apply(view, kind, style, background, mtm);
+            return;
+        };
+        let before = self.sized_values(&layer);
+        self.apply(view, kind, style, background, mtm);
+        for (l, key, from) in before {
+            let Some(to) = crate::interaction::value(&l, key) else {
+                continue;
+            };
+            // SAFETY: `isEqual:` of NSObject.
+            let same: bool = unsafe { msg_send![&*from, isEqual: &*to] };
+            if same {
+                continue;
+            }
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let a: Retained<CABasicAnimation> = unsafe { msg_send![&*timing, copy] };
+            a.setKeyPath(Some(key));
+            // SAFETY: values of the property this animation drives; no
+            // delegate (UIKit's own is told when the view's animation ends).
+            unsafe {
+                a.setFromValue(Some(&from));
+                a.setToValue(Some(&to));
+                a.setDelegate(None);
+            }
+            // UIKit's frame animations add an offset to the model value;
+            // these run from one value to the other.
+            a.setAdditive(false);
+            a.setRemovedOnCompletion(true);
+            l.addAnimation_forKey(&a, Some(key));
+        }
+    }
+
+    /// The values the layers drawn at the view's size show now, by layer
+    /// and key: those a running animation shows, else the model's.
+    fn sized_values(
+        &self,
+        layer: &CALayer,
+    ) -> Vec<(Retained<CALayer>, &'static NSString, Retained<AnyObject>)> {
+        let own: Vec<&UIView> = [
+            self.content.as_deref(),
+            self.effect.as_deref(),
+            self.glass.as_deref(),
+            self.visual.backdrop_view(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut layers = Vec::new();
+        let mut pending = vec![layer.retain()];
+        // Inside the glass's content view, which is UIKit's: the walk
+        // does not pass through it.
+        if let Some(glass) = &self.glass {
+            layers.push(glass.layer());
+            pending.push(glass.layer());
+        }
+        while let Some(l) = pending.pop() {
+            let mask = l.mask();
+            // SAFETY: a plain getter; the array is a copy.
+            let subs = unsafe { l.sublayers() };
+            for s in mask.into_iter().chain(subs.iter().flat_map(|s| s.iter())) {
+                // A child view's layer has its own frame (and its own
+                // decoration); views of the decoration move with it.
+                // SAFETY: a plain getter.
+                let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&*s, delegate] };
+                if delegate
+                    .and_then(|d| d.downcast::<UIView>().ok())
+                    .is_some_and(|v| !own.iter().any(|o| std::ptr::eq(*o, &*v)))
+                {
+                    continue;
+                }
+                layers.push(s.clone());
+                pending.push(s);
+            }
+        }
+        let mut values = Vec::new();
+        // The view's own layer: UIKit moves its frame; its radius is
+        // clamped to the size.
+        if let Some(v) = shown(layer, ns_string!("cornerRadius")) {
+            values.push((layer.retain(), ns_string!("cornerRadius"), v));
+        }
+        for l in layers {
+            for key in sized_keys() {
+                if let Some(v) = shown(&l, key) {
+                    values.push((l.clone(), key, v));
+                }
+            }
+        }
+        values
+    }
+
     fn apply_quietly(
         &mut self,
         view: &UIView,
@@ -378,6 +519,15 @@ impl Decor {
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
+        // Interactive glass holds the children and the paint behind them;
+        // it clips them to its shape, so the view itself does not clip (a
+        // press swells the glass past the view's bounds).
+        let glass = kind == Kind::View && crate::visual::hosts_glass(style);
+        self.set_glass(view, glass, mtm);
+        let paint = self
+            .glass
+            .as_ref()
+            .map_or_else(|| layer.clone(), |g| g.layer());
         let bounds = view.bounds();
         let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
         let local = CGRect::new(CGPoint::ZERO, bounds.size);
@@ -407,8 +557,10 @@ impl Decor {
         let outside = crate::visual::draws_outside(style);
         // A clip path's mask takes the view's own layer, so the children
         // clip in the content view.
-        let content =
-            kind == Kind::View && style.overflow_hidden && (outside || style.clip_path().is_some());
+        let content = kind == Kind::View
+            && !glass
+            && style.overflow_hidden
+            && (outside || style.clip_path().is_some());
 
         // Text draws into the layer's own contents, below every sublayer: it
         // cannot have a fill layer, so its odd corners clip it instead.
@@ -452,7 +604,7 @@ impl Decor {
             (true, None) => {
                 let f = CAShapeLayer::new();
                 f.setZPosition(BEHIND);
-                layer.insertSublayer_atIndex(&f, 0);
+                paint.insertSublayer_atIndex(&f, 0);
                 self.fill = Some(f);
                 layer.setBackgroundColor(None);
             }
@@ -475,7 +627,7 @@ impl Decor {
             (true, None) => {
                 let s = CAShapeLayer::new();
                 s.setFillColor(None);
-                layer.addSublayer(&s);
+                paint.addSublayer(&s);
                 self.stroke = Some(s);
             }
             (false, Some(s)) => {
@@ -523,7 +675,7 @@ impl Decor {
             });
         }
         self.set_ring(
-            layer.as_ref(),
+            paint.as_ref(),
             ring.then_some(borders),
             local,
             radii,
@@ -568,7 +720,8 @@ impl Decor {
 
         // Clipping of the view's own layer.
         if self.content.is_none() {
-            let clips = kind == Kind::Scroll || (style.overflow_hidden && shared.is_some());
+            let clips =
+                kind == Kind::Scroll || (style.overflow_hidden && shared.is_some() && !glass);
             layer.setMasksToBounds(clips);
             if mask {
                 let m = shape_mask(&mut self.mask, local, radii);
@@ -617,8 +770,15 @@ impl Decor {
             layer.setShadowOpacity(0.0);
             layer.setShadowPath(None);
         }
-        self.visual
-            .apply(view, style, local, radii, kind == Kind::Text, mtm);
+        self.visual.apply(
+            view,
+            self.glass.as_deref(),
+            style,
+            local,
+            radii,
+            kind == Kind::Text,
+            mtm,
+        );
     }
 
     /// Draws borders with differing sides: the ring between the outer and
@@ -687,6 +847,7 @@ impl Decor {
 
     /// Moves the children into (or back out of) the content view.
     fn set_content(&mut self, view: &UIView, wanted: bool, mtm: MainThreadMarker) {
+        let view = self.glass.as_deref().unwrap_or(view);
         match (wanted, &self.content) {
             (true, None) => {
                 let content = UIView::new(mtm);
@@ -712,11 +873,111 @@ impl Decor {
             _ => {}
         }
     }
+
+    /// Moves the children, and the paint behind them, into (or back out of)
+    /// the view interactive glass holds them in. The visual places that view
+    /// in the glass's content view (`Visual::apply`); until then it is a
+    /// subview of `view`, so the children never leave the window (that
+    /// would end a focused input's editing).
+    fn set_glass(&mut self, view: &UIView, wanted: bool, mtm: MainThreadMarker) {
+        match (wanted, &self.glass) {
+            (true, None) => {
+                let glass = UIView::new(mtm);
+                glass.setFrame(view.bounds());
+                let children = view.subviews();
+                view.addSubview(&glass);
+                let backdrop = self.visual.backdrop_view();
+                for child in children.iter() {
+                    if !backdrop.is_some_and(|b| std::ptr::eq(b, &*child)) {
+                        glass.addSubview(&child);
+                    }
+                }
+                move_paint(&view.layer(), &glass.layer());
+                self.glass = Some(glass);
+            }
+            (false, Some(glass)) => {
+                for child in glass.subviews().iter() {
+                    view.addSubview(&child);
+                }
+                move_paint(&glass.layer(), &view.layer());
+                glass.removeFromSuperview();
+                self.glass = None;
+            }
+            _ => return,
+        }
+        // Its hit test takes the holder for the view itself.
+        if let Some(native) = view.downcast_ref::<crate::native_view::NshView>() {
+            native.set_glass(self.glass.clone());
+        }
+    }
+}
+
+/// Moves the paint between the background and the borders in front (fills,
+/// borders, gradients, inset shadows) from `from` to `to`, leaving the
+/// layers of views, the shadows and the backdrop below, and the outline and
+/// veil above.
+fn move_paint(from: &CALayer, to: &CALayer) {
+    // SAFETY: a plain getter. Core Animation may answer its own array,
+    // which moving a layer changes: copied before any moves.
+    let Some(layers) = (unsafe { from.sublayers() }).map(|ls| ls.to_vec()) else {
+        return;
+    };
+    let mut below = 0;
+    for l in layers {
+        // SAFETY: a plain getter.
+        let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&*l, delegate] };
+        let of_view = delegate.is_some_and(|d| d.downcast::<UIView>().is_ok());
+        if !of_view && (BEHIND..=IN_FRONT).contains(&l.zPosition()) {
+            to.insertSublayer_atIndex(&l, below);
+            below += 1;
+        }
+    }
 }
 
 /// Sets a standalone layer's frame without an implicit animation.
 pub(crate) fn quiet_frame(layer: &CALayer, frame: CGRect) {
     quiet(|| layer.setFrame(frame));
+}
+
+/// What a resize changes in the layers drawn at a view's size: their
+/// frames, the shapes they draw, a radius clamped to the size and a
+/// gradient's ends (an angle's ends depend on the aspect ratio).
+fn sized_keys() -> [&'static NSString; 7] {
+    [
+        ns_string!("bounds"),
+        ns_string!("position"),
+        ns_string!("path"),
+        ns_string!("shadowPath"),
+        ns_string!("cornerRadius"),
+        ns_string!("startPoint"),
+        ns_string!("endPoint"),
+    ]
+}
+
+/// What `layer` shows for `key`: a running animation's value, else the
+/// model's (`None`: a key the layer does not have).
+fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
+    // SAFETY: a plain getter.
+    let running = unsafe { layer.animationForKey(key) }.is_some();
+    // SAFETY: the presentation copy is only read.
+    let presented = running
+        .then(|| unsafe { layer.presentationLayer() })
+        .flatten();
+    crate::interaction::value(presented.as_deref().unwrap_or(layer), key)
+}
+
+/// The animation UIKit just gave `layer`'s frame (the last one added): its
+/// timing is what the layers drawn at the view's size move with.
+fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    let keys = layer.animationKeys()?.to_vec();
+    keys.iter().rev().find_map(|key| {
+        if !(key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))) {
+            return None;
+        }
+        // SAFETY: a plain getter.
+        let a = unsafe { layer.animationForKey(key) }?;
+        a.downcast::<CABasicAnimation>().ok()
+    })
 }
 
 /// Runs `f` without Core Animation's implicit animations (standalone
@@ -968,4 +1229,105 @@ fn ui_color(color: Color) -> Option<Retained<UIColor>> {
 pub(crate) fn cg_color(color: Color) -> Option<Retained<CGColor>> {
     // SAFETY: the CGColor is retained for as long as the caller keeps it.
     ui_color(color).map(|c| unsafe { c.CGColor() })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nsh_core::{BoxShadow, Effects};
+    use objc2_core_graphics::CGPath;
+    use objc2_quartz_core::CASpringAnimation;
+
+    use super::*;
+
+    fn size_of(value: &AnyObject, key: &NSString) -> CGSize {
+        if key.to_string() == "bounds" {
+            // SAFETY: `bounds` is an NSValue of a CGRect.
+            let rect: CGRect = unsafe { msg_send![value, CGRectValue] };
+            rect.size
+        } else {
+            // SAFETY: the other keys checked here are CGPaths.
+            let path: &CGPath = unsafe { &*(value as *const AnyObject).cast::<CGPath>() };
+            CGPath::bounding_box(Some(path)).size
+        }
+    }
+
+    /// Once a layout animation resized a view (UIKit's spring on its own
+    /// layer's frame), what is drawn at its size moves with it: the box
+    /// shadow and its mask start from the old size on that spring. They
+    /// took the new size at once, so a `0 1px 0` shadow drew a line where
+    /// the view would end while it was still growing into it (a shared
+    /// element opening, a row of tiles turning into a column).
+    #[test]
+    fn a_box_shadow_moves_with_a_resize_uikit_animates() {
+        // SAFETY: the view and its layers live on this test thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        let (old, new) = (CGSize::new(80.0, 64.0), CGSize::new(368.0, 160.0));
+        view.setBounds(CGRect::new(CGPoint::ZERO, old));
+        let style = ViewStyle {
+            effects: Some(Arc::new(Effects {
+                box_shadows: vec![BoxShadow {
+                    offset_y: px(1.0),
+                    color: Color::rgba(0, 0, 0, 20),
+                    ..BoxShadow::default()
+                }],
+                ..Effects::default()
+            })),
+            ..ViewStyle::default()
+        };
+        let mut decor = Decor::default();
+        decor.apply(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+
+        // What a layout animation leaves: the new size, and UIKit's spring
+        // (an additive one, as UIKit's are) on the layer's frame.
+        view.setBounds(CGRect::new(CGPoint::ZERO, new));
+        let spring = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+        spring.setStiffness(380.0);
+        spring.setDamping(39.0);
+        spring.setDuration(spring.settlingDuration());
+        spring.setAdditive(true);
+        view.layer()
+            .addAnimation_forKey(&spring, Some(ns_string!("bounds.size")));
+        decor.apply_along(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+
+        // SAFETY: a plain getter.
+        let shadow = unsafe { view.layer().sublayers() }
+            .into_iter()
+            .flat_map(|s| s.to_vec())
+            .find(|l| l.shadowOpacity() > 0.0)
+            .expect("a shadow layer");
+        assert_eq!(shadow.bounds().size, new);
+        let mask = shadow.mask().expect("the shadow's mask");
+        for (layer, key) in [
+            (&*shadow, ns_string!("shadowPath")),
+            (&*shadow, ns_string!("bounds")),
+            (&*mask, ns_string!("path")),
+        ] {
+            // SAFETY: a plain getter.
+            let a = unsafe { layer.animationForKey(key) }
+                .and_then(|a| a.downcast::<CASpringAnimation>().ok())
+                .unwrap_or_else(|| panic!("{key} moves with the view on its spring"));
+            assert_eq!(
+                (a.stiffness(), a.damping(), a.duration()),
+                (spring.stiffness(), spring.damping(), spring.duration()),
+                "{key}: the view's spring"
+            );
+            assert!(!a.isAdditive(), "{key}: from one value to the other");
+            let (from, to) = (a.fromValue(), a.toValue());
+            let (from, to) = (from.expect("from"), to.expect("to"));
+            // The mask's path is the area around the box, out to the
+            // shadow's reach (its offset and 4 points on each side).
+            let reach = |s: CGSize| CGSize::new(s.width + 10.0, s.height + 10.0);
+            let (old, new) = if key.to_string() == "path" {
+                (reach(old), reach(new))
+            } else {
+                (old, new)
+            };
+            assert_eq!(size_of(&from, key), old, "{key} starts at the old size");
+            assert_eq!(size_of(&to, key), new, "{key} ends at the new size");
+        }
+    }
 }

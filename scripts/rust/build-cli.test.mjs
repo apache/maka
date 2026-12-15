@@ -216,8 +216,35 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         ),
         'CFBundleLocalizations',
       );
-      if (process.platform === 'darwin')
+      for (const token of [
+        '<key>NSAppTransportSecurity</key>',
+        '<key>NSAllowsLocalNetworking</key>',
+        '<key>NSAllowsArbitraryLoadsInWebContent</key>',
+        '<key>localhost</key>',
+        '<key>NSIncludesSubdomains</key>',
+        '<key>NSExceptionAllowsInsecureHTTPLoads</key>',
+      ])
+        assert.ok(plist.includes(token), token);
+      if (process.platform === 'darwin') {
         childProcess.execFileSync('plutil', ['-lint', join(contents, 'Info.plist')]);
+        const parsed = JSON.parse(
+          childProcess.execFileSync(
+            'plutil',
+            ['-convert', 'json', '-o', '-', join(contents, 'Info.plist')],
+            { encoding: 'utf8' },
+          ),
+        );
+        assert.deepEqual(parsed.NSAppTransportSecurity, {
+          NSAllowsLocalNetworking: true,
+          NSAllowsArbitraryLoadsInWebContent: true,
+          NSExceptionDomains: {
+            localhost: {
+              NSIncludesSubdomains: true,
+              NSExceptionAllowsInsecureHTTPLoads: true,
+            },
+          },
+        });
+      }
       const icon = await readFile(join(contents, 'Resources/Maka.icns'));
       assert.equal(icon.toString('latin1', 0, 4), 'icns');
       assert.equal(icon.readUInt32BE(4), icon.length);
@@ -229,14 +256,19 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       assert.equal(await readFile(join(host, 'MacOS/maka-host-shell'), 'utf8'), 'host shell bytes');
       if (process.platform !== 'win32')
         assert.equal((await lstat(join(host, 'MacOS/maka-host-shell'))).mode & 0o777, 0o755);
+      const hostIcon = await readFile(join(host, 'Resources/Maka.icns'));
+      assert.deepEqual(hostIcon, icon);
+      assert.deepEqual(await readdir(join(host, 'Resources')), ['Maka.icns']);
       const hostPlist = await readFile(join(host, 'Info.plist'), 'utf8');
       for (const [key, value] of [
         ['CFBundleExecutable', 'maka-host-shell'],
+        ['CFBundleIconFile', 'Maka'],
         ['CFBundleIdentifier', 'org.apache.maka.host'],
         ['CFBundleName', 'Maka Host'],
       ])
         assert.ok(hostPlist.includes(`<key>${key}</key>\n  <string>${value}</string>`), key);
       assert.ok(hostPlist.includes('<key>LSUIElement</key>\n  <true/>'));
+      assert.ok(!hostPlist.includes('NSAppTransportSecurity'));
       assert.ok(!hostPlist.includes('1.2.3'));
       if (process.platform === 'darwin')
         childProcess.execFileSync('plutil', ['-lint', join(host, 'Info.plist')]);
@@ -267,6 +299,27 @@ test('CLI builds use the requested target and artifact path', async (t) => {
         triple.includes('-windows-') ? 'maka.exe' : 'maka',
       ),
     );
+  }
+  for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
+    await buildCli({ headless: true, profile: 'dist', target, repositoryRoot: root });
+    assert.deepEqual(invocation.args, [
+      'zigbuild',
+      '--locked',
+      '-p',
+      'maka-cli',
+      '-p',
+      'maka-python-runtime',
+      '--no-default-features',
+      '--bin',
+      'maka',
+      '--bin',
+      'maka-python-worker',
+      '--profile',
+      'dist',
+      '--target',
+      target + '.2.28',
+      '--message-format=json',
+    ]);
   }
   const development = join(root, process.env.CARGO_TARGET_DIR, 'debug');
   await mkdir(development, { recursive: true });

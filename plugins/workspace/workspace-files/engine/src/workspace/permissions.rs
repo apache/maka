@@ -100,7 +100,7 @@ pub fn materialize(
                 Err(error) => return Err(error.into()),
             }
         };
-        let mut path = std::path::PathBuf::from(super::project::host_path(&resolved)?);
+        let mut path = maka_sandbox::policy_path_from_resolved(&resolved)?.into_owned();
         for leaf in missing.into_iter().rev() {
             path.push(leaf);
         }

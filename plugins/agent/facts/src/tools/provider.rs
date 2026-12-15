@@ -55,8 +55,12 @@ impl ProviderTool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelToolContext {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     pub provider_tools: Option<ProviderToolProtocol>,
     pub capabilities: ModelCapabilities,
+    #[serde(default)]
+    pub input_modalities: crate::configuration::InputModalities,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

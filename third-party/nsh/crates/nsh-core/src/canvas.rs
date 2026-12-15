@@ -56,7 +56,7 @@ impl Default for Num {
 
 /// One element of a path (`beginPath` … `closePath`, `Path2D`).
 #[derive(Debug, Clone, PartialEq, JsOps)]
-#[ops(cx = Drawing)]
+#[ops(cx = Recording)]
 pub enum PathOp {
     /// `moveTo(x, y)`: starts a subpath at (`x`, `y`).
     #[op(code = CV_MOVE_TO, method = "moveTo", params = "x, y")]
@@ -561,7 +561,8 @@ fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str)
         engine.measure(&prepared, None).width
     };
     // A line break ends the line: what follows it is not on it.
-    let hangs = text.ends_with(|c: char| c.is_whitespace() && !is_line_break(c));
+    let hangs =
+        text.ends_with(|c: char| c.is_whitespace() && !crate::TextLineBreak::is_mandatory(c));
     if !hangs {
         return width(text);
     }
@@ -569,14 +570,6 @@ fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str)
     marked.push_str(text);
     marked.push_str(MARK);
     (width(&marked) - width(MARK)).max(Points::ZERO)
-}
-
-/// Whether `c` breaks a line (Unicode's mandatory breaks).
-fn is_line_break(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
 }
 
 /// How `text` sits on one line in a canvas font ([`line_metrics`]): its
@@ -708,7 +701,7 @@ impl CanvasImage {
 /// `property` are written in `canvas.ts` (overloads, the state stack,
 /// gradients, images).
 #[derive(Debug, Clone, PartialEq, JsOps)]
-#[ops(cx = Drawing)]
+#[ops(cx = Recording)]
 pub enum CanvasOp {
     /// `save()`.
     #[op(code = CV_SAVE)]
@@ -900,6 +893,65 @@ pub struct Drawing {
     pub view_paints: Vec<(u32, ViewPaint)>,
 }
 
+/// The most animated values one drawing reads: a slot is a `u16`
+/// ([`Num::Slot`], [`Paint::Slot`]).
+const MAX_SLOTS: usize = u16::MAX as usize + 1;
+
+/// Finds the slots of the animated values a drawing being recorded reads
+/// ([`Drawing::slots`]), one slot per value however often it is read, for
+/// [`Painter`](crate::element::Painter) and the JS context's decoder. A
+/// value past the [`MAX_SLOTS`] cap gets none: recording happens away from
+/// the UI thread where values move, so it cannot read the value now, and
+/// the caller records what it records for a value it cannot read (0, or
+/// transparent).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SlotIndex {
+    /// The slot of each of the drawing's first `by_node.len()` slots' node,
+    /// filled once there are more than [`Self::SCAN`] (a plot's marks, each
+    /// with values of its own, read thousands).
+    by_node: rustc_hash::FxHashMap<crate::animation::NodeId, u16>,
+    /// A value past the cap was reported.
+    warned: bool,
+}
+
+impl SlotIndex {
+    /// Up to this many slots, scanning them finds one without hashing.
+    const SCAN: usize = 32;
+
+    /// The slot of `node` in `slots` (which only this index adds to),
+    /// adding it if new; `None` past the cap, which is logged once.
+    pub(crate) fn slot(
+        &mut self,
+        slots: &mut Vec<crate::animation::NodeId>,
+        node: crate::animation::NodeId,
+    ) -> Option<u16> {
+        let found = if slots.len() <= Self::SCAN {
+            slots.iter().position(|&n| n == node)
+        } else {
+            // Indexes the slots added since the last call.
+            for (i, &n) in slots.iter().enumerate().skip(self.by_node.len()) {
+                self.by_node.insert(n, i as u16);
+            }
+            debug_assert_eq!(self.by_node.len(), slots.len(), "a slot added elsewhere");
+            self.by_node.get(&node).map(|&s| s as usize)
+        };
+        if let Some(at) = found {
+            return Some(at as u16);
+        }
+        if slots.len() >= MAX_SLOTS {
+            if !std::mem::replace(&mut self.warned, true) {
+                log::warn!(
+                    "a canvas drawing reads more than {MAX_SLOTS} animated values: the others \
+                     draw as 0 (numbers) or transparent (paints)"
+                );
+            }
+            return None;
+        }
+        slots.push(node);
+        Some((slots.len() - 1) as u16)
+    }
+}
+
 /// An operation of a [`Drawing`] that takes its value from the canvas
 /// view's paint properties ([`Drawing::view_paints`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1083,74 +1135,102 @@ impl Drawing {
                 SvgPaint::Color(c) => c,
             })
         };
-        let mut out = self.clone();
-        for &(at, view) in &self.view_paints {
-            let Some(op) = out.ops.get_mut(at as usize) else {
+        // Built in one pass at its final length: the runs of operations
+        // between those the view paints name are copied whole (as a
+        // drawing's clone copies them), the named ones become what they
+        // resolve to, a background the fills it expands to.
+        let mut views: Vec<(usize, ViewPaint)> = self
+            .view_paints
+            .iter()
+            .map(|&(at, view)| (at as usize, view))
+            .filter(|&(at, _)| at < self.ops.len())
+            .collect();
+        views.sort_by_key(|&(at, _)| at);
+        let fills = usize::from(!background.is_transparent()) + images.len();
+        let added = views
+            .iter()
+            .filter(|(_, v)| matches!(v, ViewPaint::Background { .. }))
+            .count()
+            * (1 + 2 * fills);
+        let mut ops = Vec::with_capacity(self.ops.len() + added);
+        let mut copied = 0;
+        let mut views = views.into_iter().peekable();
+        while let Some(&(at, _)) = views.peek() {
+            ops.extend_from_slice(&self.ops[copied..at]);
+            copied = at + 1;
+            let mut resolved = None;
+            let mut fill = None;
+            while let Some((_, view)) = views.next_if(|&(i, _)| i == at) {
+                resolved = Some(match view {
+                    ViewPaint::Fill(initial) => {
+                        CanvasOp::FillStyle(color(paint.fill.unwrap_or(initial)))
+                    }
+                    ViewPaint::Stroke(initial) => {
+                        CanvasOp::StrokeStyle(color(paint.stroke.unwrap_or(initial)))
+                    }
+                    ViewPaint::StrokeWidth => {
+                        CanvasOp::LineWidth(Num::Const(paint.stroke_width.map_or(1.0, |w| w.0)))
+                    }
+                    ViewPaint::StrokeDasharray => CanvasOp::LineDash(
+                        paint
+                            .stroke_dasharray
+                            .clone()
+                            .unwrap_or_else(|| Arc::from([])),
+                    ),
+                    ViewPaint::FillCurrentColor => CanvasOp::FillStyle(Paint::Color(current)),
+                    ViewPaint::StrokeCurrentColor => CanvasOp::StrokeStyle(Paint::Color(current)),
+                    ViewPaint::Fit(fit) => CanvasOp::Transform(fit.transform(size).map(Num::Const)),
+                    // Its place holds the fill it becomes.
+                    ViewPaint::Background { area, rule } => {
+                        fill = Some((area, rule));
+                        continue;
+                    }
+                });
+            }
+            let Some((area, rule)) = fill else {
+                ops.extend(resolved);
                 continue;
             };
-            *op = match view {
-                ViewPaint::Fill(initial) => {
-                    CanvasOp::FillStyle(color(paint.fill.unwrap_or(initial)))
-                }
-                ViewPaint::Stroke(initial) => {
-                    CanvasOp::StrokeStyle(color(paint.stroke.unwrap_or(initial)))
-                }
-                ViewPaint::StrokeWidth => {
-                    CanvasOp::LineWidth(Num::Const(paint.stroke_width.map_or(1.0, |w| w.0)))
-                }
-                ViewPaint::StrokeDasharray => CanvasOp::LineDash(
-                    paint
-                        .stroke_dasharray
-                        .clone()
-                        .unwrap_or_else(|| Arc::from([])),
-                ),
-                ViewPaint::FillCurrentColor => CanvasOp::FillStyle(Paint::Color(current)),
-                ViewPaint::StrokeCurrentColor => CanvasOp::StrokeStyle(Paint::Color(current)),
-                ViewPaint::Fit(fit) => CanvasOp::Transform(fit.transform(size).map(Num::Const)),
-                // Expanded below: its place holds the fill it becomes.
-                ViewPaint::Background { .. } => continue,
-            };
-        }
-        out.view_paints = Vec::new();
-        if !self.paints_background() {
-            return out;
-        }
-        let ops = std::mem::take(&mut out.ops);
-        let mut backgrounds = self.view_paints.iter().filter_map(|&(at, v)| match v {
-            ViewPaint::Background { area, rule } => Some((at as usize, area, rule)),
-            _ => None,
-        });
-        let mut next = backgrounds.next();
-        for (i, op) in ops.into_iter().enumerate() {
-            let Some((_, area, rule)) = next.filter(|&(at, ..)| at == i) else {
-                out.ops.push(op);
-                continue;
-            };
-            next = backgrounds.next();
-            out.ops.push(CanvasOp::Save);
+            ops.push(CanvasOp::Save);
             if !background.is_transparent() {
-                out.ops.push(CanvasOp::FillStyle(Paint::Color(background)));
-                out.ops.push(CanvasOp::Fill(None, rule));
+                ops.push(CanvasOp::FillStyle(Paint::Color(background)));
+                ops.push(CanvasOp::Fill(None, rule));
             }
             for image in images.iter().rev() {
                 let Some(gradient) = CanvasGradient::from_css(image, area) else {
                     log::warn!("an elliptical `radial-gradient()` fills no canvas shape");
                     continue;
                 };
-                out.ops
-                    .push(CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient))));
-                out.ops.push(CanvasOp::Fill(None, rule));
+                ops.push(CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient))));
+                ops.push(CanvasOp::Fill(None, rule));
             }
-            out.ops.push(CanvasOp::Restore);
+            ops.push(CanvasOp::Restore);
         }
-        out
+        ops.extend_from_slice(&self.ops[copied..]);
+        Drawing {
+            ops,
+            slots: self.slots.clone(),
+            nodes: self.nodes.clone(),
+            view_paints: Vec::new(),
+        }
     }
 
-    /// The slot of animated value `node`, adding it if new.
+    /// The slot of animated value `node`, adding it if new. It scans the
+    /// slots; [`Painter`](crate::element::Painter) and the JS context's
+    /// recordings find them through an index instead.
+    ///
+    /// # Panics
+    ///
+    /// When `node` is new and the drawing reads 65 536 animated values
+    /// already, the most a slot can name.
     pub fn slot(&mut self, node: crate::animation::NodeId) -> u16 {
         match self.slots.iter().position(|&n| n == node) {
             Some(i) => i as u16,
             None => {
+                assert!(
+                    self.slots.len() < MAX_SLOTS,
+                    "a canvas drawing reads at most {MAX_SLOTS} animated values"
+                );
                 self.slots.push(node);
                 (self.slots.len() - 1) as u16
             }

@@ -1,8 +1,8 @@
 // The Toast demo on a phone (headless runs are touch screens):
 // the gallery's `toast()` (`toast.tsx`, on `nsh/base`'s `ToastManager`,
 // `ToastStack` and `Toast`) from a button, shown by its `Toaster`; they
-// close by themselves, by their action, by their close button, by back
-// (the stack's `onCancel`) and by `dismissToast`; on a phone they are
+// close by themselves, by their action, by their close button and by
+// `dismissToast`, and back goes past them to the page; on a phone they are
 // capsules across the bottom and a swipe down takes one away (the toast's
 // `onDismissRequest`); `updateToast` turns a loading toast
 // into its result in place. Then on a desktop: a card in the bottom right
@@ -41,24 +41,24 @@ test("an undo restores what was archived, and answers its show", async () => {
   expect(app.texts()).not.toContain("Conversation archived");
 });
 
-test("its close button, back and dismissToast close toasts", async () => {
+test("its close button and dismissToast close toasts, and back goes past them to the page", async () => {
   await app.press("label:Archive Invoice for October");
   await app.waitFor("Conversation archived");
   await app.press("label:Dismiss");
   await app.wait(300);
   await app.waitFor("archive Invoice for October: kept");
   await app.press("Copy the link");
-  await app.waitFor("Copied");
-  await app.back();
-  await app.wait(300);
-  expect(app.texts()).not.toContain("Copied");
-  await app.press("Copy the link");
   await app.press("Copy the link");
   await app.waitFor("The link is on the clipboard (2)");
-  await app.waitFor("The link is on the clipboard (3)");
   await app.press("Dismiss all");
   await app.wait(300);
   expect(app.texts()).not.toContain("Copied");
+  // A toast is not modal: back with one showing leaves the demo's page.
+  await app.press("Copy the link");
+  await app.waitFor("Copied");
+  await app.back();
+  await app.waitFor("Copy the link", { state: "gone" });
+  await app.waitFor("role:button[Toast]");
 });
 
 test("at most three show at once, the older ones waiting", async () => {

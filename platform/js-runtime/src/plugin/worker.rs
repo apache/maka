@@ -121,6 +121,7 @@ pub(super) async fn run(
                             args,
                             context,
                             timeout,
+                            cancel,
                             reply,
                         } => {
                             let Some(loaded) =
@@ -172,22 +173,35 @@ pub(super) async fn run(
                                             context,
                                         },
                                     );
-                                    match timeout {
-                                        Some(limit) => {
-                                            pending.push(Box::pin(async move {
-                                                match tokio::time::timeout(limit, call).await {
-                                                    Ok(result) => (id, result),
-                                                    Err(_) => (
-                                                        id,
-                                                        Err(failed("plugin call timed out")),
-                                                    ),
+                                    pending.push(Box::pin(async move {
+                                        let outcome = match (timeout, cancel) {
+                                            (Some(limit), Some(token)) => tokio::select! {
+                                                biased;
+                                                _ = token.cancelled() => {
+                                                    Err(failed("plugin call cancelled"))
                                                 }
-                                            }));
-                                        }
-                                        None => {
-                                            pending.push(Box::pin(async move { (id, call.await) }));
-                                        }
-                                    }
+                                                res = tokio::time::timeout(limit, call) => match res {
+                                                    Ok(result) => result,
+                                                    Err(_) => Err(failed("plugin call timed out")),
+                                                },
+                                            },
+                                            (Some(limit), None) => {
+                                                match tokio::time::timeout(limit, call).await {
+                                                    Ok(result) => result,
+                                                    Err(_) => Err(failed("plugin call timed out")),
+                                                }
+                                            }
+                                            (None, Some(token)) => tokio::select! {
+                                                biased;
+                                                _ = token.cancelled() => {
+                                                    Err(failed("plugin call cancelled"))
+                                                }
+                                                result = call => result,
+                                            },
+                                            (None, None) => call.await,
+                                        };
+                                        (id, outcome)
+                                    }));
                                 }
                                 Ok(None) => {
                                     drop(context);

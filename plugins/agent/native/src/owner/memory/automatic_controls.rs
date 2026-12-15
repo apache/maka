@@ -46,37 +46,61 @@ impl Owner {
         master_epoch: u64,
         captured_project: Option<&str>,
     ) -> Result<Option<u64>, String> {
-        let Some(grant) = grant else {
-            return Ok(None);
-        };
-        if configuration.permission_basis() != grant.basis {
+        if grant
+            .as_ref()
+            .is_some_and(|g| !g.enabled && g.master_epoch == master_epoch)
+        {
             return Ok(None);
         }
-        let matches = match captured_project {
-            Some(location) => location == grant.project,
+        let basis = configuration.permission_basis();
+        let resolved;
+        let project = match captured_project {
+            Some(location) => location,
             None => {
-                self.project_memory_scope(session, configuration)
-                    .await?
-                    .location
-                    == grant.project
+                resolved = self.project_memory_scope(session, configuration).await?;
+                &resolved.location
             }
         };
-        if !matches {
-            return Ok(None);
-        }
-        if grant.master_epoch == master_epoch {
-            return Ok(Some(grant.epoch));
+        if let Some(grant) = grant
+            && grant.basis == basis
+            && grant.project == project
+        {
+            if grant.master_epoch == master_epoch {
+                return Ok(grant.enabled.then_some(grant.epoch));
+            }
+            if grant.enabled {
+                let writer = self.store.data_writer().map_err(|e| e.to_string())?;
+                return writer
+                    .write(automatic::Renew {
+                        owner: self.run_owner(),
+                        session: session.into(),
+                        grant,
+                        master_epoch,
+                    })
+                    .await
+                    .map_err(|e| e.to_string());
+            }
         }
         let writer = self.store.data_writer().map_err(|e| e.to_string())?;
-        writer
-            .write(automatic::Renew {
+        let authority = self
+            .configuration
+            .memory_authority()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !authority.enabled || authority.epoch != master_epoch {
+            return Ok(None);
+        }
+        let status = writer
+            .write(automatic::Set {
                 owner: self.run_owner(),
                 session: session.into(),
-                grant,
+                selection: automatic::Selection::Inherit(project.into(), basis),
                 master_epoch,
+                authority: Arc::new(authority),
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(status.enabled.then_some(status.epoch))
     }
 
     pub(in crate::owner) async fn edited_automatic_memory_epoch(
@@ -88,12 +112,12 @@ impl Owner {
         let Some(original) = enqueue_epoch else {
             return Ok(None);
         };
-        let (policy, master_epoch) = self
+        let (enabled, master_epoch) = self
             .configuration
-            .runtime_policy_with_memory_epoch()
+            .memory_state()
             .await
             .map_err(|e| e.to_string())?;
-        if !policy.policy.memory.enabled || self.store.checkpoint_execution().is_some() {
+        if !enabled || self.store.checkpoint_execution().is_some() {
             return Ok(None);
         }
         let writer = self.store.data_writer().map_err(|e| e.to_string())?;
@@ -104,15 +128,30 @@ impl Owner {
             })
             .await
             .map_err(|e| e.to_string())?;
+        let Some(grant) = grant else {
+            return Ok(None);
+        };
         if room
-            || !grant
-                .as_ref()
-                .is_some_and(|g| g.epoch == original && g.master_epoch == master_epoch)
+            || !grant.enabled
+            || grant.epoch != original
+            || grant.master_epoch != master_epoch
+            || grant.basis != configuration.permission_basis()
         {
             return Ok(None);
         }
-        self.capture_automatic_memory_epoch(session, configuration, grant, master_epoch, None)
-            .await
+        let project = self.project_memory_scope(session, configuration).await?;
+        Ok((project.location == grant.project).then_some(original))
+    }
+
+    async fn can_inherit_automatic_memory(&self, session: &str) -> Result<bool, String> {
+        if self.store.checkpoint_execution().is_some() {
+            return Ok(false);
+        }
+        if !self.settings.bot {
+            return Ok(true);
+        }
+        self.bot.load().await.map_err(|e| e.to_string())?;
+        Ok(!self.bot.is(session))
     }
 
     pub(crate) async fn automatic_memory(
@@ -137,25 +176,24 @@ impl Owner {
             })
             .await
             .map_err(|e| e.to_string())?;
-        status.enabled &= enabled;
-        if !status.enabled {
-            status.pending_through = None;
+        status.enabled &= enabled && self.store.checkpoint_execution().is_none();
+        if status.enabled && project.is_none() {
+            status.enabled = self.can_inherit_automatic_memory(&input.session_id).await?;
         }
         if status.enabled {
-            status.enabled = self.store.checkpoint_execution().is_none()
-                && match self
-                    .project_memory_scope(&input.session_id, &session.configuration)
-                    .await
-                {
-                    Ok(scope) => project.as_ref() == Some(&scope.location),
-                    Err(error) => {
-                        tracing::warn!(session=%input.session_id, %error, "Automatic memory project unavailable");
-                        false
-                    }
-                };
-            if !status.enabled {
-                status.pending_through = None;
-            }
+            status.enabled = match self
+                .project_memory_scope(&input.session_id, &session.configuration)
+                .await
+            {
+                Ok(scope) => project.is_none_or(|expected| expected == scope.location),
+                Err(error) => {
+                    tracing::warn!(session=%input.session_id, %error, "Automatic memory project unavailable");
+                    false
+                }
+            };
+        }
+        if !status.enabled {
+            status.pending_through = None;
         }
         Ok(status)
     }
@@ -168,12 +206,11 @@ impl Owner {
         management(scope)?;
         let session = self.scoped_session(scope, &input.session_id).await?;
         let writer = self.extraction_writer(scope).await?;
-        let grant = if input.enabled {
+        let selection = if input.enabled {
             if session.archived
                 || session.configuration.incognito
                 || session.configuration.parent_session_id.is_some()
                 || session.configuration.tools.is_some()
-                || self.bot.is(&input.session_id)
                 || maka_agent_state::room::RoomStore::new(writer.clone(), self.run_owner())
                     .exists(&input.session_id)
                     .await
@@ -191,9 +228,13 @@ impl Owner {
             let project = self
                 .project_memory_scope(&input.session_id, &session.configuration)
                 .await?;
-            Some((project.location, session.configuration.permission_basis()))
+            automatic::Selection::Enable(project.location, session.configuration.permission_basis())
         } else {
-            None
+            let initial = self
+                .can_inherit_automatic_memory(&input.session_id)
+                .await?
+                .then(|| session.configuration.permission_basis());
+            automatic::Selection::Disable(initial)
         };
         let authority = self
             .configuration
@@ -208,7 +249,7 @@ impl Owner {
             automatic::Set {
                 owner: self.run_owner(),
                 session: input.session_id,
-                grant,
+                selection,
                 master_epoch: authority.epoch,
                 authority: Arc::new(authority),
             },
@@ -229,7 +270,6 @@ impl Owner {
                 spec.memory_admission,
                 MemoryAdmission::Enabled | MemoryAdmission::Disabled
             )
-            || self.bot.is(&spec.session_id)
         {
             return Err("agent_memory_ordinary_session_required".into());
         }

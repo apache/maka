@@ -20,10 +20,22 @@
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { computed, inputAction, signal } from 'nsh';
+import type { DecisionModelSettingsOwner } from './decisionModelSettingsState';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
+import {
+  imageGenerationChoiceKey,
+  imageGenerationPolicyValue,
+  type ImageGenerationSettingsOwner,
+} from './imageGenerationSettingsState';
 import { settingsModelKey, type ModelSettingsOwner } from './settings';
 import { ConnectionAdvanced, ConnectionForm } from './ConnectionForm';
-import { ExternalAgentConfirmation, ExternalAgentSection } from './ExternalAgentSettings';
+import { DecisionModelEditor, DecisionModelSection } from './DecisionModelSettings';
+import {
+  CustomAcpAgentEditor,
+  ExternalAgentConfirmation,
+  ExternalAgentRemoval,
+  ExternalAgentSection,
+} from './ExternalAgentSettings';
 import { CatalogProviderRow, ProviderPicker } from './ProviderPicker';
 import { ConnectionModel } from './ConnectionModel';
 import { SettingsSkeleton } from './Loading';
@@ -48,27 +60,46 @@ import { sameValue } from '../../../../plugins/shared/value';
 export function ConnectionSettings(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
+  decisionModel?: DecisionModelSettingsOwner;
+  imageGeneration?: ImageGenerationSettingsOwner;
 }) {
   const owner = props.owner;
+  const editingDecision = () => !!props.decisionModel?.editing();
+  const editingAcp = () => !!props.externalAgents?.editor();
+  const subEditor = () => editingDecision() || editingAcp();
   return (
     <>
-      <If when={owner.page() === 'connections'}>
-        <ConnectionList owner={owner} externalAgents={props.externalAgents} />
+      <If when={editingDecision()}>
+        <DecisionModelEditor owner={props.decisionModel!} />
       </If>
-      <If when={owner.page() === 'providers'}>
+      <If when={!editingDecision() && editingAcp()}>
+        <CustomAcpAgentEditor owner={props.externalAgents!} />
+      </If>
+      <If when={!subEditor() && owner.page() === 'connections'}>
+        <ConnectionList
+          owner={owner}
+          externalAgents={props.externalAgents}
+          decisionModel={props.decisionModel}
+          imageGeneration={props.imageGeneration}
+        />
+      </If>
+      <If when={!subEditor() && owner.page() === 'providers'}>
         <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={owner.page() === 'connection' && owner.editor()}>
+      <If when={!subEditor() && owner.page() === 'connection' && owner.editor()}>
         <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
       </If>
-      <If when={owner.page() === 'advanced' && owner.editor()}>
+      <If when={!subEditor() && owner.page() === 'advanced' && owner.editor()}>
         <ConnectionAdvanced settings={owner} />
       </If>
-      <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
+      <If when={!subEditor() && owner.page() === 'model' && owner.editor() && owner.model()}>
         <ConnectionModel settings={owner} />
       </If>
       <If when={props.externalAgents?.confirmation() && !owner.discardTarget()}>
         <ExternalAgentConfirmation owner={props.externalAgents!} />
+      </If>
+      <If when={props.externalAgents?.removeTarget() && !owner.discardTarget()}>
+        <ExternalAgentRemoval owner={props.externalAgents!} />
       </If>
       <If when={owner.signInConfirmation() && !owner.discardTarget()}>
         <SignInRiskConfirmation owner={owner} />
@@ -86,6 +117,8 @@ export function ConnectionSettings(props: {
 function ConnectionList(props: {
   owner: ModelSettingsOwner;
   externalAgents?: ExternalAgentSettingsOwner;
+  decisionModel?: DecisionModelSettingsOwner;
+  imageGeneration?: ImageGenerationSettingsOwner;
 }) {
   const owner = props.owner;
   const unavailable = () =>
@@ -128,7 +161,7 @@ function ConnectionList(props: {
     !owner.connections().length &&
     !owner.connectionQuery().trim() &&
     !props.externalAgents?.loading() &&
-    !props.externalAgents?.runtimes().some((r) => r.enabled);
+    !props.externalAgents?.runtimes().some((r) => r.enabled || r.kind === 'acp');
   const popular = computed(() =>
     popularCatalogEntries(
       owner.providers(),
@@ -181,6 +214,44 @@ function ConnectionList(props: {
               }}
             />
           </SettingsAnchor>
+          <If when={props.imageGeneration && props.imageGeneration.loaded()}>
+            <SettingsAnchor id="image-generation">
+              <SettingsSelect
+                label={tr('Image generation')}
+                value={imageGenerationPolicyValue(props.imageGeneration!.policy())}
+                choices={(() => {
+                  const ig = props.imageGeneration!;
+                  const currentPolicy = ig.policy();
+                  const resolved = ig.resolved();
+                  const autoTitle =
+                    currentPolicy.mode === 'auto' && resolved
+                      ? `${tr('Automatic')} · ${resolved.label} (${resolved.connectionName})`
+                      : tr('Automatic');
+                  const items = [
+                    { value: 'auto', title: autoTitle },
+                    { value: 'disabled', title: tr('Off') },
+                    ...ig.choices().map((item) => ({
+                      value: imageGenerationChoiceKey(item),
+                      title: `${item.label} · ${item.connectionName}`,
+                    })),
+                  ];
+                  if (currentPolicy.mode === 'target') {
+                    const targetKey = imageGenerationChoiceKey(currentPolicy);
+                    if (!items.some((item) => item.value === targetKey)) {
+                      items.push({
+                        value: targetKey,
+                        title: `${currentPolicy.modelId} · ${tr('Unavailable')}`,
+                      });
+                    }
+                  }
+                  return items;
+                })()}
+                disabled={unavailable() || owner.loading() || props.imageGeneration!.disabled()}
+                onOpen={() => void props.imageGeneration!.load()}
+                change={(value) => void props.imageGeneration!.select(value)}
+              />
+            </SettingsAnchor>
+          </If>
         </SettingsSection>
       </If>
       <If when={owner.connections().length > 8 || owner.connectionQuery().trim()}>
@@ -239,6 +310,9 @@ function ConnectionList(props: {
             </If>
           </SettingsSection>
         </SettingsAnchor>
+      </If>
+      <If when={props.decisionModel && !owner.connectionQuery().trim()}>
+        <DecisionModelSection owner={props.decisionModel!} />
       </If>
       <If when={props.externalAgents}>
         <ExternalAgentSection owner={props.externalAgents!} query={owner.connectionQuery()} />

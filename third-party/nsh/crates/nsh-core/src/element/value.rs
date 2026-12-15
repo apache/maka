@@ -483,14 +483,14 @@ fn field_of<T: JsValue>(value: JsIn<'_>, key: &str) -> Result<T, PropError> {
 /// Reads a derived object's field, preserving absence separately from a
 /// nullable value so the caller can apply its declared default.
 #[doc(hidden)]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[inline(never)]
 pub fn object_field<T: JsValue>(
     value: JsIn<'_>,
     key: &str,
     nullable: bool,
 ) -> Result<Option<T>, PropError> {
     // Share the host calls and error formatting across fields of one type.
-    // Inlining this into every style part bloats the web runtime.
+    // Inlining this into every style part bloats the runtime.
     let owned = value.field(key)?;
     let value = owned.get();
     if value.kind() == JsKind::Undefined || (!nullable && value.is_nullish()) {
@@ -1154,6 +1154,29 @@ mod tests {
             .unwrap_err()
             .0;
         assert!(error.starts_with("`c`: "), "{error}");
+    }
+
+    /// `to_json` writes an object as JS sees it (an unset optional field is
+    /// `null`) and `from_json` reads it back.
+    #[test]
+    fn objects_write_to_json_and_read_back() {
+        use crate::element::{from_json, to_json};
+        let object = ObjectFields {
+            required: "yes".into(),
+            optional: None,
+            count: 2,
+            custom: 3,
+            nullable: Some(4),
+        };
+        let json = to_json(&object).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "required": "yes", "optional": null, "count": 2, "custom": 3, "nullable": 4,
+            })
+        );
+        assert_eq!(from_json::<ObjectFields>(&json).unwrap(), object);
+        assert_eq!(to_json(&vec![object]).unwrap(), serde_json::json!([json]));
     }
 
     /// An image prop takes what `<Image>`'s `src` takes, read by the same

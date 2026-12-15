@@ -37,13 +37,13 @@ pub use caller::Caller;
 pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
-    NativeContext, NativePersistence, NativeRequest, NativeServices, PeerRootSummary,
-    RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
+    DynamicImportsSnapshot, NativeContext, NativePersistence, NativeRequest, NativeServices,
+    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
 };
 pub use resource_ingress::{
     CallResources, RESOURCE_CHUNK_LIMIT, ResourceCapture, ResourceCapturer, ResourceDescriptor,
 };
-mod requests;
+pub mod requests;
 mod subscriptions;
 pub use maka_plugin_core::contract::ServiceTarget;
 pub use subscriptions::Subscription;
@@ -72,7 +72,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -191,6 +191,13 @@ pub trait NativeOwner: Send + Sync + 'static {
         None
     }
     fn close(&self) -> BoxFuture<'static, Result<()>>;
+    /// Optional event-driven confirmation after a failed close whose only
+    /// remaining work is asynchronously settling retained scopes. Returning
+    /// Ok(()) attests that all physical cleanup for this activation has now
+    /// settled; cancellation never substitutes for confirmation.
+    fn cleanup_recovery(&self) -> Option<BoxFuture<'static, Result<()>>> {
+        None
+    }
 }
 /// An actual native admission fence. Commit permanently stops its producers;
 /// physical cleanup still belongs to NativeOwner::close.
@@ -242,12 +249,18 @@ pub(super) struct Method {
     progress: Option<Arc<jsonschema::Validator>>,
 }
 pub(super) struct Service {
+    registration_basis: OnceLock<Arc<str>>,
     contract: Arc<Contract>,
     methods: BTreeMap<String, Method>,
     implementation: Arc<dyn Handler>,
 }
 impl Service {
     fn new(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
+        // Operation templates check the same schemas that the live methods retain.
+        maka_plugin_core::with_validation_cache(|| Self::compile(contract, implementation))
+    }
+
+    fn compile(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
         let Interface::Service { methods } = &contract.interface else {
             return Err("Host export must declare a service".into());
         };
@@ -277,6 +290,7 @@ impl Service {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
+            registration_basis: OnceLock::new(),
             contract: Arc::new(contract),
             methods: compiled,
             implementation,
@@ -291,6 +305,7 @@ pub struct Binding(
     Arc<str>,
     Arc<maka_plugin_core::package::PackageRef>,
     Arc<AtomicBool>,
+    Option<Arc<BTreeSet<String>>>,
 );
 impl Clone for Binding {
     fn clone(&self) -> Self {
@@ -300,10 +315,21 @@ impl Clone for Binding {
             self.2.clone(),
             self.3.clone(),
             self.4.clone(),
+            self.5.clone(),
         )
     }
 }
 impl Binding {
+    /// Methods authorized by the consumer's declared import contract.
+    /// `None` applies only to own exports or non-service bindings.
+    pub fn allows_method(&self, method: &str) -> bool {
+        self.5
+            .as_deref()
+            .is_none_or(|allowed| allowed.contains(method))
+    }
+    pub(super) fn allowed_methods(&self) -> Option<&BTreeSet<String>> {
+        self.5.as_deref()
+    }
     /// Read-only facts from the exact captured registration, never a grant.
     pub fn consumer(&self) -> &Activation {
         self.0.consumer()
@@ -356,6 +382,7 @@ pub enum CapturedImport {
         provider: InstanceId,
         export: String,
         contract: Contract,
+        allowed_methods: Option<Arc<BTreeSet<String>>>,
     },
 }
 /// Independent business and executor-cleanup observations from the original Host owner.
@@ -501,6 +528,7 @@ pub struct Snapshot {
     pub effective: Option<DeploymentRef>,
     pub starting: bool,
     pub startup_error: Option<String>,
+    pub(crate) startup_error_revision: Option<u64>,
     /// Failed initializers and their dependent instances in the desired source.
     /// Cleanup may still be pending; only a new source permits another attempt.
     pub initialization_failures: BTreeSet<InstanceId>,
@@ -510,6 +538,7 @@ pub struct Snapshot {
     pub shutdown_complete: bool,
     pub cleanup_error: Option<String>,
     pub instances: Vec<Status>,
+    pub slowest_init: Option<(String, std::time::Duration)>,
 }
 
 /// The deployment root owns its stop signal. Ordinary clients cannot keep that
@@ -518,10 +547,12 @@ pub struct Application {
     client: Client,
     adoptions: mpsc::Sender<Adoption>,
     stop: CancellationToken,
+    retiring: CancellationToken,
     source: Option<DeploymentRef>,
 }
 impl Drop for Application {
     fn drop(&mut self) {
+        self.retiring.cancel();
         self.stop.cancel();
     }
 }
@@ -539,7 +570,12 @@ struct Dispatch {
 }
 
 pub(super) enum Command {
+    IsIdle {
+        allow_observations: bool,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     ShutdownIdle {
+        allow_observations: bool,
         reply: oneshot::Sender<Result<bool>>,
     },
     CaptureImport {
@@ -849,7 +885,18 @@ impl Application {
         policy: Arc<dyn Policy>,
         scripts: Option<Arc<dyn backend::Factory>>,
     ) -> Result<Self> {
-        Self::start_owned(input, packages, native, issuer, policy, scripts, None, None)
+        Self::start_owned(
+            input,
+            packages,
+            native,
+            issuer,
+            policy,
+            scripts,
+            None,
+            None,
+            owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
+            BTreeSet::new(),
+        )
     }
 
     /// Loads the original source and exact bytes in one storage snapshot.
@@ -874,10 +921,53 @@ impl Application {
     pub fn start_loaded(
         store: Arc<maka_event_log::root_store::RootStore>,
         loaded: maka_event_log::applications::LoadedDeployment,
+        native: NativeRegistry,
+        issuer: Issuer,
+        policy: Arc<dyn Policy>,
+        scripts: Option<Arc<dyn backend::Factory>>,
+    ) -> Result<Self> {
+        Self::start_loaded_with_grace(
+            store,
+            loaded,
+            native,
+            issuer,
+            policy,
+            scripts,
+            owner::DEFAULT_SHUTDOWN_RECOVERY_GRACE,
+        )
+    }
+
+    pub(crate) fn start_loaded_with_grace(
+        store: Arc<maka_event_log::root_store::RootStore>,
+        loaded: maka_event_log::applications::LoadedDeployment,
+        native: NativeRegistry,
+        issuer: Issuer,
+        policy: Arc<dyn Policy>,
+        scripts: Option<Arc<dyn backend::Factory>>,
+        shutdown_recovery_grace: std::time::Duration,
+    ) -> Result<Self> {
+        Self::start_loaded_with_options(
+            store,
+            loaded,
+            native,
+            issuer,
+            policy,
+            scripts,
+            shutdown_recovery_grace,
+            BTreeSet::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_loaded_with_options(
+        store: Arc<maka_event_log::root_store::RootStore>,
+        loaded: maka_event_log::applications::LoadedDeployment,
         mut native: NativeRegistry,
         issuer: Issuer,
         policy: Arc<dyn Policy>,
         scripts: Option<Arc<dyn backend::Factory>>,
+        shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Result<Self> {
         store
             .check_application(&loaded)
@@ -900,6 +990,8 @@ impl Application {
             scripts,
             Some((snapshot, store)),
             Some(plan),
+            shutdown_recovery_grace,
+            priority_consumers,
         )
     }
 
@@ -933,6 +1025,8 @@ impl Application {
             Arc<maka_event_log::root_store::RootStore>,
         )>,
         plan: Option<Plan>,
+        shutdown_recovery_grace: std::time::Duration,
+        priority_consumers: BTreeSet<InstanceId>,
     ) -> Result<Self> {
         let (plan, sources) = match plan {
             Some(plan) => prepare_plan(packages, &native, persisted.is_some(), plan)?,
@@ -947,6 +1041,7 @@ impl Application {
             ..Default::default()
         });
         let stop = CancellationToken::new();
+        let retiring = CancellationToken::new();
         let preparation_resources =
             maka_capabilities::model_preparation::ModelPreparationResources::new(
                 maka_capabilities::model_preparation::PreparationPolicy::default(),
@@ -978,13 +1073,22 @@ impl Application {
                 updates,
                 Arc::downgrade(&dispatch),
                 persisted,
+                shutdown_recovery_grace,
+                priority_consumers,
             )
-            .run(receiver, controls, adoption_requests, stop.clone()),
+            .run(
+                receiver,
+                controls,
+                adoption_requests,
+                stop.clone(),
+                retiring.clone(),
+            ),
         );
         Ok(Self {
             client,
             adoptions,
             stop,
+            retiring,
             source,
         })
     }
@@ -994,14 +1098,47 @@ impl Application {
     pub async fn ready(&self) -> Result<()> {
         self.client.ready().await
     }
+    /// Signal native owners that Host retirement has begun before transport drain
+    /// completes, without advancing plugin close ahead of physical transport cleanup.
+    pub fn notify_retiring(&self) {
+        self.retiring.cancel();
+    }
     pub async fn shutdown(&self) -> Result<()> {
+        self.retiring.cancel();
         self.stop.cancel();
         self.wait_closed().await
+    }
+    /// Read-only check for whether invocations and native background work are
+    /// currently idle without committing retirement or interrupting execution.
+    /// When `allow_observations` is true, passive read-only subscriptions (such
+    /// as open idle desktop UI watches) do not count as busy work.
+    pub async fn is_idle(&self, allow_observations: bool) -> Result<bool> {
+        if self.client.snapshot().closing {
+            return Ok(false);
+        }
+        let (reply, receive) = oneshot::channel();
+        self.client
+            .dispatch
+            .commands
+            .send(Command::IsIdle {
+                allow_observations,
+                reply,
+            })
+            .map_err(|_| "Host owner disappeared before idle check".to_string())?;
+        receive
+            .await
+            .map_err(|_| "Host owner disappeared before idle check".to_string())?
     }
     /// Atomically retire only if invocations and native background work are
     /// idle. A busy result preserves admission. Success awaits real cleanup;
     /// dropping this observer never cancels an already committed retirement.
     pub async fn shutdown_if_idle(&self) -> Result<bool> {
+        self.shutdown_if_idle_with_options(false).await
+    }
+    /// Like [`Self::shutdown_if_idle`], optionally allowing passive read-only
+    /// observation subscriptions to be cancelled once all active work and
+    /// native background producers are verified idle.
+    pub async fn shutdown_if_idle_with_options(&self, allow_observations: bool) -> Result<bool> {
         if self.client.snapshot().closing {
             self.wait_closed().await?;
             return Ok(true);
@@ -1010,7 +1147,10 @@ impl Application {
         self.client
             .dispatch
             .commands
-            .send(Command::ShutdownIdle { reply })
+            .send(Command::ShutdownIdle {
+                allow_observations,
+                reply,
+            })
             .map_err(|_| "Host owner disappeared before idle retirement".to_string())?;
         if !receive
             .await
@@ -1046,9 +1186,7 @@ impl Client {
             if let Some(error) = snapshot.startup_error {
                 return Err(error);
             }
-            if snapshot.starting
-                && let Some(error) = snapshot.cleanup_error
-            {
+            if let Some(error) = snapshot.cleanup_error {
                 return Err(error);
             }
             if snapshot.closing {
@@ -1073,6 +1211,14 @@ impl Client {
                 return Err("Host deployment is closing".into());
             }
             if snapshot.initialization_failures.contains(id) {
+                if let Some(error) = snapshot
+                    .instances
+                    .iter()
+                    .find(|s| s.activation.instance() == id && s.phase == Phase::Retiring)
+                    .and_then(|s| s.failures.first().cloned())
+                {
+                    return Err(error);
+                }
                 return Err("Host instance failed to initialize".into());
             }
             if let Some(status) = snapshot
@@ -1083,7 +1229,9 @@ impl Client {
                 return Ok(status.activation.clone());
             }
             if !snapshot.starting {
-                return Err("Host instance is unavailable".into());
+                return Err(snapshot
+                    .cleanup_error
+                    .unwrap_or_else(|| "Host instance is unavailable".into()));
             }
             updates
                 .changed()
@@ -1123,11 +1271,20 @@ impl Client {
                         break;
                     }
                     if !snapshot.starting {
-                        return Err("UI consumer is unavailable".into());
+                        return Err(snapshot
+                            .cleanup_error
+                            .unwrap_or_else(|| "UI consumer is unavailable".into()));
                     }
+                    updates.changed().await.map_err(|_| {
+                        "Host owner disappeared during UI binding capture".to_string()
+                    })?;
+                    continue;
                 }
             }
             if snapshot.loading.is_none()
+                && snapshot
+                    .startup_error_revision
+                    .is_none_or(|revision| revision >= source.revision)
                 && let Some(error) = snapshot.startup_error
             {
                 return Err(error);
@@ -1569,7 +1726,7 @@ fn prepare(
     packages: Vec<Package>,
     native: &NativeRegistry,
     durable: bool,
-) -> Result<(Plan, BTreeMap<PackageRef, Package>)> {
+) -> Result<(Plan, BTreeMap<PackageRef, Arc<Package>>)> {
     let mut declarations = Packages::default();
     for package in &packages {
         declarations
@@ -1606,12 +1763,13 @@ fn prepare_plan(
     native: &NativeRegistry,
     durable: bool,
     plan: Plan,
-) -> Result<(Plan, BTreeMap<PackageRef, Package>)> {
-    // Only JS Host entries read module bytes from Owner.sources at activation.
+) -> Result<(Plan, BTreeMap<PackageRef, Arc<Package>>)> {
+    // Retain only packages whose runtime bytes are needed in-process (JS Host modules
+    // or declared plugin skills); large UI-only bundles stay out of Owner.sources.
     let sources = packages
         .into_iter()
-        .filter(has_js_host_entry)
-        .map(|p| (p.application_ref(), p))
+        .filter(|p| has_js_host_entry(p) || !p.manifest().skills.is_empty())
+        .map(|p| (p.application_ref(), Arc::new(p)))
         .collect();
     for instance in plan.instances().values().filter(|i| !i.disabled) {
         if let Some(entry) = instance.host_entry() {

@@ -18,13 +18,15 @@
  */
 
 import type {
-  AgentNativeRuntime,
   ConnectionVersionBasis,
   ServiceMethods,
   SettingsConnectionDetail,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
-export type UsageResult = ServiceMethods['settings']['connectionUsageLimits']['output'];
+export type ExternalUsageResult = ServiceMethods['agent']['externalUsageLimits']['output'];
+export type UsageResult =
+  | ServiceMethods['settings']['connectionUsageLimits']['output']
+  | ExternalUsageResult;
 type UsageReading = { result: UsageResult; refreshFailed: boolean };
 
 export type UsageTarget =
@@ -34,7 +36,7 @@ export type UsageTarget =
       basis?: ConnectionVersionBasis;
       sourceName?: string;
     }
-  | { kind: 'external'; runtime: AgentNativeRuntime };
+  | { kind: 'external'; runtime: string; sourceName?: string };
 
 export type UsageObservation = { reading: UsageReading; sourceName: string };
 
@@ -52,20 +54,18 @@ export interface UsageLimitsHost {
   query(
     endpoint: 'agent',
     method: 'externalUsageLimits',
-    input: { runtime: AgentNativeRuntime; refresh?: boolean },
-  ): Promise<UsageResult>;
+    input: { runtime: string; refresh?: boolean },
+  ): Promise<ExternalUsageResult>;
 }
 
-const EXTERNAL_USAGE_RUNTIME_NAMES: Record<AgentNativeRuntime, string> = {
+const EXTERNAL_USAGE_RUNTIME_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
   codex: 'Codex',
   claude: 'Claude Code',
 };
 
-export function isExternalUsageRuntime(
-  runtime: string | null | undefined,
-): runtime is AgentNativeRuntime {
-  return typeof runtime === 'string' && Object.hasOwn(EXTERNAL_USAGE_RUNTIME_NAMES, runtime);
+export function isExternalUsageRuntime(runtime: string | null | undefined): runtime is string {
+  return typeof runtime === 'string' && runtime.trim().length > 0;
 }
 
 export function usageTargetKey(target: UsageTarget): string {
@@ -82,7 +82,7 @@ type SharedEntry = {
   host: UsageLimitsHost;
   target:
     | { kind: 'connection'; connectionId: string }
-    | { kind: 'external'; runtime: AgentNativeRuntime };
+    | { kind: 'external'; runtime: string; sourceName?: string };
   subscribers: Set<(observation: UsageObservation | null) => void>;
   observation: UsageObservation | null;
   observationRevision: number | null;
@@ -146,7 +146,10 @@ async function queryEntry(
           ? { runtime: entry.target.runtime, refresh: true }
           : { runtime: entry.target.runtime },
       ),
-      sourceName: EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime],
+      sourceName:
+        entry.target.sourceName ??
+        EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime] ??
+        entry.target.runtime,
     };
   }
 
@@ -187,7 +190,7 @@ async function queryEntry(
   return { result: retried, sourceName: resolved.name, revision: resolved.basis.revision };
 }
 
-async function fetchEntry(entry: SharedEntry) {
+async function fetchEntry(entry: SharedEntry, isFollowup = false) {
   const generation = entry.generation;
   entry.inFlight = true;
   clearTimer(entry);
@@ -215,12 +218,27 @@ async function fetchEntry(entry: SharedEntry) {
         sourceName:
           sourceName ??
           (entry.target.kind === 'external'
-            ? EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime]
+            ? (entry.target.sourceName ??
+              EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime] ??
+              entry.target.runtime)
             : (previous?.sourceName ?? '')),
       };
   entry.observation = observation;
   if (!keptPrevious) entry.observationRevision = revision ?? null;
-  entry.freshUntil = Date.now() + REFRESH_INTERVAL;
+  const refreshing =
+    entry.target.kind === 'external' &&
+    result.kind === 'ready' &&
+    'refreshing' in result &&
+    result.refreshing === true;
+  if (refreshing && !isFollowup && entry.subscribers.size > 0) {
+    entry.freshUntil = 0;
+    for (const subscriber of [...entry.subscribers]) subscriber(observation);
+    if (entry.generation === generation && entry.subscribers.size > 0 && !entry.inFlight) {
+      void fetchEntry(entry, true);
+    }
+    return;
+  }
+  entry.freshUntil = refreshing ? 0 : Date.now() + REFRESH_INTERVAL;
   for (const subscriber of [...entry.subscribers]) subscriber(observation);
 
   if (entry.subscribers.size > 0 && result.kind !== 'unsupported') {
@@ -290,7 +308,14 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
 }
 
 export function invalidateExternalUsageLimits(host: object) {
-  for (const runtime of Object.keys(EXTERNAL_USAGE_RUNTIME_NAMES) as AgentNativeRuntime[]) {
+  const runtimes = new Set(Object.keys(EXTERNAL_USAGE_RUNTIME_NAMES));
+  const store = hostStore(host, false);
+  if (store) {
+    for (const entry of store.entries.values()) {
+      if (entry.target.kind === 'external') runtimes.add(entry.target.runtime);
+    }
+  }
+  for (const runtime of runtimes) {
     invalidateUsageLimits(host, { kind: 'external', runtime });
   }
 }
@@ -319,7 +344,7 @@ export function watchUsageLimits(
       host,
       target:
         target.kind === 'external'
-          ? { kind: 'external', runtime: target.runtime }
+          ? { kind: 'external', runtime: target.runtime, sourceName: target.sourceName }
           : { kind: 'connection', connectionId: target.connectionId },
       subscribers: new Set(),
       observation: null,
@@ -335,6 +360,9 @@ export function watchUsageLimits(
     entries.set(key, entry);
   } else {
     entry.host = host;
+    if (target.kind === 'external' && entry.target.kind === 'external' && target.sourceName) {
+      entry.target.sourceName = target.sourceName;
+    }
   }
 
   if (target.kind === 'connection' && target.basis) {

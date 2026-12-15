@@ -1,3 +1,5 @@
+use crate::range::no_delay;
+use axum::serve::ListenerExt;
 use std::{
     io,
     net::SocketAddr,
@@ -14,7 +16,7 @@ use axum::{
         ConnectInfo, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -101,6 +103,9 @@ pub struct AppInfo {
     pub application: Option<String>,
     /// Checked URL schemes claimed by the app, as in its packaged bundle.
     pub url_schemes: Vec<String>,
+    /// The extension packages it runs on top of the app
+    /// (`nsh run --extension`).
+    pub extensions: Vec<crate::protocol::DevExtension>,
 }
 
 struct Bundle {
@@ -113,6 +118,7 @@ struct Bundle {
     url_schemes: Vec<String>,
     window: Option<String>,
     application: Option<String>,
+    extensions: Vec<crate::protocol::DevExtension>,
     /// The UI sets it imports.
     ui_sets: Arc<[String]>,
 }
@@ -176,6 +182,8 @@ struct Shared {
     on_event: Box<dyn Fn(ClientEvent) + Send + Sync>,
     /// A test session ([`DevServer::test_session`]).
     test: AtomicBool,
+    /// Hosts apply builds as they come ([`DevServer::set_auto_reload`]).
+    auto_reload: AtomicBool,
     /// The token `nsh test --attach` gives to drive the hosts of this
     /// development session ([`DevServer::set_attach_token`]); `None`: it
     /// takes no attached steps.
@@ -216,6 +224,9 @@ pub struct DevServer {
     shared: Arc<Shared>,
     addr: SocketAddr,
     next_version: Mutex<u64>,
+    /// The source and bytecode of the last bundle [`DevServer::publish_hot`]
+    /// published: a later build of the same source keeps that bytecode.
+    compiled: Mutex<Option<(axum::body::Bytes, axum::body::Bytes)>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -257,6 +268,7 @@ impl DevServer {
             clients: AtomicUsize::new(0),
             on_event: Box::new(on_event),
             test: AtomicBool::new(false),
+            auto_reload: AtomicBool::new(false),
             prompting: AtomicUsize::new(0),
             restart_ready: AtomicBool::new(false),
             attach_token: Mutex::new(None),
@@ -284,7 +296,7 @@ impl DevServer {
             // `/attach` takes only this machine's connections.
             .into_make_service_with_connect_info::<SocketAddr>();
         runtime.spawn(async move {
-            if let Err(err) = axum::serve(listener, app).await {
+            if let Err(err) = axum::serve(listener.tap_io(no_delay), app).await {
                 log::error!("dev server stopped: {err}");
             }
         });
@@ -292,6 +304,7 @@ impl DevServer {
             shared,
             addr,
             next_version: Mutex::new(0),
+            compiled: Mutex::new(None),
             _runtime: runtime,
         })
     }
@@ -359,6 +372,15 @@ impl DevServer {
     /// need ([`DevServer::step`]).
     pub fn test_session(&self) {
         self.shared.test.store(true, Ordering::Relaxed);
+    }
+
+    /// Hosts connecting from now on apply each build as it comes, even
+    /// those that ask before reloading (`nsh run --auto-reload`): they
+    /// show no update prompt, and [`DevServer::prompting_clients`] does
+    /// not count them, so a change to the app's Rust code starts the
+    /// session again right away. Off by default.
+    pub fn set_auto_reload(&self, on: bool) {
+        self.shared.auto_reload.store(on, Ordering::Relaxed);
     }
 
     /// Lets `nsh test --attach` drive the hosts of this development session
@@ -451,19 +473,62 @@ impl DevServer {
         patch: Option<(String, Option<String>)>,
         ui_sets: Vec<String>,
     ) {
+        let published = self.publish_with(app, patch, ui_sets, source, source_map, |_| {
+            Ok::<_, std::convert::Infallible>(bytecode.into())
+        });
+        let Ok(_) = published;
+    }
+
+    /// [`DevServer::publish`] for a development build, whose bytecode only
+    /// hosts loading the whole bundle need: its hot update (`patch`) goes out
+    /// to the hosts running the previous build first, and `compile` turns
+    /// `source` into the bundle's bytecode after, while they apply it. A build
+    /// whose source is the last one's this published keeps that bytecode
+    /// without calling `compile` (which must give the same bytecode for the
+    /// same source). When `compile` fails, no bundle is published and its
+    /// error is returned: the update went out already, so the build keeps its
+    /// number and the next build's update applies to it (publish the error
+    /// with [`DevServer::publish_error`]).
+    pub fn publish_hot<E>(
+        &self,
+        source: String,
+        source_map: Option<String>,
+        app: AppInfo,
+        patch: Option<(String, Option<String>)>,
+        ui_sets: Vec<String>,
+        compile: impl FnOnce(&str) -> Result<Vec<u8>, E>,
+    ) -> Result<(), E> {
+        let kept = self.compiled.lock().expect("compiled lock").clone();
+        let bundle = self.publish_with(
+            app,
+            patch,
+            ui_sets,
+            source,
+            source_map,
+            |source| match kept {
+                Some((kept, bytecode)) if kept.as_ref() == source.as_bytes() => Ok(bytecode),
+                _ => compile(source).map(Into::into),
+            },
+        )?;
+        *self.compiled.lock().expect("compiled lock") =
+            Some((bundle.source.clone(), bundle.bytecode.clone()));
+        Ok(())
+    }
+
+    /// Numbers a build and publishes it: its hot update first, to the hosts
+    /// running the build before it, then its bundle, whose bytecode
+    /// `bytecode` makes from its source. Past an error of `bytecode` only the
+    /// update went out.
+    fn publish_with<E>(
+        &self,
+        app: AppInfo,
+        patch: Option<(String, Option<String>)>,
+        ui_sets: Vec<String>,
+        source: String,
+        source_map: Option<String>,
+        bytecode: impl FnOnce(&str) -> Result<axum::body::Bytes, E>,
+    ) -> Result<Arc<Bundle>, E> {
         let ui_sets: Arc<[String]> = ui_sets.into();
-        // Hosts close the connection on a frame larger than they take, and
-        // would only reconnect to the same bundle.
-        let largest = bytecode
-            .len()
-            .max(source_map.as_ref().map_or(0, String::len));
-        if largest > MAX_MESSAGE_SIZE {
-            log::warn!(
-                "the bundle is {} MiB, more than the {} MiB a message to the host carries; hosts cannot load it",
-                largest.div_ceil(1 << 20),
-                MAX_MESSAGE_SIZE >> 20
-            );
-        }
         let version = {
             let mut next = self.next_version.lock().expect("version lock");
             *next += 1;
@@ -492,9 +557,22 @@ impl DevServer {
             }
             _ => self.shared.patches.lock().expect("patches lock").clear(),
         }
-        self.set(Event::Bundle(Arc::new(Bundle {
+        let bytecode = bytecode(&source)?;
+        // Hosts close the connection on a frame larger than they take, and
+        // would only reconnect to the same bundle.
+        let largest = bytecode
+            .len()
+            .max(source_map.as_ref().map_or(0, String::len));
+        if largest > MAX_MESSAGE_SIZE {
+            log::warn!(
+                "the bundle is {} MiB, more than the {} MiB a message to the host carries; hosts cannot load it",
+                largest.div_ceil(1 << 20),
+                MAX_MESSAGE_SIZE >> 20
+            );
+        }
+        let bundle = Arc::new(Bundle {
             version,
-            bytecode: bytecode.into(),
+            bytecode,
             source: source.into(),
             source_map: source_map.map(Into::into),
             capabilities: app.capabilities,
@@ -502,8 +580,11 @@ impl DevServer {
             url_schemes: app.url_schemes,
             window: app.window,
             application: app.application,
+            extensions: app.extensions,
             ui_sets,
-        })));
+        });
+        self.set(Event::Bundle(bundle.clone()));
+        Ok(bundle)
     }
 
     /// Publishes the app as the hosts' own Rust root (`nsh.json` `"root"`,
@@ -625,68 +706,13 @@ async fn asset(
             }
         }
     };
-    let Ok(bytes) = tokio::fs::read(&file).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let kind = nsh_core::platform::content_type(&file.to_string_lossy());
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|r| r.to_str().ok())
-        .map(|r| byte_range(r, bytes.len() as u64));
-    // Media players (AVFoundation's) read media by ranges, and give up on
-    // a server that answers none.
-    match range {
-        None => (
-            [
-                (header::CONTENT_TYPE, kind.to_owned()),
-                (header::ACCEPT_RANGES, "bytes".to_owned()),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Some(Some((start, end))) => (
-            StatusCode::PARTIAL_CONTENT,
-            [
-                (header::CONTENT_TYPE, kind.to_owned()),
-                (header::ACCEPT_RANGES, "bytes".to_owned()),
-                (
-                    header::CONTENT_RANGE,
-                    format!("bytes {start}-{end}/{}", bytes.len()),
-                ),
-            ],
-            bytes[start as usize..=end as usize].to_vec(),
-        )
-            .into_response(),
-        Some(None) => (
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            [(header::CONTENT_RANGE, format!("bytes */{}", bytes.len()))],
-        )
-            .into_response(),
-    }
-}
-
-/// The bytes a `Range` header asks of a file of `len` bytes, first and last
-/// included: one range (`bytes=0-1`, `bytes=100-`, `bytes=-500`); `None`
-/// when it asks for none of them (or for several, which no media player
-/// does).
-fn byte_range(header: &str, len: u64) -> Option<(u64, u64)> {
-    let spec = header.trim().strip_prefix("bytes=")?;
-    if spec.contains(',') || len == 0 {
-        return None;
-    }
-    let (start, end) = spec.split_once('-')?;
-    let (start, end) = match (start.trim(), end.trim()) {
-        ("", suffix) => {
-            let suffix: u64 = suffix.parse().ok()?;
-            if suffix == 0 {
-                return None;
-            }
-            (len.saturating_sub(suffix), len - 1)
-        }
-        (start, "") => (start.parse().ok()?, len - 1),
-        (start, end) => (start.parse().ok()?, end.parse::<u64>().ok()?.min(len - 1)),
-    };
-    (start <= end && start < len).then_some((start, end))
+    let range = headers.get(header::RANGE).and_then(|r| r.to_str().ok());
+    let mut response = HeaderMap::new();
+    response.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    crate::range::file_response(&file, range, response)
+        .await
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 /// The file `path` names under `root` (canonical), when the dev server may
@@ -928,6 +954,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     };
     let test = shared.test.load(Ordering::Relaxed);
     let attachable = !test && shared.attach_token.lock().expect("token lock").is_some();
+    let auto_reload = !test && shared.auto_reload.load(Ordering::Relaxed);
     send(
         &mut socket,
         &ServerMessage::Hello {
@@ -935,6 +962,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             session: shared.session,
             test,
             attach: attachable,
+            auto_reload,
         },
     )
     .await?;
@@ -945,7 +973,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         ui_sets,
         format,
         refused: None,
-        prompts: reload_prompt && !test,
+        prompts: reload_prompt && !test && !auto_reload,
     };
 
     // Subscribe before reading the latest state so no event is missed.
@@ -1466,6 +1494,7 @@ async fn send_event(
                     window: bundle.window.clone(),
                     application: bundle.application.clone(),
                     limits,
+                    extensions: bundle.extensions.clone(),
                 },
             )
             .await?;
@@ -1691,19 +1720,5 @@ mod tests {
         assert!(!allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), false));
         assert!(!allowed("fe80::1".parse().unwrap(), false));
         assert!(!allowed(IpAddr::V4(Ipv4Addr::UNSPECIFIED), false));
-    }
-
-    #[test]
-    fn ranges_of_a_file() {
-        let range = |h| super::byte_range(h, 1000);
-        assert_eq!(range("bytes=0-1"), Some((0, 1)));
-        assert_eq!(range("bytes=100-"), Some((100, 999)));
-        assert_eq!(range("bytes=-500"), Some((500, 999)));
-        assert_eq!(range("bytes=900-5000"), Some((900, 999)));
-        assert_eq!(range("bytes=1000-"), None);
-        assert_eq!(range("bytes=5-1"), None);
-        assert_eq!(range("bytes=0-1,5-6"), None);
-        assert_eq!(range("items=0-1"), None);
-        assert_eq!(super::byte_range("bytes=0-", 0), None);
     }
 }

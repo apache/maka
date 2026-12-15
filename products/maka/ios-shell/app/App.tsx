@@ -17,14 +17,40 @@
  * under the License.
  */
 
-import { hostQuery, type AgentObservation, type AgentSession } from './bridge';
-import { effect, Overlay, safeAreaInsets, signal, Text, View, token, untracked } from 'nsh';
-import { createNavStack, NavPage, NavStack, Toast, ToastStack } from 'nsh/base';
+import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
+import {
+  cleanup,
+  createMotion,
+  effect,
+  nativeComponent,
+  Overlay,
+  platform,
+  reduceMotion,
+  safeAreaInsets,
+  signal,
+  Text,
+  View,
+  token,
+  untracked,
+} from 'nsh';
+import {
+  AlertDialog,
+  createNavStack,
+  Dialog,
+  NavPage,
+  NavStack,
+  Toast,
+  ToastStack,
+} from 'nsh/base';
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
 import { ChatScreen } from './screens/chats/ChatScreen';
-import { ServerEnrollmentScreen, ServerMirror } from './screens/ServerScreens';
+import {
+  ServerEnrollmentScreen,
+  ServerMirror,
+  ServerSettingsScreen,
+} from './screens/ServerScreens';
 import type { ServerInvite, SessionRef } from '../../../../plugins/shared/makaServer';
 import { DiffScreen } from './screens/chats/DiffScreen';
 import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
@@ -34,6 +60,7 @@ import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet'
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
 import { WelcomeScreen } from './screens/onboarding/WelcomeScreen';
+import { ChannelsSettingsScreen } from './screens/settings/ChannelsSettingsScreen';
 import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScreen';
 import { DeviceDetailScreen } from './screens/settings/DeviceDetailScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
@@ -79,11 +106,16 @@ import {
   currentToastMessage,
   dismissToast,
   hasPairedHosts,
+  joinedServer,
   hostBootstrapError,
   isBootstrapped,
+  isPairingBusy,
   isPairingModalOpen,
   startHostPool,
   hostById,
+  hostConnectionState,
+  savedHosts,
+  type SessionLink,
 } from './state/hostPool';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
@@ -93,7 +125,7 @@ import {
   startSessionsStore,
   type ScopedSession,
 } from './state/sessions';
-import { type } from './theme/tokens';
+import { motion, type } from './theme/tokens';
 import { BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
@@ -113,6 +145,7 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
+  | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
   | { name: 'role'; rootId: string; target: RoleTarget }
@@ -133,7 +166,7 @@ type SettingsRoute =
       connectionName: string;
     };
 
-function OnboardingFlow(props: { isModal: boolean }) {
+function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean }) {
   const nav = createNavStack<OnboardingRoute>([{ name: 'welcome' }]);
 
   const pushConfirm = () => {
@@ -154,12 +187,21 @@ function OnboardingFlow(props: { isModal: boolean }) {
 
   effect(() => {
     const link = currentDeepLink();
-    if (link?.target === 'server' && !props.isModal) {
+    if (link?.target === 'session' && !props.isModal) {
+      clearDeepLink();
+      showToast(tr('Could not open the conversation.'));
+    } else if (link?.target === 'server' && !props.isModal) {
       clearDeepLink();
       const confirmation = { name: 'server', invitation: link.invitation } as const;
-      const current = nav.routes().at(-1)?.name;
-      if (current === 'scan' || current === 'server') nav.replace(confirmation);
-      else nav.push(confirmation);
+      const routes = nav.routes();
+      const current = routes.at(-1)?.name;
+      if (current === 'scan' && routes.at(-2)?.name === 'server') {
+        nav.setRoutes([...routes.slice(0, -2), confirmation]);
+      } else if (current === 'scan' || current === 'server') {
+        nav.replace(confirmation);
+      } else {
+        nav.push(confirmation);
+      }
     } else if (link?.target === 'scan') {
       clearDeepLink();
       const routes = nav.routes();
@@ -178,6 +220,8 @@ function OnboardingFlow(props: { isModal: boolean }) {
               <ServerEnrollmentScreen
                 invitation={route.invitation}
                 scan={() => nav.push({ name: 'scan', purpose: 'server' })}
+                backLabel={tr('Back')}
+                onBack={() => nav.pop()}
                 close={() => {
                   nav.popToRoot();
                   if (props.isModal) closeAddComputerFlow();
@@ -224,7 +268,7 @@ function OnboardingFlow(props: { isModal: boolean }) {
           );
         }}
       </NavStack>
-      <AdvancedConnectSheet onTicketReady={pushConfirm} />
+      <AdvancedConnectSheet onTicketReady={pushConfirm} ready={props.sheetReady} />
     </View>
   );
 }
@@ -243,43 +287,43 @@ function MainTabShell() {
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
 
+  let mirrorGeneration = joinedServer()?.generation;
+  effect(() => {
+    const server = joinedServer();
+    const generation = server?.sync === 'accessDenied' ? undefined : server?.generation;
+    if (mirrorGeneration === generation) return;
+    mirrorGeneration = generation;
+    const routes = untracked(() => chatsNav.routes());
+    const remaining = routes.filter(
+      (route) => route.name !== 'mirror' && route.name !== 'mirrorDetail',
+    );
+    if (remaining.length !== routes.length) chatsNav.setRoutes(remaining);
+  });
+
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
     return [
       {
         title: tr('Chats'),
         icon: 'bubble.left.and.bubble.right',
+        selectedIcon: 'bubble.left.and.bubble.right.fill',
       },
       {
         title: tr('Pending'),
         icon: pending > 0 ? 'tray.full' : 'tray',
+        selectedIcon: pending > 0 ? 'tray.full.fill' : 'tray.fill',
         badge: pending > 0 ? formatCount(pending) : undefined,
       },
       {
         title: tr('Settings'),
         icon: 'gearshape',
+        selectedIcon: 'gearshape.fill',
       },
     ];
   };
 
-  effect(() => {
-    const link = currentDeepLink();
-    if (!link || link.target === 'scan') return;
-    clearDeepLink();
-    if (link.target === 'server') {
-      untracked(() => {
-        if (isPairingModalOpen()) closeAddComputerFlow();
-        const confirmation = { name: 'server', invitation: link.invitation } as const;
-        if (chatsNav.routes().at(-1)?.name === 'server') chatsNav.replace(confirmation);
-        else chatsNav.push(confirmation);
-        selectTab(0);
-      });
-    } else if (link.target === 'chats') selectTab(0);
-    else if (link.target === 'pending') selectTab(1);
-    else if (link.target === 'settings') selectTab(2);
-  });
-
   const handleTabChange = (index: number) => {
+    if (currentDeepLink()?.target === 'session') clearDeepLink();
     hapticSelection();
     if (index === activeTab()) {
       if (index === 0) chatsNav.popToRoot();
@@ -296,12 +340,16 @@ function MainTabShell() {
     hostName,
     session,
   });
-  const observeSession = async (rootId: string, sessionId: string, hostName: string) =>
-    scoped(
+  const observeSession = async (rootId: string, sessionId: string, hostName: string) => {
+    const { session } = await hostQuery<AgentObservation>(
+      'agent',
+      'observe',
+      { sessionId },
       rootId,
-      hostName,
-      (await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, rootId)).session,
     );
+    if (session.id !== sessionId) throw new Error(tr('Could not open the conversation.'));
+    return scoped(rootId, hostName, session);
+  };
 
   let openRequest = 0;
   const openConversation = (
@@ -309,9 +357,17 @@ function MainTabShell() {
     sessionId: string,
     hostName: string,
     known: ScopedSession | undefined,
-    pending?: InboxRoute,
-    stillSelected?: () => boolean,
-    replaceMirror?: MirrorDetail,
+    {
+      pending,
+      stillSelected,
+      replaceMirror,
+      link,
+    }: {
+      pending?: InboxRoute;
+      stillSelected?: () => boolean;
+      replaceMirror?: MirrorDetail;
+      link?: SessionLink;
+    } = {},
   ) => {
     const request = ++openRequest;
     const routes = chatsNav.routes();
@@ -348,15 +404,133 @@ function MainTabShell() {
       }
       if (!current()) return;
       chatsNav.setRoutes([
-        ...(pending ? routes.slice(0, 1) : replaceMirror ? routes.slice(0, -1) : routes),
+        ...(pending || (link && !link.inChat)
+          ? routes.slice(0, 1)
+          : replaceMirror
+            ? routes.slice(0, -1)
+            : routes),
         ...(main && !replaceMirror ? [{ name: 'chat', item: main } as const] : []),
         { name: 'chat', item, main },
       ]);
       selectTab(0);
-    })().catch((cause) => {
-      if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+    })()
+      .catch((cause) => {
+        if (current())
+          showToast(
+            link
+              ? tr('Could not open the conversation.')
+              : cause instanceof Error
+                ? cause.message
+                : String(cause),
+          );
+      })
+      .finally(() => {
+        if (link && currentDeepLink() === link) clearDeepLink();
+      });
+  };
+
+  const followSessionLink = (link: SessionLink) => {
+    const request = ++openRequest;
+    const hosts = savedHosts();
+    const paired = hosts.filter((host) => !host.mirrored && !host.ephemeral);
+    const fail = () => {
+      if (currentDeepLink() !== link) return;
+      clearDeepLink();
+      showToast(tr('Could not open the conversation.'));
+    };
+    if (!paired.length || isPairingModalOpen()) return fail();
+    const tab = tabEpoch;
+    const chats = chatsNav.routes();
+    const inbox = inboxNav.routes();
+    const settings = settingsNav.routes();
+    let disposed = false;
+    const unchanged = () =>
+      !disposed &&
+      !isPairingModalOpen() &&
+      tabEpoch === tab &&
+      chatsNav.routes() === chats &&
+      inboxNav.routes() === inbox &&
+      settingsNav.routes() === settings;
+    const implicit = !link.rootId && hosts.length === 1;
+    const selected = signal(implicit ? paired[0]!.rootId : link.rootId);
+    if (!selected()) {
+      void AlertDialog.show({
+        title: tr('Open Conversation'),
+        presentation: 'actionSheet',
+        actions: [
+          ...paired.map(({ rootId, hostName }) => ({
+            id: rootId,
+            label: hostName + ' · ' + rootId.slice(0, 8),
+          })),
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+        ],
+      }).then(({ action }) => {
+        if (currentDeepLink() !== link) return;
+        if (action && action !== 'cancel') selected.set(action);
+        else clearDeepLink();
+      }, fail);
+    }
+    let openingGeneration: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    cleanup(() => {
+      disposed = true;
+      clearTimeout(timer);
+    });
+    effect(() => {
+      if (currentDeepLink() !== link) return;
+      if (!unchanged() || (openingGeneration === undefined && request !== openRequest))
+        return clearDeepLink();
+      const rootId = selected();
+      if (!rootId) return;
+      const host = hostById(rootId);
+      if (
+        (implicit && savedHosts().length !== 1) ||
+        !host ||
+        host.mirrored ||
+        host.ephemeral ||
+        !paired.some((h) => h.rootId === rootId && h.peerId === host.peerId)
+      )
+        return fail();
+      timer ??= setTimeout(fail, 15_000);
+      const state = hostConnectionState(rootId);
+      if (openingGeneration !== undefined) {
+        if (state.status !== 'connected' || state.connection.generation !== openingGeneration)
+          fail();
+        return;
+      }
+      if (
+        state.status === 'connecting' ||
+        (state.status === 'offline' && state.autoReconnect !== false)
+      )
+        return;
+      if (state.status !== 'connected' || !hasAgentEndpoint(state.connection)) return fail();
+      openingGeneration = state.connection.generation;
+      untracked(() =>
+        openConversation(rootId, link.sessionId, host.hostName, undefined, {
+          link,
+          stillSelected: () => currentDeepLink() === link && unchanged(),
+        }),
+      );
     });
   };
+
+  effect(() => {
+    const link = currentDeepLink();
+    if (!link || link.target === 'scan') return;
+    if (link.target === 'session') return untracked(() => followSessionLink(link));
+    clearDeepLink();
+    if (link.target === 'server') {
+      untracked(() => {
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        const confirmation = { name: 'server', invitation: link.invitation } as const;
+        if (chatsNav.routes().at(-1)?.name === 'server') chatsNav.replace(confirmation);
+        else chatsNav.push(confirmation);
+        selectTab(0);
+      });
+    } else if (link.target === 'chats') selectTab(0);
+    else if (link.target === 'pending') selectTab(1);
+    else if (link.target === 'settings') selectTab(2);
+  });
 
   const openMirrorSession = (ref: SessionRef, replace?: MirrorDetail) => {
     if (activeHostInfo(ref.rootId)) {
@@ -365,9 +539,10 @@ function MainTabShell() {
         ref.sessionId,
         hostById(ref.rootId)?.hostName ?? ref.rootId,
         undefined,
-        undefined,
-        replace && (() => chatsNav.routes().at(-1) === replace),
-        replace,
+        {
+          stillSelected: replace && (() => chatsNav.routes().at(-1) === replace),
+          replaceMirror: replace,
+        },
       );
     } else if (!replace) {
       chatsNav.push({ name: 'mirrorDetail', ref });
@@ -399,6 +574,7 @@ function MainTabShell() {
               return (
                 <ServerEnrollmentScreen
                   invitation={route.invitation}
+                  backLabel={tr('Chats')}
                   close={() => chatsNav.remove(route)}
                 />
               );
@@ -484,8 +660,10 @@ function MainTabShell() {
                   }
                 >
                   <NavPage
+                    style={{ flex: 1 }}
                     title={route.item.session.title}
                     hidesBottomBarWhenPushed
+                    headerShadowVisible={false}
                     header={
                       <ScreenHeader
                         title={route.item.session.title}
@@ -529,14 +707,9 @@ function MainTabShell() {
               <ChatListScreen
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
-                  openConversation(
-                    item.rootId,
-                    item.session.id,
-                    item.hostName,
-                    item,
-                    undefined,
+                  openConversation(item.rootId, item.session.id, item.hostName, item, {
                     stillSelected,
-                  )
+                  })
                 }
               />
             );
@@ -560,15 +733,16 @@ function MainTabShell() {
             if (route.name === 'review') {
               return (
                 <ReviewDetailScreen
+                  active={() => activeTab() === 1 && inboxNav.routes().at(-1) === route}
                   item={route.item}
-                  onBack={() => inboxNav.pop()}
+                  onBack={() => inboxNav.remove(route)}
                   onOpenConversation={(rootId, sessionId, hostName) =>
                     openConversation(
                       rootId,
                       sessionId,
                       hostName,
                       findScopedSession(rootId, sessionId),
-                      route,
+                      { pending: route },
                     )
                   }
                 />
@@ -606,12 +780,20 @@ function MainTabShell() {
                   }
                 />
               );
+            if (route.name === 'serverSettings')
+              return (
+                <ServerSettingsScreen
+                  back={() => settingsNav.pop()}
+                  replace={() => settingsNav.push({ name: 'server' })}
+                />
+              );
             if (route.name === 'server')
               return (
                 <ServerEnrollmentScreen
                   invitation={route.invitation}
                   scan={() => settingsNav.push({ name: 'scan', purpose: 'server' })}
-                  close={() => settingsNav.pop()}
+                  backLabel={joinedServer() ? tr('Maka Server') : tr('Settings')}
+                  close={() => settingsNav.remove(route)}
                 />
               );
 
@@ -619,7 +801,7 @@ function MainTabShell() {
               return (
                 <ComputerSettingsScreen
                   rootId={route.rootId}
-                  onBack={() => settingsNav.pop()}
+                  onBack={() => settingsNav.remove(route)}
                   onOpen={(domain, rootId) =>
                     settingsNav.push({
                       name: 'hostSetting',
@@ -632,7 +814,12 @@ function MainTabShell() {
               );
             }
             if (route.name === 'device') {
-              return <DeviceDetailScreen rootId={route.rootId} onBack={() => settingsNav.pop()} />;
+              return (
+                <DeviceDetailScreen
+                  rootId={route.rootId}
+                  onBack={() => settingsNav.remove(route)}
+                />
+              );
             }
             const active = () =>
               !isPairingModalOpen() && activeTab() === 2 && settingsNav.routes().at(-1) === route;
@@ -742,6 +929,15 @@ function MainTabShell() {
                       }
                     />
                   );
+                case 'channels':
+                  return (
+                    <ChannelsSettingsScreen
+                      rootId={route.rootId}
+                      active={active}
+                      onBack={back}
+                      backLabel={backLabel}
+                    />
+                  );
                 case 'plugins':
                   return (
                     <PluginsSettingsScreen
@@ -835,7 +1031,9 @@ function MainTabShell() {
             return (
               <SettingsRootScreen
                 modelSettingsRevision={modelSettingsRevision()}
-                onOpenServer={() => settingsNav.push({ name: 'server' })}
+                onOpenServer={() =>
+                  settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
+                }
                 onOpenComputer={(rootId) => settingsNav.push({ name: 'computer', rootId })}
                 onOpenDevice={(rootId) => settingsNav.push({ name: 'device', rootId })}
                 onOpenHostSetting={(domain, rootId) =>
@@ -938,96 +1136,178 @@ function MirrorPage(props: {
   open(ref: SessionRef): void;
   live(ref: SessionRef): void;
 }) {
+  const transcriptTitle = signal('');
   effect(() => {
     const ref = props.ref;
     if (ref && props.active() && activeHostInfo(ref.rootId)) untracked(() => props.live(ref));
   });
+  const title = () => {
+    if (props.ref) {
+      return (
+        transcriptTitle() ||
+        findScopedSession(props.ref.rootId, props.ref.sessionId)?.session.title ||
+        hostById(props.ref.rootId)?.hostName ||
+        tr('Offline mirror')
+      );
+    }
+    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline mirror');
+    return tr('Search across computers');
+  };
   return (
     <NavPage
-      title={tr('Maka Server')}
+      style={{ flex: 1 }}
+      title={title()}
       hidesBottomBarWhenPushed
+      headerShadowVisible={false}
       header={
         <ScreenHeader
-          title={tr('Maka Server')}
+          title={title()}
           backLabel={props.ref ? tr('Back') : tr('Chats')}
           onBack={props.back}
         />
       }
     >
-      <ServerMirror rootId={props.rootId} session={() => props.ref ?? null} open={props.open} />
+      <ServerMirror
+        rootId={props.rootId}
+        session={() => props.ref ?? null}
+        open={props.open}
+        onTitle={(next) => transcriptTitle.set(next)}
+      />
     </NavPage>
+  );
+}
+
+const LaunchMark = nativeComponent('MakaLaunchMark', { props: [] });
+
+function LaunchSurface() {
+  const visible = signal(true);
+  const fade = createMotion();
+  effect(() => {
+    if (!isBootstrapped()) return;
+    void fade.play('fadeOut', { duration: motion.fast }).then(() => visible.set(false));
+  });
+  return (
+    <If when={visible()}>
+      <LaunchMark
+        accessibilityElementsHidden
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          pointerEvents: 'none',
+          backgroundColor: token('canvas'),
+          ...fade.style,
+        }}
+      />
+    </If>
   );
 }
 
 export function App() {
   const insets = safeAreaInsets();
+  const pairingModalPresented = signal(false);
+  effect(() => {
+    if (!isPairingModalOpen() || !hasPairedHosts()) pairingModalPresented.set(false);
+  });
   startHostPool();
   startSessionsStore();
   startInboxStore();
 
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
-      <If
-        when={isBootstrapped()}
-        else={<View style={{ flex: 1, backgroundColor: token('canvas') }} />}
-      >
+      <If when={isBootstrapped()}>
         <View style={{ flex: 1 }}>
           <If when={hostBootstrapError()}>
             <View style={{ paddingTop: insets().top + 16 }}>
               <BannerNotice tone="destructive" title={hostBootstrapError()!} />
             </View>
           </If>
-          <If when={hasPairedHosts()}>
+          <If
+            when={hasPairedHosts()}
+            else={
+              <View style={{ flex: 1 }}>
+                <OnboardingFlow isModal={false} />
+              </View>
+            }
+          >
             <View style={{ flex: 1 }}>
               <MainTabShell />
             </View>
-          </If>
-          <If when={!hasPairedHosts() || isPairingModalOpen()}>
-            <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}>
-              <OnboardingFlow isModal={hasPairedHosts()} />
-            </View>
+            <Dialog
+              open={isPairingModalOpen()}
+              presentation="fullScreen"
+              animation={reduceMotion() ? 'none' : 'slide'}
+              accessibilityLabel={tr('Add Computer')}
+              closeOnEscape={!isPairingBusy()}
+              onOpen={() => pairingModalPresented.set(true)}
+              onClose={() => pairingModalPresented.set(false)}
+              onOpenChange={({ open }) => {
+                if (!open) closeAddComputerFlow();
+              }}
+              style={{ flex: 1, backgroundColor: token('canvas') }}
+            >
+              <OnboardingFlow isModal sheetReady={() => !isAvailable || pairingModalPresented()} />
+              <If when={isPairingModalOpen()}>
+                <ToastOverlay />
+              </If>
+            </Dialog>
           </If>
         </View>
       </If>
 
-      <Overlay
-        style={{
-          position: 'absolute',
-          left: 0,
-          right: 0,
-          top: 0,
-          alignItems: 'center',
-          paddingTop: insets().top + 8,
-          pointerEvents: 'box-none',
-        }}
-      >
-        <ToastStack placement="topCenter" style={{ width: 320 }}>
-          <If when={currentToastMessage()}>
-            <Toast
-              onDismissRequest={dismissToast}
-              style={{
-                borderRadius: 14,
-                borderCurve: 'continuous',
-                backgroundColor: token('surface-elevated'),
-                paddingHorizontal: 16,
-                paddingVertical: 12,
-              }}
-            >
-              <View onPress={dismissToast}>
-                <Text
-                  style={{
-                    ...type.subheadlineMedium,
-                    color: token('foreground'),
-                    textAlign: 'center',
-                  }}
-                >
-                  {currentToastMessage()}
-                </Text>
-              </View>
-            </Toast>
-          </If>
-        </ToastStack>
-      </Overlay>
+      <If when={platform.os === 'ios'}>
+        <LaunchSurface />
+      </If>
+
+      <If when={!(hasPairedHosts() && isPairingModalOpen())}>
+        <ToastOverlay />
+      </If>
     </View>
+  );
+}
+
+function ToastOverlay() {
+  const insets = safeAreaInsets();
+  return (
+    <Overlay
+      style={{
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        top: 0,
+        alignItems: 'center',
+        paddingTop: insets().top + 8,
+        pointerEvents: 'box-none',
+      }}
+    >
+      <ToastStack placement="topCenter" style={{ width: 320 }}>
+        <If when={currentToastMessage()}>
+          <Toast
+            onDismissRequest={dismissToast}
+            style={{
+              borderRadius: 14,
+              borderCurve: 'continuous',
+              backgroundColor: token('surface-elevated'),
+              paddingHorizontal: 16,
+              paddingVertical: 12,
+            }}
+          >
+            <View onPress={dismissToast}>
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  color: token('foreground'),
+                  textAlign: 'center',
+                }}
+              >
+                {currentToastMessage()}
+              </Text>
+            </View>
+          </Toast>
+        </If>
+      </ToastStack>
+    </Overlay>
   );
 }

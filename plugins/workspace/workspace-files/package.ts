@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.workspace-files',
   displayName: 'Workspace files',
+  icon: 'folder',
   description: 'Read and modify files within granted workspace access.',
   application: {
     host: native(sdk.nativeImplementations.workspaceFiles),

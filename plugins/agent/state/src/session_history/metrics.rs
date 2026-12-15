@@ -90,8 +90,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<CurrentModelContext>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.data
-                .query(ReadCurrentContext(self.clone(), cut.clone()))
+            self.query_hot(ReadCurrentContext(self.clone(), cut.clone()))
         })
         .await
     }
@@ -102,7 +101,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<SessionModelMetrics>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.data.query(ReadMetrics(self.clone(), cut.clone()))
+            self.query_hot(ReadMetrics(self.clone(), cut.clone()))
         })
         .await
     }
@@ -112,7 +111,7 @@ impl SessionHistory {
         stop: Option<&CancellationToken>,
     ) -> Result<Option<ModelCalibrationSample>, StoreError> {
         run_with_snapshot_rebuild(stop, || {
-            self.data.query(ReadCalibration(self.clone(), cut.clone()))
+            self.query_hot(ReadCalibration(self.clone(), cut.clone()))
         })
         .await
     }
@@ -142,6 +141,7 @@ pub struct ModelRequestTraceFinished {
     pub at: UnixMillis,
     pub outcome: Outcome,
     pub usage: ModelUsage,
+    pub model_time_ms: Option<u64>,
     pub diagnostic: Option<String>,
 }
 
@@ -189,23 +189,27 @@ pub struct ModelRequestContextTrace {
 }
 
 impl HistoryDataSource {
-    /// Usage of the main model attempts in a single live-history Run.
+    /// Usage of the main model attempts in a single Run.
     pub async fn main_model_usage(
         &self,
         run: RunId,
+        stop: Option<&CancellationToken>,
     ) -> Result<(Option<ModelUsage>, Option<PromptCacheUsage>), StoreError> {
         match self {
             Self::Live { history, cut } => {
                 history
-                    .data
-                    .query(ReadMainModelUsage(
+                    .query_hot(ReadMainModelUsage(
                         history.namespace.clone(),
                         cut.clone(),
                         run,
                     ))
                     .await
             }
-            Self::Snapshot(_) => Ok((None, None)),
+            Self::Snapshot(snapshot) => {
+                snapshot
+                    .query_main_model_usage(ReadSnapshotMainModelUsage(snapshot.clone(), run), stop)
+                    .await
+            }
         }
     }
 
@@ -229,7 +233,7 @@ impl HistoryDataSource {
     ) -> Result<ModelRequestTracePage, StoreError> {
         let query = ReadRequestTraces(self.clone(), run, after, limit);
         match self {
-            Self::Live { history, .. } => match history.data.query(query).await? {
+            Self::Live { history, .. } => match history.query_hot(query).await? {
                 IndexedRead::Ready(page) => Ok(page),
                 IndexedRead::NeedsRebuild(_) => Err(invalid(
                     "live request traces unexpectedly requested snapshot rebuild",
@@ -237,6 +241,67 @@ impl HistoryDataSource {
             },
             Self::Snapshot(snapshot) => snapshot.query_request_traces(query, stop).await,
         }
+    }
+}
+
+struct MainModelUsageAccumulator {
+    seen: bool,
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+impl MainModelUsageAccumulator {
+    fn new() -> Self {
+        Self {
+            seen: false,
+            input: Some(0),
+            output: Some(0),
+            cache_read: Some(0),
+            cache_write: Some(0),
+            reasoning: Some(0),
+        }
+    }
+
+    fn push(&mut self, usage: &ModelUsage, cache_read_reported: bool) {
+        self.seen = true;
+        let sum = |total: Option<u64>, next: Option<u64>| {
+            total.zip(next).and_then(|(a, b)| a.checked_add(b))
+        };
+        self.input = sum(self.input, usage.input_tokens);
+        self.output = sum(self.output, usage.output_tokens);
+        let valid_read = usage
+            .cache_read_tokens
+            .filter(|&value| usage.input_tokens.is_some_and(|input| value <= input))
+            .filter(|&value| value != 0 || cache_read_reported);
+        self.cache_read = sum(self.cache_read, valid_read);
+        self.cache_write = sum(self.cache_write, usage.cache_write_tokens);
+        self.reasoning = sum(self.reasoning, usage.reasoning_tokens);
+    }
+
+    fn finish(self) -> (Option<ModelUsage>, Option<PromptCacheUsage>) {
+        if !self.seen {
+            return (None, None);
+        }
+        let cache = self
+            .input
+            .zip(self.cache_read)
+            .and_then(|(i, r)| PromptCacheUsage::new(i, r));
+        let tokens = (self.input.is_some()
+            || self.output.is_some()
+            || self.cache_read.is_some()
+            || self.cache_write.is_some()
+            || self.reasoning.is_some())
+        .then_some(ModelUsage {
+            input_tokens: self.input,
+            output_tokens: self.output,
+            cache_read_tokens: self.cache_read,
+            cache_write_tokens: self.cache_write,
+            reasoning_tokens: self.reasoning,
+        });
+        (tokens, cache)
     }
 }
 
@@ -253,7 +318,8 @@ impl Query for ReadMainModelUsage {
         };
         let mut statement = c.prepare_cached(
             "SELECT r.input,r.cache_read,
-                json_extract(maka_content_text(b.payload,b.encoding),'$.fact.protocol.cacheReadReported'), r.output
+                json_extract(maka_content_text(b.payload,b.encoding),'$.fact.protocol.cacheReadReported'),
+                r.output,r.cache_write,r.reasoning
              FROM agent_session_history h INDEXED BY agent_session_history_run
              JOIN agent_usage_calls u ON u.request='model:'||h.run||':'||h.attempt
                   AND u.admission_sequence=h.sequence
@@ -263,7 +329,7 @@ impl Query for ReadMainModelUsage {
              LEFT JOIN agent_facts f ON r.cache_read=0 AND f.sequence=r.sequence
              LEFT JOIN contents b ON b.id=f.body_content_id
              WHERE h.namespace_id=?1 AND h.run=?2 AND h.sequence<=?3
-               AND h.kind='model_attempt_prepared' AND u.purpose=?4",
+               AND h.kind='model_attempt_prepared' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND u.purpose=?4",
         )?;
         let mut rows = statement.query(params![
             namespace_id,
@@ -271,34 +337,169 @@ impl Query for ReadMainModelUsage {
             sql::bind_u64(cut.through_sequence)?,
             serde_json::to_string(&ModelPurpose::Main)?,
         ])?;
-        let (mut input, mut output, mut read) = (Some(0u64), Some(0u64), Some(0u64));
-        let mut seen = false;
+        let mut acc = MainModelUsageAccumulator::new();
         while let Some(row) = rows.next()? {
-            seen = true;
-            let attempt_input = counter(row.get(0)?)?;
-            let attempt_read = counter(row.get(1)?)?;
-            let attempt_output = counter(row.get(3)?)?;
-            let sum =
-                |total: Option<u64>, next| total.zip(next).and_then(|(a, b)| a.checked_add(b));
-            input = sum(input, attempt_input);
-            output = sum(output, attempt_output);
-            read = sum(
-                read,
-                attempt_read.filter(|value| Some(*value) <= attempt_input),
-            );
-            if attempt_read == Some(0) && row.get::<_, Option<bool>>(2)? != Some(true) {
-                read = None;
+            let usage = ModelUsage {
+                input_tokens: counter(row.get(0)?)?,
+                output_tokens: counter(row.get(3)?)?,
+                cache_read_tokens: counter(row.get(1)?)?,
+                cache_write_tokens: counter(row.get(4)?)?,
+                reasoning_tokens: counter(row.get(5)?)?,
+            };
+            let cache_read_reported = row.get::<_, Option<bool>>(2)? == Some(true);
+            acc.push(&usage, cache_read_reported);
+        }
+        Ok(acc.finish())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReadSnapshotMainModelUsage(Snapshot, RunId);
+impl Query for ReadSnapshotMainModelUsage {
+    type Output = IndexedRead<(Option<ModelUsage>, Option<PromptCacheUsage>)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Self(snapshot, run) = self;
+        let bound = match snapshot_bound(c, &snapshot) {
+            Ok(bound) => bound,
+            Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                return Ok(IndexedRead::NeedsRebuild(snapshots));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        };
+        let mut statement = c.prepare_cached(
+            "SELECT entry_json,fact_kind,model_json FROM agent_history_snapshot_entries
+             INDEXED BY agent_history_snapshot_run
+             WHERE snapshot=? AND kind='fact' AND run=? AND sequence<=?
+               AND fact_kind IN ('step_prepared','proactive_summary_prepared','model_attempt_prepared','model_closed')
+             ORDER BY sequence,ordinal",
+        )?;
+        let mut rows = statement.query(params![
+            snapshot.id().to_string(),
+            run.to_string(),
+            sql::bind_u64(bound)?,
+        ])?;
+        let mut step_purposes =
+            std::collections::BTreeMap::<StepId, (u64, u64, ModelPurpose)>::new();
+        let mut seen_attempts = std::collections::BTreeSet::<ModelAttemptId>::new();
+        let mut attempts = Vec::<(ModelAttemptId, StepId, u64, u64)>::new();
+        let mut closures = std::collections::BTreeMap::<
+            ModelAttemptId,
+            (u64, u64, Option<StepId>, ModelUsage, bool),
+        >::new();
+        while let Some(row) = rows.next()? {
+            let entry_raw: String = row.get(0)?;
+            let fact_kind: String = row.get(1)?;
+            let model_raw: Option<String> = row.get(2)?;
+            let Entry::Fact {
+                run: actual_run,
+                sequence,
+                admission_sequence,
+                revision,
+                step,
+                attempt,
+                ..
+            } = serde_json::from_str(&entry_raw)?
+            else {
+                return Err(invalid(
+                    "main model usage snapshot source is not an original fact",
+                ));
+            };
+            if actual_run != run
+                || sequence == 0
+                || sequence > bound
+                || revision == 0
+                || admission_sequence == 0
+                || admission_sequence > sequence
+            {
+                return Err(invalid(
+                    "main model usage snapshot fact is outside its actual source cut",
+                ));
+            }
+            match fact_kind.as_str() {
+                "step_prepared" | "proactive_summary_prepared" => {
+                    let step =
+                        step.ok_or_else(|| invalid("main model usage preparation missing Step"))?;
+                    if step_purposes.contains_key(&step) {
+                        continue;
+                    }
+                    let ModelMetadata::Prepared { accounting, .. } =
+                        serde_json::from_str(&model_raw.ok_or_else(|| {
+                            invalid("main model usage copied request metadata is not complete")
+                        })?)?
+                    else {
+                        return Err(invalid("main model usage missing copied preparation"));
+                    };
+                    accounting.validate().map_err(invalid)?;
+                    step_purposes.insert(step, (sequence, admission_sequence, accounting.purpose));
+                }
+                "model_attempt_prepared" => {
+                    let step = step.ok_or_else(|| invalid("main model usage missing Step"))?;
+                    let attempt =
+                        attempt.ok_or_else(|| invalid("main model usage missing Attempt"))?;
+                    if !seen_attempts.insert(attempt) {
+                        return Err(invalid("main model usage duplicate attempt preparation"));
+                    }
+                    attempts.push((attempt, step, sequence, admission_sequence));
+                }
+                "model_closed" => {
+                    let attempt = attempt
+                        .ok_or_else(|| invalid("main model usage closure missing Attempt"))?;
+                    let ModelMetadata::Closed {
+                        usage,
+                        cache_read_reported,
+                        ..
+                    } = serde_json::from_str(&model_raw.ok_or_else(|| {
+                        invalid("main model usage copied closure metadata is missing")
+                    })?)?
+                    else {
+                        return Err(invalid("main model usage invalid copied closure"));
+                    };
+                    closures.insert(
+                        attempt,
+                        (
+                            sequence,
+                            admission_sequence,
+                            step,
+                            usage,
+                            cache_read_reported,
+                        ),
+                    );
+                }
+                _ => {}
             }
         }
-        let cache = input
-            .zip(read)
-            .and_then(|(i, r)| PromptCacheUsage::new(i, r));
-        let tokens = (seen && (input.is_some() || output.is_some())).then_some(ModelUsage {
-            input_tokens: input,
-            output_tokens: output,
-            ..Default::default()
-        });
-        Ok((tokens, cache))
+        let mut acc = MainModelUsageAccumulator::new();
+        for (attempt, step, prepared_seq, prepared_admission) in attempts {
+            let &(prep_seq, prep_admission, purpose) =
+                step_purposes.get(&step).ok_or_else(|| {
+                    invalid("main model usage copied request metadata is not complete")
+                })?;
+            if prep_seq > prepared_seq || prep_admission != prepared_admission {
+                return Err(invalid(
+                    "main model usage step preparation differs from attempt",
+                ));
+            }
+            if purpose != ModelPurpose::Main {
+                continue;
+            }
+            match closures.get(&attempt) {
+                Some((closed_seq, closed_admission, closed_step, usage, cache_read_reported)) => {
+                    if *closed_seq <= prepared_seq
+                        || *closed_admission != prepared_admission
+                        || *closed_step != Some(step)
+                    {
+                        return Err(invalid(
+                            "main model usage closure differs from its original attempt",
+                        ));
+                    }
+                    acc.push(usage, *cache_read_reported);
+                }
+                None => {
+                    acc.push(&ModelUsage::default(), false);
+                }
+            }
+        }
+        Ok(IndexedRead::Ready(acc.finish()))
     }
 }
 
@@ -339,6 +540,7 @@ impl Query for ReadRequestTraces {
                           AND u.run=h.run AND u.admission_sequence=h.sequence
                      WHERE h.namespace_id=?1 AND h.run=?2
                        AND h.kind IN ('model_attempt_prepared','proactive_summary_prepared')
+                       AND h.kind NOT IN ('cell','external_task_observed','external_effect')
                        AND h.sequence>?3 AND h.sequence<=?4 ORDER BY h.sequence LIMIT ?5",
                     )?;
                     let mut rows = statement.query(params![
@@ -375,6 +577,7 @@ impl Query for ReadRequestTraces {
                                     at: closed.at,
                                     outcome: closed.outcome,
                                     usage: closed.usage,
+                                    model_time_ms: closed.model_time_ms,
                                     diagnostic,
                                 })
                             })
@@ -463,7 +666,11 @@ impl Query for ReadRequestTraces {
                     let finished = copied_closed(c, snapshot, bound, &original, "model_closed")?
                         .map(|(closed, evidence)| {
                             let ModelMetadata::Closed {
-                                at, outcome, usage, ..
+                                at,
+                                outcome,
+                                usage,
+                                model_time_ms,
+                                ..
                             } = evidence
                             else {
                                 return Err(invalid("request trace invalid copied closure"));
@@ -477,6 +684,7 @@ impl Query for ReadRequestTraces {
                                 at,
                                 outcome,
                                 usage,
+                                model_time_ms,
                                 diagnostic,
                             })
                         })
@@ -725,7 +933,7 @@ fn live(
         Selection::LatestSuccess => "model_closed",
         Selection::LatestRequest => "model_attempt_prepared",
     };
-    let mut statement = c.prepare_cached("SELECT c.admission_sequence,h.run,h.step,h.attempt,(SELECT p.fact_id FROM agent_session_history p WHERE p.namespace_id=h.namespace_id AND p.sequence=c.admission_sequence AND p.run=h.run AND p.step=h.step AND p.attempt=h.attempt AND p.kind IN ('model_attempt_prepared','proactive_summary_prepared')),c.request,c.source,c.kind,c.namespace_id,c.run,c.purpose,c.origin_json FROM agent_session_history h INDEXED BY agent_session_history_kind LEFT JOIN agent_usage_calls c ON c.request='model:'||h.run||':'||h.attempt WHERE h.namespace_id=? AND h.kind=? AND h.sequence<=? AND h.admission_sequence>? ORDER BY h.sequence DESC")?;
+    let mut statement = c.prepare_cached("SELECT c.admission_sequence,h.run,h.step,h.attempt,(SELECT p.fact_id FROM agent_session_history p WHERE p.namespace_id=h.namespace_id AND p.sequence=c.admission_sequence AND p.run=h.run AND p.step=h.step AND p.attempt=h.attempt AND p.kind IN ('model_attempt_prepared','proactive_summary_prepared')),c.request,c.source,c.kind,c.namespace_id,c.run,c.purpose,maka_content_text(c.origin_json,c.origin_encoding) FROM agent_session_history h INDEXED BY agent_session_history_kind LEFT JOIN agent_usage_calls c ON c.request='model:'||h.run||':'||h.attempt WHERE h.namespace_id=? AND h.kind=? AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.sequence<=? AND h.admission_sequence>? ORDER BY h.sequence DESC")?;
     let mut rows = statement.query(params![
         namespace_id,
         kind,
@@ -801,7 +1009,7 @@ fn live(
         if !accepted(selection, &closed) {
             continue;
         }
-        let step_sequence: u64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='step_prepared' AND sequence<=? ORDER BY sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),sql::bind_u64(prepared)?],|r|sql::read_u64(r,0))?;
+        let step_sequence: u64 = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run WHERE namespace_id=? AND run=? AND step=? AND kind='step_prepared' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? ORDER BY sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),sql::bind_u64(prepared)?],|r|sql::read_u64(r,0))?;
         let item = sql::item(c, &history.namespace, cut, step_sequence)?
             .ok_or_else(|| invalid("metrics original StepPrepared is missing"))?;
         let Fact::StepPrepared {
@@ -887,7 +1095,7 @@ fn live_closed(
          LEFT JOIN contents b ON b.id=f.body_content_id
          LEFT JOIN agent_usage_results r ON r.request=?1 AND r.sequence=h.sequence
          WHERE h.namespace_id=?2 AND h.run=?3 AND h.step=?4
-           AND h.kind='model_closed' AND h.attempt=?5 AND h.sequence<=?6
+           AND h.kind='model_closed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=?5 AND h.sequence<=?6
          ORDER BY h.sequence DESC LIMIT 1",
             params![
                 request,
@@ -991,7 +1199,7 @@ fn live_model_time(
     else {
         return Ok(None);
     };
-    let row:Option<(String,u32,i64)>=c.query_row("SELECT f.id,f.schema_version,f.at FROM agent_session_history h INDEXED BY agent_session_history_run LEFT JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind=? AND h.attempt=? AND h.sequence<=? ORDER BY h.sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),kind,attempt.to_string(),sql::bind_u64(cut.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let row:Option<(String,u32,i64)>=c.query_row("SELECT f.id,f.schema_version,f.at FROM agent_session_history h INDEXED BY agent_session_history_run LEFT JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run WHERE h.namespace_id=? AND h.run=? AND h.step=? AND h.kind=? AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=? AND h.sequence<=? ORDER BY h.sequence LIMIT 1",params![namespace_id,run.to_string(),step.to_string(),kind,attempt.to_string(),sql::bind_u64(cut.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     row.map(|(id, schema, at)| {
         let _: FactId = sql::identity(id)?;
         if schema != SCHEMA_VERSION || at < 0 {
@@ -1160,6 +1368,7 @@ fn copied(
                     at,
                     usage,
                     model_time_ms,
+                    ..
                 } if at.0 >= 0 => Ok(Closed {
                     model_time_ms,
                     sequence: key.sequence,
@@ -1266,7 +1475,7 @@ fn changes(
        AND NOT (h.kind='model_attempt_admitted' AND EXISTS(
            SELECT 1 FROM agent_session_history p INDEXED BY agent_session_history_run
            WHERE p.namespace_id=h.namespace_id AND p.run=h.run AND p.step=h.step
-             AND p.attempt=h.attempt AND p.kind='proactive_summary_prepared'))) OR h.kind IN ('tool_result_accepted','local_tool_returned','host_tool_result_recorded','external_task_observed','external_effect','cell','tools_loaded') THEN 1 ELSE 0 END),0),coalesce(max(h.kind='context_compacted'),0) FROM agent_session_history h WHERE h.namespace_id=?1 AND h.sequence>?2 AND h.sequence<=?3 AND h.admission_sequence>?4",params![namespace_id,sql::bind_u64(after)?,sql::bind_u64(cut.through_sequence)?,sql::bind_u64(segment.after_admission)?,run,step,attempt],|r|Ok((r.get(0)?,r.get(1)?)))?,
+             AND p.attempt=h.attempt AND p.kind='proactive_summary_prepared' AND p.kind NOT IN ('cell','external_task_observed','external_effect')))) OR h.kind IN ('tool_result_accepted','local_tool_returned','host_tool_result_recorded','external_task_observed','external_effect','cell','tools_loaded') THEN 1 ELSE 0 END),0),coalesce(max(h.kind='context_compacted'),0) FROM agent_session_history h WHERE h.namespace_id=?1 AND h.sequence>?2 AND h.sequence<=?3 AND h.admission_sequence>?4",params![namespace_id,sql::bind_u64(after)?,sql::bind_u64(cut.through_sequence)?,sql::bind_u64(segment.after_admission)?,run,step,attempt],|r|Ok((r.get(0)?,r.get(1)?)))?,
             None => (false, false),
         },
         HistoryDataSource::Snapshot(snapshot)=>{
@@ -1376,7 +1585,7 @@ fn latest_checkpoint(
             else {
                 return Ok(None);
             };
-            let sequence: Option<u64> = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='context_compacted' AND sequence<=? AND admission_sequence>? ORDER BY sequence DESC LIMIT 1", params![namespace_id, sql::bind_u64(cut.through_sequence)?, sql::bind_u64(segment.after_admission)?], |row| sql::read_u64(row, 0)).optional()?;
+            let sequence: Option<u64> = c.query_row("SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='context_compacted' AND kind NOT IN ('cell','external_task_observed','external_effect') AND sequence<=? AND admission_sequence>? ORDER BY sequence DESC LIMIT 1", params![namespace_id, sql::bind_u64(cut.through_sequence)?, sql::bind_u64(segment.after_admission)?], |row| sql::read_u64(row, 0)).optional()?;
             sequence
                 .map(|sequence| sql::item(c, &history.namespace, cut, sequence))
                 .transpose()

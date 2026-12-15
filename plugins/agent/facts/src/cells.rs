@@ -32,6 +32,51 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_interruption_does_not_settle_an_admitted_child_without_a_receipt() {
+        let cell = CellId::new();
+        let operation = Uuid::new_v4();
+        let content = ContentRef {
+            digest: crate::artifact::content_digest(b"fixture"),
+            bytes: 7,
+        };
+        let mut view = CellView::started(&CellEvent::Started {
+            cell,
+            owner: CellOwner::Standalone {
+                session: "cell-test".into(),
+            },
+            source: content.clone(),
+        })
+        .unwrap();
+        view.apply(&CellEvent::ChildPrepared {
+            cell,
+            operation,
+            name: "Shell".into(),
+            semantics: ToolSemantics::Parallel,
+            input: content.clone(),
+            resources: vec![],
+        })
+        .unwrap();
+        view.apply(&CellEvent::ChildAdmitted { cell, operation })
+            .unwrap();
+        view.apply(&CellEvent::Interrupted {
+            cell,
+            report: content,
+        })
+        .unwrap();
+
+        assert!(matches!(view.status, CellStatus::Interrupted { .. }));
+        assert!(view.children[&operation].admitted);
+        assert!(!view.children[&operation].known());
+        assert!(view.blocks_effect_admission());
+        assert!(!view.physical_cleanup_confirmed());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CellTransitionError {
     #[error("{0}")]
@@ -508,6 +553,14 @@ impl CellView {
                 .values()
                 .all(CellChild::physical_cleanup_confirmed)
     }
+    pub fn settled_for_cancellation(&self) -> bool {
+        !matches!(self.status, CellStatus::Running)
+            && self.vm_uncertainty.is_none()
+            && self
+                .children
+                .values()
+                .all(|child| child.known() && child.cleanup_terminal())
+    }
     pub fn has_unsettled_effects(&self) -> bool {
         !self.physical_cleanup_confirmed()
             || self.children.values().any(|child| !child.known())
@@ -519,7 +572,9 @@ impl CellView {
         }
         match terminal {
             Some(Terminal::Completed) => self.settlement_pending(),
-            Some(Terminal::Cancelled | Terminal::Failed) => self.has_unsettled_effects(),
+            Some(Terminal::Cancelled | Terminal::Failed) => {
+                self.has_unsettled_effects() && !self.settled_for_cancellation()
+            }
             None => self.pending(),
         }
     }
@@ -996,6 +1051,17 @@ impl CellChild {
                 })
             )
     }
+    pub fn cleanup_terminal(&self) -> bool {
+        self.physical_cleanup_confirmed()
+            || matches!(
+                self.reply.as_ref().map(|reply| &reply.receipt),
+                Some(Receipt::Recorded {
+                    outcome: OperationOutcome::Returned { .. }
+                        | OperationOutcome::NotExecuted { .. },
+                    cleanup: OperationCleanup::Failed { .. },
+                })
+            )
+    }
     pub fn known(&self) -> bool {
         self.rejected.is_some()
             || self
@@ -1109,6 +1175,12 @@ pub enum CellOutput {
     },
     Image {
         image: crate::tool_output::ImageOutput,
+    },
+    Audio {
+        audio: crate::tool_output::AudioOutput,
+    },
+    Video {
+        video: crate::tool_output::VideoOutput,
     },
     Media {
         content: crate::capability::ContentBlock,

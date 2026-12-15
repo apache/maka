@@ -18,7 +18,8 @@
  */
 
 import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
-import type { RootInfo as NativeRootInfo } from 'maka/host';
+import type { RootInfo as NativeRootInfo, WslEnvironmentInfo } from 'maka/host';
+export type { WslEnvironmentInfo };
 
 export type ScopedSessionRef = Readonly<{
   rootId: string;
@@ -33,12 +34,15 @@ export type RootConnectionState =
   | 'reconnecting'
   | 'offline';
 
-export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state'> & {
-  kind: 'local' | 'remote';
+export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state' | 'serverConnectFailure'> & {
+  kind: 'local' | 'wsl' | 'remote';
   state?: RootConnectionState;
   rttMs?: number | null;
   lastError?: string | null;
+  serverConnectFailure?: string | null;
+  wslDistro?: string | null;
 };
+
 export function creationTarget(roots: readonly RootInfo[], selectedRootId: string | undefined) {
   return selectedRootId === undefined
     ? roots.find(({ kind }) => kind === 'local')
@@ -56,8 +60,13 @@ export type CatalogSession = Pick<
       | 'archived'
       | 'hasActiveChildren'
       | 'hasUnread'
+      | 'tailMessageId'
+      | 'lastReadMessageId'
+      | 'lastRunTerminal'
       | 'appliedRole'
       | 'backend'
+      | 'parentSessionId'
+      | 'ancestorIds'
     >
   >;
 export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {

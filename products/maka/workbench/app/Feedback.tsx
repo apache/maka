@@ -338,7 +338,7 @@ export function Toaster(props: {
           style={{
             paddingHorizontal: 6,
             paddingVertical: 1,
-            borderRadius: 999,
+            borderRadius: radius(PILL),
             backgroundColor: C.cardRaised,
             flexShrink: 0,
           }}

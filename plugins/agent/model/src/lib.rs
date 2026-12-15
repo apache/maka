@@ -34,6 +34,7 @@ pub use maka_agent_facts::model::request::RequestCompression;
 pub use maka_agent_facts::model::request::ToolChoiceMode;
 pub mod adapters;
 mod conversation;
+pub mod image_generation;
 mod network;
 pub mod reasoning;
 pub use conversation::Conversation;
@@ -61,7 +62,13 @@ pub struct ProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
     #[serde(skip)]
+    pub connection_id: Option<String>,
+    #[serde(skip)]
     pub capabilities: maka_agent_facts::configuration::ModelCapabilities,
+    #[serde(skip)]
+    pub input_modalities: maka_agent_facts::configuration::InputModalities,
+    #[serde(skip)]
+    pub media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_input: Option<maka_agent_facts::configuration::ImageInput>,
     #[serde(skip)]
@@ -101,7 +108,9 @@ impl ProviderConfig {
         use maka_agent_facts::tools::ProviderToolProtocol;
         maka_agent_facts::tools::ModelToolContext {
             model: self.model.clone(),
+            connection_id: self.connection_id.clone(),
             capabilities: self.capabilities,
+            input_modalities: self.input_modalities,
             provider_tools: match self.kind {
                 ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
                 ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
@@ -166,6 +175,7 @@ impl ModelRequest {
                 headers: self.provider.headers,
                 body_overlay: self.provider.body_overlay,
                 request_compression: self.provider.request_compression,
+                media_transport: self.provider.media_transport,
             },
             prompt: self.prompt,
             tools: self.tools,

@@ -49,10 +49,19 @@ pub struct HostPeerTransport {
     admission: Admission,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Admission {
     PairingWindow,
-    ExistingGrant,
+    #[cfg(feature = "relay-server")]
+    Directory(Arc<DirectoryAdmission>),
+}
+
+#[cfg(feature = "relay-server")]
+struct DirectoryAdmission {
+    client: crate::maka_server::MakaServerClient,
+    token: String,
+    root_id: crate::maka_server::RegisteredRootId,
+    host_peer_id: crate::maka_server::ServerPeerId,
 }
 
 impl HostPeerTransport {
@@ -81,10 +90,24 @@ impl HostPeerTransport {
         self
     }
 
-    /// Directory enrollment grants access before dialing, so no pairing window is needed.
-    pub fn require_existing_grant(mut self) -> Self {
-        self.admission = Admission::ExistingGrant;
-        self
+    #[cfg(feature = "relay-server")]
+    pub fn require_directory_grant(
+        mut self,
+        client: crate::maka_server::MakaServerClient,
+        token: String,
+    ) -> Result<Self> {
+        self.admission = Admission::Directory(Arc::new(DirectoryAdmission {
+            client,
+            token,
+            root_id: self.host.root_id().parse()?,
+            host_peer_id: self
+                .host
+                .device_identity()
+                .public_key()
+                .to_string()
+                .try_into()?,
+        }));
+        Ok(self)
     }
 
     /// Reuse the registered Host endpoint and its authenticated identity for outbound calls.
@@ -208,7 +231,7 @@ impl HostPeerTransport {
                         let peer = peer_id.clone();
                         let transport = conn.clone();
                         let host = self.host.clone();
-                        let admission = self.admission;
+                        let admission = self.admission.clone();
                         if matches!(admission, Admission::PairingWindow) {
                             let sas = export_sas(&conn, &self.peer.local_key, &client_key)?;
                             let observation = self.host.peer_handshake_observation(peer_id.clone(), sas.clone());
@@ -320,10 +343,35 @@ async fn serve_connection(
     admission: Admission,
     deadline: Instant,
 ) {
-    if matches!(admission, Admission::ExistingGrant) {
-        match host.has_peer_access(peer_id).await {
-            Ok(true) => serve_streams(&conn, peer_id, ingress).await,
-            Ok(false) => conn.close(
+    #[cfg(feature = "relay-server")]
+    if let Admission::Directory(directory) = &admission {
+        use maka_host_runtime::application::host::DirectoryPeerAccess;
+        match host.directory_peer_access(peer_id).await {
+            Ok(DirectoryPeerAccess::Granted) => serve_streams(&conn, peer_id, ingress).await,
+            Ok(DirectoryPeerAccess::RosterDenied { locally_blocked }) => {
+                // For stale roster entries, whether we contact Server must not reveal local policy.
+                let active = tokio::select! {
+                    _ = conn.closed() => return,
+                    active = directory.verify(peer_id) => active,
+                };
+                let (code, reason): (u32, &[u8]) = if active
+                    && locally_blocked
+                    && matches!(
+                        host.directory_peer_access(peer_id).await,
+                        Ok(DirectoryPeerAccess::RosterDenied {
+                            locally_blocked: true
+                        })
+                    ) {
+                    (
+                        crate::peer::LOCAL_ACCESS_BLOCKED_CODE,
+                        b"local access blocked",
+                    )
+                } else {
+                    (PEER_ACCESS_REVOKED_CODE, b"peer has no directory grant")
+                };
+                conn.close(code.into(), reason);
+            }
+            Ok(DirectoryPeerAccess::NoGrant) => conn.close(
                 PEER_ACCESS_REVOKED_CODE.into(),
                 b"peer has no directory grant",
             ),
@@ -334,6 +382,7 @@ async fn serve_connection(
         }
         return;
     }
+    let _ = admission;
     let streams = serve_streams(&conn, peer_id, ingress);
     tokio::pin!(streams);
     let granted = tokio::select! {
@@ -349,6 +398,27 @@ async fn serve_connection(
         Err(error) => {
             tracing::warn!(%error, "could not check peer access at the pairing deadline");
             conn.close(0u32.into(), b"could not check peer access");
+        }
+    }
+}
+
+#[cfg(feature = "relay-server")]
+impl DirectoryAdmission {
+    async fn verify(&self, peer: &PeerId) -> bool {
+        let Ok(device_peer_id) = peer.as_str().to_owned().try_into() else {
+            return false;
+        };
+        let request = crate::maka_server::CheckHostDeviceRequest {
+            root_id: self.root_id.clone(),
+            host_peer_id: self.host_peer_id.clone(),
+            device_peer_id,
+        };
+        match self.client.check_host_device(&self.token, &request).await {
+            Ok(active) => active,
+            error => {
+                tracing::debug!(?error, "could not verify Server device membership");
+                false
+            }
         }
     }
 }

@@ -123,9 +123,10 @@ const distributionConsumers = [
 ];
 
 // Device packaging has its own macOS workflow. The Rust crates also run in
-// the normal root workspace suite, and the Node test in tooling-tests.
+// the normal root workspace suite, and the Node tests in tooling-tests.
 export const iosValidation = {
   scriptTest: 'scripts/rust/package-ios.test.mjs',
+  appTests: 'products/maka/ios-shell/tests/*.test.ts',
   packages: ['maka-remote-client', 'maka-ios-shell'],
   simulator: 'aarch64-apple-ios-sim',
 };
@@ -160,15 +161,19 @@ export const suites = {
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'products/maka/workbench/app/composerCommands.ts',
+          'products/maka/workbench/app/history.ts',
+          'products/maka/workbench/app/promptHistory.ts',
+          'products/maka/workbench/app/promptTemplatesCore.ts',
+          'products/maka/workbench/app/roomMessage.ts',
+          'products/maka/workbench/app/scopedRoots.ts',
+          'products/maka/workbench/app/skillMessageCore.ts',
+          'products/maka/workbench/app/skillTokenText.ts',
+          'products/maka/workbench/app/timelineMarksCore.ts',
         ],
         packages: ['maka-ios-shell'],
       },
       { inputs: skillInputs, packages: skillConsumers },
       { inputs: distributionInputs, packages: distributionConsumers },
-      {
-        inputs: ['products/maka/workbench/tests/fonts'],
-        packages: ['maka-workbench', 'maka-terminal-shell', 'maka-cli'],
-      },
       { inputs: [externalCodexFixture], packages: ['maka-cli'] },
       { inputs: [externalAgentFixture], packages: ['maka-terminal-shell'] },
     ],
@@ -381,7 +386,7 @@ export const suites = {
     ],
     targetArgs: ['--lib', '--bin', 'maka-desktop-shell', '--test', 'open_directly'],
     filter:
-      'package(=maka-desktop-shell) | (package(=maka-workbench) & test(~bindings::app_icons::tests::))',
+      'package(=maka-desktop-shell) | (package(=maka-workbench) & (test(~bindings::app_icons::tests::) | test(~bindings::quick_tools::tests::)))',
     extraInputs: [...productInputs, 'products/maka/cli/src/application/command_line.rs'],
   },
   'windows-desktop': {
@@ -481,6 +486,7 @@ export const suites = {
       'maka-sandbox',
       'maka-external-agent',
       'maka-fs-tools',
+      'maka-mcp',
     ],
     cargoArgs: [
       '--locked',
@@ -500,6 +506,8 @@ export const suites = {
       'maka-external-agent',
       '-p',
       'maka-fs-tools',
+      '-p',
+      'maka-mcp',
     ],
     targetArgs: ['--lib', '--test', 'blackbox', '--test', 'integration'],
     filter: [
@@ -513,7 +521,8 @@ export const suites = {
       '(package(=maka-process) & test(isolated::windows_tests::))',
       '(package(=maka-external-agent) & test(install::archive::tests::))',
       '(package(=maka-fs-tools) & test(write_target::windows::tests::))',
-      '(package(=maka-host-runtime) & (test(sandbox::windows::guards::tests::) | test(sandbox::windows::policy::tests::)))',
+      '(package(=maka-mcp) & kind(lib) & test(windows::tests::))',
+      '(package(=maka-host-runtime) & (test(sandbox::windows::guards::tests::) | test(sandbox::windows::policy::tests::) | test(ipc::windows::tests::)))',
       '(package(=maka-sandbox) & kind(lib) & test(native_task_namespace_can_be_denied_by_policy))',
     ].join(' | '),
   },
@@ -562,7 +571,7 @@ export const workers = [
     runner: 'ubuntu-latest',
     workspace: 'nsh',
     dependencies: 'headless',
-    javascript: false,
+    javascript: true,
     compile: true,
     saveCache: true,
   },
@@ -572,7 +581,7 @@ export const workers = [
     runner: 'macos-latest',
     workspace: 'nsh',
     dependencies: '',
-    javascript: false,
+    javascript: true,
     compile: true,
     saveCache: true,
   },
@@ -582,7 +591,7 @@ export const workers = [
     runner: 'windows-latest',
     workspace: 'nsh',
     dependencies: '',
-    javascript: false,
+    javascript: true,
     compile: true,
     saveCache: true,
   },
@@ -651,6 +660,8 @@ export const workers = [
       'maka-external-agent',
       '-p',
       'maka-fs-tools',
+      '-p',
+      'maka-mcp',
       '-p',
       'maka-skills-native',
       '-p',

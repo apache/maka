@@ -119,19 +119,33 @@ pub(super) async fn run(
     expected_root: Option<&str>,
     remote: Option<Remote>,
 ) -> Result<(), maka_host_runtime::HostError> {
+    let startup_started = tokio::time::Instant::now();
     let cancellation = CancellationToken::new();
     let _signals = super::signals::watch(cancellation.clone())?;
-    let mut owner = open_owner(path, expected_root).await?;
-    if expected_root.is_none() {
-        owner = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
-            let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
+    let root_open_started = tokio::time::Instant::now();
+    let owner = open_owner(path, expected_root).await?;
+    let root_open_elapsed = root_open_started.elapsed();
+    let capture_stderr = expected_root.is_none();
+    let (owner, log_source) = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
+        let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
+        if capture_stderr {
             eprintln!("Host diagnostics: {}", logs.path().display());
             crate::logging::capture(logs.open_capture()?)?;
-            Ok(owner)
-        })
-        .await??;
-    }
-    run_owned(owner, websocket, expected_root, remote, cancellation).await
+        }
+        Ok((owner, logs))
+    })
+    .await??;
+    run_owned_timed(
+        owner,
+        websocket,
+        expected_root,
+        remote,
+        cancellation,
+        startup_started,
+        root_open_elapsed,
+        Some(log_source),
+    )
+    .await
 }
 
 pub(super) async fn open_owner(
@@ -183,6 +197,30 @@ pub(super) async fn run_owned(
     remote: Option<Remote>,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
+    run_owned_timed(
+        owner,
+        websocket,
+        expected_root,
+        remote,
+        cancellation,
+        tokio::time::Instant::now(),
+        std::time::Duration::ZERO,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_owned_timed(
+    owner: RootOwner,
+    websocket: Option<SocketAddr>,
+    expected_root: Option<&str>,
+    remote: Option<Remote>,
+    cancellation: CancellationToken,
+    startup_started: tokio::time::Instant,
+    root_open_elapsed: std::time::Duration,
+    log_source: Option<maka_host_runtime::logs::Source>,
+) -> Result<(), HostError> {
     let background = BackgroundRouting::load(owner.canonical_path()).await;
     let routing = match (remote, background) {
         (Some(remote), BackgroundRouting::Saved) => Routing::Override(remote),
@@ -213,17 +251,21 @@ pub(super) async fn run_owned(
                 .map(|deployment| deployment.generation()),
             ..Default::default()
         },
-        deployment
-            .as_ref()
-            .map(|deployment| {
-                crate::application::Roots::Configured(deployment.project_directory_roots.clone())
-            })
-            .unwrap_or(crate::application::Roots::Saved),
         None,
         Some(router.clone()),
     )
     .await?;
-    serve_product(host, websocket, routing, cancellation, router).await
+    serve_product(
+        host,
+        websocket,
+        routing,
+        cancellation,
+        router,
+        startup_started,
+        root_open_elapsed,
+        log_source,
+    )
+    .await
 }
 enum Routing {
     Override(Remote),
@@ -254,12 +296,16 @@ enum ReadyRouting {
     Background(BackgroundRouting),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_product(
     mut product: crate::application::ProductHost,
     websocket: Option<WebSocketListener>,
     routing: Routing,
     cancellation: CancellationToken,
     router: Arc<root_routes::DirectoryRouter>,
+    startup_started: tokio::time::Instant,
+    root_open_elapsed: std::time::Duration,
+    log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     let result = async {
         let host = &product.host;
@@ -302,9 +348,25 @@ async fn serve_product(
                 ReadyRouting::Background(routing)
             }
         };
+        let publish_started = tokio::time::Instant::now();
         let registration = host.publish_registration(&endpoint.path, websocket_addr)?;
+        product.log_startup(
+            "serve",
+            root_open_elapsed,
+            publish_started.elapsed(),
+            startup_started.elapsed(),
+        );
         println!("{ready}");
-        let result = listen_with_routing(endpoint, websocket, &product, cancellation, routing, router).await;
+        let result = listen_with_routing(
+            endpoint,
+            websocket,
+            &product,
+            cancellation,
+            routing,
+            router,
+            log_source,
+        )
+        .await;
         result.and(registration.remove().map_err(Into::into))
     }.await;
     let cleanup = product.shutdown().await;
@@ -338,6 +400,7 @@ pub(super) async fn listen(
     cancellation: CancellationToken,
     routing: BackgroundRouting,
     router: Arc<root_routes::DirectoryRouter>,
+    log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     listen_with_routing(
         endpoint,
@@ -346,6 +409,7 @@ pub(super) async fn listen(
         cancellation,
         ReadyRouting::Background(routing),
         router,
+        log_source,
     )
     .await
 }
@@ -357,6 +421,7 @@ async fn listen_with_routing(
     cancellation: CancellationToken,
     routing: ReadyRouting,
     router: Arc<root_routes::DirectoryRouter>,
+    log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     let host = &product.host;
     let (sender, ingress) = HostPeerTransport::ingress();
@@ -376,8 +441,9 @@ async fn listen_with_routing(
         routing,
         router,
     );
+    let log_maintenance = tokio::spawn(maintain_host_logs(log_source, cancellation.clone()));
     tokio::pin!(serving, managing);
-    tokio::select! {
+    let outcome = tokio::select! {
         result = &mut serving => {
             cancellation.cancel();
             result.map_err(HostError::from).and(managing.await)
@@ -385,6 +451,46 @@ async fn listen_with_routing(
         result = &mut managing => {
             cancellation.cancel();
             result.and(serving.await.map_err(Into::into))
+        }
+    };
+    let _ = log_maintenance.await;
+    outcome
+}
+
+const LOG_ROTATION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn maintain_host_logs(
+    source: Option<maka_host_runtime::logs::Source>,
+    cancellation: CancellationToken,
+) {
+    let Some(source) = source else {
+        return;
+    };
+    let mut interval = tokio::time::interval(LOG_ROTATION_CHECK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    let mut logged_error = false;
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        let probe = source.clone();
+        match tokio::task::spawn_blocking(move || {
+            probe.maintain_with_limit(maka_host_runtime::logs::MAX_CAPTURE_BYTES)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {
+                logged_error = false;
+            }
+            Ok(Err(error)) => {
+                if !logged_error {
+                    logged_error = true;
+                    log::warn!("Host log maintenance failed: {error}");
+                }
+            }
+            Err(_) => return,
         }
     }
 }

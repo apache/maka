@@ -63,11 +63,16 @@ pub async fn read_page(
     after: Option<u64>,
 ) -> Result<Inspection, StoreError> {
     maka_agent_facts::interaction::entity_id(session).map_err(invalid)?;
-    data.query_barrier(Read {
-        session: session.to_owned(),
-        through,
-        after,
-    })
+    crate::cold_archive::query_session_all_owners_or_thaw(
+        data,
+        session,
+        true,
+        Read {
+            session: session.to_owned(),
+            through,
+            after,
+        },
+    )
     .await
 }
 
@@ -82,7 +87,7 @@ impl Query for Read {
 
     fn execute(self, c: &Connection) -> Result<Inspection, StoreError> {
         let (tail, missing_admission): (Option<i64>, bool) = c.query_row(
-            "SELECT MAX((SELECT f.sequence FROM agent_facts f INDEXED BY agent_facts_diagnostics_tail WHERE f.run=s.run ORDER BY f.revision DESC LIMIT 1)),COALESCE(MAX(NOT EXISTS(SELECT 1 FROM agent_facts a WHERE a.run=s.run AND a.revision=1)),0) FROM agent_run_specs s INDEXED BY agent_run_specs_session WHERE s.session=?",
+            "SELECT MAX((SELECT f.sequence FROM agent_facts f WHERE f.run=s.run ORDER BY f.revision DESC LIMIT 1)),COALESCE(MAX(NOT EXISTS(SELECT 1 FROM agent_facts a WHERE a.run=s.run AND a.revision=1)),0) FROM agent_run_specs s INDEXED BY agent_run_specs_session WHERE s.session=?",
             [&self.session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -216,7 +221,7 @@ impl Query for Read {
                     admission: row.get(8)?,
                     step: row.get(9)?,
                     attempt: row.get(10)?,
-                    expected: row.get(11)?,
+                    expected: sql::read_optional_prefix_digest(row, 11)?,
                 })
             })?;
             if length > MAX_BYTES as u64 && !output.facts.is_empty() {
@@ -291,7 +296,7 @@ impl Query for Read {
                         )?
                         .query_row(
                             params![&owner_key, &output.session, sql::bind_u64(after)?],
-                            |row| row.get(0),
+                            |row| sql::read_prefix_digest(row, 0),
                         )
                         .optional()?;
                     match previous {

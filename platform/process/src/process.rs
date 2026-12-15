@@ -56,6 +56,7 @@ pub(crate) async fn run(
         stdout,
         stderr,
     } = crate::pipe::spawn_prepared(plan).await?;
+    let started = std::time::Instant::now();
     if let Some(observer) = &observer {
         let _ = observer.try_send(PipeEvent::Started);
     }
@@ -99,10 +100,11 @@ pub(crate) async fn run(
         ),
     );
     let outcome = outcome?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if matches!(&outcome, Outcome::Exited(status) if status.success()) {
         input.map_err(failed)?;
     }
-    Ok(Captured::new(outcome, stdout, stderr))
+    Ok(Captured::new(outcome, stdout, stderr, duration_ms))
 }
 
 async fn settle(
@@ -131,11 +133,13 @@ async fn settle(
         _ = crate::timeout(timeout_ms) => Termination::Timeout,
     };
     #[cfg(unix)]
-    let signal_applied = {
-        let applied = child.interrupt().await.map_err(unknown)?;
-        // The original unreaped root pins its group until the final signal.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        applied
+    let signal_applied = match child.interrupt().await {
+        Ok(true) => {
+            // The original unreaped root pins its group until the final signal.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            true
+        }
+        Ok(false) | Err(_) => false,
     };
     child.terminate().await.map_err(unknown)?;
     #[cfg(windows)]

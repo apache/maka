@@ -77,6 +77,7 @@ const DOMAIN_ORDER = [
   { domain: 'general', badgeToken: 'offline' },
   { domain: 'models', badgeToken: 'primary' },
   { domain: 'roles', badgeToken: 'indigo' },
+  { domain: 'channels', badgeToken: 'teal' },
   { domain: 'plugins', badgeToken: 'purple' },
   { domain: 'mcp', badgeToken: 'teal' },
   { domain: 'skills', badgeToken: 'success' },
@@ -173,7 +174,7 @@ export function SettingsRootScreen(props: {
 
           {/* Section 1: Paired Computers */}
           <InsetGroup>
-            <GroupRow title={tr('Maka Server')} onPress={props.onOpenServer} />
+            <GroupRow title={tr('Maka Server')} chevron onPress={props.onOpenServer} />
           </InsetGroup>
           <InsetGroup header={savedHosts().length > 1 ? tr('Paired Computers') : undefined}>
             <Each of={savedHosts()} key={(host) => host.rootId}>

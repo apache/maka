@@ -53,6 +53,7 @@ pub struct ToolResultReader {
     // Source slices and cursors share scope strings instead of reallocating them on clone.
     access: Arc<Access>,
     stop: CancellationToken,
+    preloaded: Option<Arc<std::collections::BTreeMap<ContentRef, Arc<[u8]>>>>,
 }
 pub enum ToolResultSource {
     Returned(ReturnedToolSource),
@@ -574,7 +575,17 @@ impl ToolResultReader {
                 run,
             }),
             stop: stop.clone(),
+            preloaded: None,
         }
+    }
+    pub fn with_preloaded(
+        mut self,
+        preloaded: Arc<std::collections::BTreeMap<ContentRef, Arc<[u8]>>>,
+    ) -> Self {
+        if !preloaded.is_empty() {
+            self.preloaded = Some(preloaded);
+        }
+        self
     }
     pub fn snapshot(snapshot: &Snapshot, run: RunId, stop: &CancellationToken) -> Self {
         Self {
@@ -583,6 +594,7 @@ impl ToolResultReader {
                 run,
             }),
             stop: stop.clone(),
+            preloaded: None,
         }
     }
     pub fn imported(snapshot: &Snapshot, message_ordinal: u64, stop: &CancellationToken) -> Self {
@@ -592,6 +604,7 @@ impl ToolResultReader {
                 message_ordinal,
             }),
             stop: stop.clone(),
+            preloaded: None,
         }
     }
     pub async fn source(&self, reference: &ContentRef) -> io::Result<JsonSource> {
@@ -599,6 +612,29 @@ impl ToolResultReader {
         // slice, including an empty source. Snapshot::chunk is closure-scoped.
         self.with_content(reference, |_| Ok(())).await?;
         Ok(self.scoped_source(reference))
+    }
+    async fn inline_or_source(
+        &self,
+        reference: &ContentRef,
+        inline_limit: u64,
+    ) -> io::Result<JsonSource> {
+        if let Some(bytes) = self.preloaded.as_ref().and_then(|map| map.get(reference)) {
+            return Ok(JsonSource::new(SourceBytes::Inline(
+                tokio_util::bytes::Bytes::from_owner(bytes.clone()),
+            )));
+        }
+        if reference.bytes <= inline_limit {
+            let cap = reference.bytes as usize;
+            let bytes = self
+                .with_content(reference, move |blob| {
+                    let mut buf = Vec::with_capacity(cap);
+                    std::io::Read::read_to_end(blob, &mut buf)?;
+                    Ok(buf)
+                })
+                .await?;
+            return Ok(JsonSource::new(SourceBytes::Inline(bytes.into())));
+        }
+        self.source(reference).await
     }
     async fn with_content<T: Send + 'static>(
         &self,
@@ -678,7 +714,12 @@ impl ToolResultReader {
             let start = entry.value_range.start + reply_range.start;
             let end = entry.value_range.start + reply_range.end;
             parts.push(children.bytes().slice(position..start)?);
-            parts.push(self.operation_source(reply, &budget).await?.0.into_bytes());
+            parts.push(
+                self.operation_source_with_inline(reply, &budget, 0)
+                    .await?
+                    .0
+                    .into_bytes(),
+            );
             position = end;
         }
         if parts.is_empty() {
@@ -728,6 +769,16 @@ impl ToolResultReader {
         reply: JsonSource,
         budget: &Arc<dyn SourceBudget>,
     ) -> io::Result<(JsonSource, Option<JsonSource>)> {
+        self.operation_source_with_inline(reply, budget, 8 * 1024)
+            .await
+    }
+
+    async fn operation_source_with_inline(
+        &self,
+        reply: JsonSource,
+        budget: &Arc<dyn SourceBudget>,
+        inline_limit: u64,
+    ) -> io::Result<(JsonSource, Option<JsonSource>)> {
         let Some(result) =
             json::field(&reply, &["receipt", "outcome", "result"], budget.clone()).await?
         else {
@@ -749,7 +800,7 @@ impl ToolResultReader {
             budget.clone(),
         )
         .await?;
-        let original = self.source(&reference).await?;
+        let original = self.inline_or_source(&reference, inline_limit).await?;
         let mut fields = json::ObjectCursor::open(original.clone(), budget.clone()).await?;
         let Some((kind, Some(0))) = fields.next_named(["kind"].into_iter()).await? else {
             return Err(invalid("original operation result has no kind"));
@@ -1003,7 +1054,9 @@ impl ToolResultReader {
                 } else {
                     self.source(&reference).await?
                 };
-            } else if !json::text_eq(&kind, "risk_adjudicated", budget.clone()).await? {
+            } else if !json::text_eq(&kind, "risk_adjudicated", budget.clone()).await?
+                && !json::text_eq(&kind, "provider_outcome_unknown", budget.clone()).await?
+            {
                 return Err(invalid("unsupported canonical accepted tool result"));
             }
         }
@@ -1030,6 +1083,11 @@ impl ToolResultReader {
         reference: &ContentRef,
         inline_limit: Option<usize>,
     ) -> io::Result<JsonSource> {
+        if let Some(bytes) = self.preloaded.as_ref().and_then(|map| map.get(reference)) {
+            return Ok(JsonSource::new(SourceBytes::Inline(
+                tokio_util::bytes::Bytes::from_owner(bytes.clone()),
+            )));
+        }
         if !inline_limit.is_some_and(|limit| reference.bytes <= limit as u64) {
             return self.source(reference).await;
         }
@@ -1549,5 +1607,293 @@ impl ByteCursor for Cursor {
                 eof: self.offset == self.source.range.end,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Admission, ContentBlob, DriverDomain, Store};
+    use maka_agent_facts::durable::{
+        AcceptedResult, BlockerId, ModelAttemptId, RiskDecision, RunOrigin, RunOwner, RunSpec,
+        ToolKey, UnixMillis,
+    };
+    use maka_agent_facts::tool_output::{AcceptedToolResult, CellFinalEvidence};
+    use maka_event_log::{
+        RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use serde_json::json;
+
+    struct TestBudget;
+    impl SourceBudget for TestBudget {
+        fn allocate(&self, minimum: usize) -> pull::Allocate<'_> {
+            Box::pin(async move { Ok(ChargedBuffer::new(vec![0u8; minimum.max(1)], ())) })
+        }
+    }
+
+    fn dummy_recovery_ref() -> maka_plugin_core::operation::RecoveryRef {
+        maka_plugin_core::operation::RecoveryRef {
+            source: maka_plugin_core::deployment::DeploymentRef {
+                state_domain: "a".repeat(64),
+                deployment: uuid::Uuid::new_v4(),
+                revision: 1,
+            },
+            namespace: serde_json::from_value(json!([uuid::Uuid::new_v4()])).unwrap(),
+            export: "test_export".into(),
+            method: "test_method".into(),
+            operation: uuid::Uuid::new_v4(),
+            fingerprint: format!("sha256-{}", "a".repeat(64)),
+            contract: maka_plugin_core::operation::RecoveryContract {
+                name: "test_contract".into(),
+                version: 1,
+                transport: maka_plugin_core::contract::Transport::Local,
+                digest: format!("sha256-{}", "b".repeat(64)),
+            },
+            recovery: maka_plugin_core::operation::RecoveryProtocol::JournalV1,
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_tool_result_variants_are_all_classified() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root_owner = RootOwner::create(
+            &base.join("root"),
+            &RootNamespaces {
+                ownership: base.join("owners"),
+                control: base.join("control"),
+            },
+        )
+        .unwrap();
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        let root = Arc::new(
+            RootStore::open(Arc::new(root_owner), &catalog)
+                .await
+                .unwrap(),
+        );
+        let data = root.data_writer().unwrap();
+        let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": uuid::Uuid::new_v4(), "namespace": [uuid::Uuid::new_v4()]}),
+        )
+        .unwrap();
+        let session = "sess-1";
+        let run = RunId::new();
+        let empty = ContentBlob::json(&json!({})).unwrap();
+        let input_text = maka_agent_facts::input::MessageInput::from("hello".to_string());
+        let msg = maka_agent_facts::message::RootSourceMessage {
+            message: maka_agent_facts::input::DeliveredMessage {
+                message_id: format!("m-{}", uuid::Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: maka_agent_facts::message::Placement::CurrentTurn,
+            disposition: maka_agent_facts::message::MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&maka_agent_facts::input::RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let return_blob = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+            schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: json!({"ok": true}),
+        })
+        .unwrap();
+        let return_ref = return_blob.reference().clone();
+        let spec = RunSpec {
+            schema_version: maka_agent_facts::durable::SCHEMA_VERSION,
+            session_id: session.into(),
+            owner: owner.clone(),
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: maka_agent_facts::durable::Trigger::Message {
+                message_id: format!("m-{}", uuid::Uuid::new_v4()),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: uuid::Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: serde_json::from_value(json!({
+                "kind": "executor",
+                "selection": { "executor": "codex", "settings": {} },
+                "descriptor": empty.reference(),
+            }))
+            .unwrap(),
+            collaboration: maka_agent_facts::execution::CollaborationMode::Agent,
+            language: maka_agent_facts::language::Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: return_ref.clone(),
+            tool_selection: empty.reference().clone(),
+            input: input.reference().clone(),
+            budget: maka_agent_facts::durable::Budget {
+                tokens: None,
+                retries: 2,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(10),
+                vec![input, empty, return_blob],
+            ))
+            .await
+            .unwrap();
+
+        let history = SessionHistory::new(data, owner, session.into());
+        let cut = history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+        let reader = ToolResultReader::live(&history, &cut, run, &stop);
+
+        let fact = Fact::ToolResultAccepted {
+            tool: ToolKey {
+                attempt: ModelAttemptId::new(),
+                call: "call-1".into(),
+            },
+            result: return_ref.clone(),
+            outcome: AcceptedResult::ProviderOutcomeUnknown,
+        };
+        let budget: Arc<dyn SourceBudget> = Arc::new(TestBudget);
+
+        let variants = vec![
+            AcceptedToolResult::ProviderOutcomeUnknown,
+            AcceptedToolResult::OutcomeUnknown {
+                diagnostic: "timed out".into(),
+            },
+            AcceptedToolResult::RecoveredCell {
+                cell: maka_agent_facts::cells::CellId::new(),
+                evidence: CellFinalEvidence::Completed {
+                    result: return_ref.clone(),
+                },
+            },
+            AcceptedToolResult::Local {
+                result: return_ref.clone(),
+            },
+            AcceptedToolResult::Host {
+                result: return_ref.clone(),
+            },
+            AcceptedToolResult::ObservedOperation {
+                reply: maka_agent_facts::operation::RecordedOperationReply {
+                    reference: dummy_recovery_ref(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Unknown {
+                            diagnostic: "lost".into(),
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                },
+            },
+            AcceptedToolResult::Operation {
+                reply: maka_plugin_core::operation::OperationReply {
+                    reference: dummy_recovery_ref(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Unknown {
+                            diagnostic: "lost".into(),
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                },
+                result: None,
+            },
+            AcceptedToolResult::Operation {
+                reply: maka_plugin_core::operation::OperationReply {
+                    reference: dummy_recovery_ref(),
+                    receipt: maka_plugin_core::operation::Receipt::Recorded {
+                        outcome: maka_plugin_core::operation::OperationOutcome::Unknown {
+                            diagnostic: "lost".into(),
+                        },
+                        cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
+                    },
+                },
+                result: Some(return_ref.clone()),
+            },
+            AcceptedToolResult::Provider {
+                output: json!({"text": "ok"}),
+                is_error: false,
+                provider_options: None,
+            },
+            AcceptedToolResult::Rejected {
+                diagnostic: "denied".into(),
+            },
+            AcceptedToolResult::RiskAdjudicated {
+                blocker: BlockerId::new(),
+                decision: RiskDecision::CancelBlockedRun {
+                    diagnostic: "risk".into(),
+                },
+            },
+        ];
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum ExpectedClass {
+            Returned,
+            Provider,
+            Direct,
+        }
+
+        for variant in variants {
+            let expected = match &variant {
+                AcceptedToolResult::Local { .. }
+                | AcceptedToolResult::Host { .. }
+                | AcceptedToolResult::Operation {
+                    result: Some(_), ..
+                } => ExpectedClass::Returned,
+                AcceptedToolResult::Provider { .. } => ExpectedClass::Provider,
+                AcceptedToolResult::ProviderOutcomeUnknown
+                | AcceptedToolResult::OutcomeUnknown { .. }
+                | AcceptedToolResult::RecoveredCell { .. }
+                | AcceptedToolResult::ObservedOperation { .. }
+                | AcceptedToolResult::Operation { result: None, .. }
+                | AcceptedToolResult::Rejected { .. }
+                | AcceptedToolResult::RiskAdjudicated { .. } => ExpectedClass::Direct,
+            };
+            let bytes = serde_json::to_vec(&variant).unwrap();
+            let source = JsonSource::new(SourceBytes::Inline(bytes.into()));
+            let classified = reader
+                .classify_result(&fact, &return_ref, source, None, budget.clone())
+                .await
+                .unwrap_or_else(|err| panic!("failed to classify {variant:?}: {err}"));
+            let actual = match classified {
+                ToolResultSource::Returned(_) => ExpectedClass::Returned,
+                ToolResultSource::Provider(_) => ExpectedClass::Provider,
+                ToolResultSource::Direct(_) => ExpectedClass::Direct,
+                ToolResultSource::External { .. } => {
+                    panic!("unexpected external class for {variant:?}")
+                }
+            };
+            assert_eq!(
+                actual, expected,
+                "unexpected classification for {variant:?}"
+            );
+        }
     }
 }

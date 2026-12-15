@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text } from 'nsh';
+import { Text, View } from 'nsh';
 import { MenuItem, MenuSeparator } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -26,6 +26,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -39,6 +40,7 @@ export type SessionMenuAction =
   | 'fork'
   | 'remove'
   | 'compaction_prompt'
+  | 'system_prompt'
   | 'pin'
   | 'unpin'
   | 'archive'
@@ -48,6 +50,11 @@ export function SessionMenuItems(props: {
   session: SessionActionTarget;
   childrenAvailable?: boolean;
   besideAvailable?: boolean;
+  onMarkRead?: (() => void) | undefined;
+  markReadDisabled?: boolean;
+  onMoveToGroup?: (() => void) | undefined;
+  onRemoveFromGroup?: (() => void) | undefined;
+  groupActionDisabled?: boolean;
   select(action: SessionMenuAction): void;
 }) {
   const session = props.session;
@@ -55,6 +62,7 @@ export function SessionMenuItems(props: {
     action: SessionMenuAction;
     label: string;
     text: string;
+    detail?: string;
     icon: Parameters<typeof Icon>[0]['name'];
     disabled?: boolean;
     danger?: boolean;
@@ -75,6 +83,12 @@ export function SessionMenuItems(props: {
       >
         {item.text}
       </Text>
+      <If when={!!item.detail}>
+        <View style={{ flex: 1 }} />
+        <Text accessibilityElementsHidden style={{ ...menuDetailTextStyle, color: C.muted }}>
+          {item.detail}
+        </Text>
+      </If>
     </MenuItem>
   );
   return (
@@ -101,6 +115,22 @@ export function SessionMenuItems(props: {
       <If when={props.childrenAvailable || props.besideAvailable || !!session.appliedRole}>
         <MenuSeparator style={menuSeparatorStyle()} />
       </If>
+      <If when={Boolean(props.onMarkRead)}>
+        <MenuItem
+          accessibilityLabel={tr('Mark conversation as read')}
+          disabled={session.archived || Boolean(props.markReadDisabled)}
+          onSelect={() => props.onMarkRead?.()}
+          style={{ ...menuRowStyle(), minWidth: 220 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="check" color={C.secondary} />
+          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
+            {tr('Mark as read')}
+          </Text>
+        </MenuItem>
+      </If>
       <Item
         action={session.pinned ? 'unpin' : 'pin'}
         label={session.pinned ? tr('Unpin conversation') : tr('Pin conversation')}
@@ -108,6 +138,38 @@ export function SessionMenuItems(props: {
         icon="pin"
         disabled={session.archived}
       />
+      <If when={Boolean(props.onMoveToGroup) && !session.archived}>
+        <MenuItem
+          accessibilityLabel={tr('Move to group')}
+          disabled={Boolean(props.groupActionDisabled)}
+          onSelect={() => props.onMoveToGroup?.()}
+          style={{ ...menuRowStyle(), minWidth: 220 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="folder" color={C.secondary} />
+          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
+            {tr('Move to group…')}
+          </Text>
+        </MenuItem>
+      </If>
+      <If when={Boolean(props.onRemoveFromGroup) && !session.archived}>
+        <MenuItem
+          accessibilityLabel={tr('Remove from group')}
+          disabled={Boolean(props.groupActionDisabled)}
+          onSelect={() => props.onRemoveFromGroup?.()}
+          style={{ ...menuRowStyle(), minWidth: 220 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="close" color={C.secondary} />
+          <Text accessibilityElementsHidden style={{ ...captionTextStyle, color: C.text }}>
+            {tr('Remove from group')}
+          </Text>
+        </MenuItem>
+      </If>
       <Item
         action="rename"
         label={tr('Rename conversation')}
@@ -123,6 +185,16 @@ export function SessionMenuItems(props: {
       />
       <MenuSeparator style={menuSeparatorStyle()} />
       <Item action="fork" label={tr('Fork conversation')} text={tr('Fork…')} icon="fork" />
+      <Item
+        action="system_prompt"
+        label={
+          session.hasSystemPrompt ? tr('Edit session prompt (custom)') : tr('Edit session prompt')
+        }
+        text={tr('Session prompt…')}
+        detail={session.hasSystemPrompt ? tr('Custom') : undefined}
+        icon="note"
+        disabled={session.archived}
+      />
       <Item
         action="compaction_prompt"
         label={tr('Edit conversation compaction prompt')}

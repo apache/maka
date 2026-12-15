@@ -50,8 +50,9 @@ import {
 } from 'nsh/base';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { MarkdownFileEditor } from 'maka/host';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { settingsValue } from './settingsOperations';
-import type { AgentFileChange } from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentFileChange, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { FileView, Host, Output } from './host';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -100,23 +101,71 @@ import {
   stateLayer,
   textTooltip,
   fontSizes,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
+import { CsvTableView } from './viewers/CsvTableView';
 import {
+  DocxDocumentView,
+  isDocxFileName,
+  type DocxErrorView,
+  type DocxFileView,
+} from './viewers/DocxDocumentView';
+import { isCsvFileName } from './viewers/csvParser';
+import { buildStageFileQuote, extractEditorSelection } from './stageFileQuote';
+import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
+import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
+import {
+  isPdfFileName,
+  PDF_INITIAL_PROBE_BYTES,
+  type PdfRangeReader,
+} from './viewers/pdfTransport';
+import {
+  formatSpreadsheetBytes,
+  isSpreadsheetFileName,
+  SPREADSHEET_PAGE_ROWS,
+} from './viewers/spreadsheet';
+import {
+  type SpreadsheetPageRequest,
+  type SpreadsheetPreviewOutput,
+  type SpreadsheetPreviewReady,
+  SpreadsheetView,
+} from './viewers/SpreadsheetView';
+import {
+  isAttachmentFilePath,
+  isExternalFilePath,
   isWorkspacePath,
+  type DiskFileReadPath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
 } from './workspaceFileState';
 
 // Rich Markdown mounts every paragraph. Larger documents open in the virtualized source editor.
 const AUTO_FORMAT_MARKDOWN_BYTES = 2 * 1024 * 1024;
+// Large CSV/TSV files open in the virtualized source editor by default; users can still switch to Table.
+const AUTO_TABLE_CSV_BYTES = 2 * 1024 * 1024;
 
 type TextFile = Extract<FileView, { kind: 'text' }>;
+type SpreadsheetReadyFile = { kind: 'spreadsheet'; preview: SpreadsheetPreviewReady };
+type SpreadsheetTooLargeFile = { kind: 'spreadsheet_too_large'; bytes: number; maxBytes: number };
+type SpreadsheetInvalidFile = {
+  kind: 'spreadsheet_invalid';
+  reason: Extract<SpreadsheetPreviewOutput, { kind: 'invalid' }>['reason'];
+  bytes: number;
+};
+type CurrentFileView =
+  | FileView
+  | DocxFileView
+  | DocxErrorView
+  | SpreadsheetReadyFile
+  | SpreadsheetTooLargeFile
+  | SpreadsheetInvalidFile;
 type FileBuffer = { view: TextFile; version: string; original: string; text: string };
 type FileState =
-  | FileView
+  | CurrentFileView
   | { kind: 'idle' }
-  | { kind: 'loading'; previous: FileView | null }
-  | { kind: 'error'; message: UiText; previous: FileView | null };
+  | { kind: 'loading'; previous: CurrentFileView | null }
+  | { kind: 'error'; message: UiText; previous: CurrentFileView | null };
 
 export type CurrentFileModel = {
   target: WorkspaceFileTarget;
@@ -138,6 +187,10 @@ export type CurrentFileModel = {
   suspend(): void;
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
+  loadSpreadsheetPage?: (request: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>;
+  readRange?: PdfRangeReader;
+  pdfViewerUrl?: () => Promise<string>;
+  pdfViewerOrigin?: () => Promise<string>;
   refresh(): void;
   dispose(): void;
 };
@@ -167,12 +220,29 @@ type Watching = {
 };
 type Reading = { stream: FileSubscription | null };
 
-const captured = (state: FileState): FileView | null =>
+const captured = (state: FileState): CurrentFileView | null =>
   state.kind === 'idle'
     ? null
     : state.kind === 'loading' || state.kind === 'error'
       ? state.previous
       : state;
+
+function mapSpreadsheetPreview(result: SpreadsheetPreviewOutput): CurrentFileView {
+  switch (result.kind) {
+    case 'ready':
+      return { kind: 'spreadsheet', preview: result };
+    case 'absent':
+      return { kind: 'absent' };
+    case 'unsupported':
+      return { kind: 'unsupported', fileKind: result.fileKind };
+    case 'version_mismatch':
+      return { kind: 'changed' };
+    case 'too_large':
+      return { kind: 'spreadsheet_too_large', bytes: result.bytes, maxBytes: result.maxBytes };
+    case 'invalid':
+      return { kind: 'spreadsheet_invalid', reason: result.reason, bytes: result.bytes };
+  }
+}
 
 const close = async (resource: { stream: { close(): Promise<void> } | null } | null) => {
   const stream = resource?.stream;
@@ -181,8 +251,14 @@ const close = async (resource: { stream: { close(): Promise<void> } | null } | n
 };
 
 export function createCurrentFile(host: Host, target: WorkspaceFileTarget): CurrentFileModel {
-  const externalPath = isWorkspacePath(target.path) ? undefined : target.path.absolute;
-  const isExternal = externalPath !== undefined;
+  const externalPath = isExternalFilePath(target.path) ? target.path.absolute : undefined;
+  const isAttachment = isAttachmentFilePath(target.path);
+  const nonWorkspace = !isWorkspacePath(target.path);
+  const isDocx = isDocxFileName(target.title);
+  const isSpreadsheet = isSpreadsheetFileName(target.title);
+  const isPdf = isPdfFileName(target.title);
+  const isMedia = isMediaFileName(target.title);
+  const readOnly = nonWorkspace || isDocx || isMedia;
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -233,6 +309,153 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     void (async () => {
       await close(previous);
       if (!ownsRead(request, watch)) return;
+      if (isDocx) {
+        const raw = await host.query('agent', 'readDocxPreview', {
+          sessionId: target.sessionId,
+          path: target.path,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: CurrentFileView;
+        switch (raw.kind) {
+          case 'ready':
+            result = {
+              kind: 'docx',
+              version: raw.version,
+              bytes: raw.bytes,
+              markdown: raw.markdown,
+              title: raw.title ?? undefined,
+              author: raw.author ?? undefined,
+              paragraphCount: raw.paragraphCount,
+              wordCount: raw.wordCount,
+              truncated: raw.truncated,
+            };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'changed':
+            result = { kind: 'changed' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: raw.fileKind };
+            break;
+          case 'encrypted':
+            result = { kind: 'docx_error', errorKind: 'encrypted', bytes: raw.bytes };
+            break;
+          case 'invalid':
+            result = {
+              kind: 'docx_error',
+              errorKind: 'invalid',
+              bytes: raw.bytes,
+              reason: raw.reason,
+            };
+            break;
+        }
+        const prev = captured(state());
+        if (result.kind !== 'docx' || prev?.kind !== 'docx' || prev.version !== result.version) {
+          revision.set(revision() + 1);
+        }
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
+      if (isSpreadsheet) {
+        const preview = await host.query('agent', 'previewSpreadsheet', {
+          sessionId: target.sessionId,
+          path: target.path,
+          rowOffset: 0,
+          rowLimit: SPREADSHEET_PAGE_ROWS,
+        });
+        if (!ownsRead(request, watch)) return;
+        const result = mapSpreadsheetPreview(preview);
+        const previousView = captured(state());
+        if (
+          result.kind !== 'spreadsheet' ||
+          previousView?.kind !== 'spreadsheet' ||
+          previousView.preview.version !== result.preview.version
+        ) {
+          revision.set(revision() + 1);
+        }
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
+      if (isMedia) {
+        const range = await host.query('agent', 'readFileRange', {
+          sessionId: target.sessionId,
+          path: target.path,
+          offset: 0,
+          limit: 64 * 1024,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: FileView;
+        switch (range.kind) {
+          case 'ready':
+            if (range.mimeType.startsWith('audio/') || range.mimeType.startsWith('video/')) {
+              result = {
+                kind: 'media',
+                totalBytes: range.totalBytes,
+                version: range.version,
+                mimeType: range.mimeType,
+              };
+            } else {
+              result = { kind: 'binary', bytes: range.totalBytes };
+            }
+            break;
+          case 'version_mismatch':
+            result = { kind: 'changed' };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: range.fileKind };
+            break;
+        }
+        revision.set(revision() + 1);
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
+      if (isPdf) {
+        const range = await host.query('agent', 'readFileRange', {
+          sessionId: target.sessionId,
+          path: target.path,
+          offset: 0,
+          limit: PDF_INITIAL_PROBE_BYTES,
+        });
+        if (!ownsRead(request, watch)) return;
+        let result: FileView;
+        switch (range.kind) {
+          case 'ready':
+            result = {
+              kind: 'pdf',
+              totalBytes: range.totalBytes,
+              version: range.version,
+              mimeType: range.mimeType,
+              initialChunkBase64: range.dataBase64,
+              initialChunkBytes: range.bytesRead,
+            };
+            break;
+          case 'version_mismatch':
+            result = { kind: 'changed' };
+            break;
+          case 'absent':
+            result = { kind: 'absent' };
+            break;
+          case 'unsupported':
+            result = { kind: 'unsupported', fileKind: range.fileKind };
+            break;
+        }
+        revision.set(revision() + 1);
+        buffer.set(null);
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        state.set(result);
+        return;
+      }
       const opened: FileSubscription = await host.readFile({
         sessionId: target.sessionId,
         path: target.path,
@@ -367,21 +590,44 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     stop();
     const previous = captured(state());
     if (state().kind === 'loading') state.set(previous ?? { kind: 'idle' });
-    if (previous) stale.set(true);
+    if (previous && !isAttachment) stale.set(true);
   };
-  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop';
+  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop' && !isAttachment;
   const model: CurrentFileModel = {
     target,
-    readOnly: isExternal,
+    readOnly,
     externalPath,
     anchor,
     reveal: localDesktop
-      ? () => host.revealWorkspaceFile(target.sessionId, target.path)
+      ? () => host.revealWorkspaceFile(target.sessionId, target.path as DiskFileReadPath)
       : undefined,
     openInDefaultApp:
       localDesktop && host.openWorkspaceFile
-        ? () => host.openWorkspaceFile!(target.sessionId, target.path)
+        ? () => host.openWorkspaceFile!(target.sessionId, target.path as DiskFileReadPath)
         : undefined,
+    loadSpreadsheetPage: isSpreadsheet
+      ? (request) =>
+          host.query('agent', 'previewSpreadsheet', {
+            sessionId: target.sessionId,
+            path: target.path,
+            sheet: request.sheet,
+            rowOffset: request.rowOffset,
+            rowLimit: request.rowLimit,
+            expectedVersion: request.expectedVersion,
+          })
+      : undefined,
+    readRange: isPdf
+      ? (offset, limit, expectedVersion) =>
+          host.query('agent', 'readFileRange', {
+            sessionId: target.sessionId,
+            path: target.path,
+            offset,
+            limit,
+            expectedVersion,
+          })
+      : undefined,
+    pdfViewerUrl: host.pdfViewerUrl,
+    pdfViewerOrigin: host.pdfViewerOrigin,
     setAnchor(next) {
       anchor.set(next);
     },
@@ -392,7 +638,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     saveError,
     revision,
     edit(text) {
-      if (isExternal) return;
+      if (readOnly) return;
       let b = buffer();
       if (!b) {
         const view = captured(state());
@@ -404,7 +650,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       buffer.set({ ...b, text });
     },
     async save() {
-      if (isExternal) return true;
+      if (readOnly) return true;
       if (pendingSave) return (await pendingSave) && model.save();
       const b = buffer();
       if (!b || !dirty()) return true;
@@ -427,13 +673,13 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     activate() {
       if (!alive || active) return;
       active = true;
-      if (isExternal) read(null);
+      if (nonWorkspace) read(null);
       else startWatch();
     },
     suspend,
     refresh() {
       if (!alive || !active) return;
-      if (isExternal) read(null);
+      if (nonWorkspace) read(null);
       else if (watching?.ready) read(watching);
       else startWatch();
     },
@@ -449,6 +695,8 @@ export function CurrentFile(props: {
   model: CurrentFileModel;
   openImageViewer: OpenImageViewer;
   navigation?: FileCodeNavigation;
+  canAsk?: () => boolean;
+  onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
   const view = () => model.buffer()?.view ?? captured(model.state());
@@ -514,7 +762,14 @@ export function CurrentFile(props: {
   };
   const readable = () => {
     const value = view();
-    return value?.kind === 'image' || value?.kind === 'text';
+    return (
+      value?.kind === 'image' ||
+      value?.kind === 'text' ||
+      value?.kind === 'docx' ||
+      value?.kind === 'spreadsheet' ||
+      value?.kind === 'pdf' ||
+      value?.kind === 'media'
+    );
   };
   const emptyHeight = signal(0);
   const error = () => {
@@ -533,6 +788,37 @@ export function CurrentFile(props: {
         return tr('Binary file · {bytes} bytes. A text preview is unavailable.', {
           bytes: value.bytes,
         });
+      case 'docx_error':
+        if (value.errorKind === 'encrypted') {
+          return tr(
+            'This Word document is password-protected or encrypted and cannot be previewed.',
+          );
+        }
+        if (value.reason === 'xml_too_large') {
+          return tr('This Word document is too large to preview safely.');
+        }
+        return tr('This Word document appears to be corrupted or unreadable.');
+      case 'spreadsheet_too_large':
+        return tr(
+          'This spreadsheet ({size}) exceeds the {limit} preview limit. Open it in the default app to view.',
+          {
+            size: formatSpreadsheetBytes(value.bytes),
+            limit: formatSpreadsheetBytes(value.maxBytes),
+          },
+        );
+      case 'spreadsheet_invalid':
+        switch (value.reason) {
+          case 'password_protected':
+            return tr('This spreadsheet is password-protected and cannot be previewed.');
+          case 'unsafe_archive':
+            return tr(
+              'This spreadsheet archive exceeded safety decompression limits and was not opened.',
+            );
+          case 'unsupported_format':
+            return tr('This spreadsheet format is not supported for preview.');
+          default:
+            return tr('This spreadsheet could not be parsed. It may be corrupted or incomplete.');
+        }
       case 'unsupported':
         return tr('This {kind} cannot be previewed.', {
           kind:
@@ -552,6 +838,9 @@ export function CurrentFile(props: {
     const value = model.state();
     return (
       value.kind === 'binary' ||
+      value.kind === 'docx_error' ||
+      value.kind === 'spreadsheet_too_large' ||
+      value.kind === 'spreadsheet_invalid' ||
       (value.kind === 'unsupported' &&
         (value.fileKind === 'directory' || (model.readOnly && value.fileKind === 'symlink')))
     );
@@ -559,7 +848,11 @@ export function CurrentFile(props: {
   const emptyOpenDefault = () => {
     const value = model.state();
     return (
-      value.kind === 'binary' || (value.kind === 'unsupported' && value.fileKind === 'directory')
+      value.kind === 'binary' ||
+      value.kind === 'docx_error' ||
+      value.kind === 'spreadsheet_too_large' ||
+      value.kind === 'spreadsheet_invalid' ||
+      (value.kind === 'unsupported' && value.fileKind === 'directory')
     );
   };
   const emptyMessage = () => {
@@ -568,18 +861,50 @@ export function CurrentFile(props: {
     return notice();
   };
 
+  const isAskableKind = (kind: FileState['kind']) =>
+    kind === 'text' ||
+    kind === 'image' ||
+    kind === 'docx' ||
+    kind === 'spreadsheet' ||
+    kind === 'pdf' ||
+    kind === 'media';
+  const askEnabled = () =>
+    Boolean(
+      props.onAsk && (props.canAsk ? props.canAsk() : true) && isAskableKind(model.state().kind),
+    );
+  const askWholeFile = () => {
+    if (!props.onAsk) return;
+    props.onAsk(
+      buildStageFileQuote({
+        fileRef: model.externalPath ?? model.target.title,
+        title: model.target.title,
+        isAttachment: isAttachmentFilePath(model.target.path),
+        fileLabel: tr('File'),
+        attachmentLabel: tr('Attachment'),
+      }),
+    );
+  };
+  const nonTextTopBar = () => {
+    const kind = model.state().kind;
+    if (kind !== 'image' && kind !== 'media' && kind !== 'changed') return false;
+    return Boolean(
+      (kind !== 'changed' && askEnabled()) ||
+        model.externalPath ||
+        model.reveal ||
+        model.openInDefaultApp,
+    );
+  };
+
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
-      <If
-        when={
-          (model.externalPath || model.reveal || model.openInDefaultApp) &&
-          (model.state().kind === 'image' || model.state().kind === 'changed')
-        }
-      >
+      <If when={nonTextTopBar()}>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
         >
           <ExternalPathLabel path={model.externalPath} />
+          <If when={askEnabled()}>
+            <AskFileAction hasSelection={false} onPress={askWholeFile} />
+          </If>
           <RevealFile model={model} />
           <OpenExternalFile model={model} />
         </View>
@@ -678,7 +1003,19 @@ export function CurrentFile(props: {
       </If>
       <Each
         of={readable() && view() ? [view()!] : []}
-        key={(value) => (value.kind === 'text' ? 'editor' : value)}
+        key={(value) =>
+          value.kind === 'text'
+            ? 'editor'
+            : value.kind === 'docx'
+              ? 'docx'
+              : value.kind === 'spreadsheet'
+                ? 'spreadsheet'
+                : value.kind === 'pdf'
+                  ? 'pdf'
+                  : value.kind === 'media'
+                    ? 'media'
+                    : value
+        }
       >
         {(value) => {
           const snapshot = value();
@@ -690,6 +1027,102 @@ export function CurrentFile(props: {
                 copyAction={copyAction}
                 copied={copied}
                 navigation={props.navigation}
+                canAsk={askEnabled}
+                onAsk={props.onAsk}
+              />
+            );
+          if (snapshot.kind === 'docx')
+            return (
+              <DocxDocumentView
+                view={() => value() as DocxFileView}
+                onRefresh={model.externalPath ? inputAction(model.refresh, null) : undefined}
+                openInDefaultApp={model.openInDefaultApp}
+                statusBanner={<CapturedFileStatus model={model} />}
+                externalPathLabel={
+                  model.externalPath ? <ExternalPathLabel path={model.externalPath} /> : undefined
+                }
+                askButton={
+                  <If when={askEnabled()}>
+                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                  </If>
+                }
+                revealButton={<RevealFile model={model} />}
+                openExternalButton={<OpenExternalFile model={model} />}
+              />
+            );
+          if (snapshot.kind === 'spreadsheet')
+            return (
+              <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+                <If when={Boolean(model.externalPath)}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                    <ExternalPathLabel path={model.externalPath} />
+                  </View>
+                </If>
+                <CapturedFileStatus model={model} />
+                <SpreadsheetView
+                  initial={() => (value() as SpreadsheetReadyFile).preview}
+                  loadPage={(request) =>
+                    model.loadSpreadsheetPage
+                      ? model.loadSpreadsheetPage(request)
+                      : Promise.reject(new UiError('Could not load this sheet.'))
+                  }
+                  onRefresh={model.refresh}
+                  onOpenInDefaultApp={
+                    model.openInDefaultApp
+                      ? inputAction(async () => {
+                          try {
+                            await model.openInDefaultApp!();
+                          } catch (reason) {
+                            toast.show({
+                              id: 'current-file.open',
+                              tone: 'danger',
+                              message: renderText(errorText(reason, 'Could not open this item.')),
+                            });
+                          }
+                        }, null)
+                      : undefined
+                  }
+                  actions={
+                    props.onAsk || model.reveal || model.openInDefaultApp ? (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          flexShrink: 0,
+                        }}
+                      >
+                        <If when={askEnabled()}>
+                          <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                        </If>
+                        <RevealFile model={model} />
+                        <OpenExternalFile model={model} />
+                      </View>
+                    ) : undefined
+                  }
+                />
+              </View>
+            );
+          if (snapshot.kind === 'pdf')
+            return (
+              <PdfViewer
+                model={model}
+                pdf={() => value() as PdfFileView}
+                askButton={
+                  <If when={askEnabled()}>
+                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                  </If>
+                }
+              />
+            );
+          if (snapshot.kind === 'media')
+            return (
+              <MediaViewer
+                request={workspaceMediaRequest(model.target)}
+                name={model.target.title}
+                mimeType={snapshot.mimeType}
+                bytes={snapshot.totalBytes}
+                revision={model.revision}
               />
             );
           if (snapshot.kind === 'image')
@@ -826,6 +1259,30 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
   );
 }
 
+function AskFileAction(props: { hasSelection: boolean; onPress(): void }) {
+  const tooltipText = () =>
+    props.hasSelection ? tr('Ask about selection') : tr('Ask about this file');
+  return (
+    <Button
+      accessibilityLabel={tooltipText()}
+      tooltip={textTooltip(tooltipText)}
+      onPress={inputAction(props.onPress, null)}
+      style={{
+        ...controlStyle(),
+        minHeight: 28,
+        paddingHorizontal: 8,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 5,
+      }}
+      focusStyle={controlFocusStyle()}
+    >
+      <Icon name="snippet" size={14} color={C.secondary} />
+      <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Ask')}</Text>
+    </Button>
+  );
+}
+
 function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean }) {
   const open = props.model.openInDefaultApp;
   if (!open) return null;
@@ -854,12 +1311,24 @@ function SourceEditorView(props: {
   copyAction: () => (() => void) | undefined;
   copied: () => { failed: boolean; message: UiText } | null;
   navigation?: FileCodeNavigation;
+  canAsk?: () => boolean;
+  onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
   const fileMenu = signal(false);
+  const tabular = isCsvFileName(model.target.title);
+  const tableView = signal(
+    tabular &&
+      !model.target.rawSource &&
+      !model.anchor() &&
+      props.view().bytes <= AUTO_TABLE_CSV_BYTES,
+  );
   const markdown = /\.(?:md|markdown|mdown|mkd)$/i.test(model.target.title);
   const formatted = signal(
-    markdown && !model.anchor() && props.view().bytes <= AUTO_FORMAT_MARKDOWN_BYTES,
+    markdown &&
+      !model.target.rawSource &&
+      !model.anchor() &&
+      props.view().bytes <= AUTO_FORMAT_MARKDOWN_BYTES,
   );
   const softWrap = signal(false);
   const finding = signal(false);
@@ -896,6 +1365,10 @@ function SourceEditorView(props: {
 
   const originalText = computed(() => props.view().rows.originalText());
   const fullText = () => model.buffer()?.text ?? originalText();
+  const activeSelection = computed(() => {
+    if (formatted() || tableView()) return null;
+    return extractEditorSelection(fullText(), selections().at(-1));
+  });
 
   const primaryPosition = (): EditorPosition => {
     const primary = selections().at(-1);
@@ -961,14 +1434,30 @@ function SourceEditorView(props: {
     flashTimer = setTimeout(() => flashRange.set(null), 2200);
   };
 
+  let appliedAnchor: WorkspaceFileAnchor | undefined;
+  let pendingAnchor: WorkspaceFileAnchor | undefined = model.anchor();
+
+  const consumePendingAnchor = () => {
+    const anchor = pendingAnchor;
+    if (!anchor || !editorRef) return;
+    if (formatted() || tableView()) return;
+    pendingAnchor = undefined;
+    appliedAnchor = anchor;
+    applyAnchor(anchor);
+  };
+
   effect(() => {
     const currentAnchor = model.anchor();
-    const _ver = props.view().version;
-    void _ver;
-    if (currentAnchor) {
-      formatted.set(false);
-      setTimeout(() => applyAnchor(currentAnchor), 0);
+    if (!currentAnchor) {
+      pendingAnchor = undefined;
+      appliedAnchor = undefined;
+      return;
     }
+    if (currentAnchor === appliedAnchor) return;
+    pendingAnchor = currentAnchor;
+    formatted.set(false);
+    tableView.set(false);
+    setTimeout(() => consumePendingAnchor(), 0);
   });
 
   const extractExcerpt = (startLine: number, endLine: number): string => {
@@ -981,8 +1470,16 @@ function SourceEditorView(props: {
     draftNote.set({ startLine: span.startLine, endLine: span.endLine });
   };
 
+  const showTableView = (next: boolean) => {
+    if (next) {
+      finding.set(false);
+    }
+    tableView.set(next);
+  };
+
   const openFind = async () => {
     formatted.set(false);
+    tableView.set(false);
     const raw = editorRef ? await editorRef.selectedText() : '';
     const selected = raw.trim();
     if (selected && !selected.includes('\n')) findQuery.set(selected);
@@ -1073,9 +1570,44 @@ function SourceEditorView(props: {
       style={{ flex: 1, minHeight: 0, gap: 6 }}
     >
       <View
-        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
+        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
       >
         <ExternalPathLabel path={model.externalPath} />
+        <If when={tabular}>
+          <ViewSegmentGroup>
+            <ViewSegment
+              label={tr('Table')}
+              selected={tableView()}
+              onPress={() => showTableView(true)}
+            />
+            <ViewSegment
+              label={tr('fileViewer.source')}
+              selected={!tableView()}
+              onPress={() => showTableView(false)}
+            />
+          </ViewSegmentGroup>
+        </If>
+        <If when={tabular && !model.externalPath}>
+          <View style={{ flex: 1, minWidth: 0 }} />
+        </If>
+        <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
+          <AskFileAction
+            hasSelection={activeSelection() !== null}
+            onPress={() => {
+              if (!props.onAsk) return;
+              props.onAsk(
+                buildStageFileQuote({
+                  fileRef: model.externalPath ?? model.target.title,
+                  title: model.target.title,
+                  isAttachment: isAttachmentFilePath(model.target.path),
+                  selection: activeSelection(),
+                  fileLabel: tr('File'),
+                  attachmentLabel: tr('Attachment'),
+                }),
+              );
+            }}
+          />
+        </If>
         <If when={model.state().kind === 'text'}>
           <RevealFile model={model} />
           <OpenExternalFile model={model} />
@@ -1112,7 +1644,7 @@ function SourceEditorView(props: {
           }
         >
           <View style={{ gap: 2 }}>
-            <If when={!formatted()}>
+            <If when={!formatted() && !tableView()}>
               <FileAction
                 iconInMenu={softWrap() ? 'check' : 'wrap'}
                 label={tr('Wrap lines')}
@@ -1359,6 +1891,8 @@ function SourceEditorView(props: {
                 <View style={{ padding: 12 }}>
                   <TextView
                     markdown={fullText()}
+                    contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                    onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                     styles={{
                       root: { ...bodyTextStyle, color: C.text },
                       paragraph: bodyTextStyle,
@@ -1388,7 +1922,15 @@ function SourceEditorView(props: {
           </If>
         )}
       </Each>
-      <If when={!formatted()}>
+      <If when={tableView()}>
+        <CsvTableView
+          fileName={model.target.title}
+          view={props.view}
+          editedText={() => model.buffer()?.text ?? null}
+          onOpenSource={() => showTableView(false)}
+        />
+      </If>
+      <If when={!formatted() && !tableView()}>
         <ContextMenu
           offset={4}
           margin={8}
@@ -1407,7 +1949,10 @@ function SourceEditorView(props: {
               <Editor
                 ref={(node) => {
                   editorRef = node;
-                  if (node && model.anchor()) applyAnchor(model.anchor());
+                  if (node) consumePendingAnchor();
+                  cleanup(() => {
+                    if (editorRef === node) editorRef = undefined;
+                  });
                 }}
                 readOnly={model.readOnly}
                 value={fullText().replace(/\r\n?/g, '\n')}
@@ -1544,6 +2089,7 @@ function SourceEditorView(props: {
           align="start"
           offset={6}
           margin={8}
+          onPressOutside={() => hoverCard.set(null)}
           onCancel={() => hoverCard.set(null)}
         >
           <View
@@ -1566,6 +2112,8 @@ function SourceEditorView(props: {
             <Scroll style={{ maxHeight: 180 }}>
               <TextView
                 markdown={hoverCard()!.markdown}
+                contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                 styles={{
                   root: { ...captionTextStyle, color: C.text },
                   paragraph: captionTextStyle,

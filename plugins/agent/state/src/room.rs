@@ -411,6 +411,7 @@ impl Statement for PostStatement {
             "INSERT INTO agent_catalog_sessions(owner,session,last_sequence) VALUES(?,?,?) ON CONFLICT(owner,session) DO UPDATE SET last_sequence=excluded.last_sequence",
             params![owner, session, integer(message.sequence)?],
         )?;
+        crate::session_catalog::refresh_activity_at(c, &owner, &session)?;
         // Auto-enroll active participants (agent author + accepted mention targets) into the Roster.
         let mut auto_members: Vec<&str> = Vec::new();
         if let RoomAuthor::Session { execution } = &message.author {
@@ -1683,7 +1684,6 @@ fn enrich_messages(
                     json_extract(receipt_json, '$.error'),
                     CASE json_extract(receipt_json, '$.kind')
                       WHEN 'rejected' THEN json_extract(receipt_json, '$.reason')
-                      WHEN 'not_your_worker' THEN 'agent_not_your_worker'
                     END),
                 remote_status,
                 last_error

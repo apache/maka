@@ -26,7 +26,6 @@ export {
   botChatHidesRow,
   botTurnEnding,
   reportedWorker,
-  activeWorkers,
 } from './botTranscriptCore';
 export type { ActiveWorker } from './botTranscriptCore';
 
@@ -53,6 +52,7 @@ export function createBotTranscript(
     forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
     turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),
+    applyChoiceResolution: core.applyChoiceResolution,
     close: () => core.close(),
   };
 }

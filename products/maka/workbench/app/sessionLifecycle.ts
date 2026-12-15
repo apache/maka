@@ -19,7 +19,11 @@
 
 import { message as uiMessage, UiError } from './text';
 import { tr, type MessageKey } from './locale';
-import type { AgentSession, AgentForkPosition } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentForkPosition,
+  AgentForkResult,
+  AgentSession,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { ConversationSessionHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Control } from '../../../../plugins/agent/conversations/ui/Conversation';
 
@@ -28,13 +32,26 @@ export type SessionActionTarget = Pick<
   'id' | 'revision' | 'title' | 'labels' | 'archived' | 'pinned'
 > & {
   workspace: Pick<AgentSession['workspace'], 'path'>;
+  groupId?: AgentSession['groupId'];
   appliedRole?: AgentSession['appliedRole'];
   backend?: AgentSession['backend'];
+  hasSystemPrompt?: boolean;
 };
 // Catalog activity is presentation data; it must not rebind a metadata action.
 export function sessionActionTarget(
   session: Pick<AgentSession, 'id' | 'title' | 'pinned' | 'workspace'> &
-    Partial<Pick<AgentSession, 'revision' | 'labels' | 'archived' | 'appliedRole' | 'backend'>>,
+    Partial<
+      Pick<
+        AgentSession,
+        | 'revision'
+        | 'labels'
+        | 'archived'
+        | 'groupId'
+        | 'appliedRole'
+        | 'backend'
+        | 'hasSystemPrompt'
+      >
+    >,
 ): SessionActionTarget {
   return {
     id: session.id,
@@ -43,9 +60,11 @@ export function sessionActionTarget(
     labels: [...(session.labels ?? [])],
     archived: Boolean(session.archived),
     pinned: session.pinned,
+    groupId: session.groupId ?? null,
     workspace: { path: session.workspace.path },
     appliedRole: session.appliedRole ?? null,
     backend: session.backend ?? null,
+    hasSystemPrompt: Boolean(session.hasSystemPrompt),
   };
 }
 
@@ -53,15 +72,55 @@ export type SessionAction =
   | { kind: 'rename'; session: SessionActionTarget; title: string }
   | { kind: 'fork'; session: SessionActionTarget; title: string; position: AgentForkPosition }
   | { kind: 'compaction_prompt'; session: SessionActionTarget; prompt: string | null }
+  | { kind: 'system_prompt'; session: SessionActionTarget; prompt: string | null }
   | { kind: 'archive' | 'restore' | 'remove' | 'pin' | 'unpin'; session: SessionActionTarget };
 export type SessionActionResult =
   | { kind: 'updated' | 'forked'; session: AgentSession }
   | { kind: 'removed'; sessionId: string };
 
+const SESSION_REVISION_CONFLICT_BRAND = Symbol.for('maka.ui.SessionRevisionConflict');
+
 export class SessionRevisionConflict extends UiError {
+  readonly [SESSION_REVISION_CONFLICT_BRAND] = true as const;
   constructor() {
     super('This conversation changed. Review its current details, then try the action again.');
   }
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== SessionRevisionConflict) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      (value instanceof UiError &&
+        (value as unknown as Record<symbol, unknown>)[SESSION_REVISION_CONFLICT_BRAND] === true)
+    );
+  }
+}
+
+export type ForkFailureResult = Exclude<AgentForkResult, { kind: 'forked' }>;
+
+const FORK_REJECTION_MESSAGES: Readonly<Partial<Record<string, MessageKey>>> = {
+  history_unavailable:
+    'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
+  busy: 'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
+  closed: 'Maka is shutting down. Continue after it restarts.',
+  workspace_unavailable: 'Workspace is unavailable',
+  session_unavailable: 'Conversation is unavailable',
+};
+
+export function forkRejectionError(
+  result: ForkFailureResult,
+  fallbackKey:
+    | 'Conversation action rejected: {reason}'
+    | 'Conversation creation rejected: {reason}' = 'Conversation creation rejected: {reason}',
+): UiError {
+  if (result.kind === 'revision_conflict') return new SessionRevisionConflict();
+  const reason = result.kind === 'rejected' ? result.reason : undefined;
+  if (reason && Object.hasOwn(FORK_REJECTION_MESSAGES, reason)) {
+    const mapped = FORK_REJECTION_MESSAGES[reason];
+    if (mapped) return new UiError(mapped);
+  }
+  return new UiError(fallbackKey, { reason: reason ?? (result as { kind: string }).kind });
 }
 
 // A prefix stays visible when the sidebar truncates the title, and forking a
@@ -78,6 +137,7 @@ const SESSION_CONTROL_LABELS: Readonly<Partial<Record<string, MessageKey>>> = {
   fork: 'Fork conversation',
   metadata: 'Update conversation',
   setCompactionPrompt: 'Save compaction instructions',
+  setSystemPrompt: 'Save session prompt',
 };
 
 /**
@@ -137,20 +197,19 @@ export async function performSessionAction(
           })
         : action.kind === 'compaction_prompt'
           ? await control('setCompactionPrompt', { ...identity, prompt: action.prompt })
-          : await control('changeSession', { ...identity, action: action.kind });
+          : action.kind === 'system_prompt'
+            ? await control('setSystemPrompt', { ...identity, prompt: action.prompt })
+            : await control('changeSession', { ...identity, action: action.kind });
   if (result.kind === 'revision_conflict') throw new SessionRevisionConflict();
   if (result.kind === 'rejected') {
-    const reason =
-      action.kind === 'fork' && result.reason === 'history_unavailable'
-        ? new UiError(
-            'The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.',
-          )
-        : result.reason === 'busy'
-          ? new UiError(
-              'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
-            )
-          : new UiError('Conversation action rejected: {reason}', { reason: result.reason });
-    throw reason;
+    if (action.kind === 'fork') {
+      throw forkRejectionError(result, 'Conversation action rejected: {reason}');
+    }
+    throw result.reason === 'busy'
+      ? new UiError(
+          'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
+        )
+      : new UiError('Conversation action rejected: {reason}', { reason: result.reason });
   }
   if (result.kind === 'removed') return { kind: 'removed', sessionId: result.sessionId };
   if (result.kind === 'forked') return { kind: 'forked', session: result.session };

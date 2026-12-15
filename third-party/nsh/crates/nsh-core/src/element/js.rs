@@ -10,7 +10,7 @@
 
 use std::{fmt, rc::Rc};
 
-use super::{PropError, callback::CallbackHandle, class::ClassInstance};
+use super::{PropError, SharedString, callback::CallbackHandle, class::ClassInstance};
 use crate::JsonValue;
 
 /// A JS value as the host holds it, copied in: meaningful to the host
@@ -110,6 +110,17 @@ pub enum JsPrimitive {
     Date(f64),
 }
 
+/// A number or string field of an item of an array of objects, as
+/// [`JsHost::row_fields`] hands it over (the string borrowed for the call).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RowField<'a> {
+    /// A number.
+    Number(f64),
+    /// A string.
+    String(&'a str),
+}
+
 /// Value `raw` of `host` as a [`JsPrimitive`].
 fn primitive_of<H: JsHost + ?Sized>(host: &H, raw: JsRaw) -> JsPrimitive {
     match host.kind(raw) {
@@ -180,6 +191,52 @@ pub trait JsHost {
         }
         Ok(entries)
     }
+    /// The number and string fields of the plain objects (of kind
+    /// [`JsKind::Object`]) among the first `len` items of array `v`, read
+    /// in one pass: `visit(item, key, field)` for each own enumerable
+    /// string-keyed field holding a number or a string, in the order
+    /// [`JsHost::keys`] lists them. `key` indexes `keys`, the fields'
+    /// names, which it extends in the order the names first appear (one
+    /// key per name). Other items and fields are skipped. A host that
+    /// interns names (QuickJS) turns each into text once, not once a row.
+    fn row_fields(
+        &self,
+        v: JsRaw,
+        len: usize,
+        keys: &mut Vec<SharedString>,
+        visit: &mut dyn FnMut(usize, usize, RowField<'_>),
+    ) -> Result<(), PropError> {
+        for i in 0..len {
+            let item = self.index(v, i)?;
+            let read = (|| {
+                if self.kind(item) != JsKind::Object {
+                    return Ok(());
+                }
+                for name in self.keys(item)? {
+                    let field = self.field(item, &name)?;
+                    let mut at = || match keys.iter().position(|k| **k == *name) {
+                        Some(at) => at,
+                        None => {
+                            keys.push(SharedString::from(name.clone()));
+                            keys.len() - 1
+                        }
+                    };
+                    if let Some(n) = self.number(field) {
+                        visit(i, at(), RowField::Number(n));
+                    } else if self.kind(field) == JsKind::String
+                        && let Some(text) = self.string(field)
+                    {
+                        visit(i, at(), RowField::String(&text));
+                    }
+                    self.free(field);
+                }
+                Ok(())
+            })();
+            self.free(item);
+            read?;
+        }
+        Ok(())
+    }
     /// The class of object `v` (`None`: not an object). A host that tells
     /// only arrays, functions and dates apart says `Object` for the rest.
     fn class(&self, v: JsRaw) -> Option<JsClass> {
@@ -242,6 +299,24 @@ pub trait JsHost {
     fn node(&self, v: JsRaw) -> Option<crate::NodeId>;
     /// Node `id`'s JS object (`null` when JS let it go), owned.
     fn node_value(&self, id: crate::NodeId) -> JsRaw;
+    /// The animation node id of a settable JS `AnimatedValue` (`None`: not
+    /// one, including derived `AnimatedNode`s).
+    fn animated_value(&self, _v: JsRaw) -> Option<crate::animation::NodeId> {
+        None
+    }
+    /// Wraps a Rust-owned animation node `id` as a JS `AnimatedValue` keeping
+    /// `keep` alive until JS collects the object (which drops `keep` instead of
+    /// emitting a duplicate release op). A host without JS animation objects
+    /// refuses.
+    fn wrap_animated_value(
+        &self,
+        _id: crate::animation::NodeId,
+        _keep: Rc<dyn std::any::Any>,
+    ) -> Result<JsRaw, PropError> {
+        Err(PropError(
+            "an animated value cannot cross to JS here".into(),
+        ))
+    }
     /// The instance of a class `v` holds (any class's).
     fn instance(&self, v: JsRaw) -> Option<Rc<dyn ClassInstance>>;
     /// The JS function `v` is, as a callback Rust keeps.

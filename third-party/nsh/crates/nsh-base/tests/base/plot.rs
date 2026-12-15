@@ -17,6 +17,84 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
+#[component]
+fn DirectedAxes() -> impl IntoElement {
+    use nsh_base::plot::{AxisLabelPlacement::*, AxisPlacement::*, Scale, TickFormat, plot_axis};
+    let rtl = signal(false);
+    let axis = |edge, side, tick, label: &'static str| {
+        plot_axis()
+            .placement(edge)
+            .label_placement(side)
+            .tick_values(vec![tick])
+            .format(TickFormat::from_fn(move |_, _| label.into()))
+    };
+    view()
+        .items_center()
+        .child(view().on_press(move || rtl.set(true)).child(text("Flip")))
+        .child(
+            view()
+                .direction(move || {
+                    if rtl.get() {
+                        LayoutDirection::Rtl
+                    } else {
+                        LayoutDirection::Ltr
+                    }
+                })
+                .child(
+                    plot()
+                        .accessibility_label("Axes")
+                        .w(px(200.0))
+                        .h(px(100.0))
+                        .data(Rows::from_columns(2, [("value".into(), vec![0.0, 10.0])]))
+                        .y_scale(Scale::Linear {
+                            domain: Some([0.0, 10.0]),
+                            reverse: false,
+                        })
+                        .child(axis(Left, Outside, 5.0, "10 ק״מ"))
+                        .child(axis(Left, Inside, 5.0, "Left inside"))
+                        .child(axis(Right, Inside, 5.0, "Right inside"))
+                        .child(axis(Right, Outside, 5.0, "Right outside"))
+                        .child(axis(Bottom, Outside, 0.0, "First tick"))
+                        .child(axis(Bottom, Outside, 1.0, "Last tick")),
+                ),
+        )
+}
+
+#[test]
+fn physical_axis_edges_preserve_label_paragraph_direction() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<DirectedAxes>(),
+    ))
+    .unwrap();
+    let paragraph = Arc::new(Mutex::new(None));
+    let observed = paragraph.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Text { text, .. } = item
+                && text.text == "10 ק״מ"
+            {
+                *observed.lock().unwrap() = Some(text.writing_direction.unwrap_or(text.rtl));
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("Last tick").unwrap();
+    for rtl in [false, true] {
+        if rtl {
+            app.press("text:Flip").unwrap();
+        }
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        let plot = bounds("label:Axes");
+        assert_eq!(bounds("text:10 ק״מ").right(), plot.left());
+        assert_eq!(bounds("text:Left inside").left(), plot.left());
+        assert_eq!(bounds("text:Right inside").right(), plot.right());
+        assert_eq!(bounds("text:Right outside").left(), plot.right());
+        assert_eq!(bounds("text:First tick").left(), plot.left());
+        assert_eq!(bounds("text:Last tick").right(), plot.right());
+        assert_eq!(*paragraph.lock().unwrap(), Some(rtl));
+    }
+}
+
 /// A week of visitors and the day under the pointer.
 #[component]
 fn Week() -> impl IntoElement {
@@ -292,4 +370,714 @@ fn a_rust_treemap_lays_out_its_rows_and_reports_the_node_under_the_pointer() {
     // wide), right of NVIDIA (4,300 of its 8,000, 145 wide): Microsoft.
     app.hover("label:Market map").unwrap();
     app.wait_for("Node MSFT").unwrap();
+}
+
+/// What a data update records: how many drawings each mark's canvas
+/// records per update, a grid, an area, a line and a y axis over rows the
+/// app swaps, and the time of an update turn.
+mod update {
+    use std::{
+        collections::HashMap,
+        rc::Rc,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use nsh_base::plot::{
+        AxisLabelPlacement, AxisPlacement, Curve, PlotMotion, area, grid, line,
+        observe_mark_drawings, plot, plot_axis,
+    };
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size,
+        element::{JsEvent, RowAccessor, Rows, Timing},
+        platform::{Idiom, Os},
+        prelude::*,
+    };
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    /// The canvases' drawings, by canvas, since it was last emptied.
+    type Tally = Mutex<Vec<u64>>;
+
+    /// `n + turn` rows whose values differ with `turn`, over a range that
+    /// differs too: each swap adds a row (as live data does, which moves
+    /// each row along x) and moves the y domain.
+    fn rows(n: usize, turn: usize) -> Rows {
+        let n = n + turn;
+        let (phase, height) = (turn as f64 * 0.7, 100.0 + 60.0 * (turn % 3) as f64);
+        let values = (0..n)
+            .map(|i| 200.0 + height * (i as f64 * 0.3 + phase).sin())
+            .collect();
+        Rows::from_columns(n, [("v".into(), values)])
+    }
+
+    /// A plot of about `n` rows that swaps them for the next on each press
+    /// of it, moving its domain over `motion.update` with `moving`; each
+    /// drawing its marks record goes to `tally`.
+    fn updated(n: usize, moving: bool, tally: &'static Tally) -> impl IntoElement {
+        observe_mark_drawings(Some(Rc::new(move |canvas| {
+            tally.lock().unwrap().push(canvas);
+        })));
+        cleanup(|| observe_mark_drawings(None));
+        let sets = [rows(n, 0), rows(n, 1), rows(n, 2)];
+        let turn = signal(0usize);
+        let motion = moving.then(|| PlotMotion {
+            update: Some(Timing {
+                duration_ms: 200.0,
+                ..Timing::default()
+            }),
+            ..PlotMotion::default()
+        });
+        view()
+            .label("Next")
+            .w(px(360.0))
+            .h(px(200.0))
+            .on_press(move || turn.update(|t| *t += 1))
+            .child(
+                plot()
+                    .data(move || sets[turn.get() % sets.len()].clone())
+                    .y(RowAccessor::key("v"))
+                    .w(px(300.0))
+                    .h(px(160.0))
+                    .motion(motion)
+                    .child(grid())
+                    .child(area().curve(Curve::Linear))
+                    .child(line())
+                    // Its labels inside: outside, the plot keeps them
+                    // within its edges, laying the scale out again once
+                    // they are laid out for the new ticks.
+                    .child(
+                        plot_axis()
+                            .placement(AxisPlacement::Left)
+                            .label_placement(AxisLabelPlacement::Inside),
+                    ),
+            )
+    }
+
+    static STILL: Tally = Mutex::new(Vec::new());
+    static MOVING: Tally = Mutex::new(Vec::new());
+
+    #[component]
+    fn Still() -> impl IntoElement {
+        updated(7, false, &STILL)
+    }
+
+    #[component]
+    fn Moving() -> impl IntoElement {
+        updated(7, true, &MOVING)
+    }
+
+    /// The drawings recorded since the last call, by canvas.
+    fn drawn(tally: &Tally) -> HashMap<u64, usize> {
+        let mut by = HashMap::new();
+        for canvas in tally.lock().unwrap().drain(..) {
+            *by.entry(canvas).or_insert(0) += 1;
+        }
+        by
+    }
+
+    /// The drawings each canvas records on each of three data updates.
+    fn drawings_per_update(root: nsh_core::element::Root, tally: &Tally) -> Vec<Vec<usize>> {
+        // On a manual clock: a step runs the frames a move asks for until
+        // it ends, so its drawing at rest counts in its own update however
+        // slow the machine is, not in the next one.
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(root)
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        app.settle();
+        drawn(tally);
+        (0..3)
+            .map(|_| {
+                // Settled: a move over `motion.update` has ended too.
+                app.press("label:Next").unwrap();
+                let mut counts: Vec<_> = drawn(tally).into_iter().collect();
+                counts.sort();
+                counts.into_iter().map(|(_, n)| n).collect()
+            })
+            .collect()
+    }
+
+    /// A data update records each mark's drawing once, in the pass that
+    /// reads the new rows: never the new rows' places with the old rows'
+    /// values, nor again once the domain's move starts. A move records
+    /// once more when it ends, at rest.
+    #[test]
+    fn a_data_update_records_each_mark_once() {
+        let still = drawings_per_update(nsh_testing::windowed_root::<Still>(), &STILL);
+        let moving = drawings_per_update(nsh_testing::windowed_root::<Moving>(), &MOVING);
+        println!("drawings per canvas per update: {still:?}; moving: {moving:?}");
+        // The grid, the area and the line.
+        assert_eq!(still, vec![vec![1; 3]; 3]);
+        assert_eq!(moving, vec![vec![2; 3]; 3]);
+    }
+
+    thread_local! {
+        static BENCH_N: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+    }
+
+    static BENCH: Tally = Mutex::new(Vec::new());
+
+    #[component]
+    fn Bench() -> impl IntoElement {
+        let (n, moving) = BENCH_N.get();
+        updated(n, moving, &BENCH)
+    }
+
+    /// Commits and hands the core's events to the components (a layout
+    /// listener's frame, a view's new frame), as the engine does, until
+    /// none comes: the mount items its commits sent.
+    fn pump(core: &mut Core<ApproxTextEngine>) -> usize {
+        let (mut events, mut items) = (Vec::new(), 0);
+        loop {
+            items += core.commit().map_or(0, |batch| batch.items.len());
+            core.take_events(&mut events);
+            if events.is_empty() {
+                return items;
+            }
+            for event in events.drain(..) {
+                match event {
+                    JsEvent::Event(id, kind, payload) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => core.component_layout(host, id, &listener, frame),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Times `updates` data updates of a plot of `n` rows (the press and
+    /// the commits that send what it changed) and counts the drawings the
+    /// marks recorded and the mount items sent.
+    fn bench_updates(n: usize, moving: bool, updates: usize) -> (Vec<Duration>, usize, usize) {
+        BENCH_N.set((n, moving));
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.mount_root(&nsh_testing::windowed_root::<Bench>());
+        let batch = core.commit().expect("the first frame");
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        // The layout's size reaches the marks: they draw.
+        pump(&mut core);
+        assert!(!drawn(&BENCH).is_empty(), "the marks drew");
+        let mut items = 0;
+        let mut times = Vec::with_capacity(updates);
+        for _ in 0..updates {
+            let start = Instant::now();
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            items += pump(&mut core);
+            times.push(start.elapsed());
+        }
+        let drawings = drawn(&BENCH).values().sum::<usize>();
+        (times, drawings, items)
+    }
+
+    /// `cargo test --release -p nsh-base --test base bench_plot_update --
+    /// --ignored --nocapture`: the update turn of a plot with a grid, an
+    /// area, a line and a y axis over 10,000 rows, its drawings and mount
+    /// items.
+    #[test]
+    #[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+    fn bench_plot_update() {
+        let updates = 100;
+        println!("median ms / mean ms per update | drawings | mount items per update");
+        for (name, moving) in [("10k rows", false), ("10k rows, motion.update", true)] {
+            let (mut times, drawings, items) = bench_updates(10_000, moving, updates);
+            let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+            let mean = times.iter().map(ms).sum::<f64>() / times.len() as f64;
+            times.sort();
+            let median = ms(&times[times.len() / 2]);
+            println!(
+                "{name:<26} {median:>8.3} / {mean:>8.3} | {:>5.2} drawings | {:>7.1} items",
+                drawings as f64 / updates as f64,
+                items as f64 / updates as f64,
+            );
+        }
+    }
+}
+
+/// Lines and areas of more rows than the plot has device pixel columns:
+/// what they draw against the points they go through, and what a data
+/// update of such a plot costs.
+mod dense {
+    use std::{
+        sync::{Mutex, MutexGuard, PoisonError},
+        time::{Duration, Instant},
+    };
+
+    use nsh_base::plot::{AreaY0, Curve, Scale, area, line, plot};
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size,
+        canvas::{CanvasOp, Drawing, Num, PathOp},
+        element::{Environment, JsEvent, RowAccessor, Rows},
+        platform::{Idiom, Os},
+        prelude::*,
+    };
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    /// The plot's width and height, and the screen's device pixels per
+    /// point: 512 columns, each a whole number of rows of 2^k + 1 rows.
+    const WIDTH: f32 = 256.0;
+    const HEIGHT: f32 = 160.0;
+    const RATIO: f32 = 2.0;
+
+    /// What a [`Dense`] plot draws: its rows, its marks' curve, an area
+    /// (a band from `lo` to `v`) rather than a line, and `turn` (each turn
+    /// another set of rows, one more of them).
+    #[derive(Clone, Copy)]
+    struct Case {
+        n: usize,
+        curve: Curve,
+        area: bool,
+        both: bool,
+    }
+
+    /// The case the next [`Dense`] shows (the headless engine runs it on a
+    /// thread of its own), and the lock that keeps the tests showing one
+    /// at a time.
+    static CASE: Mutex<Case> = Mutex::new(Case {
+        n: 0,
+        curve: Curve::Linear,
+        area: false,
+        both: false,
+    });
+    static SHOWING: Mutex<()> = Mutex::new(());
+
+    /// Makes `case` the next [`Dense`]'s until the guard drops.
+    fn show(case: Case) -> MutexGuard<'static, ()> {
+        let guard = SHOWING.lock().unwrap_or_else(PoisonError::into_inner);
+        *CASE.lock().unwrap_or_else(PoisonError::into_inner) = case;
+        guard
+    }
+
+    /// A noisy series in [0, 1] (`v`) and a band under it (`lo`), the same
+    /// for the same `n` and `turn`.
+    fn values(n: usize, turn: usize) -> (Vec<f64>, Vec<f64>) {
+        let mut seed = 0x9e37_79b9_u32.wrapping_add(turn as u32);
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f64::from(seed) / f64::from(u32::MAX)
+        };
+        let v: Vec<f64> = (0..n)
+            .map(|i| {
+                let wave = 0.5 + 0.3 * (i as f64 * 40.0 / n as f64 + turn as f64).sin();
+                (wave + 0.2 * (noise() - 0.5)).clamp(0.0, 1.0)
+            })
+            .collect();
+        let lo = v.iter().map(|v| v * (0.4 + 0.3 * noise())).collect();
+        (v, lo)
+    }
+
+    fn rows(n: usize, turn: usize) -> Rows {
+        let (v, lo) = values(n, turn);
+        Rows::from_columns(n, [("v".into(), v), ("lo".into(), lo)])
+    }
+
+    /// Where row `i` of `n` lands: the rows evenly across the plot, the
+    /// values on a y scale from 0 at the bottom to 1 at the top.
+    fn place(i: usize, n: usize, v: f64) -> (f32, f32) {
+        let x = i as f64 / (n - 1) as f64 * f64::from(WIDTH);
+        let y = f64::from(HEIGHT) - v * f64::from(HEIGHT);
+        (x as f32, y as f32)
+    }
+
+    /// A plot of the case's rows, swapped for the next set on each press.
+    #[component]
+    fn Dense() -> impl IntoElement {
+        let case = *CASE.lock().unwrap_or_else(PoisonError::into_inner);
+        let sets = [rows(case.n, 0), rows(case.n + 1, 1), rows(case.n + 2, 2)];
+        let turn = signal(0usize);
+        let hovered = signal(None::<u32>);
+        let mut chart = plot()
+            .data(move || sets[turn.get() % sets.len()].clone())
+            .y(RowAccessor::key("v"))
+            .y_scale(Scale::Linear {
+                domain: Some([0.0, 1.0]),
+                reverse: false,
+            })
+            .accessibility_label("Dense")
+            .w(px(WIDTH))
+            .h(px(HEIGHT))
+            .on_hover_change(move |index: &Option<u32>| hovered.set(*index));
+        if case.area || case.both {
+            chart = chart.child(
+                area()
+                    .curve(case.curve)
+                    .y0(AreaY0::from(RowAccessor::key("lo")))
+                    .fill_color(rgba(0x3366ff33)),
+            );
+        }
+        if !case.area || case.both {
+            chart = chart.child(line().curve(case.curve).stroke_color(rgb(0x3366ff)));
+        }
+        view()
+            .label("Next")
+            .w(px(300.0))
+            .h(px(200.0))
+            .on_press(move || turn.update(|t| *t += 1))
+            .child(chart)
+            .child(text(move || match hovered.get() {
+                Some(row) => format!("Row {row}"),
+                None => "No row".to_owned(),
+            }))
+    }
+
+    /// Commits and hands the core's events to the components until none
+    /// comes; `seen` gets each mount item the commits sent.
+    fn pump(core: &mut Core<ApproxTextEngine>, mut seen: impl FnMut(&MountItem)) {
+        let mut events = Vec::new();
+        loop {
+            if let Some(batch) = core.commit() {
+                batch.items.iter().for_each(&mut seen);
+            }
+            core.take_events(&mut events);
+            if events.is_empty() {
+                return;
+            }
+            for event in events.drain(..) {
+                match event {
+                    JsEvent::Event(id, kind, payload) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => core.component_layout(host, id, &listener, frame),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A core showing the case on a 2x screen, laid out, and the view
+    /// whose press swaps the rows.
+    fn start(case: Case, mut seen: impl FnMut(&MountItem)) -> (Core<ApproxTextEngine>, u32) {
+        let _showing = show(case);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
+        core.set_environment(Environment {
+            window: Size::new(px(390.0), px(844.0)),
+            pixel_ratio: RATIO,
+            ..Environment::default()
+        });
+        core.mount_root(&nsh_testing::windowed_root::<Dense>());
+        let batch = core.commit().expect("the first frame");
+        batch.items.iter().for_each(&mut seen);
+        let host = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child,
+                    ..
+                } => Some(*child),
+                _ => None,
+            })
+            .expect("the root's host");
+        pump(&mut core, seen);
+        (core, host)
+    }
+
+    /// The marks' drawings once the plot is laid out: the last of each
+    /// canvas.
+    fn drawings(case: Case) -> Vec<Drawing> {
+        let mut last = std::collections::BTreeMap::new();
+        start(case, |item| {
+            if let MountItem::Canvas { id, drawing } = item {
+                last.insert(*id, (**drawing).clone());
+            }
+        });
+        last.into_values().filter(|d| !d.ops.is_empty()).collect()
+    }
+
+    /// The vertices of the first path a drawing records (a cubic's end,
+    /// its controls left out), and how many of its pieces are cubics.
+    fn path(drawing: &Drawing) -> (Vec<(f32, f32)>, usize) {
+        let value = |n: &Num| match n {
+            Num::Const(v) => *v,
+            Num::Slot(_) => panic!("a still plot draws constants"),
+        };
+        let (mut vertices, mut cubics, mut open) = (Vec::new(), 0, false);
+        for op in &drawing.ops {
+            match op {
+                CanvasOp::BeginPath if !open => open = true,
+                CanvasOp::Path(PathOp::MoveTo(x, y) | PathOp::LineTo(x, y)) if open => {
+                    vertices.push((value(x), value(y)));
+                }
+                CanvasOp::Path(PathOp::CubicTo(c)) if open => {
+                    cubics += 1;
+                    vertices.push((value(&c[4]), value(&c[5])));
+                }
+                CanvasOp::Fill(..) | CanvasOp::Stroke(..) if open => break,
+                _ => {}
+            }
+        }
+        (vertices, cubics)
+    }
+
+    /// Of each device pixel column, the first, the last, the lowest and
+    /// the highest y of `points` (in order along x).
+    fn columns(points: &[(f32, f32)], ratio: f32) -> Vec<(i64, [f32; 4])> {
+        let mut out: Vec<(i64, [f32; 4])> = Vec::new();
+        for &(x, y) in points {
+            let at = (x * ratio).floor() as i64;
+            match out.last_mut() {
+                Some((c, [_, last, low, high])) if *c == at => {
+                    *last = y;
+                    *low = low.min(y);
+                    *high = high.max(y);
+                }
+                _ => out.push((at, [y, y, y, y])),
+            }
+        }
+        out
+    }
+
+    fn assert_same_columns(drawn: &[(f32, f32)], source: &[(f32, f32)]) {
+        assert_same_columns_at(drawn, source, RATIO);
+    }
+
+    fn assert_same_columns_at(drawn: &[(f32, f32)], source: &[(f32, f32)], ratio: f32) {
+        let (drawn, source) = (columns(drawn, ratio), columns(source, ratio));
+        assert_eq!(drawn.len(), source.len(), "the same columns");
+        for ((c, d), (s_c, s)) in drawn.iter().zip(&source) {
+            assert_eq!(c, s_c);
+            for (d, s) in d.iter().zip(s) {
+                assert!(
+                    (d - s).abs() < 1e-3,
+                    "column {c}: {d:?} drawn, {s:?} in the rows"
+                );
+            }
+        }
+    }
+
+    /// The points of the case's first rows, the top edge's (`v`) or the
+    /// bottom edge's (`lo`).
+    fn source(n: usize, low: bool) -> Vec<(f32, f32)> {
+        let (v, lo) = values(n, 0);
+        let ys = if low { lo } else { v };
+        ys.iter()
+            .enumerate()
+            .map(|(i, &v)| place(i, n, v))
+            .collect()
+    }
+
+    /// A line of 2^16 + 1 rows across 512 device columns draws the same
+    /// first, last, lowest and highest point in every column as the rows
+    /// have, straight or smooth, in a few points per column.
+    #[test]
+    fn a_dense_line_covers_the_pixels_of_all_its_rows() {
+        let n = 65_537;
+        for curve in [Curve::Linear, Curve::Natural, Curve::StepAfter] {
+            let drawn = drawings(Case {
+                n,
+                curve,
+                area: false,
+                both: false,
+            });
+            assert_eq!(drawn.len(), 1, "the line's canvas");
+            let (vertices, cubics) = path(&drawn[0]);
+            let source = source(n, false);
+            // A step's corners hold the previous point's y at the next
+            // one's x: its points are every other vertex after the first.
+            let vertices: Vec<_> = match curve {
+                Curve::StepAfter => vertices.iter().copied().step_by(2).collect(),
+                _ => vertices,
+            };
+            assert_same_columns(&vertices, &source);
+            assert!(
+                vertices.len() <= 4 * 513,
+                "{curve:?}: {} points",
+                vertices.len()
+            );
+            // Smooth only between columns: a cubic per column at most.
+            assert!(cubics <= 512, "{curve:?}: {cubics} cubics");
+        }
+    }
+
+    /// A dense line draws again for a new pixel ratio (its window moved to
+    /// another screen): as finely as the new screen shows it.
+    #[test]
+    fn a_dense_line_follows_the_pixel_ratio() {
+        let n = 65_537;
+        let case = Case {
+            n,
+            curve: Curve::Natural,
+            area: false,
+            both: false,
+        };
+        let (mut core, _) = start(case, |_| {});
+        core.set_environment(Environment {
+            window: Size::new(px(390.0), px(844.0)),
+            pixel_ratio: 1.0,
+            ..Environment::default()
+        });
+        let mut drawn = None;
+        pump(&mut core, |item| {
+            if let MountItem::Canvas { drawing, .. } = item {
+                drawn = Some((**drawing).clone());
+            }
+        });
+        let (vertices, _) = path(&drawn.expect("the line draws again"));
+        assert_same_columns_at(&vertices, &source(n, false), 1.0);
+        assert!(vertices.len() <= 4 * 257, "{} points", vertices.len());
+    }
+
+    /// A band of 2^16 + 1 rows: both its edges keep each column's first,
+    /// last, lowest and highest point, at the same rows.
+    #[test]
+    fn a_dense_band_covers_the_pixels_of_both_its_edges() {
+        let n = 65_537;
+        let drawn = drawings(Case {
+            n,
+            curve: Curve::Natural,
+            area: true,
+            both: false,
+        });
+        assert_eq!(drawn.len(), 1, "the area's canvas");
+        let (vertices, _) = path(&drawn[0]);
+        // The top edge to its last point (at the right edge), then the
+        // bottom edge from there back to the first.
+        let end = vertices
+            .iter()
+            .position(|&(x, _)| x == WIDTH)
+            .expect("the top edge's end");
+        let top = &vertices[..=end];
+        let mut bottom = vertices[end + 1..].to_vec();
+        bottom.reverse();
+        assert_same_columns(top, &source(n, false));
+        assert_same_columns(&bottom, &source(n, true));
+        assert_eq!(top.len(), bottom.len(), "a bottom point under each top one");
+        for (t, b) in top.iter().zip(&bottom) {
+            assert_eq!(t.0, b.0);
+        }
+    }
+
+    /// Up to a row per device column, a line and a band draw every row,
+    /// with the curve between each two.
+    #[test]
+    fn a_sparse_series_draws_every_row() {
+        let n = 257;
+        for (area, curve) in [
+            (false, Curve::Natural),
+            (true, Curve::Natural),
+            (false, Curve::Linear),
+        ] {
+            let drawn = drawings(Case {
+                n,
+                curve,
+                area,
+                both: false,
+            });
+            let (vertices, cubics) = path(&drawn[0]);
+            let source = source(n, false);
+            let top = &vertices[..n];
+            for (d, s) in top.iter().zip(&source) {
+                assert!(
+                    (d.0 - s.0).abs() < 1e-3 && (d.1 - s.1).abs() < 1e-3,
+                    "{d:?} {s:?}"
+                );
+            }
+            let expected = match (area, curve) {
+                (_, Curve::Linear) => 0,
+                (false, _) => n - 1,
+                // Both edges.
+                (true, _) => 2 * (n - 1),
+            };
+            assert_eq!(cubics, expected, "{area} {curve:?}");
+        }
+    }
+
+    /// The hover finds the row under the pointer among all the rows, not
+    /// only those a dense line draws: the middle one of 2^16 + 1.
+    #[test]
+    fn a_dense_line_hovers_its_exact_row() {
+        let _showing = show(Case {
+            n: 65_537,
+            curve: Curve::Natural,
+            area: false,
+            both: true,
+        });
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<Dense>())
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        config.environment.pixel_ratio = RATIO;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        app.wait_for("No row").unwrap();
+        app.hover("label:Dense").unwrap();
+        app.wait_for("Row 32768").unwrap();
+    }
+
+    /// Times `updates` data updates of a line and an area (both smooth)
+    /// over about `n` rows, and counts the operations of the drawings they
+    /// mount per update.
+    fn bench_updates(n: usize, updates: usize) -> (Vec<Duration>, usize) {
+        let case = Case {
+            n,
+            curve: Curve::Natural,
+            area: false,
+            both: true,
+        };
+        let (mut core, host) = start(case, |_| {});
+        let mut ops = 0;
+        let mut times = Vec::with_capacity(updates);
+        for _ in 0..updates {
+            let start = Instant::now();
+            assert!(core.component_event(host, EventKind::Press, &EventPayload::None));
+            pump(&mut core, |item| {
+                if let MountItem::Canvas { drawing, .. } = item {
+                    ops += drawing.ops.len();
+                }
+            });
+            times.push(start.elapsed());
+        }
+        (times, ops / updates)
+    }
+
+    /// `cargo test --release -p nsh-base --test base bench_plot_dense --
+    /// --ignored --nocapture`: the data update turn of a 256 pt wide plot
+    /// on a 2x screen with a smooth line and a smooth area over 200 to
+    /// 100,000 rows, and the operations of the drawings it mounts.
+    #[test]
+    #[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+    fn bench_plot_dense() {
+        println!("rows | median ms / mean ms per update | drawing ops per update");
+        for (n, updates) in [(200, 400), (1_000, 200), (10_000, 100), (100_000, 30)] {
+            let (mut times, ops) = bench_updates(n, updates);
+            let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+            let mean = times.iter().map(ms).sum::<f64>() / times.len() as f64;
+            times.sort();
+            let median = ms(&times[times.len() / 2]);
+            println!("{n:>7} {median:>9.3} / {mean:>9.3} | {ops:>7} ops");
+        }
+    }
 }

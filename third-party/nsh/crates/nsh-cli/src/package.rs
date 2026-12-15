@@ -202,6 +202,18 @@ fn macos_update_platforms(archs: &[String]) -> Vec<String> {
 pub(crate) struct AppConfig {
     /// Display name.
     pub(crate) name: Option<String>,
+    /// The display name in other languages (`"localizedNames": { "zh-Hans":
+    /// "示例" }`), by language as Xcode names them
+    /// ([`crate::apple::check_language`]); `name` stays the name of every
+    /// other language. iOS and macOS packages translate it in
+    /// `InfoPlist.strings`, through `<platform>.infoPlistStrings`, whose own
+    /// `CFBundleDisplayName` and `CFBundleName` win ([`add_localized_names`]);
+    /// Android packages in string resources
+    /// ([`android::Apk::localized_labels`]); Linux packages in the `.desktop`
+    /// entry and the AppStream metainfo ([`desktop_names`]). [`read_config`]
+    /// leaves out (warning) an entry it cannot use.
+    #[serde(default)]
+    pub(crate) localized_names: std::collections::BTreeMap<String, String>,
     /// Bundle identifier (`com.example.app`).
     pub(crate) id: Option<String>,
     /// User-visible version (`1.2.0`).
@@ -273,6 +285,9 @@ pub(crate) struct AppConfig {
     pub(crate) web: WebConfig,
     /// Where the app finds its updates (`update.rs`).
     pub(crate) updater: Option<crate::updater::UpdaterConfig>,
+    /// The extension API the app offers its extension packages, and the
+    /// roots it trusts for them (`updater.rs`).
+    pub(crate) extensions: Option<crate::updater::ExtensionsConfig>,
     /// Terminal layout options.
     #[serde(default)]
     pub(crate) tui: TuiConfig,
@@ -374,6 +389,93 @@ pub(crate) fn executable_name(name: &str) -> String {
     }
 }
 
+/// The stem a package's output files are named with: the app's name
+/// without what Windows does not allow in file names. A package is written
+/// wherever `nsh package` runs, Windows included, and copied to wherever it
+/// is installed or served from, so the same name makes the same files on
+/// every host; the name as written stays the app's display name
+/// (`CFBundleDisplayName`, `android:label`, the window's title).
+pub(crate) fn output_stem(name: &str) -> String {
+    let stem: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    // Nor may a name end in a dot or a space.
+    let stem = stem.trim_end_matches(['.', ' ']).trim_start();
+    if stem.is_empty() {
+        "App".to_owned()
+    } else if is_reserved_device(stem) {
+        format!("_{stem}")
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// Whether Windows treats `stem` as a device (`CON`, `NUL`, `COM1`, ...):
+/// the part before the first dot, ignoring case and trailing spaces, names
+/// the device whatever extension follows, so `NUL.exe` cannot be created.
+fn is_reserved_device(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
+    let base = base.to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        base.strip_prefix(prefix).is_some_and(|digit| {
+            matches!(
+                digit,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
+}
+
+/// The directory `<out>/<stem>` a packaged site (the web) is written in.
+pub(crate) fn output_dir(out: &Path, name: &str) -> PathBuf {
+    out.join(output_stem(name))
+}
+
+/// The package `<out>/<stem>.<extension>` (`apk` or `aab`) Android
+/// packaging writes and `nsh run --target android` installs: one path the
+/// two agree on.
+pub(crate) fn android_output_path(out: &Path, name: &str, extension: &str) -> PathBuf {
+    out.join(format!("{}.{}", output_stem(name), extension))
+}
+
+/// The directory `<out>/<stem>` a `.tar.gz` package (Linux, terminal) is
+/// written in, the archive `<out>/<stem>.tar.gz` of it, and the stem the
+/// archive's entries are under.
+pub(crate) fn tar_output_paths(out: &Path, name: &str) -> (String, PathBuf, PathBuf) {
+    let stem = output_stem(name);
+    let dir = out.join(&stem);
+    let archive = out.join(format!("{stem}.tar.gz"));
+    (stem, dir, archive)
+}
+
+/// Whether `text` is one component of a path, as the name of a file or
+/// directory to create: not empty, `.` or `..`, and no separator of either
+/// system or control character.
+fn is_file_name(text: &str) -> bool {
+    !matches!(text, "" | "." | "..")
+        && !text.contains(['/', '\\'])
+        && !text.chars().any(char::is_control)
+}
+
 /// The directory of the app's `nsh.json`.
 pub(crate) fn config_dir(entry: &Path) -> PathBuf {
     nsh_bundler::app_dir::config_dir_of(entry)
@@ -388,6 +490,11 @@ pub(crate) fn linux_desktop_entry(
     executable: &str,
     icon: bool,
 ) -> String {
+    let localized: String = desktop_names(&config.localized_names)
+        .iter()
+        .map(|(locale, name)| format!("Name[{locale}]={}\n", desktop_entry_string(name)))
+        .collect();
+    let line = format!("\nName={}\n", desktop_entry_string(name));
     desktop_entry(
         name,
         id,
@@ -400,6 +507,7 @@ pub(crate) fn linux_desktop_entry(
         "Categories=Utility;",
         &crate::linux_store::desktop_categories(store),
     )
+    .replacen(&line, &format!("{line}{localized}"), 1)
 }
 
 /// `nsh.json` `"android"`.
@@ -412,6 +520,18 @@ pub(crate) struct AndroidConfig {
     ///
     /// [`android::DEFAULT_TARGET_SDK`]: crate::android::DEFAULT_TARGET_SDK
     pub(crate) target_sdk: Option<u32>,
+    /// The oldest API level the app runs on (`minSdkVersion`; default
+    /// [`android::MIN_SDK`], the runtime's): an app raises it for Java
+    /// libraries that need a later Android, never lowers it below the
+    /// runtime's. Read through [`AndroidConfig::min_sdk`].
+    ///
+    /// [`android::MIN_SDK`]: crate::android::MIN_SDK
+    min_sdk: Option<u32>,
+    /// Screen orientation declared on the app's main `<activity>`
+    /// (`android:screenOrientation`). None leaves the attribute off, so
+    /// Android follows the system default (`unspecified`). Read through
+    /// [`AndroidConfig::screen_orientation`].
+    screen_orientation: Option<String>,
     /// The app may make plain HTTP requests
     /// (`android:usesCleartextTraffic`): servers on a local network without
     /// TLS. Off by default, as Android has it from API 28 on.
@@ -423,6 +543,15 @@ pub(crate) struct AndroidConfig {
     /// out everything (see [`crate::android::Apk::backup`]). Read through
     /// [`AndroidConfig::allow_backup`].
     allow_backup: Option<bool>,
+    /// Whether Android extracts native libraries to disk on install
+    /// (`android:extractNativeLibs`): `None` keeps the package format's
+    /// default (compressed in release APKs, stored uncompressed in
+    /// development APKs and App Bundles); `Some(true)` compresses and
+    /// extracts them in development builds, release APKs and App Bundles
+    /// (for apps that run bundled executables from `nativeLibraryDir`);
+    /// `Some(false)` stores them uncompressed with 16 KB alignment in
+    /// release APKs too.
+    pub(crate) extract_native_libs: Option<bool>,
     /// Java libraries the app ships (`"libraries"`: jar, AAR and dex files,
     /// relative to `nsh.json`), before the ones its crates list
     /// ([`crate::module_meta`]): packaged after the runtime's
@@ -492,7 +621,62 @@ impl AndroidConfig {
         }
         Ok(level)
     }
+
+    /// `minSdk`, checked: no lower than the runtime's minimum, no higher
+    /// than the level the app targets.
+    pub(crate) fn min_sdk(&self) -> anyhow::Result<u32> {
+        use crate::android::MIN_SDK;
+        let level = self.min_sdk.unwrap_or(MIN_SDK);
+        if level < MIN_SDK {
+            bail!("nsh.json android.minSdk {level} is below the minimum, {MIN_SDK} (Android 8.0)");
+        }
+        let target = self.target_sdk()?;
+        if level > target {
+            bail!(
+                "nsh.json android.minSdk {level} is above the level the app targets, {target}: \
+                 set android.targetSdk to {level} or more"
+            );
+        }
+        Ok(level)
+    }
+
+    /// `screenOrientation`, checked against Android's `<activity
+    /// android:screenOrientation>` values.
+    pub(crate) fn screen_orientation(&self) -> anyhow::Result<Option<&str>> {
+        let Some(value) = self.screen_orientation.as_deref() else {
+            return Ok(None);
+        };
+        if !ANDROID_SCREEN_ORIENTATIONS.contains(&value) {
+            bail!(
+                "nsh.json android.screenOrientation `{value}` is not a valid Android \
+                 screenOrientation (expected one of: {})",
+                ANDROID_SCREEN_ORIENTATIONS.join(", ")
+            );
+        }
+        Ok(Some(value))
+    }
 }
+
+/// Valid values of Android's `<activity android:screenOrientation>`
+/// attribute (AOSP `attrs_manifest.xml`, API 18+).
+const ANDROID_SCREEN_ORIENTATIONS: &[&str] = &[
+    "unspecified",
+    "behind",
+    "landscape",
+    "portrait",
+    "reverseLandscape",
+    "reversePortrait",
+    "sensorLandscape",
+    "sensorPortrait",
+    "userLandscape",
+    "userPortrait",
+    "sensor",
+    "fullSensor",
+    "nosensor",
+    "user",
+    "fullUser",
+    "locked",
+];
 
 /// Whether `name` is a bare name (one of Android's own) with a lower case
 /// letter, which no permission of Android's has: most likely a typo.
@@ -557,6 +741,19 @@ pub(crate) struct WatchConfig {
 }
 
 impl AppConfig {
+    /// The first key that gives the app Rust code of its own (`"rust"`,
+    /// `"root"`): what an extension, which runs in its host's binary,
+    /// cannot have. (Its nshm's Rust modules are refused as imports the
+    /// host does not serve.)
+    pub(crate) fn native_code_key(&self) -> Option<&'static str> {
+        [
+            ("rust", self._rust.is_some()),
+            ("root", self._root.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(key, set)| set.then_some(key))
+    }
+
     /// Whether the app may show notifications: it declares no capabilities
     /// (it gets them all) or grants `notifications`.
     pub(crate) fn notifications(&self) -> bool {
@@ -717,8 +914,10 @@ pub(crate) fn app_json(
 
 /// The `app.json` of a desktop package (Linux, Windows), which its runner
 /// reads before the app runs: the app's name (the window's title), id and
-/// version, the appearance its window opens in, and `nsh.json` `"window"`,
-/// the main window's options (`Bundle::read_trusted`).
+/// version, the appearance its window opens in, `nsh.json` `"window"`,
+/// the main window's options (`Bundle::read_trusted`), and the links it
+/// claims (`"schemes"`, `"links"`), which the runner registers and hands
+/// `UrlScheme.on("open", ...)`.
 pub(crate) fn desktop_app_json(
     config: &AppConfig,
     name: &str,
@@ -740,6 +939,9 @@ pub(crate) fn desktop_app_json(
     }
     config.add_file_types_to_app_json(&mut info);
     config.add_data_dir_to_app_json(&mut info);
+    if let Some(object) = info.as_object_mut() {
+        config.app_links().add_to_json(object);
+    }
     info
 }
 
@@ -771,6 +973,8 @@ pub(crate) fn set_window_size(size: &str) {
 pub(crate) fn window_json(entry: &Path) -> Option<String> {
     let entry = dunce::canonicalize(entry).ok()?;
     let size = *WINDOW_SIZE.lock().unwrap_or_else(|e| e.into_inner());
+    // The build whose app info this is read and checked the manifest; a
+    // race here only leaves the host's own window behavior in place.
     let window = read_config(&entry).ok()?.window?;
     Some(sized_window(window, size).to_string())
 }
@@ -793,6 +997,8 @@ fn sized_window(mut window: serde_json::Value, size: Option<(f64, f64)>) -> serd
 /// dev server's app info carries it.
 pub(crate) fn application_json(entry: &Path) -> Option<String> {
     let entry = dunce::canonicalize(entry).ok()?;
+    // Best-effort as above: the build has already reported a manifest it
+    // cannot read.
     read_config(&entry).ok()?.application.map(|a| a.to_string())
 }
 
@@ -804,6 +1010,7 @@ pub(crate) fn note_hidden_main_window(entry: &Path) {
     let Ok(entry) = dunce::canonicalize(entry) else {
         return;
     };
+    // Advisory only; the command's build or manifest read reports the file.
     let hidden = read_config(&entry)
         .ok()
         .and_then(|config| config.window)
@@ -1073,10 +1280,11 @@ impl AppConfig {
 /// both, before a build fails on what the other version lacks.
 pub(crate) fn check_nsh_version(entry: &Path) -> anyhow::Result<()> {
     let path = nsh_bundler::app_dir::config_dir_of(entry).join("nsh.json");
-    let Ok(text) = nsh_bundler::app_dir::read(&path) else {
-        return Ok(());
+    let text = match nsh_bundler::app_dir::read_optional(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    // A file that does not read is reported by the command itself.
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Ok(());
     };
@@ -1114,11 +1322,19 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     let config_dir = nsh_bundler::app_dir::config_dir_of(entry);
     let dir = config_dir.as_path();
     let path = dir.join("nsh.json");
-    let Ok(text) = nsh_bundler::app_dir::read(&path) else {
-        return Ok(AppConfig {
-            localizations: app_localizations(dir, None),
-            ..AppConfig::default()
-        });
+    let text = match nsh_bundler::app_dir::read_optional(&path) {
+        Ok(Some(text)) => text,
+        // An app without an `nsh.json` has the defaults.
+        Ok(None) => {
+            return Ok(AppConfig {
+                localizations: app_localizations(dir, None),
+                ..AppConfig::default()
+            });
+        }
+        // One that exists but does not read (not UTF-8, no permission) is
+        // not an absent one: its id, name and signing would silently be
+        // the defaults'.
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let (mut config, mut ignored) =
         parse_config(&text).with_context(|| format!("invalid {}", path.display()))?;
@@ -1166,6 +1382,25 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         ignored.push(format!("application: {e}"));
         config.application = None;
     }
+    // Both name the package's files (`<name>.app`, `<id>.desktop`) and the
+    // directory a package replaces, so neither may reach out of it.
+    for (key, value) in [("name", &mut config.name), ("id", &mut config.id)] {
+        if let Some(text) = value.as_deref()
+            && !is_file_name(text)
+        {
+            ignored.push(format!(
+                "{key}: `{text}` is part of the packages' file names, so it is not empty, `.` or `..` and has no `/`, `\\` or control character"
+            ));
+            *value = None;
+        }
+    }
+    config.localized_names.retain(|language, name| {
+        let Err(why) = check_localized_name(language, name) else {
+            return true;
+        };
+        ignored.push(format!("localizedNames.{language}: {why}"));
+        false
+    });
     // The runner resolves it again on the user's machine, with their home.
     if let Some(dir) = &config.data_dir
         && nsh_engine::resolve_data_dir(dir).is_none()
@@ -1245,11 +1480,143 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         .android
         .launch_screen
         .map(|screen| screen.relative_to(dir));
+    add_localized_names(&mut config.ios.info_plist_strings, &config.localized_names);
+    add_localized_names(
+        &mut config.macos.info_plist_strings,
+        &config.localized_names,
+    );
     config.ios.check(ApplePlatform::Ios)?;
     config.macos.check()?;
     config.web.host = config.web.host.map(|host| dir.join(host));
     config.localizations = app_localizations(dir, config.locales.as_ref());
     Ok(config)
+}
+
+/// Checks an entry of `nsh.json` `localizedNames`: a language as Xcode
+/// names it ([`crate::apple::check_language`]), the one spelling every
+/// platform's form is made from, and a name of one line.
+fn check_localized_name(language: &str, name: &str) -> Result<(), String> {
+    crate::apple::check_language(language)?;
+    if name.trim().is_empty() {
+        return Err("the name is empty".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "{name:?} has a control character; the name is one line of text"
+        ));
+    }
+    Ok(())
+}
+
+/// Adds `names` (`nsh.json` `localizedNames`) to an Apple platform's
+/// `infoPlistStrings` as each language's `CFBundleDisplayName` and
+/// `CFBundleName`, which the app's own translations of them replace. The
+/// languages are then the bundle's as any of `infoPlistStrings`
+/// ([`bundle_languages`]); an entry of another form stays as it is, for
+/// the platform's check to report.
+fn add_localized_names(
+    strings: &mut serde_json::Map<String, serde_json::Value>,
+    names: &std::collections::BTreeMap<String, String>,
+) {
+    for (language, name) in names {
+        let texts = strings
+            .entry(language.clone())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        let Some(texts) = texts.as_object_mut() else {
+            continue;
+        };
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            texts
+                .entry(key)
+                .or_insert_with(|| serde_json::Value::String(name.clone()));
+        }
+    }
+}
+
+/// The locales the localized keys of a `.desktop` entry (`Name[zh_CN]`)
+/// and of AppStream metainfo name for a language as Xcode names it:
+/// gettext's `lang_COUNTRY@MODIFIER`, each with whether its region only
+/// stands for the language's script. A Chinese script without a region
+/// stands for the regions that write it, as Apple and Android match it
+/// (`zh-Hans` is `zh_CN` and `zh_SG`, `zh-Hant` `zh_TW`, `zh_HK` and
+/// `zh_MO`); a region given beside it wins (`zh-Hant-HK` is `zh_HK`).
+/// Latin and Cyrillic are modifiers (`sr-Latn` is `sr@latin`). Empty for a
+/// language these locales do not name: another script, a numeric region
+/// (`es-419`).
+pub(crate) fn desktop_locales(language: &str) -> Vec<(String, bool)> {
+    let mut parts = language.split('-');
+    let Some(lang) = parts.next() else {
+        return Vec::new();
+    };
+    let (mut script, mut region) = (None, None);
+    for part in parts {
+        if part.len() == 4 {
+            script = Some(part);
+        } else {
+            region = Some(part);
+        }
+    }
+    if region.is_some_and(|region| region.bytes().all(|b| b.is_ascii_digit())) {
+        return Vec::new();
+    }
+    let modifier = match (lang, script) {
+        (_, None) | ("zh", Some("Hans" | "Hant")) => None,
+        (_, Some("Latn")) => Some("latin"),
+        (_, Some("Cyrl")) => Some("cyrillic"),
+        (_, Some(_)) => return Vec::new(),
+    };
+    let locale = |region: Option<&str>| {
+        let mut locale = lang.to_owned();
+        if let Some(region) = region {
+            locale.push('_');
+            locale.push_str(region);
+        }
+        if let Some(modifier) = modifier {
+            locale.push('@');
+            locale.push_str(modifier);
+        }
+        locale
+    };
+    let regions: &[&str] = match (lang, script, region) {
+        ("zh", Some("Hans"), None) => &["CN", "SG"],
+        ("zh", Some("Hant"), None) => &["TW", "HK", "MO"],
+        _ => &[],
+    };
+    if regions.is_empty() {
+        return vec![(locale(region), false)];
+    }
+    regions
+        .iter()
+        .map(|region| (locale(Some(region)), true))
+        .collect()
+}
+
+/// `names` (`nsh.json` `localizedNames`) by the locales of a `.desktop`
+/// entry ([`desktop_locales`]), sorted by locale: a language without one is
+/// left out. Where two languages name one locale, a region given wins over
+/// one a script stands for (`zh-HK` over `zh-Hant` for `zh_HK`); of two
+/// alike (`zh-CN`, `zh-Hans-CN`), the first of the keys, sorted, is kept.
+pub(crate) fn desktop_names(
+    names: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, &str)> {
+    let mut out: std::collections::BTreeMap<String, (bool, &str)> = Default::default();
+    for (language, name) in names {
+        for (locale, implied) in desktop_locales(language) {
+            match out.entry(locale) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((implied, name));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if entry.get().0 && !implied {
+                        entry.insert((implied, name));
+                    }
+                }
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(locale, (_, name))| (locale, name))
+        .collect()
 }
 
 /// The locales of the app in `dir` ([`nsh_i18n::app_locales`]), from
@@ -1320,7 +1687,7 @@ pub(crate) fn bundle_languages(
 /// does not know (`unknown key `updater.channel``) and values of a form it
 /// does not know (`build: invalid type: string "7", expected u32`), a newer
 /// NSH's or typos. Only text that is no JSON object is an error.
-fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
+pub(crate) fn parse_config(text: &str) -> anyhow::Result<(AppConfig, Vec<String>)> {
     let mut value: serde_json::Value = serde_json::from_str(text)?;
     if !value.is_object() {
         bail!("expected an object");
@@ -1456,9 +1823,30 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
             .filter(|c| c.is_ascii_alphanumeric())
             .collect::<String>()
             .to_lowercase();
+        // A name without ASCII letters or digits would leave an empty,
+        // invalid last segment.
+        let slug = if slug.is_empty() { "app" } else { &slug };
         format!("com.example.{slug}")
     });
     (name, id)
+}
+
+/// Reads `nsh.json` for development-host startup. A file that cannot be
+/// read is still an error, but invalid JSON syntax is the default
+/// configuration: the dev server must start so the build can publish that
+/// parse error and the session can recover when the file is fixed.
+pub(crate) fn read_config_or_default_on_parse_error(entry: &Path) -> anyhow::Result<AppConfig> {
+    match read_config(entry) {
+        Ok(config) => Ok(config),
+        Err(error)
+            if error
+                .chain()
+                .any(|cause| cause.downcast_ref::<serde_json::Error>().is_some()) =>
+        {
+            Ok(AppConfig::default())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The ID for `target`, using `--id` verbatim or adapting the app ID for Android.
@@ -1482,7 +1870,7 @@ pub(crate) fn configured_id(
 /// server's messages) and names where the app keeps its data.
 pub(crate) fn app_id(entry: &Path) -> anyhow::Result<String> {
     let entry = dunce::canonicalize(entry)?;
-    let config = read_config(&entry).unwrap_or_default();
+    let config = read_config_or_default_on_parse_error(&entry)?;
     Ok(name_and_id(&entry, &config).1)
 }
 
@@ -1664,6 +2052,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             crate::module_meta::Platform::Android => {}
         }
     }
+    // An app whose nshm the prebuilt runner has as parts
+    // (`runtime_nshm`): what they declare comes with the runner's kit.
+    else if options.target == PackageTarget::Macos
+        && crate::rust_app::current().is_none()
+        && let Some(kit) = crate::runtime_nshm::runner_serves()
+        && let Some(meta) = crate::runtime_nshm::package_meta(&kit)?
+    {
+        meta.apply(&mut options.config, crate::module_meta::Platform::Macos)?;
+        options.config.macos.check()?;
+    }
     // After the merge: a crate may declare the sandbox or the category.
     if options.format == crate::android::Format::Pkg {
         check_mac_app_store_app(&options)?;
@@ -1698,6 +2096,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // packages are one bundle. A Rust app has none: its runner mounts its
     // root (`rust_app::RustApp::runtime`).
     let mut built = if crate::rust_app::is_root(&entry) {
+        // Its runner keeps what its code spells and what `nsh.json` keeps
+        // (`rust_app::rust_runner_features`).
+        crate::rust_app::set_rust_kept_features(config.features.clone());
         crate::build::rust_root()
     } else {
         let split = matches!(options.target, PackageTarget::Web);
@@ -1723,7 +2124,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     }
     // The terminal host does not update itself.
     if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
-        crate::updater::add_config(config, &id, options.out, &mut built)?;
+        crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
     }
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
@@ -1731,13 +2132,25 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let has_crates = crate::rust_app::current().is_some();
     // A TSX app's own runner registers only the parts of `nsh/base` its
     // bundle imports, as a prebuilt runner linked for it has
-    // (`link_macos_runner`): set before `trimmed_runner` writes it.
-    if !has_crates && let Some(uses) = built.native_use.as_ref() {
+    // (`link_macos_runner`): set before `trimmed_runner` writes it. So does
+    // an app with crates, whose workspace is written already: its Rust
+    // code makes `nsh/base`'s components by type (`by_name` too, off the
+    // web), which links them where used, not by the set. What that code
+    // calls by name counts as well (`prompt_for_update`'s window).
+    if !crate::rust_app::is_root(&entry)
+        && let Some(uses) = built.native_use.as_ref()
+    {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
             Some(uses),
             &config.features,
-            Default::default(),
+            crate::rust_app::current()
+                .map(|app| crate::rust_app::rust_code_use(&app))
+                .unwrap_or_default(),
+            options.target,
         ));
+        if let Some(app) = crate::rust_app::current() {
+            app.write_release_runners()?;
+        }
     }
     if options.target == PackageTarget::Tui {
         return package_tui(&options, config, &name, &id, &built);
@@ -1745,7 +2158,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
-        && (has_crates || trimmed_runner(&entry, options.target))
+        // An app whose nshm the prebuilt runner has as parts relinks it
+        // (`runtime_nshm`): a runner trimmed by Cargo would have none.
+        && (has_crates
+            || (!crate::runtime_nshm::served() && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -1902,7 +2318,6 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         &app,
         &info,
         options.target == PackageTarget::IosSimulator,
-        None,
     )?;
     let localized = config.ios.localized_info(ApplePlatform::Ios, &info)?;
     crate::apple::write_localized_info(&app, &localized)?;
@@ -1914,15 +2329,25 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             // The app's signature seals its extensions': they are signed
             // first.
             crate::app_extensions::sign_ad_hoc(&extensions, options.out)?;
-            // The simulator takes the app's entitlements without a profile.
-            let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
-            config.add_links_to_entitlements(&mut entitlements)?;
-            let mut path = None;
-            if !entitlements.is_empty() {
-                let file = options.out.join(format!("{executable}.entitlements"));
-                plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
-                path = Some(file);
-            }
+            // Binaries linked through `RustApp` already embed the unified
+            // simulated entitlements in Mach-O `__TEXT,__entitlements`.
+            // Passing `--entitlements` to ad-hoc `codesign` would cause Apple
+            // Silicon AMFI to reject restricted keys (`keychain-access-groups`,
+            // `com.apple.developer.associated-domains`, `aps-environment`).
+            // Prebuilt pure-TSX runners keep signing with `--entitlements`.
+            let path = if crate::rust_app::current().is_some() {
+                None
+            } else {
+                let mut entitlements = config.ios.entitlements(ApplePlatform::Ios)?;
+                config.add_links_to_entitlements(&mut entitlements)?;
+                if entitlements.is_empty() {
+                    None
+                } else {
+                    let file = options.out.join(format!("{executable}.entitlements"));
+                    plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
+                    Some(file)
+                }
+            };
             codesign(&app, "-", path.as_deref())?;
             ui::done(format!("packaged {}", ui::path(&app)));
             if options.run {
@@ -2059,13 +2484,13 @@ fn package_android(
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
-    let runtime = match runtime::android(false, &abis) {
+    let runtime = match runtime::android(false, options.development, &abis) {
         Err(e) if own_runner => {
             crate::rust_app::clear_current();
             ui::warn(format!(
                 "the app's own library did not build, so it has the prebuilt one, with every native feature: {e:#}"
             ));
-            runtime::android(false, &abis)?
+            runtime::android(false, options.development, &abis)?
         }
         runtime => runtime?,
     };
@@ -2112,10 +2537,10 @@ fn package_android(
     };
     fs::create_dir_all(options.out)?;
     let target_sdk = config.android.target_sdk()?;
+    let min_sdk = config.android.min_sdk()?;
+    let screen_orientation = config.android.screen_orientation()?;
     let permissions = config.android.permissions()?;
-    let apk_path = options
-        .out
-        .join(format!("{name}.{}", options.format.extension()));
+    let apk_path = android_output_path(options.out, name, options.format.extension());
     let version = config.version.as_deref().unwrap_or("1.0.0");
     // `android/res/` next to `nsh.json`: the app's own resources.
     let config_dir = nsh_bundler::app_dir::config_dir_of(options.entry);
@@ -2128,13 +2553,17 @@ fn package_android(
         &Apk {
             package: id,
             label: name,
+            localized_labels: &config.localized_names,
             version_name: version,
             version_code: config.build.unwrap_or(1),
             target_sdk,
+            min_sdk,
+            screen_orientation,
             activity: "com.longbridge.nsh.AppActivity",
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
             backup: config.android.allow_backup(),
+            extract_native_libs: config.android.extract_native_libs,
             notifications: config.notifications(),
             microphone: config.web_media("microphone"),
             camera: config.web_media("camera"),
@@ -2193,11 +2622,12 @@ fn package_android(
     Ok(())
 }
 
-/// A directory `<out>/<name>`: the release runner as `<executable>`, the
-/// bundle and assets in `nsh/` (where the runner looks, next to itself),
-/// `nsh/app.json` (the window's title, the application id, the app's
-/// appearance, which the window opens in, and the main window's options), a
-/// `<id>.desktop` entry and the icon; then the same as `<name>.tar.gz`.
+/// A directory `<out>/<stem>` ([`output_stem`]): the release runner as
+/// `<executable>`, the bundle and assets in `nsh/` (where the runner
+/// looks, next to itself), `nsh/app.json` (the window's title, the
+/// application id, the app's appearance, which the window opens in, and
+/// the main window's options), a `<id>.desktop` entry and the icon; then
+/// the same as `<stem>.tar.gz`.
 fn package_linux(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -2216,8 +2646,12 @@ fn package_linux(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates =
-            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        let gates = crate::native_features::part_gates(
+            Some(uses),
+            &config.features,
+            Default::default(),
+            PackageTarget::Linux,
+        );
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Linux, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -2241,7 +2675,7 @@ fn package_linux(
             }
         }
     }
-    let dir = options.out.join(name);
+    let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -2268,8 +2702,7 @@ fn package_linux(
         fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
     }
     let version = config.version.as_deref().unwrap_or("1.0.0");
-    let mut info = desktop_app_json(config, name, id, version);
-    info["schemes"] = serde_json::json!(config.schemes);
+    let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
     let store = crate::linux_store::StoreConfig::read(options.entry)?;
     let icon = config.icon(PackageTarget::Linux);
@@ -2282,6 +2715,7 @@ fn package_linux(
     )?;
     let store_app = crate::linux_store::LinuxApp {
         name,
+        localized_names: &config.localized_names,
         id,
         executable,
         version,
@@ -2291,14 +2725,13 @@ fn package_linux(
         dir.join(format!("{id}.metainfo.xml")),
         crate::linux_store::metainfo(&store_app),
     )?;
-    let archive = options.out.join(format!("{name}.tar.gz"));
     let _ = fs::remove_file(&archive);
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
         .arg("-C")
         .arg(options.out)
-        .arg(name)
+        .arg(&stem)
         .output()
         .context("run tar")?;
     if !output.status.success() {
@@ -2367,13 +2800,13 @@ fn package_linux(
     Ok(())
 }
 
-/// `<out>/<name>/`, a terminal app: the terminal host as the app's
-/// executable (lower case, as commands are typed) and the bundle and
-/// assets in `nsh/` beside it, where the host looks; `nsh/app.json` gives
-/// it the app's id, `"dataDir"` and `nsh.json` `tui.pointsPerCell`. The
-/// same as `<out>/<name>.tar.gz`. An app with Rust crates gets its own
-/// host, built optimized with them (as `nsh run --target tui` builds it);
-/// a TSX app gets the prebuilt one.
+/// `<out>/<stem>/` ([`output_stem`]), a terminal app: the terminal host
+/// as the app's executable (lower case, as commands are typed) and the
+/// bundle and assets in `nsh/` beside it, where the host looks;
+/// `nsh/app.json` gives it the app's id, `"dataDir"` and `nsh.json`
+/// `tui.pointsPerCell`. The same as `<out>/<stem>.tar.gz`. An app with
+/// Rust crates gets its own host, built optimized with them (as `nsh run
+/// --target tui` builds it); a TSX app gets the prebuilt one.
 fn package_tui(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -2396,7 +2829,7 @@ fn package_tui(
         executable_name(name).to_ascii_lowercase(),
         std::env::consts::EXE_SUFFIX
     );
-    let dir = options.out.join(name);
+    let (stem, dir, archive) = tar_output_paths(options.out, name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -2423,14 +2856,13 @@ fn package_tui(
         resources.join("app.json"),
         tui_app_json(config, name, id, version).to_string(),
     )?;
-    let archive = options.out.join(format!("{name}.tar.gz"));
     let _ = fs::remove_file(&archive);
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
         .arg("-C")
         .arg(options.out)
-        .arg(name)
+        .arg(&stem)
         .output()
         .context("run tar")?;
     if !output.status.success() {
@@ -2963,8 +3395,15 @@ fn link_macos_runner(
     }
     let uses = built.native_use.as_ref()?;
     let kit = crate::runner_link::kit_for(&runner.path)?;
-    let gates =
-        crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+    let mut gates = crate::native_features::part_gates(
+        Some(uses),
+        &config.features,
+        Default::default(),
+        PackageTarget::Macos,
+    );
+    // The official nshm the app has, when the runner has them as parts
+    // (`runtime_nshm`); none otherwise.
+    gates.extend(crate::runtime_nshm::runner_gates());
     if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
         ui::warn(format!("could not add the runner's linker: {e:#}"));
     }
@@ -3288,8 +3727,30 @@ pub(crate) fn desktop_entry(
         (" %U", format!("MimeType={types}\n"))
     };
     format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nExec={executable}{url}\n{icon}StartupWMClass={id}\nTerminal=false\nCategories=Utility;\n{mime}"
+        "[Desktop Entry]\nType=Application\nName={}\nExec={executable}{url}\n{icon}StartupWMClass={id}\nTerminal=false\nCategories=Utility;\n{mime}",
+        desktop_entry_string(name)
     )
+}
+
+/// `value` as a string value of a Desktop Entry key (`Name=`), escaped as
+/// the Desktop Entry Specification says: a backslash, a tab, a line break
+/// and spaces at either end, which the reader would otherwise drop.
+pub(crate) fn desktop_entry_string(value: &str) -> String {
+    let start = value.len() - value.trim_start_matches(' ').len();
+    let end = value.trim_end_matches(' ').len().max(start);
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in value.char_indices() {
+        let edge = i < start || i >= end;
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' ' if edge => out.push_str("\\s"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Build metadata for device packages, from the active Xcode installation.
@@ -3470,7 +3931,7 @@ fn info_plist(
 
 /// The oldest iOS an app's `Info.plist` (`info`) declares: the app's own
 /// `MinimumOSVersion`, or the runtime's.
-fn minimum_os(info: &plist::Dictionary) -> &str {
+pub(crate) fn minimum_os(info: &plist::Dictionary) -> &str {
     info.get("MinimumOSVersion")
         .and_then(plist::Value::as_string)
         .unwrap_or(IOS_MINIMUM)
@@ -3568,7 +4029,7 @@ fn launch_screen_sets(screen: &crate::apple::LaunchScreen) -> Vec<CatalogSet> {
 /// `icon` and its `launch_screen`'s color and image, for `minimum`, the
 /// oldest iOS the app declares (as Xcode compiles it for the deployment
 /// target), returning the Info.plist keys it produces.
-fn compile_assets(
+pub(crate) fn compile_assets(
     icon: Option<&Path>,
     launch_screen: Option<&crate::apple::LaunchScreen>,
     app: &Path,
@@ -3803,6 +4264,57 @@ mod tests {
     }
 
     use super::*;
+
+    /// An `nsh.json` that is not text is an error, not an app without one.
+    #[test]
+    fn unreadable_nsh_json_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-config-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        assert!(read_config(&entry).unwrap().id.is_none());
+        // Latin-1: `"name": "Café"` saved by an editor that is not UTF-8.
+        fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = read_config(&entry).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_nsh_json_is_an_error_to_config_readers() {
+        let dir = std::env::temp_dir().join(format!("nsh-config-readers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        for error in [
+            check_nsh_version(&entry).unwrap_err(),
+            app_id(&entry).unwrap_err(),
+        ] {
+            assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_json_syntax_is_default_only_at_dev_startup() {
+        let dir = std::env::temp_dir().join(format!("nsh-config-syntax-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        assert!(read_config(&entry).is_err());
+        let config = read_config_or_default_on_parse_error(&entry).unwrap();
+        assert!(config.name.is_none());
+        assert!(app_id(&entry).unwrap().starts_with("com.example."));
+        fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = read_config_or_default_on_parse_error(&entry).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// `watch.ignore` reads as the watcher's skip list; without it there
     /// is nothing to skip.
@@ -4312,6 +4824,82 @@ mod tests {
     }
 
     #[test]
+    fn android_min_sdk_defaults_and_is_checked() {
+        let min = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .min_sdk()
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(min(serde_json::json!({})), Ok(crate::android::MIN_SDK));
+        assert_eq!(
+            min(serde_json::json!({ "android": { "minSdk": 28 } })),
+            Ok(28)
+        );
+        let error = min(serde_json::json!({ "android": { "minSdk": 21 } })).unwrap_err();
+        assert!(error.contains("below the minimum, 26"), "{error}");
+        // No higher than the level the app targets, the default one too.
+        let error = min(serde_json::json!({ "android": { "minSdk": 36 } })).unwrap_err();
+        assert!(
+            error.contains("above the level the app targets, 35: set android.targetSdk to 36"),
+            "{error}"
+        );
+        assert_eq!(
+            min(serde_json::json!({ "android": { "minSdk": 36, "targetSdk": 36 } })),
+            Ok(36)
+        );
+    }
+
+    #[test]
+    fn android_screen_orientation_defaults_and_is_checked() {
+        let orientation = |json: serde_json::Value| {
+            let config = serde_json::from_value::<AppConfig>(json).unwrap();
+            config
+                .android
+                .screen_orientation()
+                .map(|v| v.map(str::to_owned))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(orientation(serde_json::json!({})), Ok(None));
+        for &valid in ANDROID_SCREEN_ORIENTATIONS {
+            assert_eq!(
+                orientation(serde_json::json!({ "android": { "screenOrientation": valid } })),
+                Ok(Some(valid.to_owned())),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            "horizontal",
+            "Landscape",
+            "",
+            r#"landscape" android:exported="false""#,
+        ] {
+            let error =
+                orientation(serde_json::json!({ "android": { "screenOrientation": invalid } }))
+                    .unwrap_err();
+            assert!(error.contains(invalid), "{error}");
+            assert!(
+                error.contains("landscape") && error.contains("sensorLandscape"),
+                "{error}"
+            );
+        }
+        // Values of another JSON type are leniently ignored with a warning.
+        for wrong_type in [
+            r#"{ "android": { "screenOrientation": 123 } }"#,
+            r#"{ "android": { "screenOrientation": true } }"#,
+            r#"{ "android": { "screenOrientation": ["landscape"] } }"#,
+        ] {
+            let (config, ignored) = parse_config(wrong_type).unwrap();
+            assert_eq!(config.android.screen_orientation().unwrap(), None);
+            assert!(
+                ignored.len() == 1 && ignored[0].starts_with("android.screenOrientation:"),
+                "{wrong_type}: {ignored:?}"
+            );
+        }
+    }
+
+    #[test]
     fn only_android_derives_an_application_id_and_the_flag_wins() {
         let id = Some("com.my-app.1x");
         for target in <PackageTarget as clap::ValueEnum>::value_variants() {
@@ -4507,6 +5095,38 @@ mod tests {
         assert!(!backup(
             serde_json::json!({ "android": { "allowBackup": false } })
         ));
+    }
+
+    #[test]
+    fn android_extract_native_libs_defaults_to_none_and_parses_bool() {
+        let extract = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .extract_native_libs
+        };
+        assert_eq!(AppConfig::default().android.extract_native_libs, None);
+        assert_eq!(extract(serde_json::json!({})), None);
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "targetSdk": 36 } })),
+            None
+        );
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "extractNativeLibs": true } })),
+            Some(true)
+        );
+        assert_eq!(
+            extract(serde_json::json!({ "android": { "extractNativeLibs": false } })),
+            Some(false)
+        );
+        // Non-boolean values are left out with a warning, like other nsh.json keys.
+        let (config, ignored) =
+            parse_config(r#"{ "android": { "extractNativeLibs": "true" } }"#).unwrap();
+        assert_eq!(config.android.extract_native_libs, None);
+        assert!(
+            ignored.len() == 1 && ignored[0].starts_with("android.extractNativeLibs"),
+            "{ignored:?}"
+        );
     }
 
     #[test]
@@ -4963,6 +5583,157 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// `localizedNames` translates the app's name on every platform with a
+    /// way to: Apple's through `infoPlistStrings`, whose own translation of
+    /// the name wins; an entry no platform could use is left out.
+    #[test]
+    fn localized_names_translate_the_apps_name() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-cli-localized-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{
+                "name": "Example",
+                "localizedNames": {
+                    "zh-Hans": "示例",
+                    "zh-HK": "示例港",
+                    "zh_TW": "示例台",
+                    "ja": " ",
+                    "ko": "예\n시"
+                },
+                "ios": { "infoPlistStrings": { "zh-HK": { "CFBundleDisplayName": "自訂" } } }
+            }"#,
+        )
+        .unwrap();
+        let config = read_config(&dir.join("App.tsx")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            config.localized_names,
+            [
+                ("zh-HK".into(), "示例港".into()),
+                ("zh-Hans".into(), "示例".into())
+            ]
+            .into()
+        );
+        let ios = info_plist("Example", "com.a", "a", &config, "iphoneos").unwrap();
+        let files = config.ios.localized_info(ApplePlatform::Ios, &ios).unwrap();
+        assert_eq!(
+            files["zh-Hans"],
+            "\"CFBundleDisplayName\" = \"示例\";\n\"CFBundleName\" = \"示例\";\n"
+        );
+        // The app's own translation of a key wins over the name.
+        assert_eq!(
+            files["zh-HK"],
+            "\"CFBundleDisplayName\" = \"自訂\";\n\"CFBundleName\" = \"示例港\";\n"
+        );
+        let macos = macos_info_plist("Example", "com.a", "a", &config, false).unwrap();
+        assert_eq!(
+            config.macos.localized_info(&macos).unwrap()["zh-Hans"],
+            files["zh-Hans"]
+        );
+        assert_eq!(
+            macos.get("LSHasLocalizedDisplayName"),
+            Some(&plist::Value::Boolean(true))
+        );
+        // The languages are the bundle's, as any of `infoPlistStrings`.
+        assert_eq!(
+            bundle_languages(&[], &config.ios.info_plist_strings),
+            ["en", "zh-HK", "zh-Hans"]
+        );
+        // Linux names them by gettext's locales.
+        let entry = linux_desktop_entry(
+            &config,
+            &crate::linux_store::StoreConfig::default(),
+            "Example",
+            "com.a",
+            "Example",
+            false,
+        );
+        assert!(
+            entry.contains(
+                "\nName=Example\nName[zh_CN]=示例\nName[zh_HK]=示例港\nName[zh_SG]=示例\nExec="
+            ),
+            "{entry}"
+        );
+    }
+
+    #[test]
+    fn desktop_locales_follow_gettext() {
+        let given = |locale: &str| vec![(locale.to_owned(), false)];
+        let implied = |locales: &[&str]| -> Vec<(String, bool)> {
+            locales.iter().map(|l| (l.to_string(), true)).collect()
+        };
+        for (language, locales) in [
+            ("en", given("en")),
+            ("pt-BR", given("pt_BR")),
+            ("zh-Hans", implied(&["zh_CN", "zh_SG"])),
+            ("zh-Hant", implied(&["zh_TW", "zh_HK", "zh_MO"])),
+            ("zh-HK", given("zh_HK")),
+            ("zh-Hant-HK", given("zh_HK")),
+            ("sr-Latn", given("sr@latin")),
+            ("sr-Cyrl-RS", given("sr_RS@cyrillic")),
+            ("es-419", vec![]),
+            ("ja-Jpan", vec![]),
+        ] {
+            assert_eq!(desktop_locales(language), locales, "{language}");
+        }
+        // A region given wins over one a script stands for, whatever the
+        // order of the keys; of two alike, the first (sorted) is kept.
+        let names = [
+            ("zh-CN".to_owned(), "a".to_owned()),
+            ("zh-HK".to_owned(), "c".to_owned()),
+            ("zh-Hans".to_owned(), "b".to_owned()),
+            ("zh-Hans-CN".to_owned(), "d".to_owned()),
+            ("zh-Hant".to_owned(), "e".to_owned()),
+            ("zh-MO".to_owned(), "f".to_owned()),
+        ]
+        .into();
+        assert_eq!(
+            desktop_names(&names),
+            [
+                ("zh_CN".to_owned(), "a"),
+                ("zh_HK".to_owned(), "c"),
+                ("zh_MO".to_owned(), "f"),
+                ("zh_SG".to_owned(), "b"),
+                ("zh_TW".to_owned(), "e"),
+            ]
+        );
+    }
+
+    /// Names in a `.desktop` entry keep a backslash and spaces at either
+    /// end, which the Desktop Entry Specification's readers would take as
+    /// an escape or drop.
+    #[test]
+    fn desktop_entry_names_are_escaped() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "localizedNames": { "zh-HK": " 示例\\港" } }"#).unwrap();
+        let entry = linux_desktop_entry(
+            &config,
+            &crate::linux_store::StoreConfig::default(),
+            "A\\B",
+            "com.a",
+            "A",
+            false,
+        );
+        assert!(
+            entry.contains("\nName=A\\\\B\nName[zh_HK]=\\s示例\\\\港\nExec="),
+            "{entry}"
+        );
+    }
+
+    #[test]
+    fn desktop_packages_carry_their_url_schemes() {
+        // The Windows and Linux runners register the schemes and hand their
+        // links to `UrlScheme.on("open", ...)` only when app.json has them
+        // (#5217).
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "schemes": ["nshrepro"], "singleInstance": true }"#).unwrap();
+        let info = desktop_app_json(&config, "Repro", "com.example.repro", "1.0.0");
+        assert_eq!(info["schemes"], serde_json::json!(["nshrepro"]));
+        assert_eq!(info["singleInstance"], serde_json::json!(true));
     }
 
     #[test]
@@ -5655,6 +6426,100 @@ mod tests {
     }
 
     #[test]
+    fn a_name_without_ascii_letters_still_makes_an_id() {
+        let config = AppConfig::default();
+        for dir in ["apps/应用/App.tsx", "apps/---/App.tsx"] {
+            let id = name_and_id(Path::new(dir), &config).1;
+            assert_eq!(id, "com.example.app", "{dir}");
+        }
+    }
+
+    /// `name` and `id` name the package's files and the directory a package
+    /// replaces: one that is no file name is left out, as any value
+    /// `nsh.json` cannot use, and the name and id the app has without them
+    /// apply.
+    #[test]
+    fn a_name_or_id_that_is_no_file_name_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("nsh-file-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        let read = |name: &str, id: &str| {
+            fs::write(
+                dir.join("nsh.json"),
+                serde_json::json!({ "name": name, "id": id }).to_string(),
+            )
+            .unwrap();
+            read_config(&entry).unwrap()
+        };
+        for bad in ["", ".", "..", "A/B", "A\\B", "../out", "A\nB"] {
+            let config = read(bad, bad);
+            assert_eq!(config.name, None, "{bad:?}");
+            assert_eq!(config.id, None, "{bad:?}");
+        }
+        let config = read("AC DC: Live..", "com.acme.live");
+        assert_eq!(config.name.as_deref(), Some("AC DC: Live.."));
+        assert_eq!(config.id.as_deref(), Some("com.acme.live"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Output files are named by the app's output stem, not its name, so
+    /// the same app packages to the same paths wherever `nsh package`
+    /// runs and the files copy anywhere; the name as written stays the
+    /// app's display name.
+    #[test]
+    fn output_stems_drop_what_windows_forbids() {
+        assert_eq!(output_stem("Hopper Lab"), "Hopper Lab");
+        assert_eq!(output_stem("My App"), "My App");
+        assert_eq!(output_stem("A/B: C?"), "AB C");
+        assert_eq!(output_stem("AC DC: Live.."), "AC DC Live");
+        assert_eq!(output_stem("Dots..."), "Dots");
+        assert_eq!(output_stem("<>"), "App");
+        assert_eq!(output_stem("My?App"), "MyApp");
+        assert_eq!(output_stem("App."), "App");
+        assert_eq!(output_stem("App "), "App");
+        assert_eq!(output_stem("C:escape"), "Cescape");
+        assert_eq!(output_stem("foo<bar>"), "foobar");
+        // A device name cannot be a file name, `.exe` or not.
+        assert_eq!(output_stem("NUL"), "_NUL");
+        assert_eq!(output_stem("NUL.txt"), "_NUL.txt");
+        assert_eq!(output_stem("con"), "_con");
+        assert_eq!(output_stem("Com1"), "_Com1");
+        assert_eq!(output_stem("aux.v2"), "_aux.v2");
+        assert_eq!(output_stem("Console"), "Console");
+        assert_eq!(output_stem("COM10"), "COM10");
+    }
+
+    /// The output paths of the targets a package is written for wherever
+    /// `nsh package` runs — the web's site directory, Android's package
+    /// (the one path `package_android` writes and `nsh run` installs) and
+    /// the Linux and terminal directory and archive — all use the output
+    /// stem.
+    #[test]
+    fn cross_platform_output_paths_use_the_output_stem() {
+        let out = Path::new("out");
+        for (name, stem) in [
+            ("C:escape", "Cescape"),
+            ("NUL", "_NUL"),
+            ("AC DC: Live..", "AC DC Live"),
+            ("My?App", "MyApp"),
+            ("My App", "My App"),
+        ] {
+            assert_eq!(output_dir(out, name), out.join(stem), "{name}");
+            for extension in ["apk", "aab"] {
+                assert_eq!(
+                    android_output_path(out, name, extension),
+                    out.join(format!("{stem}.{extension}")),
+                    "{name}"
+                );
+            }
+            let (tar_stem, dir, archive) = tar_output_paths(out, name);
+            assert_eq!(tar_stem, stem, "{name}");
+            assert_eq!(dir, out.join(stem), "{name}");
+            assert_eq!(archive, out.join(format!("{stem}.tar.gz")), "{name}");
+        }
+    }
+
+    #[test]
     fn the_web_host_module_stays_in_the_app_directory() {
         let root = std::env::temp_dir().join(format!("nsh-web-host-{}", std::process::id()));
         let app = root.join("app");
@@ -5901,6 +6766,7 @@ mod tests {
         assert_eq!(app["fileTypes"].as_array().unwrap().len(), 2);
         assert!(nsh_core::file_type::declares_file_types(&app));
         let none = desktop_app_json(&AppConfig::default(), "A", "com.a", "1.0.0");
+        assert!(none.get("schemes").is_none());
         assert!(none.get("fileTypes").is_none());
     }
 

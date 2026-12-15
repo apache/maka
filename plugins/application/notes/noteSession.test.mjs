@@ -681,3 +681,566 @@ test('applyFrontmatterMarkdown cancels in-flight exitRawMarkdown handoff and con
   assert.equal(h.session.current?.rawDraft, '---\nstatus: done\n---\n# Raw local edit');
   h.session.dispose();
 });
+
+test('same-doc overlapping saves serialize without self-conflict, coalesce latest edits, and never blind-retry failures', async () => {
+  const firstAck = deferred();
+  let callIndex = 0;
+  let activeSaves = 0;
+  let maxConcurrent = 0;
+  const h = makeHarness({
+    savePersonal: async (id, content, expectedRevision) => {
+      callIndex += 1;
+      activeSaves += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeSaves);
+      try {
+        if (callIndex === 1) await firstAck.promise;
+        const cur = h.personal.get(id);
+        if (!cur) return { kind: 'not_found' };
+        if (cur.revision !== expectedRevision) {
+          return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+        }
+        const nextRev = `${cur.revision}+1`;
+        h.personal.set(id, { id, content, revision: nextRev });
+        return { kind: 'saved', version: nextRev, diskText: content };
+      } finally {
+        activeSaves -= 1;
+      }
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+
+  // Edit twice and fire overlapping flushes (simulating autosave + doc switch) while save1 is in flight.
+  h.editor.setBody('# AB');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save2 = h.session.flushSave();
+
+  h.editor.setBody('# ABC');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const switchToB = h.session.openPersonal('b');
+
+  assert.equal(h.savedCalls.length, 1);
+  assert.equal(maxConcurrent, 1);
+
+  firstAck.resolve();
+  assert.equal(await save1, false);
+  assert.equal(await save2, true);
+  assert.equal(await switchToB, true);
+
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(
+    h.savedCalls.map((c) => ({ content: c.content, expectedRevision: c.expectedRevision })),
+    [
+      { content: '# A', expectedRevision: 'rA1' },
+      { content: '# ABC', expectedRevision: 'rA1+1' },
+    ],
+  );
+  assert.equal(h.personal.get('a')?.content, '# ABC');
+  assert.equal(h.personal.get('a')?.revision, 'rA1+1+1');
+  assert.equal(h.session.current?.target.kind, 'personal');
+  assert.equal(h.session.current?.target.id, 'b');
+  h.session.dispose();
+
+  // Failed in-flight save must not cause a queued waiter to immediately fire another failing write.
+  const failGate = deferred();
+  const hFail = makeHarness({
+    savePersonal: async () => {
+      await failGate.promise;
+      throw new Error('network_down');
+    },
+  });
+  await hFail.session.openPersonal('a');
+  hFail.editor.setBody('# Fail A');
+  hFail.session.markEditorUpdated(hFail.editor.getDocJson());
+  const fail1 = hFail.session.flushSave();
+  hFail.editor.setBody('# Fail AB');
+  hFail.session.markEditorUpdated(hFail.editor.getDocJson());
+  const fail2 = hFail.session.flushSave();
+
+  failGate.resolve();
+  assert.equal(await fail1, false);
+  assert.equal(await fail2, false);
+  assert.equal(hFail.savedCalls.length, 1);
+  assert.equal(hFail.session.current?.save.kind, 'dirty');
+  assert.equal(hFail.session.current?.error, 'network_down');
+  hFail.session.dispose();
+});
+
+test('dispose while a save is in flight flushes newer edits without touching the destroyed editor', async () => {
+  const firstAck = deferred();
+  const vault = createDraftVault();
+  const personal = new Map([['a', { id: 'a', content: '# Note A', revision: 'rA1' }]]);
+  let editorDestroyed = false;
+  const baseEditor = makeFakeEditor();
+  const guardedEditor = {
+    ...baseEditor,
+    setBody: (next) => baseEditor.setBody(next),
+    getDocJson: () => {
+      if (editorDestroyed) throw new Error('editor destroyed');
+      return baseEditor.getDocJson();
+    },
+    serializeBody: () => {
+      if (editorDestroyed) throw new Error('editor destroyed');
+      return baseEditor.serializeBody();
+    },
+  };
+
+  let callIndex = 0;
+  const h = makeHarness({
+    vault,
+    personal,
+    editor: guardedEditor,
+    savePersonal: async (id, content, expectedRevision) => {
+      callIndex += 1;
+      if (callIndex === 1) await firstAck.promise;
+      const cur = personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+
+  h.editor.setBody('# AB');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  h.session.dispose('tab-1', undefined);
+  editorDestroyed = true;
+
+  firstAck.resolve();
+  await save1;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(
+    h.savedCalls.map((c) => ({ content: c.content, expectedRevision: c.expectedRevision })),
+    [
+      { content: '# A', expectedRevision: 'rA1' },
+      { content: '# AB', expectedRevision: 'rA1+1' },
+    ],
+  );
+  assert.equal(personal.get('a')?.content, '# AB');
+  assert.equal(personal.get('a')?.revision, 'rA1+1+1');
+  assert.equal(vault.get('personal:a'), undefined);
+
+  const reopened = makeHarness({ vault, personal });
+  await reopened.session.openPersonal('a');
+  assert.equal(reopened.editor.body, '# AB');
+  assert.equal(reopened.session.current?.save.kind, 'clean');
+  reopened.session.dispose();
+});
+
+test('resolveConflict(false) ignores stale r1 conflict reply for r2 and commits on r2, while unseen r3 still conflicts', async () => {
+  // 1. Watch arrives with r2 while r1 save is in flight; user chooses Keep Mine; stale r2 conflict
+  // from the r1 save must not undo the choice and the follow-up save must commit on r2.
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Mine');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const inflight = h.session.flushSave();
+
+  h.personal.set('a', { id: 'a', content: '# Theirs r2', revision: 'rA2' });
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.save.kind, 'conflict');
+
+  h.session.resolveConflict(false);
+  save1Gate.resolve();
+  await inflight;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(
+    h.savedCalls.map((c) => ({ content: c.content, expectedRevision: c.expectedRevision })),
+    [
+      { content: '# Mine', expectedRevision: 'rA1' },
+      { content: '# Mine', expectedRevision: 'rA2' },
+    ],
+  );
+  assert.equal(h.session.current?.save.kind, 'clean');
+  assert.equal(h.personal.get('a')?.content, '# Mine');
+  assert.equal(h.personal.get('a')?.revision, 'rA2+1');
+  h.session.dispose();
+
+  // 2. If Host advanced further to r3 before the r1 save returned, r3 was never seen by the user
+  // and must still enter conflict without overwriting r3.
+  const save1GateR3 = deferred();
+  let callsR3 = 0;
+  const hR3 = makeHarness({
+    savePersonal: async (id, content, expectedRevision) => {
+      callsR3 += 1;
+      if (callsR3 === 1) await save1GateR3.promise;
+      const cur = hR3.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      hR3.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await hR3.session.openPersonal('a');
+  hR3.editor.setBody('# Mine');
+  hR3.session.markEditorUpdated(hR3.editor.getDocJson());
+  const inflightR3 = hR3.session.flushSave();
+
+  hR3.personal.set('a', { id: 'a', content: '# Theirs r2', revision: 'rA2' });
+  hR3.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  hR3.session.resolveConflict(false);
+
+  hR3.personal.set('a', { id: 'a', content: '# Theirs r3', revision: 'rA3' });
+  save1GateR3.resolve();
+  await inflightR3;
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(hR3.savedCalls.length, 1);
+  assert.equal(hR3.session.current?.save.kind, 'conflict');
+  assert.equal(hR3.session.current?.save.externalVersion, 'rA3');
+  assert.equal(hR3.personal.get('a')?.content, '# Theirs r3');
+  hR3.session.dispose();
+});
+
+test('reopening a note while a disposed session is finishing its follow-up save waits cleanly without blocking other notes', async () => {
+  const save1Gate = deferred();
+  const save2Gate = deferred();
+  const vault = createDraftVault();
+  const personal = new Map([
+    ['a', { id: 'a', content: '# Note A', revision: 'rA1' }],
+    ['b', { id: 'b', content: '# Note B', revision: 'rB1' }],
+  ]);
+
+  let saveIndex = 0;
+  const savePersonal = async (id, content, expectedRevision) => {
+    saveIndex += 1;
+    if (saveIndex === 1) await save1Gate.promise;
+    if (saveIndex === 2) await save2Gate.promise;
+    const cur = personal.get(id);
+    if (!cur) return { kind: 'not_found' };
+    if (cur.revision !== expectedRevision) {
+      return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+    }
+    const nextRev = `${cur.revision}+1`;
+    personal.set(id, { id, content, revision: nextRev });
+    return { kind: 'saved', version: nextRev, diskText: content };
+  };
+
+  const readPersonal = async (id) => personal.get(id) ?? null;
+  const s1 = makeHarness({ vault, personal, readPersonal, savePersonal });
+  await s1.session.openPersonal('a');
+  s1.editor.setBody('# A');
+  s1.session.markEditorUpdated(s1.editor.getDocJson());
+  const save1 = s1.session.flushSave();
+
+  s1.editor.setBody('# AB');
+  s1.session.markEditorUpdated(s1.editor.getDocJson());
+  s1.session.dispose('tab-a', undefined);
+
+  // First save commits A; dispose follow-up starts saving AB and pauses at save2Gate.
+  save1Gate.resolve();
+  await save1;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(personal.get('a')?.content, '# A');
+
+  // Opening a different note must not be blocked by note A's pending follow-up save.
+  const sOther = makeHarness({ vault, personal, readPersonal, savePersonal });
+  assert.equal(await sOther.session.openPersonal('b'), true);
+  assert.equal(sOther.editor.body, '# Note B');
+  sOther.session.dispose();
+
+  // Switching back to note A while AB is still in flight waits for AB, then opens cleanly.
+  const s2 = makeHarness({ vault, personal, readPersonal, savePersonal });
+  const reopenPromise = s2.session.openPersonal('a');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(s2.session.loading, true);
+
+  save2Gate.resolve();
+  assert.equal(await reopenPromise, true);
+  assert.equal(s2.editor.body, '# AB');
+  assert.equal(s2.session.current?.save.kind, 'clean');
+  assert.equal(s2.session.current?.version, 'rA1+1+1');
+
+  s2.editor.setBody('# ABC');
+  s2.session.markEditorUpdated(s2.editor.getDocJson());
+  assert.equal(await s2.session.flushSave(), true);
+  assert.equal(personal.get('a')?.content, '# ABC');
+  assert.equal(s2.session.current?.save.kind, 'clean');
+  s2.session.dispose();
+});
+
+test('applyFrontmatterMarkdown preserves untouched body bytes verbatim and reports conflict or save error', async () => {
+  const untouchedBody = '* custom bullet\r\n<!-- keep comment -->\r\n';
+  const original = `---\r\n# header comment\r\nstatus: idea\r\n---\r\n${untouchedBody}`;
+  const personal = new Map([['a', { id: 'a', content: original, revision: 'r1' }]]);
+
+  // Simulate an editor whose serializeBody() would reformat "* " into "- " if mistakenly called.
+  const editor = makeFakeEditor();
+  editor.serializeBody = () => '- reformatted bullet\n';
+
+  const h = makeHarness({ editor, personal });
+  await h.session.openPersonal('a');
+
+  const updated = `---\r\n# header comment\r\nstatus: active\r\n---\r\n${untouchedBody}`;
+  const outcome = await h.session.applyFrontmatterMarkdown(updated);
+  assert.equal(outcome, 'saved');
+  assert.equal(h.personal.get('a')?.content, updated);
+  assert.equal(h.session.current?.save.kind, 'clean');
+
+  // Concurrent revision change on Host causes applyFrontmatterMarkdown to return 'conflict'.
+  h.personal.set('a', {
+    id: 'a',
+    content: `---\r\n# header comment\r\nstatus: done\r\n---\r\n${untouchedBody}`,
+    revision: 'rExternal',
+  });
+  const conflictRes = await h.session.applyFrontmatterMarkdown(
+    `---\r\n# header comment\r\nstatus: archived\r\n---\r\n${untouchedBody}`,
+  );
+  assert.equal(conflictRes, 'conflict');
+  assert.equal(h.session.current?.save.kind, 'conflict');
+  assert.equal(h.session.current?.save.externalVersion, 'rExternal');
+  h.session.dispose();
+});
+
+test('applyFrontmatterMarkdown returns queued (not failed) when user keeps editing while status save is in flight', async () => {
+  const saveGate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '---\nstatus: idea\n---\n# Body', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await saveGate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  const statusSave = h.session.applyFrontmatterMarkdown('---\nstatus: active\n---\n# Body');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // User types new body content while the status save RPC is still in flight.
+  h.editor.setBody('# Body updated while saving');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+
+  saveGate.resolve();
+  const res = await statusSave;
+  assert.equal(res, 'queued');
+  assert.equal(h.session.current?.error, null);
+  assert.equal(h.session.current?.save.kind, 'dirty');
+
+  // Follow-up flush persists both the updated status and the new body cleanly.
+  assert.equal(await h.session.flushSave(), true);
+  assert.equal(
+    h.personal.get('a')?.content,
+    '---\nstatus: active\n---\n# Body updated while saving',
+  );
+  h.session.dispose();
+});
+
+test('applyFrontmatterMarkdown preserves UTF-8 BOM and newly inserted frontmatter blank-line separator without doubling', async () => {
+  const bomPlain = '\uFEFF# Heading\nBody line';
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: bomPlain, revision: 'r1' }]],
+  });
+  await h.session.openPersonal('a');
+
+  // First frontmatter insertion adds blank-line separator and preserves UTF-8 BOM.
+  const firstMd = '\uFEFF---\nstatus: idea\n---\n\n# Heading\nBody line';
+  assert.equal(await h.session.applyFrontmatterMarkdown(firstMd), 'saved');
+  assert.equal(h.personal.get('a')?.content, firstMd);
+
+  // Subsequent status update preserves BOM and single blank line (never doubles gap).
+  const secondMd = '\uFEFF---\nstatus: done\n---\n\n# Heading\nBody line';
+  assert.equal(await h.session.applyFrontmatterMarkdown(secondMd), 'saved');
+  assert.equal(h.personal.get('a')?.content, secondMd);
+  h.session.dispose();
+});
+
+test('watch echo for in-flight save does not resurrect undone body via diskText fast path', async () => {
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '# Body A', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  // Edit Body A -> Body B and start saving Body B.
+  h.editor.setBody('# Body B');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // User undoes back to Body A while Body B is still in flight.
+  h.editor.setBody('# Body A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+
+  // Watch echo arrives early for Body B, advancing doc.diskText to Body B.
+  h.personal.set('a', { id: 'a', content: '# Body B', revision: 'r2' });
+  h.session.handlePersonalWatchChanged('a', 'r2');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Serialize must read editor body (Body A), never resurrecting undone Body B from diskText!
+  assert.equal(h.session.serializeCurrentMarkdown(), '# Body A');
+
+  save1Gate.resolve();
+  await save1;
+  assert.equal(await h.session.flushSave(), true);
+  assert.equal(h.personal.get('a')?.content, '# Body A');
+  h.session.dispose();
+});
+
+test('completing older in-flight save does not clear newer frontmatterGap, and resolveConflict(true) syncs BOM/gap', async () => {
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '# Plain', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Plain edited');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // While save 1 (without frontmatter) is in flight, user sets status -> adds frontmatter + blank line.
+  const statusSave = h.session.applyFrontmatterMarkdown('---\nstatus: idea\n---\n\n# Plain edited');
+  save1Gate.resolve();
+  await save1;
+  assert.equal(await statusSave, 'saved');
+  assert.equal(h.personal.get('a')?.content, '---\nstatus: idea\n---\n\n# Plain edited');
+
+  // External BOM update enters conflict; accepting it via resolveConflict(true) syncs hasBom.
+  h.editor.setBody('# Local edit');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const bomExternal = '\uFEFF---\nstatus: active\n---\n\n# External BOM';
+  h.personal.set('a', { id: 'a', content: bomExternal, revision: 'rExtBom' });
+  h.session.handlePersonalWatchChanged('a', 'rExtBom');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.save.kind, 'conflict');
+
+  h.session.resolveConflict(true);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.hasBom, true);
+  assert.equal(h.session.current?.frontmatterGap, '');
+  const nextBom = '\uFEFF---\nstatus: done\n---\n\n# External BOM';
+  assert.equal(await h.session.applyFrontmatterMarkdown(nextBom), 'saved');
+  assert.equal(h.personal.get('a')?.content, nextBom);
+  h.session.dispose();
+});
+
+test('applyFrontmatterMarkdown returns aborted (never saved) if document switches while save fails', async () => {
+  const saveGate = deferred();
+  const h = makeHarness({
+    personal: [
+      ['a', { id: 'a', content: '---\nstatus: idea\n---\n# A', revision: 'rA1' }],
+      ['b', { id: 'b', content: '# B', revision: 'rB1' }],
+    ],
+    savePersonal: async () => {
+      await saveGate.promise;
+      return { kind: 'not_found' };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  const statusPromise = h.session.applyFrontmatterMarkdown('---\nstatus: done\n---\n# A');
+  await new Promise((r) => setTimeout(r, 0));
+  h.session.dispose();
+  saveGate.resolve();
+  assert.equal(await statusPromise, 'aborted');
+});
+
+test('consecutive frontmatter edits on a plain note do not produce a double blank line', async () => {
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '# Heading\nBody', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  // 1st edit adds frontmatter + single blank-line separator; save #1 pauses in flight.
+  const firstSave = h.session.applyFrontmatterMarkdown('---\nstatus: idea\n---\n\n# Heading\nBody');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 2nd edit updates frontmatter (adds priority) while save #1 is still in flight.
+  const secondSave = h.session.applyFrontmatterMarkdown(
+    '---\nstatus: idea\npriority: high\n---\n\n# Heading\nBody',
+  );
+
+  save1Gate.resolve();
+  await firstSave;
+  assert.equal(await secondSave, 'saved');
+  // Must have EXACTLY ONE blank line between frontmatter and "# Heading", never "\n\n\n".
+  assert.equal(
+    h.personal.get('a')?.content,
+    '---\nstatus: idea\npriority: high\n---\n\n# Heading\nBody',
+  );
+  h.session.dispose();
+});

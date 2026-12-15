@@ -39,6 +39,7 @@ pub(super) enum Authority {
     Local,
     Remote { hash: String },
     AuthenticatedPeer { peer_id: PeerId },
+    CoLocatedRoot { root_id: String, generation: u64 },
 }
 impl Authority {
     pub(super) fn local(&self) -> Result<()> {
@@ -52,6 +53,7 @@ pub(super) enum Principal {
     Local,
     Credential(String),
     AuthenticatedPeer { id: PeerId, grant: PeerGrant },
+    CoLocatedRoot { root_id: String, generation: u64 },
 }
 /// Intended only for the importing client; never logged or formatted as Debug.
 #[derive(Serialize, Deserialize)]
@@ -78,7 +80,32 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryPeerAccess {
+    Granted,
+    RosterDenied { locally_blocked: bool },
+    NoGrant,
+}
+
 impl Host {
+    pub async fn directory_peer_access(&self, peer: &PeerId) -> Result<DirectoryPeerAccess> {
+        let _gate = self.access_gate.lock().await;
+        if self.peer_grant(peer).await?.is_some() {
+            return Ok(DirectoryPeerAccess::Granted);
+        }
+        if !self.server_roster_contains(peer) {
+            return Ok(DirectoryPeerAccess::NoGrant);
+        }
+        let blocked = self
+            .access
+            .host_peer_locally_revoked(peer.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(DirectoryPeerAccess::RosterDenied {
+            locally_blocked: blocked,
+        })
+    }
+
     pub(super) async fn credential(&self, hash: &str) -> Result<AccessCredential> {
         self.access
             .authenticate_access_credential(hash.into(), now()?)
@@ -98,6 +125,21 @@ impl Host {
     ) -> Result<Principal> {
         match authority {
             Authority::Local => Ok(Principal::Local),
+            Authority::CoLocatedRoot {
+                root_id,
+                generation,
+            } => {
+                if self.root_ingress_grant.is_none() {
+                    return Err("Cross-Root ingress is unavailable on this Host".into());
+                }
+                if !self.local_peers.is_current(root_id, *generation) {
+                    return Err("Co-located peer link is no longer active".into());
+                }
+                Ok(Principal::CoLocatedRoot {
+                    root_id: root_id.clone(),
+                    generation: *generation,
+                })
+            }
             Authority::AuthenticatedPeer { peer_id } => {
                 let grant = self
                     .peer_grant(peer_id)
@@ -137,6 +179,17 @@ impl Host {
                 session.revoke();
             }
         }
+    }
+
+    pub(super) async fn revoke_co_located_root(&self, root_id: &str, generation: u64) {
+        let _gate = self.access_gate.lock().await;
+        self.revoke_sessions(|principal| {
+            matches!(
+                principal,
+                Principal::CoLocatedRoot { root_id: id, generation: link_gen }
+                    if id == root_id && *link_gen == generation
+            )
+        });
     }
 
     /// Call under access_gate before publishing a different Host grant.
@@ -198,19 +251,36 @@ impl Host {
         // the caller drops its acknowledgement future.
         tokio::spawn(async move {
             let _gate = host.access_gate.lock().await;
-            let changed = host
-                .access
-                .revoke_host_peer_access(peer_id.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            if changed {
-                host.fence_revoked_peer(&peer_id);
-            }
-            host.clear_peer_sas(&peer_id);
-            Ok(changed)
+            host.revoke_peer_access_locked(&peer_id).await
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    pub(super) async fn revoke_peer_access_locked(&self, peer: &PeerId) -> Result<bool> {
+        let changed = self
+            .access
+            .revoke_host_peer_access(peer.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        if changed {
+            self.fence_revoked_peer(peer);
+        }
+        self.clear_peer_sas(peer);
+        Ok(changed)
+    }
+
+    pub(super) async fn block_server_device_locked(&self, peer: &PeerId) -> Result<()> {
+        let removed = self
+            .access
+            .block_host_device(peer.clone(), self.device_grant.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        if removed {
+            self.fence_revoked_peer(peer);
+        }
+        self.clear_peer_sas(peer);
+        Ok(())
     }
 
     /// Trusted embedding only. Keep the durable delta and live revocations together.
@@ -221,9 +291,6 @@ impl Host {
         hosts: BTreeMap<PeerId, String>,
         revoked: Vec<PeerId>,
     ) -> Result<()> {
-        if !hosts.is_empty() && self.root_ingress_grant.is_none() {
-            return Err("Root ingress grant is required to enroll Host peers".into());
-        }
         if mode == super::PeerAccessSync::Delta
             && devices.is_empty()
             && hosts.is_empty()
@@ -234,22 +301,39 @@ impl Host {
         let host = self.clone();
         tokio::spawn(async move {
             let _gate = host.access_gate.lock().await;
-            if host.stop.is_cancelled() {
-                return Err("Host is closing".into());
-            }
-            let removed = host
-                .access
-                .sync_host_peer_access(host.device_grant.clone(), mode, devices, hosts, revoked)
+            host.sync_peer_access_locked(mode, devices, hosts, revoked)
                 .await
-                .map_err(|error| error.to_string())?;
-            for peer in removed {
-                host.fence_revoked_peer(&peer);
-                host.clear_peer_sas(&peer);
-            }
-            Ok(())
         })
         .await
         .map_err(|error| error.to_string())?
+    }
+
+    pub(super) async fn sync_peer_access_locked(
+        &self,
+        mode: super::PeerAccessSync,
+        devices: Vec<PeerId>,
+        hosts: BTreeMap<PeerId, String>,
+        revoked: Vec<PeerId>,
+    ) -> Result<()> {
+        if self.stop.is_cancelled() {
+            return Err("Host is closing".into());
+        }
+        if !hosts.is_empty() && self.root_ingress_grant.is_none() {
+            return Err("Root ingress grant is required to enroll Host peers".into());
+        }
+        if mode == super::PeerAccessSync::Delta && !revoked.is_empty() {
+            self.remove_revoked_server_devices(&revoked);
+        }
+        let removed = self
+            .access
+            .sync_host_peer_access(self.device_grant.clone(), mode, devices, hosts, revoked)
+            .await
+            .map_err(|error| error.to_string())?;
+        for peer in removed {
+            self.fence_revoked_peer(&peer);
+            self.clear_peer_sas(&peer);
+        }
+        Ok(())
     }
 
     /// Call under access_gate, after removing the durable grant.
@@ -462,6 +546,14 @@ impl Host {
             .map_err(|error| error.to_string())?;
         peers.retain(|peer| PeerGrant::for_deployment(&peer.grant, &self.device_grant).is_some());
         Ok(peers)
+    }
+
+    pub(super) async fn list_peer_pairings(&self) -> Result<Vec<HostPeerAccess>> {
+        let _gate = self.access_gate.lock().await;
+        self.access
+            .list_host_peer_pairings(self.device_grant.clone())
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn redeem_peer_pairing(

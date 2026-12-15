@@ -41,16 +41,22 @@ mod projection;
 mod source;
 mod stream;
 
-pub(super) use media::{attachment_image, attachment_is_image, tool_image};
-pub(crate) use media::{snapshot_attachment_image, snapshot_tool_image};
+pub(crate) use media::{
+    AttachmentReadMode, AttachmentReadOutcome, attachment_chunk, read_attachment_bytes,
+    snapshot_attachment_image, snapshot_tool_image,
+};
+pub(super) use media::{attachment_descriptor, attachment_image, attachment_is_image, tool_image};
 pub(crate) use source::snapshot_source;
 
-pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
-    owner.scoped_session(scope, session).await?;
+pub(super) fn check_cancelled(scope: &Scope) -> Result<(), String> {
     if scope.cancellation.is_cancelled() {
         return Err("agent_observation_cancelled".into());
     }
     Ok(())
+}
+pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
+    owner.scoped_session(scope, session).await?;
+    check_cancelled(scope)
 }
 pub(super) async fn open(
     owner: &Owner,
@@ -110,7 +116,8 @@ pub(crate) async fn read(
             .map_err(|e| e.to_string())?;
     }
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
@@ -130,16 +137,16 @@ pub(crate) async fn read(
             .page(input.session_id.clone(), input.through, position, 48)
             .await
             .map_err(|error| error.to_string())?;
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryPage::Room { page: page.into() });
     }
-    let history = open(owner, scope, &input.session_id).await?;
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
     if input.view == wire::HistoryView::Chat && owner.has_bot_history(&input.session_id).await? {
         input.view = wire::HistoryView::Conversation;
     }
     let cut = cut(&history, input.through).await?;
     let page = window(scope, &history, &cut, &input).await?;
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(page.into())
 }
 
@@ -160,7 +167,7 @@ pub(super) async fn images(
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryImages {
             tools: Vec::new(),
             next: None,
@@ -199,7 +206,7 @@ pub(super) async fn images(
             tools.push(tool);
         }
     }
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryImages { tools, next })
 }
 
@@ -218,25 +225,18 @@ pub(super) async fn requests(
     let tree = SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let item = tree
-        .item(&input.position)
+    let (item, order) = tree
+        .item_with_order(&input.position)
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryRequests {
             requests: Vec::new(),
             next: None,
             run_terminated: false,
         });
     };
-    let qualified = tree
-        .positions(Some(input.position.clone()), false, true, 1)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|row| row.address == input.position)
-        .ok_or("agent_history_source_missing")?;
     let data = tree
         .source_for_path(input.position.path(), source::snapshot_id(&input.position))
         .await
@@ -250,7 +250,7 @@ pub(super) async fn requests(
         )
         .await
         .map_err(|error| error.to_string())?;
-    let mut path = qualified.order.path;
+    let mut path = order.path;
     let leaf = path
         .len()
         .checked_sub(1)
@@ -294,6 +294,7 @@ pub(super) async fn requests(
                         at: millis(finished.at)?,
                         outcome: finished.outcome,
                         usage: finished.usage,
+                        model_time_ms: finished.model_time_ms,
                         diagnostic: finished.diagnostic,
                     })
                 })
@@ -308,7 +309,7 @@ pub(super) async fn requests(
             },
         });
     }
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryRequests {
         requests: result,
         next: if more { last } else { None },
@@ -363,6 +364,103 @@ pub async fn snapshot_page(
         .await
         .map_err(|error| error.to_string())?;
     tree_window(&tree, through, position, None, include_thinking, view, stop).await
+}
+
+pub async fn stream_snapshot_text_chunks<E: From<String>>(
+    snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
+    include_thinking: bool,
+    stop: &tokio_util::sync::CancellationToken,
+    mut on_chunk: impl AsyncFnMut(wire::Chunk) -> Result<(), E>,
+) -> Result<(), E> {
+    let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
+        .await
+        .map_err(|error| E::from(error.to_string()))?;
+    let mut cache = source::Cache::default();
+    let mut after_position: Option<wire::HistoryRowAddress> = None;
+    loop {
+        if stop.is_cancelled() {
+            return Err(E::from("agent_observation_cancelled".into()));
+        }
+        let rows = source::window(
+            &tree,
+            after_position.clone(),
+            false,
+            include_thinking,
+            64,
+            &mut cache,
+            None,
+            source::Shape::Rows,
+            stop,
+        )
+        .await
+        .map_err(E::from)?;
+        let mut advanced = false;
+        for mut selected in rows {
+            if after_position.as_ref() == Some(&selected.row.chunk.position) {
+                continue;
+            }
+            if stop.is_cancelled() {
+                return Err(E::from("agent_observation_cancelled".into()));
+            }
+            advanced = true;
+            after_position = Some(selected.row.chunk.position.clone());
+            source::pair(&tree, &mut selected, &mut cache, stop)
+                .await
+                .map_err(E::from)?;
+            let base_chunk = selected.row.chunk.clone();
+            let mut emit_error: Option<E> = None;
+            let stream_res = source::stream_text_display(
+                &selected,
+                32 * 1024,
+                stop,
+                async |offset: u64, total: u64, text: String| {
+                    if emit_error.is_some() {
+                        return Ok(());
+                    }
+                    let mut pos = 0usize;
+                    loop {
+                        let mut end = text.len();
+                        let chunk = loop {
+                            let mut chunk = base_chunk.clone();
+                            chunk.offset = offset + pos as u64;
+                            chunk.total_bytes = total;
+                            chunk.text = text[pos..end].to_owned();
+                            fragment_metadata(&mut chunk);
+                            if encoded_bytes(&chunk)? <= 60 * 1024 {
+                                break chunk;
+                            }
+                            if end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            let next_end = text.floor_char_boundary(pos + (end - pos) / 2);
+                            if next_end == pos {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            end = next_end;
+                        };
+                        if let Err(err) = on_chunk(chunk).await {
+                            emit_error = Some(err);
+                            return Err("agent_history_sink_stopped".into());
+                        }
+                        pos = end;
+                        if pos >= text.len() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            if let Some(err) = emit_error {
+                return Err(err);
+            }
+            stream_res.map_err(E::from)?;
+        }
+        if !advanced {
+            break;
+        }
+    }
+    Ok(())
 }
 async fn tree_window(
     tree: &maka_agent_state::session_history::source_tree::SourceTree,
@@ -761,6 +859,7 @@ fn fragment_metadata(chunk: &mut wire::Chunk) {
         chunk.citation = None;
         chunk.citation_anchor = None;
         chunk.has_references = false;
+        chunk.recommendations = None;
     }
 }
 fn page_bytes(
@@ -838,7 +937,8 @@ pub(super) async fn observation(
     input: ui::SessionRead,
 ) -> Result<ui::Observation, String> {
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
@@ -851,7 +951,7 @@ pub(super) async fn observation(
         let session = owner
             .session_summary(&input.session_id, &scope.cancellation)
             .await?;
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::Observation {
             session,
             latest_run_id: None,
@@ -865,7 +965,7 @@ pub(super) async fn observation(
             metrics: None,
         });
     }
-    let history = open(owner, scope, &input.session_id).await?;
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
     let observed = history
         .live_observation()
         .await
@@ -1062,7 +1162,7 @@ pub(super) async fn observation(
                 ),
             })
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::Observation {
         session,
         last_completed_turn_id,
@@ -1077,16 +1177,19 @@ pub(super) async fn observation(
     })
 }
 
-/// Read-only context for an external executor's exact admitted prefix. The
-/// SessionHistory is the live read capability; `cut` alone grants nothing.
-pub(crate) async fn readable_context_into(
+pub(crate) struct ReadableContextTail {
+    pub text: String,
+    pub truncated: bool,
+}
+
+const ENTRY_BODY_TRUNCATED_SUFFIX: &str = "\n[... entry truncated to fit inline budget ...]\n";
+
+async fn open_context_tree(
     history: &SessionHistory,
     cut: &HistoryCut,
     after_run: Option<RunId>,
-    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
-    stop: &tokio_util::sync::CancellationToken,
-) -> Result<(), String> {
-    use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
+) -> Result<maka_agent_state::session_history::source_tree::SourceTree, String> {
+    use maka_agent_state::session_history::source_tree::SourceTree;
     let mut tree = SourceTree::live(history, cut)
         .await
         .map_err(|error| error.to_string())?;
@@ -1096,6 +1199,93 @@ pub(crate) async fn readable_context_into(
             .await
             .map_err(|error| error.to_string())?;
     }
+    Ok(tree)
+}
+
+fn is_context_entry(selected: &source::Selected) -> bool {
+    use maka_agent_state::session_history::source_tree::SourceItem;
+    !matches!(
+        &selected.item,
+        SourceItem::Canonical(item) if matches!(item.recorded.fact, Fact::Cell { .. })
+    ) && selected.row.chunk.field != wire::HistoryField::Thinking
+}
+
+async fn format_context_entry_header(
+    data: &data::DataSource,
+    item: &maka_agent_state::session_history::source_tree::SourceItem,
+    row: &projection::Row,
+) -> Result<String, String> {
+    use maka_agent_state::session_history::source_tree::SourceItem;
+    let role = match row.chunk.role {
+        wire::Role::System => "system",
+        wire::Role::Context => "context",
+        wire::Role::Tool => "tool",
+        wire::Role::User => "user",
+        wire::Role::Assistant => "assistant",
+        wire::Role::ToolCall => "tool call",
+        wire::Role::ToolResult => "tool result",
+        wire::Role::Compaction => "compaction",
+        wire::Role::Failure => "failure",
+    };
+    let mut header = format!("\n[{role}]\n");
+    if let Some(origin) = &row.chunk.origin {
+        let language = match item {
+            SourceItem::Canonical(item) => {
+                data.run_source(item.recorded.run)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .spec
+                    .language
+            }
+            SourceItem::Imported { .. } => maka_agent_facts::language::Language::EN,
+        };
+        header.push_str(&origin.prompt_header(language));
+    }
+    Ok(header)
+}
+
+async fn write_context_entry_body(
+    data: &data::DataSource,
+    item: &maka_agent_state::session_history::source_tree::SourceItem,
+    row: projection::Row,
+    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    for (field, value) in row.fields {
+        if !public_context_field(field)
+            || (field == wire::SourceField::Body && matches!(&row.body, projection::Body::Empty))
+        {
+            continue;
+        }
+        stream::write_bytes(writer, format!("{field:?}: ").as_bytes(), stop).await?;
+        if let (wire::SourceField::Body, projection::Body::Text(body)) = (field, &row.body) {
+            for chunk in body.chunks() {
+                stream::write_bytes(writer, chunk.as_bytes(), stop).await?;
+            }
+        } else {
+            stream::write_field(data, item, value, writer, stop).await?;
+        }
+        stream::write_bytes(writer, b"\n", stop).await?;
+    }
+    for attachment in &row.chunk.attachments {
+        let reference = serde_json::to_vec(attachment).map_err(|error| error.to_string())?;
+        stream::write_bytes(writer, b"Attachment: ", stop).await?;
+        stream::write_bytes(writer, &reference, stop).await?;
+        stream::write_bytes(writer, b"\n", stop).await?;
+    }
+    Ok(())
+}
+
+/// Read-only context for an external executor's exact admitted prefix. The
+/// SessionHistory is the live read capability; `cut` alone grants nothing.
+pub(crate) async fn readable_context_into(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    let tree = open_context_tree(history, cut, after_run).await?;
     let mut anchor = None;
     let mut cache = source::Cache::default();
     loop {
@@ -1117,71 +1307,169 @@ pub(crate) async fn readable_context_into(
             anchor = Some(qualified.address.clone());
             advanced = true;
             let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
-            if matches!(&selected.item, SourceItem::Canonical(item) if matches!(item.recorded.fact, Fact::Cell { .. }))
-            {
+            if !is_context_entry(&selected) {
                 continue;
             }
             let source::Selected { data, item, row } = selected;
-            if row.chunk.field == wire::HistoryField::Thinking {
-                continue;
-            }
-            let role = match row.chunk.role {
-                wire::Role::System => "system",
-                wire::Role::Context => "context",
-                wire::Role::Tool => "tool",
-                wire::Role::User => "user",
-                wire::Role::Assistant => "assistant",
-                wire::Role::ToolCall => "tool call",
-                wire::Role::ToolResult => "tool result",
-                wire::Role::Compaction => "compaction",
-                wire::Role::Failure => "failure",
-            };
-            stream::write_bytes(writer, format!("\n[{role}]\n").as_bytes(), stop).await?;
-            if let Some(origin) = &row.chunk.origin {
-                let language = match &item {
-                    SourceItem::Canonical(item) => {
-                        data.run_source(item.recorded.run)
-                            .await
-                            .map_err(|error| error.to_string())?
-                            .spec
-                            .language
-                    }
-                    SourceItem::Imported { .. } => maka_agent_facts::language::Language::EN,
-                };
-                stream::write_bytes(writer, origin.prompt_header(language).as_bytes(), stop)
-                    .await?;
-            }
-            for (field, value) in row.fields {
-                if !public_context_field(field)
-                    || (field == wire::SourceField::Body
-                        && matches!(&row.body, projection::Body::Empty))
-                {
-                    continue;
-                }
-                stream::write_bytes(writer, format!("{field:?}: ").as_bytes(), stop).await?;
-                if let (wire::SourceField::Body, projection::Body::Text(body)) = (field, &row.body)
-                {
-                    for chunk in body.chunks() {
-                        stream::write_bytes(writer, chunk.as_bytes(), stop).await?;
-                    }
-                } else {
-                    stream::write_field(&data, &item, value, writer, stop).await?;
-                }
-                stream::write_bytes(writer, b"\n", stop).await?;
-            }
-            for attachment in &row.chunk.attachments {
-                let reference =
-                    serde_json::to_vec(attachment).map_err(|error| error.to_string())?;
-                stream::write_bytes(writer, b"Attachment: ", stop).await?;
-                stream::write_bytes(writer, &reference, stop).await?;
-                stream::write_bytes(writer, b"\n", stop).await?;
-            }
+            let header = format_context_entry_header(&data, &item, &row).await?;
+            stream::write_bytes(writer, header.as_bytes(), stop).await?;
+            write_context_entry_body(&data, &item, row, writer, stop).await?;
         }
         if !advanced {
             break;
         }
     }
     Ok(())
+}
+
+pub(crate) async fn readable_context_tail(
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    after_run: Option<RunId>,
+    max_bytes: usize,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<ReadableContextTail, String> {
+    let tree = open_context_tree(history, cut, after_run).await?;
+    let mut anchor = None;
+    let mut cache = source::Cache::default();
+    let mut entries = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut truncated = false;
+    'pages: loop {
+        if stop.is_cancelled() {
+            return Err("agent_history_cancelled".into());
+        }
+        let page = tree
+            .positions(anchor.clone(), true, false, 32)
+            .await
+            .map_err(|error| error.to_string())?;
+        if page.is_empty() {
+            break;
+        }
+        let mut advanced = false;
+        for qualified in page {
+            if anchor.as_ref() == Some(&qualified.address) {
+                continue;
+            }
+            anchor = Some(qualified.address.clone());
+            advanced = true;
+            let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
+            if !is_context_entry(&selected) {
+                continue;
+            }
+            if !entries.is_empty() && used_bytes >= max_bytes {
+                truncated = true;
+                break 'pages;
+            }
+            let source::Selected { data, item, row } = selected;
+            let header = format_context_entry_header(&data, &item, &row).await?;
+            let remaining = max_bytes.saturating_sub(used_bytes);
+            if !entries.is_empty() && header.len() > remaining {
+                truncated = true;
+                break 'pages;
+            }
+            let body_limit = remaining.saturating_sub(header.len());
+            let mut body_writer = BoundedBodyWriter::new(body_limit);
+            let write_result =
+                write_context_entry_body(&data, &item, row, &mut body_writer, stop).await;
+            if stop.is_cancelled() {
+                return Err("agent_history_cancelled".into());
+            }
+            if !body_writer.overflowed {
+                write_result?;
+                let body = String::from_utf8(body_writer.buf)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                let mut entry = header;
+                entry.push_str(&body);
+                used_bytes = used_bytes.saturating_add(entry.len());
+                entries.push(entry);
+            } else if entries.is_empty() {
+                let keep_bytes = body_limit.saturating_sub(ENTRY_BODY_TRUNCATED_SUFFIX.len());
+                let body_prefix = utf8_prefix_within(&body_writer.buf, keep_bytes);
+                let mut entry = header;
+                entry.push_str(&body_prefix);
+                entry.push_str(ENTRY_BODY_TRUNCATED_SUFFIX);
+                used_bytes = max_bytes;
+                entries.push(entry);
+            } else {
+                truncated = true;
+                break 'pages;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    entries.reverse();
+    let total_len: usize = entries.iter().map(String::len).sum();
+    let mut text = String::with_capacity(total_len);
+    for entry in entries {
+        text.push_str(&entry);
+    }
+    Ok(ReadableContextTail { text, truncated })
+}
+
+struct BoundedBodyWriter {
+    limit: usize,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl BoundedBodyWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            buf: Vec::new(),
+            overflowed: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedBodyWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if data.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.overflowed = true;
+            // Abort streaming immediately so oversized blobs do not read past the budget.
+            return std::task::Poll::Ready(Err(std::io::Error::other("inline_budget_exceeded")));
+        }
+        self.buf.extend_from_slice(data);
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn utf8_prefix_within(bytes: &[u8], max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    match std::str::from_utf8(slice) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(error) if error.error_len().is_none() => std::borrow::Cow::Borrowed(
+            std::str::from_utf8(&slice[..error.valid_up_to()])
+                .expect("UTF-8 prefix before incomplete trailing character is valid"),
+        ),
+        Err(_) => String::from_utf8_lossy(slice),
+    }
 }
 fn public_context_field(field: wire::SourceField) -> bool {
     !matches!(
@@ -1190,4 +1478,307 @@ fn public_context_field(field: wire::SourceField) -> bool {
             | wire::SourceField::ProviderMetadata
             | wire::SourceField::Original
     )
+}
+
+#[cfg(test)]
+mod fragment_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn continuation_fragment_clears_recommendations_while_first_fragment_keeps_them() {
+        let mut chunk: wire::Chunk = serde_json::from_value(serde_json::json!({
+            "importedTurn": null,
+            "order": { "path": [1], "itemIndex": 0 },
+            "field": "body",
+            "messageId": null,
+            "role": "user",
+            "text": "hello",
+            "turnId": "turn-1",
+            "runId": null,
+            "tool": null,
+            "attachments": [],
+            "hasReferences": true,
+            "recommendations": { "tools": ["NoteRead"], "skills": [] },
+            "position": { "kind": "live", "sequence": 1, "fact": "00000000-0000-0000-0000-000000000001", "itemIndex": 0 },
+            "offset": 0,
+            "totalBytes": 20,
+            "timestamp": 1
+        }))
+        .expect("chunk fixture");
+        fragment_metadata(&mut chunk);
+        assert!(chunk.recommendations.is_some());
+
+        chunk.offset = 5;
+        fragment_metadata(&mut chunk);
+        assert!(chunk.recommendations.is_none());
+        assert!(!chunk.has_references);
+    }
+}
+
+#[cfg(test)]
+mod readable_context_tail_tests {
+    use super::*;
+    use maka_agent_facts::{
+        execution::{CollaborationMode, ModelBinding},
+        input::{DeliveredMessage, MessageInput},
+        language::Language,
+        message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
+    };
+    use maka_agent_state::{Admission, ContentBlob, DriverDomain, Store};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        _root: Arc<RootStore>,
+        store: Store,
+        owner: RunOwner,
+        session: String,
+        history: SessionHistory,
+        dummy: ContentBlob,
+        ts: i64,
+    }
+
+    impl Fixture {
+        async fn open() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ns = RootNamespaces {
+                ownership: dir.path().join("owners"),
+                control: dir.path().join("control"),
+            };
+            let owner_root = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
+            let mut catalog = ROOT_MIGRATIONS.to_vec();
+            catalog.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+            let data = root.data_writer().unwrap();
+            let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+            let owner = RunOwner {
+                deployment: uuid::Uuid::new_v4(),
+                namespace: maka_plugin_core::composition::InstanceId(vec![uuid::Uuid::new_v4()]),
+            };
+            let session = "inline-tail-test".to_owned();
+            let history = store.session_history(owner.clone(), session.clone());
+            let dummy = ContentBlob::json(&serde_json::json!({})).unwrap();
+            Self {
+                _dir: dir,
+                _root: root,
+                store,
+                owner,
+                session,
+                history,
+                dummy,
+                ts: 10,
+            }
+        }
+
+        async fn admit_message(&mut self, text: &str, origin: Option<MessageOrigin>) -> RunId {
+            let content = MessageInput::from(text);
+            let msg_id = format!("msg-{}", self.ts);
+            let source_msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: msg_id.clone(),
+                    content: content.clone(),
+                    submitted_content_digest: ContentBlob::json(&content)
+                        .unwrap()
+                        .reference()
+                        .digest
+                        .clone(),
+                    origin,
+                },
+                unprepared_content: content.clone(),
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::TurnStarted,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = ContentBlob::json(&RunInput::Message {
+                content,
+                request_fingerprint: None,
+                source_messages: vec![source_msg],
+            })
+            .unwrap();
+            let dummy_ref = self.dummy.reference().clone();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: self.session.clone(),
+                owner: self.owner.clone(),
+                turn_id: format!("turn-{}", self.ts),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message { message_id: msg_id },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: uuid::Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        connection_id: "c1".into(),
+                        connection_slug: "test".into(),
+                        model: "test".into(),
+                    },
+                    descriptor: dummy_ref.clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: dummy_ref.clone(),
+                tool_selection: dummy_ref,
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let run = RunId::new();
+            self.ts += 10;
+            self.store
+                .admit(Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(self.ts),
+                    vec![self.dummy.clone(), input],
+                ))
+                .await
+                .unwrap();
+            run
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_collection_restores_order_and_truncates_on_entry_boundaries() {
+        let mut fx = Fixture::open().await;
+        let origin1 = MessageOrigin::Automation {
+            automation_id: "task-1".into(),
+            title: "Morning digest".into(),
+        };
+        let origin2 = MessageOrigin::Automation {
+            automation_id: "task-2".into(),
+            title: "Deploy check".into(),
+        };
+        let origin3 = MessageOrigin::Automation {
+            automation_id: "task-3".into(),
+            title: "Nightly audit".into(),
+        };
+
+        let r1 = fx.admit_message("first-entry", Some(origin1.clone())).await;
+        let _r2 = fx
+            .admit_message("second-entry", Some(origin2.clone()))
+            .await;
+        let r3 = fx.admit_message("third-entry", Some(origin3.clone())).await;
+
+        let cut = fx.history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+
+        // Within budget: byte-for-byte identical to forward readable_context_into.
+        let mut forward = Vec::new();
+        readable_context_into(&fx.history, &cut, None, &mut forward, &stop)
+            .await
+            .unwrap();
+        let forward_str = String::from_utf8(forward).unwrap();
+        let full_tail = readable_context_tail(&fx.history, &cut, None, 64 * 1024, &stop)
+            .await
+            .unwrap();
+        assert!(!full_tail.truncated);
+        assert_eq!(full_tail.text, forward_str);
+
+        // Incremental after_run matches forward output after r1.
+        let mut forward_after_r1 = Vec::new();
+        readable_context_into(&fx.history, &cut, Some(r1), &mut forward_after_r1, &stop)
+            .await
+            .unwrap();
+        let forward_after_r1 = String::from_utf8(forward_after_r1).unwrap();
+        let tail_after_r1 = readable_context_tail(&fx.history, &cut, Some(r1), 64 * 1024, &stop)
+            .await
+            .unwrap();
+        assert!(!tail_after_r1.truncated);
+        assert_eq!(tail_after_r1.text, forward_after_r1);
+
+        // Empty incremental window after latest run.
+        let empty = readable_context_tail(&fx.history, &cut, Some(r3), 64 * 1024, &stop)
+            .await
+            .unwrap();
+        assert!(!empty.truncated);
+        assert!(empty.text.is_empty());
+
+        // Tight budget fitting entries 2 and 3 drops entry 1 whole without stripping entry 2's header.
+        let budget = forward_after_r1.len();
+        let truncated_tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
+            .await
+            .unwrap();
+        assert!(truncated_tail.truncated);
+        assert_eq!(truncated_tail.text, forward_after_r1);
+        assert!(!truncated_tail.text.contains("first-entry"));
+        assert!(truncated_tail.text.starts_with("\n[user]\n"));
+        assert!(
+            truncated_tail
+                .text
+                .contains(&origin2.prompt_header(Language::EN))
+        );
+        assert!(
+            truncated_tail
+                .text
+                .contains(&origin3.prompt_header(Language::EN))
+        );
+        assert!(
+            truncated_tail.text.find("second-entry").unwrap()
+                < truncated_tail.text.find("third-entry").unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_newest_entry_preserves_header_and_truncates_utf8_body() {
+        let mut fx = Fixture::open().await;
+        let origin = MessageOrigin::Automation {
+            automation_id: "task-big".into(),
+            title: "Huge payload".into(),
+        };
+        let header = format!("\n[user]\n{}", origin.prompt_header(Language::EN));
+        let huge_body = "中文状态报告🚀".repeat(80);
+
+        let _r1 = fx.admit_message(&huge_body, Some(origin.clone())).await;
+        let cut = fx.history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+
+        // Single oversized entry with no earlier entries: header intact, body truncated cleanly on UTF-8 boundary.
+        let budget = header.len() + ENTRY_BODY_TRUNCATED_SUFFIX.len() + 25;
+        let tail = readable_context_tail(&fx.history, &cut, None, budget, &stop)
+            .await
+            .unwrap();
+        assert!(!tail.truncated);
+        assert!(tail.text.starts_with(&header));
+        assert!(tail.text.ends_with(ENTRY_BODY_TRUNCATED_SUFFIX));
+        assert!(tail.text.len() <= budget);
+
+        // Add another oversized entry after an earlier one: older entry omitted => truncated = true.
+        let _r2 = fx.admit_message(&huge_body, Some(origin)).await;
+        let cut2 = fx.history.capture().await.unwrap();
+        let tail2 = readable_context_tail(&fx.history, &cut2, None, budget, &stop)
+            .await
+            .unwrap();
+        assert!(tail2.truncated);
+        assert!(tail2.text.starts_with(&header));
+        assert!(tail2.text.ends_with(ENTRY_BODY_TRUNCATED_SUFFIX));
+        assert!(tail2.text.len() <= budget);
+    }
 }

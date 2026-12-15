@@ -31,9 +31,6 @@ export interface InstallationOptions {
 export function installation(
   options: InstallationOptions,
 ): Omit<CompositionConfiguration, 'packages' | 'keys' | 'hostDeployment'> {
-  const workspaceRoots: CompositionConfiguration['agent']['workspaceRoots'] = [
-    { label: 'Workspace', path: options.workspace },
-  ];
   const tools: CompositionConfiguration['agent']['tools'] = [];
   const add = (
     service: string,
@@ -55,7 +52,7 @@ export function installation(
     'files',
     'read',
     'Read',
-    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions, or Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
+    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions. Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
     'image',
   );
   add(
@@ -145,6 +142,25 @@ export function installation(
       'Read a source file from an immutable installed plugin package.',
     ],
     [
+      'readSettings',
+      'PluginReadSettings',
+      'Read configuration fields and values for an existing instance.',
+    ],
+    [
+      'bindingCandidates',
+      'PluginBindingCandidates',
+      'Inspect compatible bindings in the current deployment.',
+    ],
+    [
+      'packageSettings',
+      'PluginPackageSettings',
+      'Read the configuration fields for a selected Host, UI or composition entry.',
+    ],
+  ] as const)
+    add('ui', method, name, description);
+
+  for (const [method, name, description] of [
+    [
       'installSource',
       'PluginInstallSource',
       'Install plugin files into this deployment. Installation makes a package available; enable a UI instance with PluginEditComposition to show it.',
@@ -161,24 +177,9 @@ export function installation(
       'Enable or disable an existing Host, UI or composition instance using the observed source revision.',
     ],
     [
-      'readSettings',
-      'PluginReadSettings',
-      'Read configuration fields and values for an existing instance.',
-    ],
-    [
       'configure',
       'PluginConfigure',
       'Update an instance configuration using its observed source revision.',
-    ],
-    [
-      'bindingCandidates',
-      'PluginBindingCandidates',
-      'Inspect compatible bindings in the current deployment.',
-    ],
-    [
-      'packageSettings',
-      'PluginPackageSettings',
-      'Read the configuration fields for a selected Host, UI or composition entry.',
     ],
     [
       'replaceSource',
@@ -198,21 +199,21 @@ export function installation(
   add('skills', 'load', 'Skill', 'Read a selected skill and its resources.');
   add(
     'notes',
-    'list',
-    'NoteList',
-    'List or search Host-managed personal Notes (returns id, title, uri, status, tags, priority, links, revision).',
+    'search',
+    'NoteSearch',
+    'List or full-text search Host-managed personal Notes. Omit query to list notes and folders; pass query to search titles, tags, and bodies with matching line snippets. Supports optional folder, tag, status, limit, and offset pagination.',
   );
   add(
     'notes',
     'read',
     'NoteRead',
-    'Read the full Markdown content and revision of a personal Note by id.',
+    'Read a Host-managed personal Note by id or note:// URI. Use mode="outline" to inspect heading outline and totalLines cheaply, or pass heading or startLine/endLine to read a specific section or line range with outline and line bounds.',
   );
   add(
     'notes',
-    'write',
-    'NoteWrite',
-    'Create, overwrite, patch, or move a Host-managed personal Note in Markdown (supports YAML frontmatter and fenced live blocks). Use action="write" (default) with content to create a new note or overwrite an existing note (including empty notes), action="patch" with oldString/newString for targeted edits without rewriting the whole note, or action="move" with id and targetId to rename/move into a folder path (e.g. "specs/overview"). Pass expectedRevision from NoteRead/NoteList for optimistic concurrency on action="write" overwrites and action="patch" (action="move" only accepts id and targetId).',
+    'applyPatch',
+    'NotePatch',
+    'Validate expectedRevisions upfront and apply create, multi-hunk update, delete, and/or move operations across Host-managed personal Notes in one call (rolls back executed steps on I/O error). Pass patch using the standard *** Begin Patch / *** Add File: <id> / *** Update File: <id> (with @@ context hunks) / *** Delete File: <id> / *** End Patch envelope, optional moves ([{ from, to }]), and optional expectedRevisions ({ "<id>": "<revision>" }) from NoteRead/NoteSearch.',
   );
   for (const [method, name, description] of [
     [
@@ -248,7 +249,7 @@ export function installation(
     [
       'sessionCreate',
       'SessionCreate',
-      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, and automaticTitle, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. To apply an Agent Role from your available roles list, pass role: "<slug>" (omit backend to use the role\'s backend or inherit defaults, or pass backend to override explicitly; report an unavailable requested role without silently substituting). Follow up with SessionSend to dispatch the task.',
+      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. To apply an Agent Role from your available roles list, pass role: "<slug>" (omit backend to use the role\'s backend or inherit defaults, or pass backend to override explicitly; report an unavailable requested role without silently substituting). Pass optional systemPrompt to attach conversation-specific instructions appended after workspace and role rules. Follow up with SessionSend to dispatch the task.',
     ],
     [
       'sessionSend',
@@ -258,17 +259,17 @@ export function installation(
     [
       'respond',
       'SessionRespond',
-      'Answer a pending question or permission approval for a direct worker Session you created, using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
+      'Answer a pending question or permission approval for a direct worker Session you created (or another Session when called from the Bot), using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
     ],
     [
       'sessionStop',
       'SessionStop',
-      'Stop the active Run in a worker Session you created. Omit runId to stop whichever Run is currently active, or pass a specific runId to avoid stopping a newer Run.',
+      'Stop the active Run in a target Session. Omit runId to stop whichever Run is currently active, or pass a specific runId to avoid stopping a newer Run.',
     ],
     [
       'sessionManage',
       'SessionManage',
-      'Manage Session metadata, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, and room_delete. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
+      'Manage Session metadata, custom system prompt, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), set_system_prompt (set or clear conversation-specific system prompt with prompt: string | null), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, and room_delete. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
     ],
   ] as const satisfies readonly (readonly [keyof ServiceMethods['agent'], string, string])[])
     tools.push({
@@ -283,9 +284,8 @@ export function installation(
   const agent: CompositionConfiguration['agent'] = {
     toolDiscovery: true,
     isolatedWorkspaces: true,
-    workspaceRoots,
     assistant: options.home ? { home: options.home } : {},
-    importRoots: [{ label: 'Conversation sources', path: options.home ?? options.workspace }],
+    importRoots: options.home ? [{ label: 'Conversation sources', path: options.home }] : [],
     permissions: { access: 'workspace_write', requestPermissions: true },
     recall: true,
     scheduledTasks: true,
@@ -321,7 +321,6 @@ export function installation(
       bundled: true,
       manage: true,
       preferences: true,
-      projectRoots: workspaceRoots,
       ...(options.home ? { home: options.home } : {}),
     },
   };

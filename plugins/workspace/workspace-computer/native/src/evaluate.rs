@@ -126,10 +126,10 @@ impl Computer {
                 .await;
         }
         access::resource_boundary(call.scope.sandbox_floor())?;
-        if kernels
-            .as_ref()
-            .is_some_and(|kernel| kernel.repl.as_ref().is_some_and(Repl::is_closed))
-        {
+        if kernels.as_ref().is_some_and(|kernel| {
+            kernel.admission.check_open().is_err()
+                || kernel.repl.as_ref().is_some_and(Repl::is_closed)
+        }) {
             self.retire_kernel(&interaction, &mut kernels).await?;
         }
         if kernels.is_none() {
@@ -225,11 +225,26 @@ impl Computer {
                 },
             }
         };
-        let closed = runtime.is_closed();
-        if closed {
+        let closed = runtime.is_closed() || kernel.admission.check_open().is_err();
+        let retire_error = if closed {
             // The old worker already confirmed durable admission before its
             // observer returned. Retain that exact worker in the task owner.
-            self.retire_kernel(&interaction, &mut kernels).await?;
+            self.retire_kernel(&interaction, &mut kernels).await.err()
+        } else {
+            None
+        };
+        let state = if kernels.is_none() {
+            ReplState::Fresh
+        } else if kernels
+            .as_ref()
+            .is_some_and(|kernel| kernel.admission.check_open().is_err())
+        {
+            ReplState::ResetRequired
+        } else {
+            ReplState::Ready
+        };
+        if let Some(error) = retire_error {
+            return Err(partial(error, &context, language, state));
         }
         if let Some(reason) = denied {
             let error = match result {
@@ -240,7 +255,7 @@ impl Computer {
                 }
                 _ => reason,
             };
-            return Err(partial(error, &context, language));
+            return Err(partial(error, &context, language, state));
         }
         match result {
             Ok(CellResult::Failure { error, .. }) => {
@@ -251,27 +266,19 @@ impl Computer {
                     )),
                     &context,
                     language,
+                    state,
                 ));
             }
             Err(maka_code_runtime::CellAbort::Tool(error)) => {
-                return Err(partial(error, &context, language));
+                return Err(partial(error, &context, language, state));
             }
             Err(error) => {
-                return Err(partial(failed(error), &context, language));
+                return Err(partial(failed(error), &context, language, state));
             }
             Ok(_) => {}
         }
-        self.output(
-            &invocation,
-            &call,
-            context.take_output(),
-            if closed {
-                ReplState::Fresh
-            } else {
-                ReplState::Ready
-            },
-        )
-        .await
+        self.output(&invocation, &call, context.take_output(), state)
+            .await
     }
     async fn retire_kernel(
         self: &Arc<Self>,
@@ -863,7 +870,7 @@ impl ToolExecutor for Bridge {
 }
 fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
     const TOTAL_CAP: usize = 16 * 1024;
-    const ITEM_CAP: usize = 3 * 1024;
+    const ELLIPSIS_LINE: &str = "…\n";
     let texts: Vec<String> = outputs
         .into_iter()
         .filter_map(|output| match output {
@@ -871,52 +878,137 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
             _ => None,
         })
         .collect();
+    if texts.is_empty() {
+        return String::new();
+    }
     let total_bytes: usize = texts.iter().map(|t| t.len() + 1).sum();
-    let per_item_cap = if total_bytes > TOTAL_CAP {
-        ITEM_CAP
-    } else {
-        TOTAL_CAP
-    };
-    let mut observations = String::new();
-    for text in texts {
-        if observations.len() >= TOTAL_CAP {
-            break;
-        }
-        let mut written = 0;
-        let mut truncated = false;
-        for c in text.chars() {
-            let len = c.len_utf8();
-            if written + len > per_item_cap || observations.len() + len > TOTAL_CAP {
-                truncated = true;
-                break;
-            }
-            observations.push(c);
-            written += len;
-        }
-        if truncated && observations.len() + "…".len() <= TOTAL_CAP {
-            observations.push('…');
-        }
-        if observations.len() < TOTAL_CAP {
+    if total_bytes <= TOTAL_CAP {
+        let mut observations = String::with_capacity(total_bytes);
+        for text in texts {
+            observations.push_str(&text);
             observations.push('\n');
         }
+        return observations;
     }
+
+    let mut caps = vec![0usize; texts.len()];
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|&index| texts[index].len());
+    let mut remaining = TOTAL_CAP;
+    let mut fair_share_fits = true;
+    for (pos, &index) in order.iter().enumerate() {
+        let count = order.len() - pos;
+        let share = remaining / count;
+        let full_cost = texts[index].len() + 1;
+        let first_char_len = texts[index].chars().next().map_or(0, char::len_utf8);
+        if full_cost <= share {
+            caps[index] = texts[index].len();
+            remaining -= full_cost;
+        } else if share >= first_char_len + ELLIPSIS_LINE.len() {
+            caps[index] = share - ELLIPSIS_LINE.len();
+            remaining -= share;
+        } else {
+            fair_share_fits = false;
+            break;
+        }
+    }
+
+    if fair_share_fits {
+        let mut observations = String::with_capacity(TOTAL_CAP);
+        for (text, cap) in texts.into_iter().zip(caps) {
+            if text.len() <= cap {
+                observations.push_str(&text);
+                observations.push('\n');
+                continue;
+            }
+            let mut written = 0;
+            for c in text.chars() {
+                let len = c.len_utf8();
+                if written + len > cap {
+                    break;
+                }
+                observations.push(c);
+                written += len;
+            }
+            observations.push_str(ELLIPSIS_LINE);
+        }
+        return observations;
+    }
+
+    // Too many items to fit per-item markers: pack complete prefixes and reserve
+    // a single trailing ellipsis line so omitted items are always signaled.
+    let content_budget = TOTAL_CAP - ELLIPSIS_LINE.len();
+    let mut observations = String::with_capacity(TOTAL_CAP);
+    for text in texts {
+        let remaining = content_budget.saturating_sub(observations.len());
+        if text.len() < remaining {
+            observations.push_str(&text);
+            observations.push('\n');
+            continue;
+        }
+        if remaining > 0 {
+            let mut written = 0;
+            for c in text.chars() {
+                let len = c.len_utf8();
+                if written + len > remaining {
+                    break;
+                }
+                observations.push(c);
+                written += len;
+            }
+        }
+        break;
+    }
+    observations.push_str(ELLIPSIS_LINE);
     observations
 }
 
-fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+fn partial(
+    error: ToolError,
+    context: &CellContext,
+    language: Language,
+    state: ReplState,
+) -> ToolError {
     let observations = format_partial_observations(context.take_output());
     let mut suffix = String::new();
     if !observations.is_empty() {
         suffix += maka_computer_use::language::partial_observations(language);
         suffix += &observations;
     }
+    let state_line = || {
+        let label = maka_agent_facts::i18n::driver::computer_repl_state_label(language);
+        let state = serde_json::to_string(&state).expect("state");
+        if suffix.ends_with('\n') {
+            format!("{label}: {state}")
+        } else {
+            format!("\n{label}: {state}")
+        }
+    };
     match error {
         ToolError::Failed(value) => ToolError::Failed(value + suffix.as_str()),
-        ToolError::Persistence(value) => ToolError::Persistence(value + suffix.as_str()),
-        ToolError::CleanupUnconfirmed(value) => {
-            ToolError::CleanupUnconfirmed(value + suffix.as_str())
+        ToolError::Persistence(value) => {
+            ToolError::Persistence(value + suffix.as_str() + state_line().as_str())
         }
-        ToolError::OutcomeUnknown(value) => ToolError::OutcomeUnknown(value + suffix.as_str()),
+        ToolError::CleanupUnconfirmed(value) => {
+            ToolError::CleanupUnconfirmed(value + suffix.as_str() + state_line().as_str())
+        }
+        ToolError::OutcomeUnknown(value) => {
+            ToolError::OutcomeUnknown(value + suffix.as_str() + state_line().as_str())
+        }
+        ToolError::OperationUnknown {
+            message,
+            observation,
+        } => ToolError::OperationUnknown {
+            message: message + suffix.as_str() + state_line().as_str(),
+            observation,
+        },
+        ToolError::OperationCleanupUnconfirmed {
+            message,
+            observation,
+        } => ToolError::OperationCleanupUnconfirmed {
+            message: message + suffix.as_str() + state_line().as_str(),
+            observation,
+        },
         ToolError::Io { kind, message } => ToolError::Io {
             kind,
             message: message + suffix.as_str(),

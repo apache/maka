@@ -43,6 +43,8 @@ pub(in crate::session_history) enum ModelMetadata {
         outcome: Outcome,
         at: UnixMillis,
         usage: ModelUsage,
+        #[serde(default)]
+        cache_read_reported: bool,
     },
 }
 
@@ -50,7 +52,7 @@ pub(in crate::session_history) fn require_ready(
     c: &Connection,
     snapshot: &Snapshot,
 ) -> Result<(), IndexedReadError> {
-    navigation::require_ready(c, snapshot).map(|_| ())
+    navigation::require_ready(c, snapshot, navigation::Index::Metadata)
 }
 
 pub(super) fn original<T: serde::de::DeserializeOwned>(
@@ -76,8 +78,8 @@ pub(super) fn verify_original(
     })
 }
 
-pub(super) enum IndexPhase {
-    Inventory,
+pub(super) enum IndexPhase<'a> {
+    Inventory(Option<&'a RecordedFact>),
     Complete,
 }
 
@@ -85,7 +87,7 @@ pub(super) fn classify(
     c: &Connection,
     snapshot: SnapshotId,
     entry: &Entry,
-    phase: IndexPhase,
+    phase: IndexPhase<'_>,
 ) -> Result<(Option<String>, Option<ModelMetadata>), StoreError> {
     let Entry::Fact {
         run,
@@ -99,7 +101,14 @@ pub(super) fn classify(
     else {
         return Ok((None, None));
     };
-    let record: RecordedFact = original(c, snapshot, *run, body)?;
+    let decoded;
+    let record = match phase {
+        IndexPhase::Inventory(Some(record)) => record,
+        _ => {
+            decoded = original(c, snapshot, *run, body)?;
+            &decoded
+        }
+    };
     if record.schema_version != SCHEMA_VERSION
         || record.id != *id
         || record.run != *run
@@ -115,13 +124,13 @@ pub(super) fn classify(
             Fact::ModelPrivatePartialCaptured { .. } | Fact::ModelSourceFailureCaptured { .. }
         )
     {
-        super::model_evidence::validate(c, snapshot, entry, &record)?;
+        super::model_evidence::validate(c, snapshot, entry, record)?;
     }
     let metadata = match &record.fact {
         // The immutable inventory writes Facts before Payload pins. Only its
         // completed producer may open the request referenced by StepPrepared.
         Fact::StepPrepared { .. } | Fact::ProactiveSummaryPrepared { .. }
-            if matches!(phase, IndexPhase::Inventory) =>
+            if matches!(phase, IndexPhase::Inventory(_)) =>
         {
             None
         }
@@ -183,14 +192,15 @@ pub(super) fn classify(
                 outcome: *outcome,
                 at: record.at,
                 usage: usage.clone(),
+                cache_read_reported: protocol
+                    .get("cacheReadReported")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
             })
         }
         _ => None,
     };
-    // The typed original above already validated this wire variant. Retain its
-    // stored tag without serializing large model parts or private protocol data.
-    let kind: String = c.query_row("SELECT json_extract(maka_content_text(payload,encoding),'$.fact.kind') FROM contents WHERE content_sha256=? AND COALESCE(logical_bytes,length(payload))=?", params![body.digest, bind_u64(body.bytes)?], |row| row.get(0))?;
-    Ok((Some(kind), metadata))
+    Ok((Some(record.fact.kind().into()), metadata))
 }
 
 impl Snapshot {
@@ -243,7 +253,7 @@ impl Statement for Backfill {
         navigation::check(&self.stop)?;
         read::Header(self.snapshot.clone()).execute(c)?;
         let after = self.after.map(bind_u64).transpose()?;
-        let rows: Vec<(u64, String, String, u64)> = c.prepare_cached("SELECT ordinal,entry_json,run,sequence FROM agent_history_snapshot_entries WHERE snapshot=? AND kind='fact' AND (fact_kind IS NULL OR (fact_kind IN ('step_prepared','proactive_summary_prepared') AND model_json IS NULL) OR fact_kind IN ('model_private_partial_captured','model_source_failure_captured')) AND (? IS NULL OR ordinal>?) ORDER BY ordinal LIMIT 128")?
+        let rows: Vec<(u64, String, String, u64)> = c.prepare_cached("SELECT ordinal,entry_json,run,sequence FROM agent_history_snapshot_entries WHERE snapshot=? AND kind='fact' AND (fact_kind IS NULL OR (fact_kind IN ('step_prepared','proactive_summary_prepared') AND model_json IS NULL) OR (fact_kind='model_closed' AND (model_json IS NULL OR json_type(model_json,'$.cache_read_reported') IS NULL)) OR fact_kind IN ('model_private_partial_captured','model_source_failure_captured')) AND (? IS NULL OR ordinal>?) ORDER BY ordinal LIMIT 128")?
             .query_map(params![self.snapshot.id.to_string(), after, after], |row| Ok((read_u64(row,0)?, row.get(1)?, row.get(2)?, read_u64(row,3)?)))?
             .collect::<Result<_,_>>()?;
         for (ordinal, raw, run, sequence) in &rows {

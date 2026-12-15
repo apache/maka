@@ -39,6 +39,13 @@ export interface WorkspaceImagePreview {
   restoreFocus?(): boolean;
 }
 
+export interface WorkspaceAttachmentPreview {
+  readonly sessionId: string;
+  readonly source: AgentAttachmentImageRead['source'];
+  readonly name: string;
+  restoreFocus?(): boolean;
+}
+
 /** Session actions address the workspace owner's resources without retaining its models. */
 export interface WorkspacePullRequestTarget {
   readonly sessionId: string;
@@ -69,6 +76,7 @@ export interface WorkspaceActions {
     restoreFocus: () => boolean,
   ): Promise<void>;
   openImage(image: WorkspaceImagePreview): void;
+  openAttachment?(attachment: WorkspaceAttachmentPreview): void;
   openLink(
     sessionId: string,
     target: string,
@@ -86,7 +94,7 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
   close(): void;
   focused(): boolean;
   modalSuppressed(): boolean;
-  activeContext?(): StageActiveContext | null;
+  activeContext?(sessionId?: string): StageActiveContext | null;
 }
 
 export interface WorkspaceViewInput {

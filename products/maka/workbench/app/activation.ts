@@ -18,7 +18,9 @@
  */
 
 import { signal } from 'nsh';
+import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { host as nativeHost } from 'maka/host';
+import { ownTitleBar } from './chrome';
 
 /** Call under the App owner; the native observer is removed with that owner. */
 export function createForeground(): () => boolean {
@@ -26,4 +28,11 @@ export function createForeground(): () => boolean {
   nativeHost.watchForeground(() => observed.set(nativeHost.foreground));
   // A queued activation callback must not authorize reading after FocusOut.
   return () => observed() && nativeHost.foreground;
+}
+
+/** The app is in front and, with several windows, the window holding this view has focus. */
+export function createWindowForeground(): () => boolean {
+  const foreground = createForeground();
+  const window = desktopAvailable && ownTitleBar ? currentWindow() : null;
+  return () => foreground() && (!window || window.state()?.focused === true);
 }

@@ -189,53 +189,116 @@ fn multiple_windows_error(windows: &[platform_macos::windows::WindowInfo]) -> St
     )
 }
 
+// NSRunningApplication queries LaunchServices, whose client cache goes stale
+// or returns nil in long-lived headless daemons without a main NSRunLoop.
+// Resolve the owning .app bundle from kernel proc_pidpath first, using
+// NSRunningApplication only to cross-check disk tampering on matching bundles
+// or to resolve non-standard bundle layouts (e.g., iOS/Catalyst apps).
 pub(crate) fn window_owner(pid: i32, language: Language) -> Result<ComputerAppTarget, ToolError> {
-    use objc2_app_kit::NSRunningApplication;
-    let (application_id, path) = {
-        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-            .ok_or_else(|| failed("window owner application is no longer running"))?;
-        let application_id = app
-            .bundleIdentifier()
-            .ok_or_else(|| failed("window owner has no resolved application bundle identity"))?;
-        let url = app
-            .bundleURL()
-            .ok_or_else(|| failed("window owner has no resolved application bundle URL"))?;
-        let path = url
-            .path()
-            .ok_or_else(|| failed("window owner has no resolved application bundle path"))?;
-        (application_id.to_string(), path.to_string())
-    };
-    let path = std::fs::canonicalize(path).map_err(failed)?;
     let mut executable = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: proc_pidpath writes within this initialized byte buffer. A failed
     // or unterminated result is rejected before converting the kernel path.
     let written =
         unsafe { libc::proc_pidpath(pid, executable.as_mut_ptr().cast(), executable.len() as u32) };
     if written <= 0 {
-        return Err(failed(std::io::Error::last_os_error()));
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Err(failed("window owner application is no longer running"));
+        }
+        return Err(failed(error));
     }
     let executable = std::ffi::CStr::from_bytes_until_nul(&executable).map_err(failed)?;
     use std::os::unix::ffi::OsStrExt;
     let executable = std::fs::canonicalize(std::ffi::OsStr::from_bytes(executable.to_bytes()))
         .map_err(failed)?;
-    if !executable.starts_with(&path) {
-        return Err(failed(
-            "window owner bundle does not contain its process executable",
-        ));
-    }
+
+    let (path, runtime_bundle_id) = if let Some(bundle_path) = enclosing_app_bundle(&executable) {
+        let bundle_path = std::fs::canonicalize(bundle_path).map_err(failed)?;
+        if !executable.starts_with(&bundle_path) {
+            return Err(failed(
+                "window owner bundle does not contain its process executable",
+            ));
+        }
+        let runtime_id = running_application_bundle(pid).and_then(|(id, url_path)| {
+            let canonical = std::fs::canonicalize(url_path).ok()?;
+            (canonical == bundle_path).then_some(id)
+        });
+        (bundle_path, runtime_id)
+    } else {
+        let (application_id, url_path) = running_application_bundle(pid)
+            .ok_or_else(|| failed("window owner has no resolved application bundle identity"))?;
+        let bundle_path = std::fs::canonicalize(url_path).map_err(failed)?;
+        if !executable.starts_with(&bundle_path) {
+            return Err(failed(
+                "window owner bundle does not contain its process executable",
+            ));
+        }
+        (bundle_path, Some(application_id))
+    };
+
     let path = path
         .to_str()
         .ok_or_else(|| failed("application bundle path is not valid Unicode"))?;
     let metadata = apps::resolve_app_info(path).map_err(failed)?;
-    if metadata.bundle_id.as_deref() != Some(application_id.as_str()) {
+    let application_id = metadata
+        .bundle_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| failed("window owner has no resolved application bundle identity"))?;
+    if runtime_bundle_id
+        .as_deref()
+        .is_some_and(|id| id != application_id)
+    {
         return Err(failed("window owner bundle identity changed on disk"));
     }
     crate::permission_subject::macos_target(
         metadata.name,
-        application_id,
+        application_id.to_owned(),
         path.to_owned(),
         language,
     )
+}
+
+fn running_application_bundle(pid: i32) -> Option<(String, String)> {
+    use objc2_app_kit::NSRunningApplication;
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    let application_id = app.bundleIdentifier()?;
+    let url = app.bundleURL()?;
+    let path = url.path()?;
+    Some((application_id.to_string(), path.to_string()))
+}
+
+fn enclosing_app_bundle(executable: &Path) -> Option<std::path::PathBuf> {
+    let mut current = executable.parent()?;
+    loop {
+        if current.file_name().and_then(|name| name.to_str()) == Some("MacOS")
+            && let Some(contents) = current.parent()
+            && contents.file_name().and_then(|name| name.to_str()) == Some("Contents")
+            && let Some(bundle) = contents.parent()
+            && bundle
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            && bundle.join("Contents/Info.plist").is_file()
+        {
+            return Some(bundle.to_path_buf());
+        }
+        if current
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("app")
+                    || ext.eq_ignore_ascii_case("appex")
+                    || ext.eq_ignore_ascii_case("xpc")
+                    || ext.eq_ignore_ascii_case("framework")
+                    || ext.eq_ignore_ascii_case("bundle")
+                    || ext.eq_ignore_ascii_case("plugin")
+            })
+        {
+            return None;
+        }
+        current = current.parent()?;
+    }
 }
 
 // Check app identity ambiguity without turning the number of open windows
@@ -404,4 +467,109 @@ fn subject(app: AppInfo, language: Language) -> Result<ComputerAppTarget, ToolEr
 
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn enclosing_app_bundle_resolves_standard_and_nested_apps_and_rejects_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_plist = |bundle: &Path| {
+            let contents = bundle.join("Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            std::fs::write(contents.join("Info.plist"), "<plist/>").unwrap();
+        };
+
+        let outer = dir.path().join("Outer.app");
+        make_plist(&outer);
+        let nested = outer.join("Contents/Applications/Inner.app");
+        make_plist(&nested);
+        let appex = outer.join("Contents/PlugIns/Ext.appex");
+        make_plist(&appex);
+        let resources = outer.join("Contents/Resources");
+        std::fs::create_dir_all(&resources).unwrap();
+
+        assert_eq!(
+            enclosing_app_bundle(&outer.join("Contents/MacOS/Outer")),
+            Some(outer.clone())
+        );
+        assert_eq!(
+            enclosing_app_bundle(&outer.join("Contents/MacOS/sub/helper")),
+            Some(outer.clone())
+        );
+        assert_eq!(
+            enclosing_app_bundle(&nested.join("Contents/MacOS/Inner")),
+            Some(nested)
+        );
+        assert_eq!(
+            enclosing_app_bundle(&appex.join("Contents/MacOS/Ext")),
+            None
+        );
+        assert_eq!(enclosing_app_bundle(&resources.join("tool")), None);
+        assert_eq!(enclosing_app_bundle(Path::new("/usr/bin/true")), None);
+    }
+
+    #[test]
+    fn window_owner_resolves_live_bundle_without_launchservices_and_rejects_exited_or_raw_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Probe.app");
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>org.apache.maka.test.probe</string>
+    <key>CFBundleName</key>
+    <string>Probe</string>
+    <key>CFBundleExecutable</key>
+    <string>Probe</string>
+</dict>
+</plist>"#,
+        )
+        .unwrap();
+        let binary = macos.join("Probe");
+        std::fs::copy("/bin/sleep", &binary).unwrap();
+
+        let mut child = Command::new(&binary).arg("30").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // /bin/sleep never checks in with AppKit/LaunchServices, so
+        // NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        // is guaranteed None — exercising the kernel proc_pidpath path directly.
+        assert!(running_application_bundle(pid).is_none());
+
+        let resolved = window_owner(pid, Language::EN);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let target =
+            resolved.expect("live .app process must resolve even without NSRunningApplication");
+        assert_eq!(target.identity.application_id, "org.apache.maka.test.probe");
+        assert_eq!(
+            Path::new(&target.display.app_path),
+            std::fs::canonicalize(&bundle).unwrap().as_path()
+        );
+
+        let exited = window_owner(pid, Language::EN).unwrap_err();
+        assert!(
+            exited
+                .to_string()
+                .contains("window owner application is no longer running"),
+            "exited PID must report no longer running, got {exited}"
+        );
+
+        let raw =
+            window_owner(i32::try_from(std::process::id()).unwrap(), Language::EN).unwrap_err();
+        assert!(
+            raw.to_string()
+                .contains("window owner has no resolved application bundle identity"),
+            "non-bundle process must be rejected, got {raw}"
+        );
+    }
 }

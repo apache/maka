@@ -17,8 +17,15 @@
 //! from [`crate::mount::Mounter::revisit`]). The renderers' events reach
 //! the app as the views' `NativeEvent`s.
 
-use std::{rc::Rc, sync::Arc};
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
+use dispatch2::DispatchQueue;
 use nsh_core::{
     EventKind, EventPayload, JsonValue, NodeId, animation::AnimatedPropValue, canvas::Damage,
     gpu::GpuSource,
@@ -49,14 +56,30 @@ pub(crate) struct SurfaceGpu {
     views: Option<GpuViews>,
     /// The GPU views, to size them and tell those out of sight.
     shown: Vec<NshView>,
-    ticking: bool,
+    /// Shared with [`GpuViews::on_ready`]: while the draw callback ticks, the
+    /// next display frame collects events and frames without hopping to the
+    /// main queue per frame.
+    ticking: Arc<AtomicBool>,
 }
 
 impl SurfaceGpu {
-    fn views(&mut self) -> &mut GpuViews {
+    fn views(&mut self, surface_key: u64) -> &mut GpuViews {
+        let ticking = &self.ticking;
         // RGBA, as the shaders' frames ([`crate::shader`]).
-        self.views
-            .get_or_insert_with(|| GpuViews::new(PixelFormat::Rgba))
+        self.views.get_or_insert_with(|| {
+            let views = GpuViews::new(PixelFormat::Rgba);
+            let ticking = Arc::clone(ticking);
+            views.on_ready(move || {
+                if !ticking.load(Ordering::SeqCst) {
+                    DispatchQueue::main().exec_async(move || {
+                        if let Some(surface) = Surface::with_key(surface_key) {
+                            ready(&surface);
+                        }
+                    });
+                }
+            });
+            views
+        })
     }
 }
 
@@ -81,7 +104,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, source: Option<GpuSourc
             gpu.shown.push(view.clone());
         }
         let on = source.is_some();
-        let views = gpu.views();
+        let views = gpu.views(surface.key());
         views.set(view.id(), source);
         if on {
             views.show_on_surfaces(view.id(), true);
@@ -111,7 +134,11 @@ pub(crate) fn props(
     if view.state().gpu.is_none() {
         return false;
     }
-    surface.gpu.borrow_mut().views().set_props(view.id(), props);
+    surface
+        .gpu
+        .borrow_mut()
+        .views(surface.key())
+        .set_props(view.id(), props);
     start(surface);
     true
 }
@@ -218,16 +245,69 @@ fn sync(surface: &Surface, sight: bool) -> bool {
         .is_some_and(GpuViews::wants_frame)
 }
 
+/// The render thread or an external [`nsh_gpu::GpuWaker`] signalled readiness
+/// while the display link was idle: deliver any pending events and restart the
+/// draw callback if a view wants a frame.
+fn ready(surface: &Rc<Surface>) {
+    let events = match surface.gpu.try_borrow_mut() {
+        Ok(mut gpu) => gpu
+            .views
+            .as_mut()
+            .map(GpuViews::take_events)
+            .unwrap_or_default(),
+        // Re-schedule instead of dropping a coalesced wake if a nested runloop
+        // currently holds `surface.gpu`.
+        Err(_) => {
+            let key = surface.key();
+            DispatchQueue::main().exec_async(move || {
+                if let Some(surface) = Surface::with_key(key) {
+                    ready(&surface);
+                }
+            });
+            return;
+        }
+    };
+    send_events(surface, events);
+    start(surface);
+}
+
+fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
+    for (id, name, data) in events {
+        surface.event(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native { name, data },
+        );
+    }
+}
+
 /// Starts the display link's draw callback while a view wants a frame.
 fn start(surface: &Rc<Surface>) {
-    if surface.gpu.borrow().ticking || !sync(surface, false) {
+    if surface.gpu.borrow().ticking.load(Ordering::SeqCst) || !sync(surface, false) {
         return;
     }
-    surface.gpu.borrow_mut().ticking = true;
+    surface.gpu.borrow().ticking.store(true, Ordering::SeqCst);
     surface.add_draw_callback(|surface, _| {
-        let go_on = frame(surface);
+        let mut go_on = frame(surface);
         if !go_on {
-            surface.gpu.borrow_mut().ticking = false;
+            // Clear `ticking` first, then re-check once to close the window
+            // with `on_ready` checking `ticking`.
+            surface.gpu.borrow().ticking.store(false, Ordering::SeqCst);
+            let trailing = {
+                let mut gpu = surface.gpu.borrow_mut();
+                let events = gpu
+                    .views
+                    .as_mut()
+                    .map(GpuViews::take_events)
+                    .unwrap_or_default();
+                let more = gpu.views.as_ref().is_some_and(GpuViews::wants_frame);
+                (events, more)
+            };
+            send_events(surface, trailing.0);
+            if trailing.1 {
+                surface.gpu.borrow().ticking.store(true, Ordering::SeqCst);
+                go_on = true;
+            }
         }
         go_on
     });
@@ -263,13 +343,7 @@ fn frame(surface: &Rc<Surface>) -> bool {
         }
         views.take_events()
     };
-    for (id, name, data) in events {
-        surface.event(
-            id,
-            EventKind::NativeEvent,
-            EventPayload::Native { name, data },
-        );
-    }
+    send_events(surface, events);
     surface
         .gpu
         .borrow()

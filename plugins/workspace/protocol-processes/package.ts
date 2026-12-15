@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.protocol-processes',
   displayName: 'Protocol processes',
+  icon: 'code',
   description: 'Run processes used by connected agent protocols.',
   application: {
     host: native(sdk.nativeImplementations.protocolProcesses),

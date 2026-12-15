@@ -702,7 +702,7 @@ view()
 
 复合控件应完成整个导航模型：方向键、适用时的 Home / End 或翻页、确认、取消与 Tab，而不是几个孤立的快捷键。
 
-浮层从最上层关闭：Escape 和 Android 返回键交给最上层正在监听的浮层（`onCancel`）。快速关闭、打开时，不能作用到正在关闭的
+浮层从最上层关闭：Escape 和 Android 返回键交给按键所在窗口中最上层正在监听的浮层（`onCancel`）。快速关闭、打开时，不能作用到正在关闭的
 中间界面上。
 
 ## 异步任务与副作用
@@ -1073,6 +1073,36 @@ React、React Native 或 CSS 的示例类比翻译：NSH 的组件只运行一�
 
 生成代码必须经过人工评审与测试。“能编译”不是界面质量的标准；为了让生成代码看起来整洁而进行的大范围重构，也不能替代对应用
 架构的匹配。
+
+## NSH 自身出错时
+
+如果错误、Bug 或性能问题来自 NSH 而不是应用，请修复 NSH 并向 [`longbridge/nsh`](https://github.com/longbridge/nsh)
+提交 Pull Request。NSH 维护者对用户反馈响应很快，准备充分的修复会很快合并；合入 `main` 的修复第二天就会进入
+[nightly 版本](./installation.md#安装-nightly-版本)。在应用里绕过只会把缺陷藏起来，其他应用仍会遇到；在上游修复则所有应用都受益。
+这一点对人和编码代理都适用：代理发现 NSH 的缺陷时，应主动提出在上游修复，而不是只在应用里绕过。
+
+在应用遵循本指南和文档 API 的前提下，出现以下情况即属于 NSH 的问题：
+
+- `nsh` CLI、打包器、运行时、引擎或某个平台后端 panic、崩溃、卡死或报告内部错误；
+- 某个元素、模块或样式的行为与文档或类型不符，或在文档承诺一致的平台之间表现不同；
+- 渲染、布局、文字、输入、焦点、滚动或动画出错，且应用代码无法解释；
+- 帧耗时、启动、内存或包体偏慢偏大，且 `nsh test --trace` 或性能剖析显示时间花在 NSH 而不是应用代码里。
+
+应用需要而 NSH 没有的功能不是缺陷：在应用或 [nshm](./nshm.md) 里实现（见 [CONTRIBUTING.md](https://github.com/longbridge/nsh/blob/main/CONTRIBUTING.md) 的 “Scope: what NSH
+accepts”），多个应用都需要时再提 issue。
+
+然后：
+
+1. **确认并缩小范围。** 先搜索未关闭的 issue 和 Pull Request。用尽可能小的应用或测试复现，先在项目使用的 NSH 版本上，
+   再在 nightly 版本或 `main` 上：可能已经修好。
+2. **让应用继续推进。** 应用等不了时，加一个范围最小的绕过，并在注释里写明对应的缺陷（有了 issue 或 Pull Request 后补上链接），便于以后删除。
+3. **在 NSH 检出里修复。** 在应用目录之外克隆 `longbridge/nsh`（或你的 fork），从 `main` 建分支。改代码前先阅读它的
+   [`AGENTS.md`](https://github.com/longbridge/nsh/blob/main/AGENTS.md)、`CONTRIBUTING.md` 和 `docs/dev/` 下对应领域的页面。把复现写成在负责该行为的那一层失败的测试，修复根因
+   （而不是加判断或重试），并运行 `AGENTS.md` 为该领域列出的检查。性能问题要用同一条命令测量修复前后，并保留数字。
+4. **提交 Pull Request。** 一个 Pull Request 只修一个问题，标题按 CONTRIBUTING.md 写成 `<area>: <What the change does>`，
+   正文写明复现、根因、修复、测试和验证过的平台。修复中不要新增或修改公开 API。Pull Request 会以用户的 GitHub 账号发布，
+   代理推送前要先征得用户同意。无法修复时，改为提交 issue，附上最小复现、版本和平台。
+5. **跟进。** 发布版或 nightly 版本包含修复后，删除应用里的绕过。
 
 ## 实现检查表
 

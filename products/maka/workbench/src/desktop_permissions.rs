@@ -19,8 +19,9 @@
 
 //! macOS TCC privacy probes for the desktop process.
 //!
-//! macOS caches negative `CGPreflightScreenCaptureAccess()` and
-//! `AXIsProcessTrusted()` results per process: once a resident process observes
+//! macOS caches negative `CGPreflightScreenCaptureAccess()`,
+//! `CGPreflightListenEventAccess()`, and `AXIsProcessTrusted()` results per
+//! process: once a resident process observes
 //! `false`, later grants in System Settings stay invisible until relaunch.
 //! Status checks and permission requests therefore run in short-lived child
 //! processes that inherit the desktop's responsible-process identity; the
@@ -29,7 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 /// Hidden mode dispatched by `maka-desktop-shell` before AppKit starts.
 pub const PROBE_ARG: &str = "__maka-desktop-permission-probe";
@@ -39,6 +40,7 @@ pub const PROBE_ARG: &str = "__maka-desktop-permission-probe";
 pub enum DesktopGrant {
     Accessibility,
     ScreenRecording,
+    InputMonitoring,
 }
 
 impl DesktopGrant {
@@ -46,6 +48,7 @@ impl DesktopGrant {
         match value {
             "accessibility" => Some(Self::Accessibility),
             "screen_recording" => Some(Self::ScreenRecording),
+            "input_monitoring" => Some(Self::InputMonitoring),
             _ => None,
         }
     }
@@ -54,6 +57,7 @@ impl DesktopGrant {
         match self {
             Self::Accessibility => "accessibility",
             Self::ScreenRecording => "screen_recording",
+            Self::InputMonitoring => "input_monitoring",
         }
     }
 }
@@ -70,9 +74,10 @@ pub enum DesktopGrantState {
 pub struct DesktopGrantStates {
     pub accessibility: DesktopGrantState,
     pub screen_recording: DesktopGrantState,
+    pub input_monitoring: DesktopGrantState,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn classify(fresh_present: bool, main_present: impl FnOnce() -> bool) -> DesktopGrantState {
     if !fresh_present {
         DesktopGrantState::Missing
@@ -83,14 +88,14 @@ fn classify(fresh_present: bool, main_present: impl FnOnce() -> bool) -> Desktop
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeCommand {
     Status(Option<DesktopGrant>),
     Request(DesktopGrant),
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn parse_probe_command(args: &[std::ffi::OsString]) -> Result<ProbeCommand, String> {
     let mut parts = args.iter().map(|arg| arg.to_str());
     match (parts.next(), parts.next(), parts.next()) {
@@ -110,13 +115,29 @@ fn parse_probe_command(args: &[std::ffi::OsString]) -> Result<ProbeCommand, Stri
 }
 
 #[cfg(target_os = "macos")]
-static FINITE_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
+static STARTED_EXECUTABLE: OnceLock<(u64, u64)> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn executable_identity() -> Option<(u64, u64)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let file = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    (file.is_file() && file.permissions().mode() & 0o111 != 0).then(|| (file.dev(), file.ino()))
+}
+
+#[cfg(target_os = "macos")]
+fn use_finite_probe() -> bool {
+    STARTED_EXECUTABLE
+        .get()
+        .is_some_and(|started| executable_identity().as_ref() == Some(started))
+}
 
 /// Enables short-lived child probing for this binary (called by `maka-desktop-shell`
 /// right after `cli::dispatch()` so probes never run on the resident process).
 pub fn enable_finite_probe() {
     #[cfg(target_os = "macos")]
-    FINITE_PROBE_ENABLED.store(true, Ordering::Release);
+    if let Some(id) = executable_identity() {
+        let _ = STARTED_EXECUTABLE.set(id);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -125,6 +146,8 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
 }
 
 #[cfg(target_os = "macos")]
@@ -134,6 +157,7 @@ fn raw_present(grant: DesktopGrant) -> bool {
         match grant {
             DesktopGrant::Accessibility => AXIsProcessTrusted(),
             DesktopGrant::ScreenRecording => CGPreflightScreenCaptureAccess(),
+            DesktopGrant::InputMonitoring => CGPreflightListenEventAccess(),
         }
     }
 }
@@ -156,6 +180,12 @@ fn raw_request(grant: DesktopGrant, register_screen_recording: fn()) {
                 }
             }
         }
+        DesktopGrant::InputMonitoring => {
+            if !raw_present(DesktopGrant::InputMonitoring) {
+                // SAFETY: argument-free CoreGraphics request.
+                let _ = unsafe { CGRequestListenEventAccess() };
+            }
+        }
     }
 }
 
@@ -166,6 +196,23 @@ struct ProbeSnapshot {
     responsible_pid: libc::pid_t,
     accessibility: bool,
     screen_recording: bool,
+    input_monitoring: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn responsible_matches(
+    parent_pid: libc::pid_t,
+    parent_responsible: libc::pid_t,
+    child_pid: libc::pid_t,
+    child_responsible: libc::pid_t,
+) -> bool {
+    // When an ancestor that owned responsibility has already exited (e.g. a
+    // short-lived launcher), macOS falls back to reporting each live process as
+    // responsible for itself. Because parent and child run the same executable,
+    // both carry the same TCC identity unless the parent belongs to another
+    // live responsible app.
+    child_responsible == parent_responsible
+        || (parent_responsible == parent_pid && child_responsible == child_pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -174,6 +221,7 @@ impl ProbeSnapshot {
         match grant {
             DesktopGrant::Accessibility => self.accessibility,
             DesktopGrant::ScreenRecording => self.screen_recording,
+            DesktopGrant::InputMonitoring => self.input_monitoring,
         }
     }
 }
@@ -225,7 +273,8 @@ fn run_finite(args: &[&str]) -> Result<ProbeSnapshot, String> {
     // ScreenCaptureKit registration inside the request child is bounded to 5s.
     const TIMEOUT: Duration = Duration::from_secs(15);
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let expected_pid = responsible_pid(std::process::id() as libc::pid_t)?;
+    let self_pid = std::process::id() as libc::pid_t;
+    let expected_pid = responsible_pid(self_pid)?;
     let mut child = Command::new(executable)
         .arg(PROBE_ARG)
         .args(args)
@@ -234,6 +283,7 @@ fn run_finite(args: &[&str]) -> Result<ProbeSnapshot, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("start desktop permission probe: {error}"))?;
+    let child_pid = child.id() as libc::pid_t;
     let stdout = child.stdout.take().expect("piped probe stdout");
     let stderr = child.stderr.take().expect("piped probe stderr");
     let deadline = Instant::now() + TIMEOUT;
@@ -278,7 +328,7 @@ fn run_finite(args: &[&str]) -> Result<ProbeSnapshot, String> {
     }
     let snapshot: ProbeSnapshot = serde_json::from_slice(&stdout)
         .map_err(|error| format!("invalid desktop permission probe output: {error}"))?;
-    if snapshot.responsible_pid != expected_pid {
+    if !responsible_matches(self_pid, expected_pid, child_pid, snapshot.responsible_pid) {
         return Err(format!(
             "desktop permission probe responsible PID mismatch: expected {expected_pid}, got {}",
             snapshot.responsible_pid
@@ -291,7 +341,7 @@ fn run_finite(args: &[&str]) -> Result<ProbeSnapshot, String> {
 pub fn observe(grant: DesktopGrant) -> Result<DesktopGrantState, String> {
     #[cfg(target_os = "macos")]
     {
-        if FINITE_PROBE_ENABLED.load(Ordering::Acquire) {
+        if use_finite_probe() {
             let snapshot = run_finite(&["status", grant.as_str()])?;
             Ok(classify(snapshot.present(grant), || raw_present(grant)))
         } else {
@@ -309,11 +359,11 @@ pub fn observe(grant: DesktopGrant) -> Result<DesktopGrantState, String> {
     }
 }
 
-/// Blocking observation of both desktop privacy grants in a single child probe.
+/// Blocking observation of desktop privacy grants in a single child probe.
 pub fn observe_all() -> Result<DesktopGrantStates, String> {
     #[cfg(target_os = "macos")]
     {
-        if FINITE_PROBE_ENABLED.load(Ordering::Acquire) {
+        if use_finite_probe() {
             let snapshot = run_finite(&["status"])?;
             Ok(DesktopGrantStates {
                 accessibility: classify(snapshot.accessibility, || {
@@ -321,6 +371,9 @@ pub fn observe_all() -> Result<DesktopGrantStates, String> {
                 }),
                 screen_recording: classify(snapshot.screen_recording, || {
                     raw_present(DesktopGrant::ScreenRecording)
+                }),
+                input_monitoring: classify(snapshot.input_monitoring, || {
+                    raw_present(DesktopGrant::InputMonitoring)
                 }),
             })
         } else {
@@ -331,6 +384,11 @@ pub fn observe_all() -> Result<DesktopGrantStates, String> {
                     DesktopGrantState::Missing
                 },
                 screen_recording: if raw_present(DesktopGrant::ScreenRecording) {
+                    DesktopGrantState::Effective
+                } else {
+                    DesktopGrantState::Missing
+                },
+                input_monitoring: if raw_present(DesktopGrant::InputMonitoring) {
                     DesktopGrantState::Effective
                 } else {
                     DesktopGrantState::Missing
@@ -346,7 +404,7 @@ pub fn observe_all() -> Result<DesktopGrantStates, String> {
 pub fn request(grant: DesktopGrant) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if FINITE_PROBE_ENABLED.load(Ordering::Acquire) {
+        if use_finite_probe() {
             run_finite(&["request", grant.as_str()])?;
         } else {
             raw_request(grant, || {});
@@ -372,23 +430,29 @@ pub fn run_probe(
     if parent_pid <= 1 {
         return Err("desktop permission probe lost its parent process".into());
     }
+    let self_pid = std::process::id() as libc::pid_t;
     let expected = responsible_pid(parent_pid)?;
-    let actual = responsible_pid(std::process::id() as libc::pid_t)?;
-    if actual != expected {
+    let actual = responsible_pid(self_pid)?;
+    if !responsible_matches(parent_pid, expected, self_pid, actual) {
         return Err(format!(
             "desktop permission probe responsible PID mismatch: expected {expected}, got {actual}"
         ));
     }
-    let (accessibility, screen_recording) = match command {
+    let (accessibility, screen_recording, input_monitoring) = match command {
         ProbeCommand::Status(only) => (
-            only != Some(DesktopGrant::ScreenRecording) && raw_present(DesktopGrant::Accessibility),
-            only != Some(DesktopGrant::Accessibility) && raw_present(DesktopGrant::ScreenRecording),
+            only.is_none_or(|grant| grant == DesktopGrant::Accessibility)
+                && raw_present(DesktopGrant::Accessibility),
+            only.is_none_or(|grant| grant == DesktopGrant::ScreenRecording)
+                && raw_present(DesktopGrant::ScreenRecording),
+            only.is_none_or(|grant| grant == DesktopGrant::InputMonitoring)
+                && raw_present(DesktopGrant::InputMonitoring),
         ),
         ProbeCommand::Request(grant) => {
             raw_request(grant, register_screen_recording);
             (
                 raw_present(DesktopGrant::Accessibility),
                 raw_present(DesktopGrant::ScreenRecording),
+                raw_present(DesktopGrant::InputMonitoring),
             )
         }
     };
@@ -396,8 +460,23 @@ pub fn run_probe(
         responsible_pid: actual,
         accessibility,
         screen_recording,
+        input_monitoring,
     })
     .map_err(|error| error.to_string())?;
     println!("{payload}");
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::responsible_matches;
+
+    #[test]
+    fn responsible_matches_handles_shared_self_and_dead_ancestor() {
+        assert!(responsible_matches(100, 100, 101, 100));
+        assert!(responsible_matches(100, 50, 101, 50));
+        assert!(responsible_matches(100, 100, 101, 101));
+        assert!(!responsible_matches(100, 50, 101, 101));
+        assert!(!responsible_matches(100, 100, 101, 999));
+    }
 }

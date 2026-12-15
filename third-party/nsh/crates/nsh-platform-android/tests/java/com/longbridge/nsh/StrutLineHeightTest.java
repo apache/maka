@@ -29,6 +29,7 @@ public final class StrutLineHeightTest extends android.app.Instrumentation {
         failed += run("a smaller inline run lays out as the paragraph's own text", StrutLineHeightTest::inlineCode);
         failed += run("a text of one size is unchanged", StrutLineHeightTest::oneSize);
         failed += run("a larger run keeps its own line height", StrutLineHeightTest::largerRun);
+        failed += run("feature strings apply to individual runs and reset", StrutLineHeightTest::features);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
         result.putString(android.app.Instrumentation.REPORT_KEY_STREAMRESULT, report.toString());
@@ -58,13 +59,36 @@ public final class StrutLineHeightTest extends android.app.Instrumentation {
         int[] ints = new int[runs.length * 11];
         float[] floats = new float[runs.length * 8];
         for (int i = 0; i < runs.length; i++) {
-            int[] span = {(int) runs[i][0], (int) runs[i][1], 400, 0, 0xff000000, 0, -1, 0, 0, 0, 0};
+            int[] span = {(int) runs[i][0], (int) runs[i][1], 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
             System.arraycopy(span, 0, ints, i * 11, 11);
             floats[i * 8] = runs[i][2];
             floats[i * 8 + 1] = runs[i][3];
         }
         return TextLayouts.prepare(text, ints, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, DENSITY, 0, 0, 0,
                 0, 0, new float[0], null, 400, false, strutSize, strutLineHeight);
+    }
+
+    private static String features() {
+        String settings = "'liga' 0, 'ss01' 3";
+        int[] ints = {0, 3, 400, 0, 0xff000000, 0, -1, 0, 0, 0, 0,
+                      3, 6, 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
+        float[] floats = {24, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0};
+        TextLayouts.Prepared prepared = (TextLayouts.Prepared) TextLayouts.prepare("ffiffi", ints, floats,
+                new String[]{settings}, TextLayouts.ALIGN_LEFT, 0, 0, DENSITY, 0, 0, 0, 0, 0,
+                new float[0], null, 400, false, 24, 0);
+        android.text.Spanned text = (android.text.Spanned) prepared.text;
+        android.text.TextPaint paint = new android.text.TextPaint(prepared.paint);
+        for (int start : new int[]{0, 3}) {
+            for (android.text.style.MetricAffectingSpan span : text.getSpans(start, start + 3,
+                    android.text.style.MetricAffectingSpan.class)) span.updateMeasureState(paint);
+            if (!java.util.Objects.equals(start == 0 ? settings : null, paint.getFontFeatureSettings()))
+                return "wrong measurement features at " + start;
+            for (android.text.style.MetricAffectingSpan span : text.getSpans(start, start + 3,
+                    android.text.style.MetricAffectingSpan.class)) span.updateDrawState(paint);
+            if (!java.util.Objects.equals(start == 0 ? settings : null, paint.getFontFeatureSettings()))
+                return "wrong drawing features at " + start;
+        }
+        return null;
     }
 
     private static float height(Object prepared) {

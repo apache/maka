@@ -37,12 +37,9 @@ import {
   SettingsSwitch,
 } from '../../../products/maka/workbench/app/SettingsPage';
 
-interface DictationInput extends QuickToolInput {
-  startDictation(): void;
-}
-
-function Tool({ input }: UiEmbeddedViewProps<DictationInput, JSX.Element>) {
+function Tool({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) {
   input.attach({
+    dictation: true,
     entries: () => [
       {
         id: 'start',
@@ -99,7 +96,7 @@ export const activate: UiModule<JSX.Element>['activate'] = () => {
       tool: {
         kind: 'view',
         contract: quickToolView.id,
-        render: (props: UiEmbeddedViewProps<DictationInput, JSX.Element>) =>
+        render: (props: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
           supported ? <Tool {...props} /> : null,
       },
       preferences: { kind: 'settings', render: () => (supported ? <Preferences /> : null) },

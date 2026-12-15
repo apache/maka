@@ -543,6 +543,24 @@ pub struct HistoryQuote {
     pub note: Option<HistoryNote>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "HistoryRecommendedSkill")]
+pub struct HistoryRecommendedSkill {
+    pub reference: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "HistoryTurnRecommendations")]
+pub struct HistoryTurnRecommendations {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<HistoryRecommendedSkill>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Chunk {
@@ -567,6 +585,9 @@ pub struct Chunk {
     /// Bounded quote display, present only on the first message fragment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<HistoryQuote>,
+    /// Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendations: Option<HistoryTurnRecommendations>,
     /// This body belongs to the final output of a successfully completed native
     /// Turn at the page's fence. Includes body text and source citations;
     /// absence does not establish liveness or identify an imported final answer.

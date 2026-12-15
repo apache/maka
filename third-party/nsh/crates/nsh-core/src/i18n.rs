@@ -254,8 +254,8 @@ macro_rules! t {
 }
 
 /// Shows the app in `locale` whatever the user's language (TS:
-/// `setLocale`); `None` follows the user's again. [`t!`](crate::t), `Intl`
-/// and [`crate::element::locale`] follow it.
+/// `setLocale`); `None` follows the user's again. [`t!`](crate::t), `Intl`,
+/// [`crate::element::locale`] and the layout direction follow it.
 pub fn set_locale(locale: Option<crate::platform::Locale>) {
     crate::element::act_locale(locale);
 }

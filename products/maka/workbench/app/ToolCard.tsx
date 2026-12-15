@@ -48,6 +48,7 @@ import {
   cardFamily,
   processFamily,
   providerSearchKey,
+  videoViewKey,
   processResourceRef,
   record,
   toolArguments,
@@ -63,6 +64,7 @@ import {
 } from './toolActivityPresentation';
 import { ToolReader } from './ToolReader';
 import { ProviderSearchCard } from './ProviderSearchCard';
+import { VideoViewCard } from './VideoViewCard';
 import {
   Button,
   C,
@@ -78,7 +80,8 @@ import {
   sheetStyle,
   textTooltip,
 } from './ui';
-import { LoadingIndicator, ShimmerText } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { toolActivitySummary, type ToolActivity } from './toolActivity';
 import { Icon } from './Icon';
 import { viewRuntimeContext } from './plugins/viewContext';
@@ -180,14 +183,22 @@ function reference(tool: HistoryTool, field: 'arguments' | 'result'): ToolSource
     : null;
 }
 
-function ProcessOutcome(props: { reference: ToolSourceRef; sessionId: string; through: number }) {
+function ProcessOutcome(props: {
+  reference: ToolSourceRef;
+  sessionId: string;
+  through: number;
+  fallback(): { label: string; kind: StatusKind };
+}) {
   const host = useHost();
   const status = createToolSource(host, props.reference, props.sessionId, props.through, [
     'value',
     'status',
   ]);
   return (
-    <If when={status.complete() && !status.error()} else={<Status label={tr('Recorded')} />}>
+    <If
+      when={status.complete() && !status.error()}
+      else={<Status label={props.fallback().label} kind={props.fallback().kind} />}
+    >
       <Each of={[status.content()]}>
         {(value) => {
           const phase = value();
@@ -232,17 +243,25 @@ function ProcessOutcome(props: { reference: ToolSourceRef; sessionId: string; th
   );
 }
 
-function Outcome(props: { reference: ToolSourceRef; sessionId: string; through: number }) {
+function Outcome(props: {
+  reference: ToolSourceRef;
+  sessionId: string;
+  through: number;
+  fallback(): { label: string; kind: StatusKind };
+}) {
   const host = useHost();
   const kind = createToolSource(host, props.reference, props.sessionId, props.through, ['kind']);
   return (
-    <If when={kind.complete() && !kind.error()} else={<Status label={tr('Recorded')} />}>
+    <If
+      when={kind.complete() && !kind.error()}
+      else={<Status label={props.fallback().label} kind={props.fallback().kind} />}
+    >
       <If
         when={kind.content() === 'completed'}
         else={
           <Status
-            label={kind.content() === 'failed' ? tr('Error') : tr('Recorded')}
-            kind={kind.content() === 'failed' ? 'error' : 'recorded'}
+            label={kind.content() === 'failed' ? tr('Error') : props.fallback().label}
+            kind={kind.content() === 'failed' ? 'error' : props.fallback().kind}
           />
         }
       >
@@ -250,6 +269,7 @@ function Outcome(props: { reference: ToolSourceRef; sessionId: string; through: 
           reference={props.reference}
           sessionId={props.sessionId}
           through={props.through}
+          fallback={props.fallback}
         />
       </If>
     </If>
@@ -383,20 +403,25 @@ function Field(props: {
     }
     if (source.complete()) props.hasContent(!emptySections());
   });
+  const fieldReady = () =>
+    props.original() ||
+    (source.complete() &&
+      (!props.writeResult || props.writeResult.complete() || !!props.writeResult.error())) ||
+    !!source.error() ||
+    !(family || presentation || renderer());
+  const showFieldLoading = delayed(() => !fieldReady(), LOADING_DELAY_MS);
   return (
     <If when={!emptySections()}>
       <If when={props.separated?.() && !quietChangeReceipt()}>
         <ToolFieldDivider />
       </If>
       <If
-        when={
-          props.original() ||
-          (source.complete() &&
-            (!props.writeResult || props.writeResult.complete() || !!props.writeResult.error())) ||
-          source.error() ||
-          !(family || presentation || renderer())
+        when={fieldReady()}
+        else={
+          <If when={showFieldLoading()}>
+            <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+          </If>
         }
-        else={<LoadingIndicator label={tr('Reading details…')} color={C.muted} />}
       >
         <If when={terminalRef()}>
           <Button
@@ -580,6 +605,7 @@ export function ToolCard(props: {
   const tool = (): HistoryTool | null => props.row().tool ?? null;
   const family = () => cardFamily(tool()?.call?.presentation);
   const externalTarget = () => tool()?.call?.externalTarget;
+  const plugins = viewRuntimeContext();
   const icon = () => {
     switch (externalTarget()?.kind) {
       case 'command':
@@ -589,7 +615,7 @@ export function ToolCard(props: {
       case 'search':
         return 'search';
       default:
-        return activityIcon(tool()?.call?.presentation);
+        return activityIcon(tool()?.call?.presentation, plugins);
     }
   };
   const title = () => {
@@ -597,13 +623,14 @@ export function ToolCard(props: {
     if (call?.presentation === providerSearchKey && props.expanded()) return tr('Search the web');
     return progress() === 'preparing' && !call?.presentation && !call?.title
       ? tr('Preparing tool')
-      : activityTitle(call);
+      : activityTitle(call, plugins);
   };
+  const hasProcessOutcome = (settlement?: string | null) =>
+    settlement === 'returned' || settlement === 'failed';
   // Process results already include the recorded command; until read, a
-  // successful settlement is taken to show it so arguments are not duplicated.
+  // returned or failed settlement is taken to show it so arguments are not duplicated.
   const resultShowsCommand = signal<boolean | null>(null);
   const argumentsShown = signal(false);
-  const plugins = viewRuntimeContext();
   const presentation = () => activityPresentation(tool()?.call?.presentation);
   const progress = () => {
     const phase = props.progress?.();
@@ -612,7 +639,11 @@ export function ToolCard(props: {
   const progressLabel = () =>
     progress() === 'preparing' ? tr('Preparing tool') : tr('Running tool');
   const references = () =>
-    tool() && !searchFields().length && !writeFields().length && !readFields().length
+    tool() &&
+    !searchFields().length &&
+    !videoViewFields().length &&
+    !writeFields().length &&
+    !readFields().length
       ? (['arguments', 'result'] as const).flatMap((field) => {
           const value = reference(tool()!, field);
           const result = tool()!.result;
@@ -638,7 +669,7 @@ export function ToolCard(props: {
             field === 'arguments' &&
             !props.original() &&
             processFamily(family()) &&
-            (resultShowsCommand() ?? (result?.settlement === 'returned' && !result.isError))
+            (resultShowsCommand() ?? hasProcessOutcome(result?.settlement))
           )
             return [];
           return value ? [value] : [];
@@ -649,6 +680,14 @@ export function ToolCard(props: {
     const value = tool();
     if (value?.call?.presentation !== providerSearchKey) return [];
     const args = reference(value, 'arguments')!;
+    const output = reference(value, 'result');
+    return [{ args, output, key: JSON.stringify([args.key, output?.key]) }];
+  });
+  const videoViewFields = computed(() => {
+    const value = tool();
+    if (platform.idiom === 'terminal' || value?.call?.presentation !== videoViewKey) return [];
+    const args = reference(value, 'arguments');
+    if (!args) return [];
     const output = reference(value, 'result');
     return [{ args, output, key: JSON.stringify([args.key, output?.key]) }];
   });
@@ -722,7 +761,13 @@ export function ToolCard(props: {
         })}
         trailing={
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <If when={platform.idiom !== 'terminal' && images().length > 0}>
+            <If
+              when={
+                platform.idiom !== 'terminal' &&
+                images().length > 0 &&
+                (!props.expanded() || !videoViewFields().length || props.original())
+              }
+            >
               <ToolImageStrip sessionId={props.sessionId} through={imageThrough} images={images} />
             </If>
             <If when={props.expanded() && props.inspect !== undefined}>
@@ -756,8 +801,7 @@ export function ToolCard(props: {
                   when={
                     processFamily(family()) &&
                     result() &&
-                    tool()?.result?.settlement === 'returned' &&
-                    !tool()?.result?.isError
+                    hasProcessOutcome(tool()?.result?.settlement)
                   }
                   else={<Status label={fallbackState().label} kind={fallbackState().kind} />}
                 >
@@ -767,6 +811,7 @@ export function ToolCard(props: {
                         reference={value()}
                         sessionId={props.sessionId}
                         through={props.row().metadataThrough ?? props.through()}
+                        fallback={fallbackState}
                       />
                     )}
                   </Each>
@@ -842,6 +887,19 @@ export function ToolCard(props: {
                 />
               )}
             </Each>
+            <Each of={videoViewFields()} key={(fields) => fields.key}>
+              {(fields) => (
+                <VideoViewCard
+                  args={fields().args}
+                  output={fields().output}
+                  images={images}
+                  sessionId={props.sessionId}
+                  through={props.row().metadataThrough ?? props.through()}
+                  original={props.original}
+                  isError={!!tool()?.result?.isError}
+                />
+              )}
+            </Each>
             <Each of={writeFields()} key={(fields) => fields.resultRef.key}>
               {(fields) => (
                 <WriteFields
@@ -907,22 +965,25 @@ export function ToolCard(props: {
             >
               <ToolFieldDivider />
             </If>
-            <Each of={images()} key={(value) => value.key}>
-              {(value) => (
-                <ToolImage
-                  sessionId={props.sessionId}
-                  through={imageThrough}
-                  position={value().position}
-                  image={value().image}
-                  preview={props.previewImage}
-                />
-              )}
-            </Each>
+            <If when={!videoViewFields().length || props.original()}>
+              <Each of={images()} key={(value) => value.key}>
+                {(value) => (
+                  <ToolImage
+                    sessionId={props.sessionId}
+                    through={imageThrough}
+                    position={value().position}
+                    image={value().image}
+                    preview={props.previewImage}
+                  />
+                )}
+              </Each>
+            </If>
             <If
               when={
                 !searchFields().length &&
                 !writeFields().length &&
                 !readFields().length &&
+                !videoViewFields().length &&
                 !references().length &&
                 images().length === 0
               }

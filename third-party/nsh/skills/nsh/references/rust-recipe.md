@@ -29,6 +29,9 @@ What to notice:
 - `alert_dialog().show()` returns a future: the listener starts it and awaits it in `spawn`, so nothing blocks while
   the system's alert is up, and the `id` of the chosen action decides (never the label). The page pops before the
   task is removed, so it leaves showing what it showed.
+- The task's notes (`TaskNotes`, a rich text editor) are a component of the app's UI set, registered in a statement
+  of its own, and the page makes them by name (`ComponentElement::by_name`): on the web their code, the editor's with
+  it, downloads the first time a task opens, not before the list shows. Off the web `by_name` makes them by type.
 - Colors are `theme()` tokens read in bindings, so they follow the appearance with no render. The switch's parts take
   classes, since `checked:` has to follow the switch's state.
 - The tests take a user's steps on the real engine, headless: `on_dialog` answers the alert, first with Cancel to show
@@ -125,13 +128,17 @@ mod pages;
 mod shell;
 mod store;
 
+use components::TaskNotes;
 use nsh_base::theme;
 use nsh_core::{element::desktop::window as app_window, prelude::*};
 
-/// The app's UI set (`nsh.json` `"rust"`).
+/// The app's UI set (`nsh.json` `"rust"`). Each component in a statement of
+/// its own is a part of the set: on the web, one the app makes only by name
+/// (`TaskNotes`) loads the first time it is made.
 #[native_module("tasks/native")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
+    registry.register::<TaskNotes>();
 }
 
 /// The app's root: the whole surface, on the theme's background. On the
@@ -326,8 +333,28 @@ pub(crate) fn shell() -> impl IntoElement {
 //! What the pages share.
 
 mod header;
+mod notes;
 
 pub(crate) use header::header;
+pub(crate) use notes::TaskNotes;
+```
+
+## `src/components/notes.rs`
+
+```rust
+//! A task's notes: a rich text editor, the heaviest part of the app. It is
+//! a component of the app's UI set, which the task page makes by name, so
+//! the web build loads its code, the editor's with it, when a task first
+//! opens rather than before the list shows.
+
+use nsh_base::rich_editor::view::rich_editor;
+use nsh_core::prelude::*;
+
+/// A task's notes.
+#[component]
+pub fn TaskNotes() -> impl IntoElement {
+    rich_editor().flex_1()
+}
 ```
 
 ## `src/components/header.rs`
@@ -480,7 +507,10 @@ fn task_row(at: Position) -> impl IntoElement {
 use nsh_base::{alert_dialog, button, nav_page, switch, theme};
 use nsh_core::{element::NavPage, prelude::*};
 
-use crate::{components::header, nav, store};
+use crate::{
+    components::{TaskNotes, header},
+    nav, store,
+};
 
 pub(crate) fn task_detail(id: u32) -> NavPage {
     // A closure, so the task is read where it is used and follows the store.
@@ -496,13 +526,9 @@ pub(crate) fn task_detail(id: u32) -> NavPage {
                     .text_lg()
                     .text_color(move || theme().foreground),
             )
-            // Made by name: the web build loads its code when the page opens.
-            .child(
-                ComponentElement::<nsh_base::rich_editor::view::RichEditor>::by_name(
-                    Default::default(),
-                )
-                .flex_1(),
-            )
+            // Made by name: the web build loads its code, and the editor's,
+            // the first time a task opens.
+            .child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
             .child(
                 switch()
                     .checked(move || task().is_some_and(|task| task.done))

@@ -307,3 +307,63 @@ fn a_secure_socket_starts_tls_and_reports_a_closed_peer() {
     assert_eq!(server.join().unwrap(), 0x16);
     host.eval_source("if (JSON.stringify(events) !== '[\"error\",1006,false]') throw Error(JSON.stringify(events));").unwrap();
 }
+
+/// A certificate no trust store holds, for 127.0.0.1 until 2126, and its
+/// key: test data, made for [`a_secure_socket_refuses_a_certificate_no_store_trusts`].
+const UNTRUSTED_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIB2DCCAX6gAwIBAgIUCL7hU9eaKJOHbw+hCyQ08nUWnM4wCgYIKoZIzj0EAwIw
+MjEwMC4GA1UEAwwnbnNoLWpzIHRlc3QgZml4dHVyZSwgdHJ1c3RlZCBieSBub3Ro
+aW5nMCAXDTI2MTIwOTAwNTgzN1oYDzIxMjYxMTE1MDA1ODM3WjAyMTAwLgYDVQQD
+DCduc2gtanMgdGVzdCBmaXh0dXJlLCB0cnVzdGVkIGJ5IG5vdGhpbmcwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAT7tVgGiPBXiRcjrlgKlL/rxIhYAhgN53KZnpSY
+c/LRfwK8hcGLiwLsUzPrYDN4KsjA5GB0GdyV7jMt32SvV/Qeo3AwbjAMBgNVHRMB
+Af8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNV
+HREEEzARhwR/AAABgglsb2NhbGhvc3QwHQYDVR0OBBYEFPCPWdQBSoI+TOp/lHF3
+NvHBtxZaMAoGCCqGSM49BAMCA0gAMEUCICv3e2D+hnwGi4DNWmwyeUNle17mc/+0
+rPg2xSLEnSETAiEAtC4T2BEdCdsUh/JTU8FJo+04G7UzXnU8zIAiQTkrrYU=
+-----END CERTIFICATE-----
+";
+const UNTRUSTED_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmb6ZRzU+VGuQ73KD
+h76knHu8yCXqffwA52eoDKeBAzChRANCAAT7tVgGiPBXiRcjrlgKlL/rxIhYAhgN
+53KZnpSYc/LRfwK8hcGLiwLsUzPrYDN4KsjA5GB0GdyV7jMt32SvV/Qe
+-----END PRIVATE KEY-----
+";
+
+#[test]
+fn a_secure_socket_refuses_a_certificate_no_store_trusts() {
+    // The system trust store decides, and it does not hold this
+    // certificate: the handshake must stop there, and JS hear why.
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let certificate = CertificateDer::from_pem_slice(UNTRUSTED_CERTIFICATE.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(UNTRUSTED_KEY.as_bytes()).unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tls = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+        // The server's side of the handshake, until the client ends it.
+        while tls.is_handshaking() {
+            if tls.complete_io(&mut tcp).is_err() {
+                break;
+            }
+        }
+        tls.is_handshaking()
+    });
+    let host = host(true);
+    host.eval_source(&format!(
+        "globalThis.events = []; const ws = new WebSocket('wss://127.0.0.1:{port}/'); ws.onopen = () => events.push('open'); ws.onerror = (e) => events.push(e.type, /invalid peer certificate/.test(e.message)); ws.onclose = (e) => {{ events.push(e.code, e.wasClean); globalThis.wsDone = true; }};"
+    ))
+    .unwrap();
+    finish(&host);
+    assert!(server.join().unwrap(), "the handshake completed");
+    host.eval_source("if (JSON.stringify(events) !== '[\"error\",true,1006,false]') throw Error(JSON.stringify(events));").unwrap();
+}

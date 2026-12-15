@@ -118,6 +118,8 @@ pub struct Provider {
     pub body_overlay: Option<serde_json::Map<String, Value>>,
     #[serde(default, skip_serializing_if = "RequestCompression::is_none")]
     pub request_compression: RequestCompression,
+    #[serde(default)]
+    pub media_transport: crate::configuration::MediaTransportCapabilities,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

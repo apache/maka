@@ -8,7 +8,7 @@ import { url } from './site';
 /**
  * The home page's words (`src/home/<lang>.json`): English and Chinese are
  * written here, other languages are machine translated in
- * longbridge/nsh-website-translates from `en.json` (its `<code>/home.json`).
+ * native-shell/nsh-website-translates from `en.json` (its `<code>/home.json`).
  * Numbers, commands and code stay in `Home.astro`, the same in every language.
  */
 export type HomeCopy = typeof en;

@@ -1,7 +1,14 @@
 {
   "name": "Rust Gallery",
   "id": "com.longbridge.nsh.galleryrs",
-  "icon": "icon.png",
+  "icon": {
+    "macos": "icon-macos.png",
+    "ios": "icon.png",
+    "android": "icon.png",
+    "windows": "icon.png",
+    "linux": "icon.png",
+    "web": "icon.png"
+  },
   "appearance": "system",
   "theme": "theme.json",
   "rust": "native",

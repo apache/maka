@@ -215,7 +215,19 @@ impl Projection {
                 self.emit_title(info.title.value().map(String::as_str), sink)
                     .await?;
             }
-            acp::SessionUpdate::AvailableCommandsUpdate(_) | acp::SessionUpdate::UsageUpdate(_) => {
+            acp::SessionUpdate::AvailableCommandsUpdate(_) => {}
+            acp::SessionUpdate::UsageUpdate(usage) => {
+                if let Some(window) = std::num::NonZeroU64::new(usage.size) {
+                    emit(
+                        sink,
+                        Output::ContextUsage(maka_agent_facts::executor::ContextUsage {
+                            used: usage.used,
+                            window,
+                            model: None,
+                        }),
+                    )
+                    .await?;
+                }
             }
             other => {
                 self.observation(serde_json::to_string(&other)?, sink)

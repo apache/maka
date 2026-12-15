@@ -70,9 +70,10 @@ const t = zh
       <Input type="search" id="directory-query" aria-label={t.searchLabel} placeholder={t.searchPlaceholder} autocomplete="off" data-query>
         <svg slot="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
       </Input>
+      <p class="sr-only" role="status" data-status></p>
       <ul class="directory-list" data-list>
         {entries.map((e) => (
-          <li class="directory-item" data-search={[e.name, e.author, e.description, e.category, ...e.platforms].join(' ').toLowerCase()}>
+          <li class="directory-item" data-search={[e.name, e.author, e.description, e.category, categoryLabel[e.category], ...e.platforms].join(' ').toLowerCase()}>
             <span class="directory-item__mark" aria-hidden="true" style={`--mark-hue: ${hue(e.name)}`}>{e.name.trim().charAt(0).toUpperCase()}</span>
             <div class="directory-item__body">
               <div class="directory-item__head">
@@ -82,7 +83,7 @@ const t = zh
               <p class="directory-item__desc">{e.description}</p>
             </div>
             <div class="directory-item__side">
-              {e.stars != null && <span class="directory-item__stars" aria-label={`${e.stars} GitHub Stars`}>★ {e.stars}</span>}
+              {e.stars != null && <span class="directory-item__stars" role="img" aria-label={`${e.stars} GitHub Stars`}>★ {e.stars}</span>}
               <svg class="directory-item__arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>
             </div>
           </li>
@@ -103,6 +104,7 @@ const t = zh
     if (!query) continue;
     const items = [...root.querySelectorAll<HTMLElement>('li[data-search]')];
     const empty = root.querySelector<HTMLElement>('[data-empty]')!;
+    const status = root.querySelector<HTMLElement>('[data-status]')!;
     const render = () => {
       const words = query.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
       let shown = 0;
@@ -112,6 +114,7 @@ const t = zh
         if (visible) shown++;
       }
       empty.hidden = shown > 0;
+      status.textContent = shown === 0 ? (empty.querySelector('p')?.textContent ?? '') : '';
     };
     query.addEventListener('input', render);
     root.querySelector('[data-reset]')?.addEventListener('click', () => { query.value = ''; render(); query.focus(); });

@@ -45,13 +45,28 @@ pub struct Budget {
 const GIVE_BACK_AFTER: usize = 64 << 20;
 
 /// Has the allocator return the memory freed to the system, where it keeps
-/// it: glibc holds freed heap pages, so evicted pixels would stay in the
-/// process's resident memory.
+/// it: glibc holds freed heap pages in resident memory, and Apple's
+/// libmalloc retains freed magazine and large-cache pages in `phys_footprint`
+/// until pressure relief advises the kernel (`MADV_FREE_REUSABLE`) or unmaps
+/// them.
 fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` releases only memory that is free.
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        // libSystem `<malloc/malloc.h>` (macOS 10.7+, iOS 4.3+).
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing a null `zone` asks libSystem to relieve all malloc
+        // zones and `goal = 0` requests maximal relief; it only releases free
+        // pages and caches and is thread-safe.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 }
 
@@ -813,5 +828,39 @@ mod tests {
                 "static-{i} should remain cached"
             );
         }
+    }
+
+    #[test]
+    fn clear_and_eviction_threshold_invoke_give_back() {
+        let budget = Budget::new(32 * MB);
+        let cache = MemoryCache::new(&budget);
+
+        // Two 32 MiB evictions reach `GIVE_BACK_AFTER` (64 MiB), invoking
+        // `give_back()` and resetting the counter.
+        drop(cache.insert("a", vec![0u8; 4096], 32 * MB));
+        drop(cache.insert("b", vec![0u8; 4096], 32 * MB));
+        assert_eq!(budget.evicted.load(Ordering::Relaxed), 32 * MB);
+        drop(cache.insert("c", vec![0u8; 4096], 32 * MB));
+        assert_eq!(budget.evicted.load(Ordering::Relaxed), 0);
+
+        // `Budget::clear()` drops unleased entries, keeps leased ones, and
+        // invokes `give_back()` safely even from a worker thread.
+        let pinned = cache.insert("pinned", vec![0u8; 4096], 16 * MB);
+        drop(cache.insert("unleased", vec![0u8; 4096], 16 * MB));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let worker_budget = budget.clone();
+            std::thread::spawn(move || worker_budget.clear())
+                .join()
+                .unwrap();
+        }
+        #[cfg(target_arch = "wasm32")]
+        budget.clear();
+
+        assert!(cache.contains(&"pinned"));
+        assert!(!cache.contains(&"unleased"));
+        assert_eq!(budget.used(), 16 * MB);
+        assert_eq!(budget.evicted.load(Ordering::Relaxed), 0);
+        drop(pinned);
     }
 }

@@ -503,24 +503,46 @@ pub fn contract() -> Contract {
         interface: Interface::Service {
             methods: BTreeMap::from([
                 (
+                    "channelQuery".into(),
+                    method::<crate::channels::Read, crate::channels::Snapshot>(MethodMode::Query),
+                ),
+                (
+                    "channelSave".into(),
+                    Method {
+                        resources: BTreeMap::from([(
+                            "secret".into(),
+                            maka_plugin_core::contract::ResourceType {
+                                name: "maka.text.utf8".into(),
+                                version: 1,
+                            }
+                            .optional(),
+                        )]),
+                        ..method::<maka_config::channels::Save, maka_config::channels::Updated>(
+                            MethodMode::Mutation,
+                        )
+                    },
+                ),
+                (
+                    "channelRemove".into(),
+                    method::<maka_config::channels::Remove, maka_config::channels::Updated>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "channelPair".into(),
+                    method::<maka_config::channels::Pair, maka_config::channels::Updated>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "channelBumpGeneration".into(),
+                    method::<maka_config::channels::BumpGeneration, maka_config::channels::Updated>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
                     "network".into(),
                     method::<crate::network::Read, crate::network::Snapshot>(MethodMode::Query),
-                ),
-                (
-                    "workspaceLocations".into(),
-                    method::<
-                        super::workspace_locations::Read,
-                        Option<super::workspace_locations::Snapshot>,
-                    >(MethodMode::Query),
-                ),
-                (
-                    "updateWorkspaceLocations".into(),
-                    method::<
-                        super::workspace_locations::Update,
-                        maka_plugin_core::deployment::management::ManagementResult<
-                            super::workspace_locations::Snapshot,
-                        >,
-                    >(MethodMode::Mutation),
                 ),
                 (
                     "updateNetwork".into(),
@@ -562,6 +584,12 @@ pub fn contract() -> Contract {
                     "assistantPreferences".into(),
                     method::<crate::preferences::Read, crate::preferences::Preferences>(
                         MethodMode::Query,
+                    ),
+                ),
+                (
+                    "watchAssistantPreferences".into(),
+                    method::<crate::preferences::Read, crate::preferences::Preferences>(
+                        MethodMode::Subscription,
                     ),
                 ),
                 (
@@ -735,6 +763,91 @@ pub enum SetupResult {
     Failed,
     Superseded,
 }
+pub fn channel_runtime_contract() -> Contract {
+    Contract {
+        name: "maka.settings.ChannelRuntime".into(),
+        version: 1,
+        transport: Transport::Local,
+        interface: Interface::Service {
+            methods: BTreeMap::from([
+                (
+                    "channelWorkerAccounts".into(),
+                    method::<
+                        crate::channels::WorkerAccountsRead,
+                        crate::channels::WorkerAccountsSnapshot,
+                    >(MethodMode::Query),
+                ),
+                (
+                    "channelCredentialRead".into(),
+                    method::<
+                        crate::channels::CredentialRead,
+                        maka_config::channels::CredentialReadResult,
+                    >(MethodMode::Query),
+                ),
+                (
+                    "channelCredentialWrite".into(),
+                    Method {
+                        resources: BTreeMap::from([(
+                            "secret".into(),
+                            maka_plugin_core::contract::ResourceType {
+                                name: "maka.text.utf8".into(),
+                                version: 1,
+                            }
+                            .optional(),
+                        )]),
+                        ..method::<
+                            crate::channels::CredentialWrite,
+                            maka_config::channels::FenceResult,
+                        >(MethodMode::Mutation)
+                    },
+                ),
+                (
+                    "channelStatusReport".into(),
+                    method::<crate::channels::StatusReport, maka_config::channels::FenceResult>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "channelInboundSubmit".into(),
+                    method::<crate::channels::InboundSubmit, maka_config::channels::Admission>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "channelOutboxPull".into(),
+                    method::<crate::channels::OutboxPull, maka_config::channels::OutboxPullResult>(
+                        MethodMode::Query,
+                    ),
+                ),
+                (
+                    "channelOutboxAck".into(),
+                    method::<crate::channels::OutboxAck, maka_config::channels::OutboxAckResult>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "channelFeedbackAck".into(),
+                    method::<crate::channels::FeedbackAck, maka_config::channels::FenceResult>(
+                        MethodMode::Mutation,
+                    ),
+                ),
+                (
+                    "channelMediaPut".into(),
+                    method::<crate::channels::MediaPut, maka_config::channels::ChannelMediaPutResult>(
+                        MethodMode::Query,
+                    ),
+                ),
+                (
+                    "channelMediaGet".into(),
+                    method::<crate::channels::MediaGet, crate::channels::MediaGetResponse>(
+                        MethodMode::Query,
+                    ),
+                ),
+            ]),
+        },
+    }
+}
+
 pub fn setup_contract() -> Contract {
     Contract {
         name: "maka.settings.Setup".into(),

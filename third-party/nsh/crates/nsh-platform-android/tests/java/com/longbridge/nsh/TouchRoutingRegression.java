@@ -76,23 +76,35 @@ public final class TouchRoutingRegression extends Instrumentation {
         finish(status, result);
     }
 
-    /** Sets the popup's pointerEvents and whether its label takes presses, then taps ({@code x}, {@code y}) of the dialog. */
-    private void tap(int pointerEvents, boolean labelTakes, float x, float y) {
+    /**
+     * Sets the popup's pointerEvents and whether its label takes presses, then taps ({@code x}, {@code y}) of the dialog.
+     * A tap that never reaches the activity's window (a heads-up notification, an "isn't responding" dialog or the
+     * status bar over it) is tried again, so what {@link #expect} sees is how the views routed it.
+     */
+    private void tap(int pointerEvents, boolean labelTakes, float x, float y) throws InterruptedException {
         int[] at = new int[2];
-        onMain(() -> {
-            host.popup.pointerEvents = pointerEvents;
-            host.label.takes = labelTakes;
-            host.taken.setLength(0);
-            host.dialog.getLocationOnScreen(at);
-        });
-        long now = SystemClock.uptimeMillis();
-        for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
-            MotionEvent e = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, at[0] + x, at[1] + y, 0);
-            e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            require(getUiAutomation().injectInputEvent(e, true), "touch was not injected");
-            e.recycle();
+        for (int attempt = 0; ; attempt++) {
+            onMain(() -> {
+                host.popup.pointerEvents = pointerEvents;
+                host.label.takes = labelTakes;
+                host.taken.setLength(0);
+                host.reached = false;
+                host.dialog.getLocationOnScreen(at);
+            });
+            long now = SystemClock.uptimeMillis();
+            for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+                MotionEvent e = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, at[0] + x, at[1] + y, 0);
+                e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                require(getUiAutomation().injectInputEvent(e, true), "touch was not injected");
+                e.recycle();
+            }
+            waitForIdleSync();
+            AtomicBoolean reached = new AtomicBoolean();
+            onMain(() -> reached.set(host.reached));
+            if (reached.get()) return;
+            require(attempt < 20, "the DOWN at (" + x + ", " + y + ") never reached the test's window: another window is over it");
+            Thread.sleep(500);
         }
-        waitForIdleSync();
     }
 
     /** The center of {@code v}, in the dialog. */
@@ -160,6 +172,8 @@ public final class TouchRoutingRegression extends Instrumentation {
      */
     public static final class HostActivity extends Activity {
         final StringBuilder taken = new StringBuilder();
+        // Whether the last DOWN reached this activity's window at all.
+        boolean reached;
         NshView owner;
         Recording dialog, backdrop, popup, label;
         View[] covers;
@@ -170,6 +184,9 @@ public final class TouchRoutingRegression extends Instrumentation {
             Mounter mounter = owner.mounter();
             int dp = Math.round(getResources().getDisplayMetrics().density);
             FrameLayout root = new FrameLayout(this);
+            // Below the status bar: targeting API 35, the window is edge to edge there, and a tap at the dialog's
+            // top-left would land on the status bar instead (the DOWN going to no view of ours).
+            root.setFitsSystemWindows(true);
             dialog = new Recording(this, mounter, 2, "dialog", taken, true);
             root.addView(dialog, new FrameLayout.LayoutParams(-1, -1));
             backdrop = new Recording(this, mounter, 3, "backdrop", taken, true);
@@ -197,7 +214,20 @@ public final class TouchRoutingRegression extends Instrumentation {
                 f.bottom = (290 + 80 * i) * dp;
                 dialog.addView(covers[i]);
             }
+            // Under targetSdk 35 the window is edge to edge: keep the dialog clear of the status bar and cutout so
+            // a tap near its top-left reaches it, not the system UI.
+            if (android.os.Build.VERSION.SDK_INT >= 30) root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            });
             setContentView(root);
+        }
+
+        @Override public boolean dispatchTouchEvent(MotionEvent e) {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) reached = true;
+            return super.dispatchTouchEvent(e);
         }
 
         @Override protected void onDestroy() {

@@ -24,6 +24,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.agent',
   displayName: 'Agent runtime',
+  icon: 'bot',
   description: 'Run conversations, execute tasks, and manage agent state.',
   application: {
     host: {
@@ -41,6 +42,10 @@ export default localizePackage({
         },
         computer: { contract: sdk.contracts.workspaceComputer, cardinality: { kind: 'optional' } },
         web: { contract: sdk.contracts.workspaceWeb, cardinality: { kind: 'optional' } },
+        decisions_api: {
+          contract: sdk.pickContract(sdk.contracts.workspaceDecisionsApi, ['status', 'evaluate']),
+          cardinality: { kind: 'optional' },
+        },
         skills: { contract: sdk.contracts.skillLibrary, cardinality: { kind: 'optional' } },
         notes: { contract: sdk.contracts.notes, cardinality: { kind: 'optional' } },
         forms: { contract: sdk.contracts.forms, cardinality: { kind: 'optional' } },
@@ -52,7 +57,7 @@ export default localizePackage({
         },
         toolProviders: {
           contract: sdk.contracts.toolProvider,
-          cardinality: { kind: 'many', min: 0, max: 32 },
+          cardinality: { kind: 'dynamic', max: 32 },
         },
       },
     },

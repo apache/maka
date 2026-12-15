@@ -62,6 +62,12 @@ pub(super) struct DriverExecutor {
     /// Actual accepted owners, not a second durable task registry.
     pub retained: Arc<Mutex<Vec<RetainedSource>>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootObservation {
+    Retired,
+    Deferred,
+}
+
 pub(super) enum RetainedSource {
     Resources(Settlement),
     Cleanup(Arc<ExternalCleanupPublication>),
@@ -647,20 +653,20 @@ impl DriverExecutor {
     }
 
     /// Revoke only this Root's observation. The private task retains its own owner.
-    pub(super) async fn retire_root_observation(&self) -> Result<(), RunError> {
+    pub(super) async fn retire_root_observation(&self) -> Result<RootObservation, RunError> {
         if !self.root_observation.is_cancelled()
             && !self.workers.is_empty()
             && self
                 .access
                 .owner
                 .upgrade()
-                .is_some_and(|owner| !owner.stop.is_cancelled())
+                .is_some_and(|owner| !owner.stop.is_cancelled() && !owner.retiring.is_cancelled())
         {
             let view = self.state.frontier(self.access.execution().run_id).await?;
             if view.external.as_ref().is_some_and(|task| {
                 task.closed.is_some() && task.cleanup != OperationCleanup::Confirmed
             }) {
-                return Ok(());
+                return Ok(RootObservation::Deferred);
             }
         }
         self.root_observation.cancel();
@@ -675,7 +681,7 @@ impl DriverExecutor {
                 PrivateLaunch::Sealed(seal) => PrivateLaunch::Sealed(seal),
             });
         }
-        Ok(())
+        Ok(RootObservation::Retired)
     }
 
     async fn decode(
@@ -734,13 +740,9 @@ impl DriverExecutor {
             .owner
             .upgrade()
             .ok_or_else(|| RunError::Internal("original native owner closed".into()))?;
-        crate::workspace::validate(
-            &owner.workspace_roots,
-            &configuration.workspace,
-            &owner.managed_worktrees,
-        )
-        .await
-        .map_err(RunError::InvalidInput)?;
+        crate::workspace::validate(&configuration.workspace, &owner.managed_worktrees)
+            .await
+            .map_err(RunError::InvalidInput)?;
         let reserved =
             super::access::reserved_sandbox_floor(&owner.store, &configuration.workspace)
                 .await

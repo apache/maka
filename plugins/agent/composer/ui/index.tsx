@@ -21,12 +21,16 @@ import type { JSX } from 'nsh';
 import type {
   ComposerViewInput,
   UiActivation,
+  UiContext,
   UiEmbeddedViewProps,
+  UiHost,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { Composer } from './Composer';
 import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 
-export function activate(): UiActivation<JSX.Element> {
+export function activate(context?: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
+  const application = context?.application as { rootId?: unknown } | undefined;
+  const rootId = typeof application?.rootId === 'string' ? application.rootId : undefined;
   initializeComposerToolbar();
   return {
     exports: {
@@ -34,7 +38,7 @@ export function activate(): UiActivation<JSX.Element> {
         kind: 'view',
         contract: 'maka.composer',
         render(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX.Element>) {
-          return <Composer {...props.input} />;
+          return <Composer {...props.input} rootId={rootId} />;
         },
       },
     },

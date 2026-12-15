@@ -88,6 +88,7 @@ pub fn catalog() -> Value {
         root::<maka_workspace_api::decisions_api::Credential>(&mut g),
         root::<maka_workspace_api::decisions_api::Update>(&mut g),
         root::<maka_workspace_api::decisions_api::Evaluation>(&mut g),
+        root::<maka_workspace_api::decisions_api::Status>(&mut g),
         root::<maka_workspace_api::decisions_api::ResultValue>(&mut g),
         root::<maka_web_api::contract::Configuration>(&mut g),
         root::<maka_web_api::contract::Capture>(&mut g),
@@ -393,6 +394,9 @@ pub fn catalog() -> Value {
         .expect("Host logs contract");
     contracts["workspaceComputer"] =
         serde_json::to_value(maka_workspace_api::computer::contract()).expect("Computer contract");
+    contracts["channelRuntime"] =
+        serde_json::to_value(maka_settings_native::contract::channel_runtime_contract())
+            .expect("channel runtime contract");
     contracts["settingsSetup"] =
         serde_json::to_value(maka_settings_native::contract::setup_contract())
             .expect("setup contract");

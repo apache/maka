@@ -107,7 +107,7 @@ impl Admission {
                 run_id, message_id, ..
             } => (Some(run_id), message_id),
             SendResult::Queued { message_id, .. } => (None, message_id),
-            SendResult::Rejected { .. } | SendResult::NotYourWorker { .. } => {
+            SendResult::Rejected { .. } => {
                 return Err("Host rejected Agent input".into());
             }
             SendResult::Posted { .. } => {

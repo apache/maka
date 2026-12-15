@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { messageDateTime, messageTime, tr } from './locale';
+import { messageDateTime, messageTime } from './localDayClock';
+import { tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
 import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
 import type { JSX, Signal } from 'nsh';
@@ -25,6 +26,8 @@ import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { createMessageMenu, type MessageMenu } from './messageMenu';
 import { createMessageSelection, type MessageSelection } from './messageSelection';
+import { isQuickQaSelectionAvailable } from './quickQaAvailability';
+import { quickQaSelection } from './quickQaSelection';
 import type { SideMark } from './sideQuestions';
 import type { MessageSenders } from './messageSenders';
 import { Icon } from './Icon';
@@ -44,6 +47,7 @@ import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
+import { UserMessageBody } from './UserMessageBody';
 import {
   durations,
   easeOut,
@@ -69,7 +73,7 @@ import {
   fontSizes,
   menuDetailTextStyle,
 } from './ui';
-import { HistoryAttachments } from './Attachments';
+import { HistoryAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ToolActivity } from './toolActivity';
 import { ToolCard } from './ToolCard';
 import { MessageQuotes } from './MessageQuotes';
@@ -80,11 +84,22 @@ import {
   writeClipboardText,
   type OriginalMessage,
 } from './MessageCopy';
+import {
+  createMessageExporter,
+  isMessageExportSupported,
+  MessageExportButton,
+  MessageExportSubmenu,
+  resolveHistoryExportMessages,
+  type MessageExporter,
+} from './MessageExportMenu';
+import { historySelectionId, isHistoryRowExportable } from './messageExportSelectionCore';
+import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { MessageQuote } from './MessageQuote';
 import { SelectionToolbar } from './SelectionToolbar';
 import type { ImagePreview } from './ImageThumbnail';
 import type { InlineEdit } from './MessageEdit';
-import { LoadingIndicator, ThinkingPeek } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, ThinkingPeek } from './Loading';
 import { useHost } from './host';
 import { roomRootLabel } from './roomMessage';
 import { createText, errorText } from './text';
@@ -148,10 +163,15 @@ function FullAgentMessage(props: {
       if (alive) failure.set(errorText(reason, 'Message is unavailable'));
     },
   );
+  const showLoading = delayed(() => body() === null && !failure(), LOADING_DELAY_MS);
   return (
     <If
       when={body() !== null || !!failure()}
-      else={<LoadingIndicator label={tr('Reading details…')} color={C.muted} />}
+      else={
+        <If when={showLoading()}>
+          <LoadingIndicator label={tr('Reading details…')} color={C.muted} />
+        </If>
+      }
     >
       <If
         when={!failure() && props.render}
@@ -201,6 +221,7 @@ export function MessageRow({
   through,
   viewState,
   previewImage,
+  openAttachment,
   previewTerminal,
   openLink,
   openSession,
@@ -218,10 +239,14 @@ export function MessageRow({
   quoteMessage,
   commentMessage,
   askSelection,
+  canAskSelection,
   scrollTick,
   editMessage,
   messageEditor,
   failureActions,
+  conversationTitle,
+  multiSelect,
+  multiSelectId,
 }: {
   item: () => Row;
   compactChat?: boolean;
@@ -239,6 +264,7 @@ export function MessageRow({
   through: () => number;
   viewState?: MessageViewState;
   previewImage(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
   previewTerminal?(ref: string, restoreFocus: () => boolean): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   openSession?(sessionId: string): void;
@@ -254,6 +280,7 @@ export function MessageRow({
     ownerKey: () => string,
     menu?: MessageMenu,
     selection?: MessageSelection,
+    exporter?: MessageExporter,
   ): JSX.Element;
   /** What stays under a reply whether or not its actions show. */
   replyNotes?(row: () => Row, marked: () => ReadonlySet<string>): JSX.Element;
@@ -266,6 +293,8 @@ export function MessageRow({
   commentMessage?(quote: QuoteRef): boolean;
   /** Starts a side question from a selected passage of an assistant reply. */
   askSelection?(row: Row, passage: string): boolean | void;
+  /** Whether a side question can currently be started from this assistant reply. */
+  canAskSelection?(row: Row): boolean;
   /** Monotonic counter bumped when the transcript scrolls, dismissing stale floating overlays. */
   scrollTick?(): number;
   /** An action on a user message, beside its copy button. */
@@ -274,7 +303,11 @@ export function MessageRow({
   messageEditor?(row: () => Row, ownerKey: () => string): JSX.Element;
   /** An action beside a failure notice. */
   failureActions?(row: () => Row): JSX.Element;
+  conversationTitle?: () => string | undefined;
+  multiSelect?: MessageMultiSelectHandle;
+  multiSelectId?: () => string;
 }) {
+  const host = useHost();
   const rowKey = (row: Row) => ownerKey?.() ?? messageKey(row);
   return (
     <Each of={[item()]} key={rowKey}>
@@ -537,6 +570,7 @@ export function MessageRow({
                       position={row().position}
                       attachments={row().attachments!}
                       preview={previewImage}
+                      openAttachment={openAttachment}
                     />
                   </If>
                 </View>
@@ -585,10 +619,7 @@ export function MessageRow({
         const summary = () => `${tr('Thinking')}${preview() ? ` · ${preview()}` : ''}`;
         const timestamp = () => {
           const value = row().timestamp;
-          if (typeof value !== 'number') return '';
-          const date = new Date(value);
-          if (Number.isNaN(date.getTime())) return '';
-          return messageTime(value);
+          return typeof value === 'number' ? messageTime(value) : '';
         };
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
@@ -630,6 +661,43 @@ export function MessageRow({
             ? () => void writeClipboardText(passage).catch(reportClipboardError)
             : null;
         };
+        const askQuickQa = () => {
+          if (localQuickReply || !isQuickQaSelectionAvailable()) return null;
+          const passage = selection.current();
+          if (!passage || !/\S/.test(passage)) return null;
+          return () => {
+            if (quickQaSelection.open(passage)) selection.clear();
+          };
+        };
+        const canExport = () =>
+          isMessageExportSupported() &&
+          isHistoryRowExportable(row(), {
+            allowAssistant: Boolean(localQuickReply || replyActions()),
+          });
+        const showExportButton = () => canExport() && !multiSelect?.active();
+        const selectionId = () => multiSelectId?.() ?? historySelectionId(rowKey(row()));
+        const isSelecting = () => Boolean(multiSelect?.active() && canExport());
+        const isSelected = () => Boolean(isSelecting() && multiSelect?.isSelected(selectionId()));
+        const exporter = createMessageExporter(
+          (current) =>
+            resolveHistoryExportMessages(host, row(), {
+              sessionId,
+              ownerKey: rowKey(row()),
+              through: through(),
+              conversationTitle: conversationTitle?.(),
+              current,
+            }),
+          conversationTitle,
+          multiSelect
+            ? {
+                selectMultiple: {
+                  active: () => multiSelect.active(),
+                  available: () => isMessageExportSupported() && !multiSelect.active(),
+                  enter: () => multiSelect.enter(selectionId()),
+                },
+              }
+            : undefined,
+        );
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.
         const marked = signal<ReadonlySet<string>>(new Set());
@@ -644,6 +712,9 @@ export function MessageRow({
             <If when={copySelection() !== null}>
               <Item label={tr('Copy selection')} select={() => copySelection()?.()} />
             </If>
+            <If when={askQuickQa() !== null}>
+              <Item label={tr('Quick Q&A')} select={() => askQuickQa()?.()} />
+            </If>
             <Each
               of={menu!.commands().filter((command) => command.action() !== null)}
               key={(command) => command.kind}
@@ -656,6 +727,9 @@ export function MessageRow({
                 />
               )}
             </Each>
+            <If when={canExport()}>
+              <MessageExportSubmenu exporter={exporter} />
+            </If>
             <If when={compactChat && hasSources?.() && replyActions()}>
               <Item label={tr('Sources')} select={() => openSources?.()} />
             </If>
@@ -667,13 +741,14 @@ export function MessageRow({
             </If>
           </ContextMenu>
         );
+        const userTopSpacer = () => user() && !compactChat;
         const message = (
           <View
             class={menu && 'group'}
             // Launcher questions share a line with their hover actions and leave
             // 12 pt before the reply. The full transcript has actions underneath.
             style={{
-              paddingTop: user() && !compactChat ? 16 : 0,
+              paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
               paddingBottom: user()
                 ? compactChat
                   ? 12
@@ -786,16 +861,27 @@ export function MessageRow({
                                 <If
                                   when={finalActions}
                                   else={
-                                    <MessageCopy
-                                      row={row}
-                                      ownerKey={() => rowKey(row())}
-                                      sessionId={sessionId}
-                                      through={through}
-                                      menu={menu}
-                                    />
+                                    <>
+                                      <MessageCopy
+                                        row={row}
+                                        ownerKey={() => rowKey(row())}
+                                        sessionId={sessionId}
+                                        through={through}
+                                        menu={menu}
+                                      />
+                                      <If when={showExportButton()}>
+                                        <MessageExportButton exporter={exporter} />
+                                      </If>
+                                    </>
                                   }
                                 >
-                                  {finalActions?.(row, () => rowKey(row()), menu, selection)}
+                                  {finalActions?.(
+                                    row,
+                                    () => rowKey(row()),
+                                    menu,
+                                    selection,
+                                    exporter,
+                                  )}
                                 </If>
                               </If>
                               <If when={hasSources?.() && !(compactChat && replyActions())}>
@@ -829,6 +915,11 @@ export function MessageRow({
                         <View class={revealed} style={{ marginLeft: compactCopyInset }}>
                           <CompactReplyFooter
                             copy={<LocalMessageCopy text={() => row().text} />}
+                            extra={
+                              <If when={showExportButton()}>
+                                <MessageExportButton compact exporter={exporter} />
+                              </If>
+                            }
                             at={row().timestamp}
                             metrics={() => replyMetrics(row())}
                           />
@@ -959,7 +1050,14 @@ export function MessageRow({
                   <View
                     style={
                       compactChat
-                        ? { flexDirection: 'row-reverse', alignItems: 'center', gap: 8 }
+                        ? {
+                            width: '100%',
+                            flexDirection: 'row-reverse',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            justifyContent: 'flex-start',
+                            gap: 8,
+                          }
                         : undefined
                     }
                   >
@@ -992,17 +1090,24 @@ export function MessageRow({
                       }}
                     >
                       <MessageQuotes quotes={() => row().quotes ?? []} />
-                      <SkillMessage
-                        row={row}
-                        presentation={userPresentation}
-                        sourceId={sourceId()}
-                        sessionId={sessionId}
-                        openSession={openSession}
-                        openLink={openLink}
-                        userScroll={userScroll}
+                      <UserMessageBody
+                        text={() => row().text}
+                        expanded={expanded}
                         menu={menu ? withMenu : undefined}
-                        selection={selection}
-                      />
+                        onCollapse={selection.clear}
+                      >
+                        <SkillMessage
+                          row={row}
+                          presentation={userPresentation}
+                          sourceId={sourceId()}
+                          sessionId={sessionId}
+                          openSession={openSession}
+                          openLink={openLink}
+                          userScroll={userScroll}
+                          menu={menu ? withMenu : undefined}
+                          selection={selection}
+                        />
+                      </UserMessageBody>
                       <If when={(row().attachments?.length ?? 0) > 0}>
                         <HistoryAttachments
                           userScroll={userScroll}
@@ -1011,6 +1116,7 @@ export function MessageRow({
                           position={row().position}
                           attachments={row().attachments!}
                           preview={previewImage}
+                          openAttachment={openAttachment}
                         />
                       </If>
                     </View>
@@ -1020,9 +1126,12 @@ export function MessageRow({
                         compactChat
                           ? {
                               flexDirection: 'row',
+                              flexWrap: 'wrap',
                               alignItems: 'center',
+                              justifyContent: 'flex-end',
                               gap: 5,
-                              flexShrink: 0,
+                              flexShrink: 1,
+                              minWidth: 0,
                             }
                           : {
                               alignSelf: 'flex-end',
@@ -1041,15 +1150,12 @@ export function MessageRow({
                     >
                       <If when={timestamp()}>
                         <Text
-                          tooltip={
-                            compactChat
-                              ? textTooltip(() =>
-                                  row().timestamp != null
-                                    ? messageDateTime(row().timestamp!)
-                                    : undefined,
-                                )
-                              : undefined
-                          }
+                          tooltip={textTooltip(() => {
+                            const value = row().timestamp;
+                            return typeof value === 'number' && Number.isFinite(value)
+                              ? messageDateTime(value)
+                              : undefined;
+                          })}
                           style={{ color: C.muted, ...menuDetailTextStyle }}
                         >
                           {timestamp()}
@@ -1067,6 +1173,9 @@ export function MessageRow({
                               through={through}
                               menu={menu}
                             />
+                            <If when={showExportButton()}>
+                              <MessageExportButton compact={compactChat} exporter={exporter} />
+                            </If>
                             <If when={quoteMessage !== undefined}>
                               <MessageQuote
                                 compact={compactChat}
@@ -1085,6 +1194,9 @@ export function MessageRow({
                         }
                       >
                         <LocalMessageCopy user text={() => row().text} />
+                        <If when={showExportButton()}>
+                          <MessageExportButton compact exporter={exporter} />
+                        </If>
                       </If>
                       {editMessage?.(row, () => rowKey(row()), menu)}
                     </View>
@@ -1130,7 +1242,7 @@ export function MessageRow({
                     : undefined
                 }
                 onAsk={
-                  askSelection && row().role === 'assistant'
+                  askSelection && row().role === 'assistant' && canAskSelection?.(row()) !== false
                     ? (passage) => askSelection(row(), passage)
                     : undefined
                 }
@@ -1138,8 +1250,34 @@ export function MessageRow({
             </If>
           </View>
         );
-        if (!menu) return message;
-        return withMenu(message);
+        const rowContent = !menu ? message : withMenu(message);
+        if (!multiSelect) return rowContent;
+        return (
+          <View style={{ alignSelf: 'stretch', paddingTop: userTopSpacer() ? 16 : 0 }}>
+            <View
+              style={{
+                alignSelf: 'stretch',
+                flexDirection: 'row',
+                alignItems: 'flex-start',
+                gap: isSelecting() ? 8 : 0,
+                borderRadius: radius(12),
+                backgroundColor: isSelected() ? C.accent + '12' : undefined,
+                paddingHorizontal: isSelecting() ? 6 : 0,
+                marginHorizontal: isSelecting() ? -6 : 0,
+              }}
+            >
+              <If when={isSelecting()}>
+                <MessageSelectCheckbox
+                  selected={isSelected}
+                  disabled={multiSelect.busy()}
+                  onToggle={() => multiSelect.toggle(selectionId())}
+                  style={{ marginTop: userTopSpacer() ? 4 : 2 }}
+                />
+              </If>
+              <View style={{ flex: 1, minWidth: 0 }}>{rowContent}</View>
+            </View>
+          </View>
+        );
       }}
     </Each>
   );

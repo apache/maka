@@ -71,6 +71,7 @@ expect Document
 tap id:close
 expect Result: closed null
 absent Document
+covers [nsh/desktop] Window
 # window-access
 tap id:case-window-access
 tap id:overlay

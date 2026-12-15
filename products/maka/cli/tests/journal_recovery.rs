@@ -21,6 +21,9 @@
 // assertion that an unobserved provider receipt must have been Unknown.
 use crate::host_support as host;
 
+#[path = "notes_move_folder.rs"]
+mod notes_move_folder;
+
 use futures_util::FutureExt;
 use host::{Host, Result, Sandbox};
 use maka_app_client::{Client, Journal};

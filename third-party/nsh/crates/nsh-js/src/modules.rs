@@ -211,7 +211,7 @@ const NSH: &[Item] = &[
         "mount",
         Export::Function(dom::mount, 2),
         Ts::function(
-            "Renders `app` as the app root. On the desktops `app` declares its windows with\n`<Window>` (a plain root or no window is an error); off them it renders the app's one\nsurface. Returns a function that removes it.",
+            "Renders `app` as the app root. On the desktops `app` declares its windows with\n`<Window>`; a plain root (no `<Window>`) renders in the implicit first window `main`.\nOff them it renders the app's one surface. Returns a function that removes it.",
             &["<P extends object>(app: Component<P>, props?: P): () => void"],
         ),
     ),
@@ -383,8 +383,9 @@ export interface Tokens {}
 
 /**
  * A theme, as `nsh.json`'s `"theme"` writes it: shadcn/ui's `cssVars`, the
- * values as CSS writes them (colors, `var(--name)`, `color-mix()`, lengths in
- * `px` or `rem`, font family lists for `font-*`). `theme`'s apply in both
+ * values as CSS writes them (colors, `var(--name)`, `color-mix()`, lengths and
+ * numbers in `px` or `rem` with `var()` and `calc()`, font family lists for
+ * `font-*`). `theme`'s apply in both
  * appearances, `light`'s in the light one and in the dark one where `dark`
  * leaves them out, `dark`'s in the dark one.
  */
@@ -486,6 +487,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         also: &[],
         moved_to: None,
         types: decl!(desktop::TYPES),
+    },
+    NativeModule {
+        name: "nsh/extensions",
+        exports: crate::extensions::EXPORTS,
+        also: &[],
+        moved_to: None,
+        types: decl!(crate::extensions::TYPES),
     },
     NativeModule {
         name: "nsh/i18n",
@@ -677,6 +685,10 @@ pub(crate) struct ChunkCodes {
     pub(crate) code: HashMap<String, ChunkModule>,
     /// Compiled (QuickJS has the modules).
     pub(crate) loaded: HashSet<String>,
+    /// Compiled module pointers owned by the context's loaded-module list,
+    /// populated by [`load`] so `compile_chunk_bytecode` can serialize chunks
+    /// that were already compiled transitively when another chunk imported them.
+    pub(crate) compiled_modules: HashMap<String, *mut qjs::JSModuleDef>,
 }
 
 impl ChunkCodes {
@@ -1102,6 +1114,50 @@ pub(crate) fn load_module<'js>(cx: &Ctx<'js>, name: &str) -> rquickjs::Result<Mo
     rquickjs::loader::Loader::load(&mut Loader, cx, name, None)
 }
 
+/// Returns a `Module` handle for chunk `id` if the loader already compiled it
+/// in this context (when another chunk imported it during `compile_chunk_bytecode`).
+pub(crate) fn compiled_chunk_module<'js>(cx: &Ctx<'js>, id: &str) -> Option<Module<'js>> {
+    let exists = cx.userdata::<ModuleTablePtr>().is_some_and(|table| {
+        // SAFETY: `install`'s owner keeps the table alive while compiling.
+        unsafe {
+            (&*table.0)
+                .chunks
+                .borrow()
+                .compiled_modules
+                .contains_key(id)
+        }
+    });
+    if !exists {
+        return None;
+    }
+    // SAFETY: `lookup_compiled_chunk` returns a non-null `JSModuleDef` owned
+    // by `cx`'s loaded-module list.
+    unsafe { Module::from_load_fn(cx.clone(), id, lookup_compiled_chunk) }.ok()
+}
+
+unsafe extern "C" fn lookup_compiled_chunk(
+    raw: *mut JsContext,
+    name: *const c_char,
+) -> *mut qjs::JSModuleDef {
+    // SAFETY: called by `Module::from_load_fn` while `raw` is locked; `name` is NUL-terminated.
+    let cx = unsafe { Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+    let Some(table) = cx.userdata::<ModuleTablePtr>().map(|table| table.0) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `name` is NUL-terminated; `table` is kept alive by `install`'s owner.
+    let Ok(id) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `table` is alive for the duration of this context.
+    unsafe { &*table }
+        .chunks
+        .borrow()
+        .compiled_modules
+        .get(id)
+        .copied()
+        .unwrap_or(std::ptr::null_mut())
+}
+
 unsafe extern "C" fn load_native(
     raw: *mut JsContext,
     name: *const c_char,
@@ -1143,7 +1199,9 @@ unsafe extern "C" fn load(
         // requires.
         let m = unsafe { compile_chunk(cx, name, code) };
         if !m.is_null() {
-            table.chunks.borrow_mut().loaded.insert(id.to_owned());
+            let mut chunks = table.chunks.borrow_mut();
+            chunks.loaded.insert(id.to_owned());
+            chunks.compiled_modules.insert(id.to_owned(), m);
         }
         return m;
     }

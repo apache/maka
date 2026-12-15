@@ -27,11 +27,12 @@ use futures_util::future::BoxFuture;
 use io::IoState;
 use maka_host_runtime::{
     application::{
-        Attachments, Context, Handler, HandlerError, HandlerResult, HandlerValue, Mutation,
-        NativeRequest, NativeServices, Result, Subscription,
+        Context, Handler, HandlerError, HandlerResult, HandlerValue, Mutation, NativeRequest,
+        NativeServices, Result, Subscription,
         abi::{HostActivation, HostObservation, HostRequest},
         backend::{self, HostInstanceContext},
         operations::receipt_value,
+        requests::materialize_instance_attachments,
     },
     storage::{StateChange, Storage},
 };
@@ -286,12 +287,9 @@ impl ActivationRuntime {
                     let fut = ctx.subscribe(&import, provider, method, input, forwarded)?;
                     (fut, None, None)
                 } else {
-                    if !attachments.is_empty() {
-                        return Err("instance host calls do not have request attachments".into());
-                    }
+                    let resolved = materialize_instance_attachments(attachments)?;
                     let (req, _, guard) = self.new_instance_request()?;
-                    let fut =
-                        req.subscribe(&import, provider, method, input, Attachments::default())?;
+                    let fut = req.subscribe(&import, provider, method, input, resolved)?;
                     (fut, Some(req), Some(guard))
                 };
                 Ok(Box::pin(async move {
@@ -426,36 +424,33 @@ impl ActivationRuntime {
             } => {
                 let runtime = self.clone();
                 let req_streams = request_context.map(|(_, s)| s.clone());
-                let (mut_future, owned_request, mut_cancel, inflight) = if let Some((ctx, _)) =
-                    request_context
-                {
-                    let forwarded = ctx.forward_attachments(attachments)?;
-                    let (mut_cancel, fut) = ctx.begin_mutation_with_cancel(
-                        &import,
-                        provider,
-                        method,
-                        input,
-                        operation_id,
-                        recovery,
-                        forwarded,
-                    )?;
-                    (fut, None, mut_cancel, None)
-                } else {
-                    if !attachments.is_empty() {
-                        return Err("instance host calls do not have request attachments".into());
-                    }
-                    let (req, mut_cancel, guard) = self.new_instance_request()?;
-                    let fut = req.begin_mutation(
-                        &import,
-                        provider,
-                        method,
-                        input,
-                        operation_id,
-                        recovery,
-                        Attachments::default(),
-                    )?;
-                    (fut, Some(req), mut_cancel, Some(guard))
-                };
+                let (mut_future, owned_request, mut_cancel, inflight) =
+                    if let Some((ctx, _)) = request_context {
+                        let forwarded = ctx.forward_attachments(attachments)?;
+                        let (mut_cancel, fut) = ctx.begin_mutation_with_cancel(
+                            &import,
+                            provider,
+                            method,
+                            input,
+                            operation_id,
+                            recovery,
+                            forwarded,
+                        )?;
+                        (fut, None, mut_cancel, None)
+                    } else {
+                        let resolved = materialize_instance_attachments(attachments)?;
+                        let (req, mut_cancel, guard) = self.new_instance_request()?;
+                        let fut = req.begin_mutation(
+                            &import,
+                            provider,
+                            method,
+                            input,
+                            operation_id,
+                            recovery,
+                            resolved,
+                        )?;
+                        (fut, Some(req), mut_cancel, Some(guard))
+                    };
                 Ok(Box::pin(async move {
                     let _inflight = inflight;
                     let mutation = match mut_future.await {
@@ -567,13 +562,26 @@ impl ActivationRuntime {
                 method,
                 headers,
                 body,
+                body_binary,
+                response_binary,
+                max_response_bytes,
                 timeout_ms,
             } => {
                 let runtime = self.clone();
                 Ok(Box::pin(async move {
                     runtime
                         .io
-                        .fetch(url, method, headers, body, timeout_ms, cancel)
+                        .fetch(
+                            url,
+                            method,
+                            headers,
+                            body,
+                            body_binary,
+                            response_binary,
+                            max_response_bytes,
+                            timeout_ms,
+                            cancel,
+                        )
                         .await
                 }))
             }
@@ -703,11 +711,9 @@ impl ActivationRuntime {
                 input,
                 attachments,
             } => {
-                if !attachments.is_empty() {
-                    return Err("instance host calls do not have request attachments".into());
-                }
+                let resolved = materialize_instance_attachments(attachments)?;
                 let (req, _, guard) = self.new_instance_request()?;
-                let fut = req.call(&import, provider, method, input, Attachments::default())?;
+                let fut = req.call(&import, provider, method, input, resolved)?;
                 Ok(Box::pin(async move {
                     let _guard = guard;
                     let res = fut.await;
@@ -724,9 +730,7 @@ impl ActivationRuntime {
                 recovery,
                 attachments,
             } => {
-                if !attachments.is_empty() {
-                    return Err("instance host calls do not have request attachments".into());
-                }
+                let resolved = materialize_instance_attachments(attachments)?;
                 let (req, _, guard) = self.new_instance_request()?;
                 let fut = req.mutate(
                     &import,
@@ -735,7 +739,7 @@ impl ActivationRuntime {
                     input,
                     operation_id,
                     recovery,
-                    Attachments::default(),
+                    resolved,
                 )?;
                 Ok(Box::pin(async move {
                     let _guard = guard;
@@ -848,55 +852,75 @@ impl backend::Module for Module {
         instance: HostInstanceContext,
     ) -> BoxFuture<'static, Result<backend::Exports>> {
         let module = self.module.clone();
+        let host_shutdown = instance.shutdown.clone();
         let runtime = ActivationRuntime::new(instance);
-        *self.runtime.lock().unwrap() = Some(runtime.clone());
+        let runtime_slot = self.runtime.clone();
         let owner_slot = self.owner.clone();
         Box::pin(async move {
             let owner = ContextOwner::new(Arc::new(InstanceBridge(runtime.clone())));
-            let activated = async {
-                let actual: BTreeMap<String, HostActivation> = serde_json::from_value(
-                    module
-                        .call_with_context(vec!["activate".into()], vec![configuration], &owner)
-                        .await
-                        .map_err(message)?,
-                )
-                .map_err(message)?;
-                entry
-                    .check_exports(&actual, |actual| &actual.contract)
+            let activate_cancel = CancellationToken::new();
+            let outcome = {
+                let activated = async {
+                    let actual: BTreeMap<String, HostActivation> = serde_json::from_value(
+                        module
+                            .call_with_context_cancellable(
+                                vec!["activate".into()],
+                                vec![configuration],
+                                &owner,
+                                activate_cancel.clone(),
+                            )
+                            .await
+                            .map_err(message)?,
+                    )
                     .map_err(message)?;
-                let mut exports = BTreeMap::new();
-                for (name, actual) in actual {
-                    let Interface::Service { methods } = &actual.contract.interface else {
-                        return Err("Host export must declare a service".into());
-                    };
-                    if actual.service.is_empty() {
-                        return Err("service namespace is missing".into());
-                    }
-                    let callbacks = module
-                        .capture(actual.service, methods.keys().cloned().collect())
-                        .await
+                    entry
+                        .check_exports(&actual, |actual| &actual.contract)
                         .map_err(message)?;
-                    exports.insert(
-                        name,
-                        Published {
-                            contract: actual.contract,
-                            value: Arc::new(Service {
-                                callbacks,
-                                runtime: runtime.clone(),
-                            }) as Arc<dyn Handler>,
-                        },
-                    );
+                    let mut exports = BTreeMap::new();
+                    for (name, actual) in actual {
+                        let Interface::Service { methods } = &actual.contract.interface else {
+                            return Err("Host export must declare a service".into());
+                        };
+                        if actual.service.is_empty() {
+                            return Err("service namespace is missing".into());
+                        }
+                        let callbacks = module
+                            .capture(actual.service, methods.keys().cloned().collect())
+                            .await
+                            .map_err(message)?;
+                        exports.insert(
+                            name,
+                            Published {
+                                contract: actual.contract,
+                                value: Arc::new(Service {
+                                    callbacks,
+                                    runtime: runtime.clone(),
+                                }) as Arc<dyn Handler>,
+                            },
+                        );
+                    }
+                    Ok(exports)
+                };
+                tokio::pin!(activated);
+                tokio::select! {
+                    biased;
+                    result = &mut activated => result,
+                    _ = host_shutdown.cancelled() => {
+                        runtime.close().await;
+                        activate_cancel.cancel();
+                        let _ = (&mut activated).await;
+                        Err("plugin activation was cancelled".into())
+                    }
                 }
-                Ok(exports)
-            }
-            .await;
-            match activated {
+            };
+            match outcome {
                 Ok(exports) => {
-                    if runtime.shutdown.is_cancelled() {
+                    if host_shutdown.is_cancelled() || runtime.shutdown.is_cancelled() {
                         drop(owner);
                         runtime.close().await;
                         return Err("plugin activation was cancelled".into());
                     }
+                    *runtime_slot.lock().unwrap() = Some(runtime);
                     *owner_slot.lock().unwrap() = Some(owner);
                     Ok(exports)
                 }

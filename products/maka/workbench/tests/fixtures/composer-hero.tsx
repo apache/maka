@@ -22,12 +22,14 @@ import type { ComposerViewInput } from '../../../../../packages/plugin-sdk/src/c
 import { Composer } from '../../../../../plugins/agent/composer/ui/Composer';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
+import { compact } from '../../app/ui';
 
 function Fixture() {
   installWorkbenchLocaleCatalog();
   currentLocale.set('en');
 
   const needsConnection = signal(false);
+  const chromeInset = signal(false);
   const settingsCalls = signal(0);
   const helpCalls = signal(0);
   const draft = signal('');
@@ -81,6 +83,7 @@ function Fixture() {
     keymap.bind(
       {
         f2: () => needsConnection.set(!needsConnection()),
+        f3: () => chromeInset.set(!chromeInset()),
       },
       { when: 'always' },
     ),
@@ -88,8 +91,16 @@ function Fixture() {
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <Text>{`settings:${settingsCalls()}`}</Text>
-      <Text>{`help:${helpCalls()}`}</Text>
+      <View
+        style={{
+          height: chromeInset() ? 74 : undefined,
+          flexShrink: 0,
+        }}
+      >
+        <Text>{`settings:${settingsCalls()}`}</Text>
+        <Text>{`help:${helpCalls()}`}</Text>
+        <Text>{`compact:${compact() ? 'yes' : 'no'}:chrome:${chromeInset() ? 'on' : 'off'}`}</Text>
+      </View>
       <Composer
         active={() => true}
         session={() => null}

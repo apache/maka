@@ -30,6 +30,14 @@ pub(super) fn settings(
 ) -> Result<Attachments, String> {
     let (required, error) = match (endpoint, method) {
         ("web", "saveKey") => (true, "web.saveKey requires a secret"),
+        ("decisions_api", "credential") => (
+            match input.get("change").and_then(Value::as_str) {
+                Some("replace") => true,
+                Some("remove") => false,
+                _ => return Err("decisions_api credential action is invalid".into()),
+            },
+            "decisions_api.credential accepts a required secret only when replacing a credential",
+        ),
         ("settings", "updateNetwork") => (
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,
@@ -37,6 +45,14 @@ pub(super) fn settings(
                 _ => return Err("settings network credential action is invalid".into()),
             },
             "settings.updateNetwork accepts a required secret only when replacing its credential",
+        ),
+        ("settings", "channelSave") => (
+            match input.get("credential").and_then(Value::as_str) {
+                Some("replace") => true,
+                Some("keep" | "delete") => false,
+                _ => return Err("settings channel credential action is invalid".into()),
+            },
+            "settings.channelSave accepts a required secret only when replacing its credential",
         ),
         _ => (
             endpoint == "settings" && matches!(method, "saveCredential" | "saveUsageCredential"),
@@ -102,5 +118,76 @@ impl ReadResource for Text {
             .get(range)
             .map(|text| text.as_bytes().to_vec())
             .ok_or_else(|| "text resource range is not on UTF-8 boundaries".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_save_requires_secret_only_on_replace() {
+        let replaced = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "replace" }),
+            Some("channel-bot-secret".into()),
+        )
+        .expect("replace with secret should succeed");
+        let resource = replaced.get("secret").expect("secret attachment present");
+        assert_eq!(
+            resource.read(0..resource.bytes()).unwrap(),
+            b"channel-bot-secret"
+        );
+
+        let missing = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "replace" }),
+            None,
+        );
+        assert!(missing.is_err());
+
+        let kept = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "keep" }),
+            None,
+        )
+        .expect("keep without secret should succeed");
+        assert!(kept.is_empty());
+
+        let deleted = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "delete" }),
+            None,
+        )
+        .expect("delete without secret should succeed");
+        assert!(deleted.is_empty());
+
+        let rejected_keep = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "keep" }),
+            Some("unexpected".into()),
+        );
+        assert!(rejected_keep.is_err());
+
+        let rejected_delete = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "delete" }),
+            Some("unexpected".into()),
+        );
+        assert!(rejected_delete.is_err());
+
+        let invalid = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "bogus" }),
+            None,
+        );
+        assert!(invalid.is_err());
     }
 }

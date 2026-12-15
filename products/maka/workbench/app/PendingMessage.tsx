@@ -35,6 +35,8 @@ import {
   quietHoverStyle,
   readingTextStyle,
   textTooltip,
+  radius,
+  PILL,
 } from './ui';
 
 export function PendingMessage(props: {
@@ -137,7 +139,7 @@ export function PendingMessage(props: {
               height: 32,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: 16,
+              borderRadius: radius(PILL),
             }}
             focusStyle={quietFocusStyle()}
           >

@@ -130,7 +130,7 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
     });
     item.owner = surface.key();
     item.menu_items = tray.menu.clone();
-    item.menu = menu;
+    replace_menu(&mut item, menu);
     item.menu_icons = loads;
     item.click = tray.click;
     let tooltip = if tray.tooltip.is_empty() {
@@ -167,12 +167,33 @@ pub(crate) fn relabel(surface: &Surface) {
     let Some(mut item) = ITEM.take() else { return };
     if item.owner == surface.key() {
         let mut loads = Vec::new();
-        item.menu = (!item.menu_items.is_empty())
+        let menu = (!item.menu_items.is_empty())
             .then(|| chrome::menu(surface, "", &item.menu_items, &mut loads));
+        replace_menu(&mut item, menu);
         item.menu_icons = loads;
         attach_menu(&item, surface.mtm);
     }
     ITEM.set(Some(item));
+}
+
+/// Gives the item `menu`. A menu the item has takes the new one's items in
+/// place of its own: AppKit goes on tracking a menu that is open when the
+/// item gets another, so a new menu would leave the open one with the old
+/// items, whose ids the app has let go, and the clicks on them would be
+/// lost (#4667). The open menu shows the new items instead, at once.
+fn replace_menu(item: &mut Item, menu: Option<Retained<NSMenu>>) {
+    match (&item.menu, menu) {
+        (Some(shown), Some(menu)) => {
+            // An item belongs to one menu: out of the new one first.
+            let items = menu.itemArray().to_vec();
+            menu.removeAllItems();
+            shown.removeAllItems();
+            for ns in &items {
+                shown.addItem(ns);
+            }
+        }
+        (_, menu) => item.menu = menu,
+    }
 }
 
 /// Gives the item its menu. Without an `onClick` the item opens it on any

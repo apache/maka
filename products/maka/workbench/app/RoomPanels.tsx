@@ -29,7 +29,8 @@ import type {
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Host, Output } from './host';
 import { Icon } from './Icon';
-import { LoadingIndicator, ShimmerText } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { InteractionAction } from './InteractionComposer';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { tr } from './locale';
@@ -238,7 +239,7 @@ export function RoomHeaderControls(props: {
                 minWidth: 22,
                 height: 22,
                 paddingHorizontal: overflowCount() > 0 ? 5 : 0,
-                borderRadius: 11,
+                borderRadius: radius(PILL),
                 backgroundColor: C.surface,
                 borderWidth: 1.5,
                 borderColor: C.background,
@@ -508,6 +509,7 @@ function RoomSearchPopoverBody(props: {
   const results = signal<SearchMatch[]>([]);
   const loading = signal(false);
   const error = signal('');
+  const showSearchLoading = delayed(loading, LOADING_DELAY_MS);
   let gen = 0;
 
   effect(() => {
@@ -558,7 +560,7 @@ function RoomSearchPopoverBody(props: {
           onChange={({ value }) => query.set(value)}
           style={{ ...captionTextStyle, color: C.text, flex: 1 }}
         />
-        <If when={loading()}>
+        <If when={showSearchLoading()}>
           <LoadingIndicator size={12} />
         </If>
       </View>
@@ -670,7 +672,7 @@ export function RoomDeliveryStrip(props: {
                   gap: 5,
                   paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: 999,
+                  borderRadius: radius(PILL),
                   backgroundColor: color() + '16',
                 }}
                 hoverStyle={{ backgroundColor: color() + '24' }}
@@ -791,7 +793,7 @@ export function RoomEmptySeating(props: {
                   style={{
                     width: 38,
                     height: 38,
-                    borderRadius: 19,
+                    borderRadius: radius(PILL),
                     borderWidth: lineWidth(),
                     borderStyle: 'dashed',
                     borderColor: C.line,
@@ -847,7 +849,7 @@ export function RoomEmptySeating(props: {
 export function RoomMembersModal(props: {
   sessionId: string;
   workspacePath: string | undefined;
-  host: Pick<Host, 'query' | 'control'> & Partial<Pick<Host, 'subscribe'>>;
+  host: Pick<Host, 'query' | 'control'> & Partial<Pick<Host, 'subscribe' | 'rootId'>>;
   directory?: RoomDirectory;
   name(id: string): string;
   members(): readonly AgentRoomMember[];
@@ -1015,7 +1017,7 @@ export function RoomMembersModal(props: {
         ).reply,
       );
       pendingRoleSessions.delete(role.slug);
-      rememberUsedRole(role.slug);
+      rememberUsedRole(role.slug, props.host.rootId);
       await props.onChanged();
     } catch (reason) {
       error.set(reason instanceof Error ? reason.message : String(reason));
@@ -1025,7 +1027,7 @@ export function RoomMembersModal(props: {
   };
 
   return (
-    <ModalDialog size="form" onCancel={props.onClose}>
+    <ModalDialog size="form" dismissOnBackdrop onCancel={props.onClose}>
       <DialogHeader title={tr('Room members')} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={activeMembers().length === 0}>

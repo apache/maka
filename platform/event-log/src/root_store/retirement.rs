@@ -22,6 +22,7 @@ use super::*;
 use crate::sessions::{RemovalPlan, RemoveFamilyResult, SessionMutation, SessionRetirement};
 
 mod prepared;
+pub use prepared::SessionArchive;
 
 impl SessionStore {
     pub(super) async fn exclusive_metadata(&self, drain: bool) -> Result<EventLog, StoreError> {
@@ -68,6 +69,39 @@ impl SessionStore {
     }
 }
 impl RootStore {
+    pub(super) async fn exclusive_metadata_many(
+        &self,
+        primary: &str,
+        additional: &[String],
+    ) -> Result<EventLog, StoreError> {
+        let selected = self.session(primary).await?;
+        let owner = selected.owner()?;
+        let mut ids = std::collections::BTreeSet::new();
+        ids.insert(primary.to_owned());
+        for extra in additional {
+            crate::sessions::validate_id(extra)?;
+            ids.insert(extra.clone());
+        }
+        let access = self
+            .gates
+            .write(ids.iter().cloned().map(gates::Key::Session))
+            .await?;
+        let mut references = Vec::new();
+        for id in &ids {
+            if let Some(record) = owner.get_session::<serde_json::Value>(id).await? {
+                references.extend(crate::workspace_bindings::attached(&record.configuration)?);
+            }
+        }
+        let binding = self
+            .gates
+            .read(
+                references
+                    .iter()
+                    .map(|reference| gates::Key::Binding(reference.id)),
+            )
+            .await?;
+        Ok(owner.scoped(Arc::new((binding, access))))
+    }
     pub async fn pending_session_retirements(
         &self,
         after: Option<&str>,

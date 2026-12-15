@@ -48,14 +48,16 @@ impl Directory {
         let Some(policy) = &self.policy else {
             return Ok(());
         };
-        let path: PathBuf = self.path.join(relative).components().collect();
-        let actual = policy.access(dunce::simplified(&path));
+        let path = super::path::join_preserving_components(&self.path, relative);
+        let policy_path = maka_sandbox::policy_path_from_resolved(&path)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
+        let actual = policy.access(&policy_path);
         if actual.intersect(access) != access {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "filesystem policy denies {access:?} access to {}",
-                    path.display()
+                    policy_path.display()
                 ),
             ));
         }
@@ -65,10 +67,7 @@ impl Directory {
     fn resolve(&self, relative: &Path) -> io::Result<PathBuf> {
         // Parent components must retain real symlink/.. semantics; the canonical
         // capability path below is the authority for that spelling.
-        if !relative
-            .components()
-            .any(|part| part == Component::ParentDir)
-        {
+        if !super::path::has_parent_dir(relative) {
             self.check(relative, Access::Read)?;
         }
         let resolved = self.inner.canonicalize(nonempty(relative))?;
@@ -92,6 +91,41 @@ impl Directory {
     fn open_resolved(&self, resolved: &Path, options: &OpenOptions) -> io::Result<File> {
         let (parent, name) = self.parent(resolved)?;
         parent.open_with(name, options.clone().follow(FollowSymlinks::No))
+    }
+
+    /// Create missing parent directories under this capability without ever
+    /// following symlinks or crossing read-only/denied policy boundaries.
+    pub(crate) fn ensure_write_parents(&self, relative: &Path) -> io::Result<()> {
+        self.check(relative, Access::Write)?;
+        let Some(parent) = relative.parent() else {
+            return Ok(());
+        };
+        let mut dir = self.inner.try_clone()?;
+        let mut prefix = PathBuf::new();
+        for part in parent.components() {
+            match part {
+                Component::CurDir => continue,
+                Component::Normal(name) => {
+                    prefix.push(name);
+                    match dir.open_dir_nofollow(name) {
+                        Ok(next) => dir = next,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            self.check(&prefix, Access::Write)?;
+                            dir.create_dir(name)?;
+                            dir = dir.open_dir_nofollow(name)?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Write does not support parent (..) path components",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Writes already refuse every symlink and parent component. Retain the

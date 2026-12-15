@@ -50,7 +50,6 @@ test("WebView evaluate returns rejected promises on the browser backend", async 
   await assert.rejects(web.evaluate("1", 5), TypeError);
 });
 
-
 test("imported assets retain app names and scope raw filenames to the package", () => {
   const values = { nodeIds: new WeakMap(), nodes: new Map() };
   const { rt } = createDom(() => { throw new Error("unexpected native operation"); }, values, { getOwner: () => null }, () => false, () => {});
@@ -59,4 +58,52 @@ test("imported assets retain app names and scope raw filenames to the package", 
   assert.equal(rt.assetUrl("asset:/shared/icon #?.svg", "asset:/plugin/two/ui/"), "asset:/plugin/two/ui/shared/icon%20%23%3F.svg");
   assert.equal(rt.assetUrl("asset:/a%20b.svg", "https://example.com/package/"), "https://example.com/package/a%2520b.svg");
   assert.throws(() => rt.assetUrl("asset:/x", "mailto:someone@example.com"), TypeError);
+});
+
+test("a template's instance is made as its elements, props, texts and appends are", () => {
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  const calls = [];
+  let next = 2;
+  const dom = createDom((op, args) => {
+    calls.push([op, args.map(a => values.nodeIds.get(a) ?? a)]);
+    if (op === 300 || op === 301) return values.makeNode(next++);
+  }, values, { getOwner: () => null }, () => true, () => {});
+  const t = dom.rt.template(["view", { testID: "card" }, ["text", null, "Hi"], ["view", null]]);
+  dom.rt.clone(t);
+  assert.deepEqual(calls, [
+    [300, ["view"]],
+    [303, [2, "testID", "card"]],
+    [300, ["text"]],
+    [301, ["Hi"]],
+    [302, [3, 4, null]],
+    [300, ["view"]],
+    [302, [2, 3, null]],
+    [302, [2, 5, null]],
+  ]);
+});
+
+test("platform props skip unchanged keys unless a base prop wrote over them", () => {
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  const calls = [];
+  const dom = createDom((op, args) => { calls.push([op, ...args]); }, values, { getOwner: () => null }, () => true, () => {});
+  dom.setPlatform({ os: "web", desktop: false });
+  const { prop } = dom.rt;
+  const node = values.makeNode(2);
+  const sets = () => calls.splice(0).filter(([op]) => op === 303).map(([, , name, value]) => [name, value]);
+  const style = { opacity: 0.9 };
+  prop(node, "style", { opacity: 0.1 });
+  prop(node, "web", { style, testID: "x0" });
+  assert.deepEqual(sets(), [["style", { opacity: 0.1 }], ["style", style], ["testID", "x0"]]);
+  // Only the changed key is set again.
+  prop(node, "web", { style, testID: "x1" });
+  assert.deepEqual(sets(), [["testID", "x1"]]);
+  // The base style wrote over it: the unchanged platform style is set again and wins.
+  prop(node, "style", { opacity: 0.2 });
+  prop(node, "web", { style, testID: "x2" });
+  assert.deepEqual(sets(), [["style", { opacity: 0.2 }], ["style", style], ["testID", "x2"]]);
+  prop(node, "web", { style, testID: "x3" });
+  assert.deepEqual(sets(), [["testID", "x3"]]);
+  // A removed key is cleared.
+  prop(node, "web", { testID: "x3" });
+  assert.deepEqual(sets(), [["style", undefined]]);
 });

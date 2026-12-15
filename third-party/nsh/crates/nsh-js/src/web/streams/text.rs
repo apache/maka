@@ -33,6 +33,10 @@ fn text_stream<'a>(cx: Ctx, v: Raw) -> R<std::cell::RefMut<'a, TextStream>> {
 /// Splits a WTF-8 chunk: a lone high surrogate at the end waits for the
 /// next chunk; one waiting from before pairs with a low one at the start.
 fn encode_chunk(pending: &mut Option<u16>, mut bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        // Empty chunks carry no code units, so a pending high surrogate waits.
+        return Vec::new();
+    }
     let surrogate = |b: &[u8]| -> Option<u16> {
         if b.len() >= 3
             && b[0] == 0xED
@@ -258,6 +262,48 @@ mod tests {
         let a = super::encode_chunk(&mut pending, b"a\xED\xA0\xBD");
         let b = super::encode_chunk(&mut pending, b"\xED\xB1\x8Bb");
         assert_eq!([a, b].concat(), "a👋b".as_bytes());
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn preserves_pending_high_surrogate_across_empty_chunks() {
+        // "😀" = D83D DE00, split across empty chunks.
+        let high = b"\xED\xA0\xBD";
+        let low = b"\xED\xB8\x80";
+
+        let mut pending = None;
+        assert!(super::encode_chunk(&mut pending, high).is_empty());
+        assert_eq!(pending, Some(0xD83D));
+        assert!(super::encode_chunk(&mut pending, b"").is_empty());
+        assert_eq!(pending, Some(0xD83D));
+        assert!(super::encode_chunk(&mut pending, b"").is_empty());
+        assert_eq!(pending, Some(0xD83D));
+        assert_eq!(
+            super::encode_chunk(&mut pending, low),
+            [0xF0, 0x9F, 0x98, 0x80]
+        );
+        assert!(pending.is_none());
+
+        // Empty chunk before non-low-surrogate emits U+FFFD then the byte.
+        let mut pending = None;
+        assert!(super::encode_chunk(&mut pending, high).is_empty());
+        assert!(super::encode_chunk(&mut pending, b"").is_empty());
+        assert_eq!(
+            super::encode_chunk(&mut pending, b"a"),
+            [0xEF, 0xBF, 0xBD, b'a']
+        );
+        assert!(pending.is_none());
+
+        // High -> empty -> high -> low emits U+FFFD for the first high and pairs the second.
+        let mut pending = None;
+        assert!(super::encode_chunk(&mut pending, high).is_empty());
+        assert!(super::encode_chunk(&mut pending, b"").is_empty());
+        assert_eq!(super::encode_chunk(&mut pending, high), [0xEF, 0xBF, 0xBD]);
+        assert_eq!(pending, Some(0xD83D));
+        assert_eq!(
+            super::encode_chunk(&mut pending, low),
+            [0xF0, 0x9F, 0x98, 0x80]
+        );
         assert!(pending.is_none());
     }
 }

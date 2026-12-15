@@ -43,9 +43,13 @@ import type {
 import type { ServiceMethods } from './generated/methods.js';
 import type { UiSubscription } from './workbench.js';
 
+export type ComposerReferenceInsertResult = 'applied' | 'composing' | 'rejected';
+
 export interface ComposerFocusHandle {
   focus(): void;
   bindKey(key: string, action: () => void, options?: { fallback?: boolean }): () => void;
+  insertReference?(token: string): Promise<ComposerReferenceInsertResult>;
+  insertText?(content: string): Promise<ComposerReferenceInsertResult>;
 }
 
 export interface ComposerCommand {
@@ -221,6 +225,19 @@ export interface ComposerChecklistSource {
   watch(offset: number): Promise<UiSubscription<AgentChecklist>>;
 }
 
+export interface ComposerNoteCandidate {
+  readonly id: string;
+  readonly title: string;
+  readonly uri: string;
+}
+
+export type ComposerSessionCandidate = AgentSession & {
+  readonly rootId?: string;
+  readonly rootName?: string;
+  readonly isBot?: boolean;
+  readonly resolveSessionId?: () => Promise<string | null>;
+};
+
 export interface ComposerCompletionSource {
   files:
     | ((
@@ -232,7 +249,8 @@ export interface ComposerCompletionSource {
     query: string;
     backend: AgentBackendPreference;
   }): Promise<ServiceMethods['agent']['skillCandidates']['output']>;
-  sessions(query: string): Promise<AgentSession[]>;
+  sessions(query: string): Promise<ComposerSessionCandidate[]>;
+  notes?(query: string): Promise<readonly ComposerNoteCandidate[]>;
   roles?(query: string): Promise<ServiceMethods['agent']['roles']['output']['roles']>;
   pathLabel(path: WorkspacePath): string;
 }
@@ -253,6 +271,8 @@ export type ComposerSendBlockKind = 'transcript' | 'workspace' | 'attachments' |
 export interface ComposerSendBlock {
   readonly kind: ComposerSendBlockKind;
   readonly message: string;
+  /** Usually clears within a moment; surfaces show it only once it lasts. */
+  readonly transient?: boolean;
 }
 
 /** A stable projection of the resident session, without its lifecycle or subscriptions. */
@@ -281,6 +301,12 @@ export interface ComposerSession<Element = unknown> {
   readonly completion: ComposerCompletionSource;
   draft(): string;
   previewImage(image: ComposerImagePreview): void;
+  openAttachment?(attachment: {
+    readonly sessionId: string;
+    readonly source: AgentAttachmentImageRead['source'];
+    readonly name: string;
+    restoreFocus?(): boolean;
+  }): void;
   editable(): boolean;
   loading(): boolean;
   sendBlock(): ComposerSendBlock | null;
@@ -308,6 +334,8 @@ export interface ComposerSession<Element = unknown> {
   metrics(): string;
   /** How much of its model's context the conversation uses, when the model reports a window. */
   contextUsage?(): ComposerContextUsage | null;
+  /** Sent user prompts in chronological order for empty-composer history recall. */
+  promptHistory?(): readonly string[];
   changeDraft(text: string): void;
   submit(event: { text: string }): void;
   sendRendered(action: ComposerSendAction): void;
@@ -343,6 +371,7 @@ export interface ComposerViewInput<Element = unknown> {
   session(): ComposerSession<Element> | null;
   pending?(): {
     readonly id: string;
+    readonly prediction?: ComposerPrediction;
     readonly completion: ComposerCompletionSource;
     draft(): string;
     workspace(): string;
@@ -384,6 +413,24 @@ export interface ComposerViewInput<Element = unknown> {
   dropFiles?(drop: (event: { uris: string[] }) => void): void;
   /** Files dragged from another application are over the conversation. */
   fileDragging?(): boolean;
+  /** Optional product-owned content rendered directly above the composer tray. */
+  readonly aboveTray?: Element;
+  /** Registers a live measurement callback for the composer card so external drags can hit-test drops. */
+  measureComposerCard?(measure: (() => Promise<ComposerDropBounds | null>) | null): void;
+  /** External drag-and-drop highlight state for the composer card. */
+  dropHighlight?(): ComposerDropHighlight | null;
+}
+
+export interface ComposerDropBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface ComposerDropHighlight {
+  readonly active: boolean;
+  readonly label?: string;
 }
 
 export type ComposerContextUsage = {

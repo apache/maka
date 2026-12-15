@@ -178,12 +178,8 @@ impl Owner {
         if current.archived {
             return Err("agent_session_unavailable".into());
         }
-        crate::workspace::validate(
-            &self.workspace_roots,
-            &current.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        crate::workspace::validate(&current.configuration.workspace, &self.managed_worktrees)
+            .await?;
         self.mcp_projects.begin_client(session, generation)?;
         Ok(current.configuration)
     }
@@ -228,6 +224,19 @@ impl Owner {
                 async move { observer.wait().await.map_err(|error| error.to_string()) }.boxed(),
             ));
         }
+        if let Some(finishing) = runs
+            .finishing
+            .get(session)
+            .filter(|finishing| finishing.client_mcp == Some(generation))
+        {
+            let observer = finishing
+                .settlement
+                .clone()
+                .ok_or("agent_original_work_custody_unavailable")?;
+            return Ok(Some(
+                async move { observer.wait().await.map_err(|error| error.to_string()) }.boxed(),
+            ));
+        }
         if let Some(preparing) = runs.preparing.get(session) {
             let run = preparing.run;
             let cancellation = preparing.cancellation.clone();
@@ -258,8 +267,32 @@ impl Owner {
                 .boxed(),
             ));
         }
-        if runs.retained_cleanup.contains_key(session) {
-            return Err("agent_execution_cleanup_unconfirmed".into());
+        if let Some(scopes) = runs.retained_cleanup.get(session) {
+            if scopes.iter().any(|scope| !scope.is_pending()) {
+                return Err("agent_execution_cleanup_unconfirmed".into());
+            }
+            let mut observers = Vec::new();
+            for scope in scopes {
+                if scope.client_mcp() == Some(generation) {
+                    observers.push(
+                        scope
+                            .settlement_observer()
+                            .ok_or("agent_original_work_custody_unavailable")?,
+                    );
+                }
+            }
+            if observers.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(
+                async move {
+                    for observer in observers {
+                        observer.wait().await.map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                }
+                .boxed(),
+            ));
         }
         Ok(None)
     }

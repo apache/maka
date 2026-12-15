@@ -115,7 +115,10 @@ pub(in crate::owner) async fn prepare_completed(
     {
         return Err(unsupported("auxiliary-original-source-evidence"));
     }
-    if preparation::route_identity(&model.provider)? != frozen.route_identity {
+    let mut provider = model.provider.clone();
+    let provenance: Value = decode(history, cut, run, &request.provenance).await?;
+    validate_provider_input_policy(&provenance, &mut provider)?;
+    if preparation::route_identity(&provider)? != frozen.route_identity {
         return Err(unsupported("auxiliary-original-model-route"));
     }
     let options = request
@@ -165,7 +168,7 @@ pub(in crate::owner) async fn prepare_completed(
             .as_ref()
             .and_then(|context| context.codex.as_ref()),
         language: frozen.language,
-        provider: &model.provider,
+        provider: &provider,
         options,
         context_window: model
             .context

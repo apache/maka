@@ -157,7 +157,7 @@ fn selectable(view: &NshView) -> bool {
 pub(crate) fn allows_selection(view: &NshView, selector: Sel) -> Option<bool> {
     selection_selector(selector).then(|| {
         let drawn_value = view.try_state().is_some_and(|state| {
-            let a = &state.props.accessibility;
+            let a = &state.props().accessibility;
             a.label.is_none() && a.value.is_none() && a.description.is_none()
         });
         drawn_value && selectable(view)
@@ -167,7 +167,7 @@ pub(crate) fn allows_selection(view: &NshView, selector: Sel) -> Option<bool> {
 /// Unlabelled body text is read as interleaved stretches. Semantic headings
 /// and app-labelled text keep their own name and expose only their links.
 pub(crate) fn separate_text(state: &crate::view::ViewState) -> bool {
-    let a = &state.props.accessibility;
+    let a = &state.props().accessibility;
     a.role == nsh_core::AccessibilityRole::None
         && a.label.is_none()
         && a.value.is_none()
@@ -246,7 +246,10 @@ fn copied_range(text: &AttributedText, range: Range<u32>, selected: NSRange) -> 
         if at >= range.end {
             break;
         }
+        // What the label leaves out (`text_without_attachments`):
+        // attachments, the glue of span padding and hidden runs.
         if character == nsh_core::ATTACHMENT_CHAR
+            || text.is_padding_glue(at, character)
             || text.span_at(at).is_some_and(|s| s.style.hidden)
         {
             continue;
@@ -278,7 +281,7 @@ fn snapshot(view: &NshView) -> Option<Rc<Snapshot>> {
         return None;
     }
     let separate_text = separate_text(&state);
-    if let Some(snapshot) = &state.access.text_spans
+    if let Some(snapshot) = state.access().and_then(|a| a.text_spans.as_ref())
         && Arc::ptr_eq(&text, &snapshot.text)
         && snapshot.separate_text == separate_text
     {
@@ -327,7 +330,7 @@ fn snapshot(view: &NshView) -> Option<Rc<Snapshot>> {
         identities,
         elements: NSArray::from_retained_slice(&elements),
     });
-    state.access.text_spans = Some(snapshot.clone());
+    state.access_mut().text_spans = Some(snapshot.clone());
     Some(snapshot)
 }
 
@@ -382,5 +385,26 @@ mod tests {
         let mut text = AttributedText::default();
         text.push("before\u{fffc} 😀hello after", ResolvedTextStyle::default());
         assert_eq!(copied_range(&text, 6..15, NSRange::new(1, 2)), 8..10);
+    }
+
+    #[test]
+    fn selecting_a_label_skips_span_padding_and_its_glue() {
+        // `a <Text px-1 href>link</Text> b` as the core builds it: the
+        // label reads "link"; the padding and its word joiners are not in it.
+        let style = ResolvedTextStyle::default();
+        let pad = nsh_core::Size {
+            width: nsh_core::Points(4.0),
+            height: nsh_core::Points::ZERO,
+        };
+        let mut text = AttributedText::default();
+        text.push("a ", style);
+        text.push_attachment(pad, style);
+        text.push("\u{2060}link\u{2060}", style);
+        text.push_attachment(pad, style);
+        text.push(" b", style);
+        assert_eq!(text.text_without_attachments(2..10), "link");
+        // "in" of the label: "l" is at 4, after the padding and its glue.
+        assert_eq!(copied_range(&text, 2..10, NSRange::new(1, 2)), 5..7);
+        assert_eq!(copied_range(&text, 2..10, NSRange::new(0, 4)), 4..8);
     }
 }

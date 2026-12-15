@@ -89,7 +89,12 @@ export function SettingsForm(
     >
       <Scroll
         style={{ flex: 1, backgroundColor: token('grouped-bg') }}
-        contentStyle={{ paddingTop: 16, paddingBottom: Math.max(insets().bottom, 20) + 24 }}
+        keyboardDismissMode="interactive"
+        keyboardShouldPersistTaps="handled"
+        contentStyle={{
+          paddingTop: 16,
+          paddingBottom: Math.max(insets().bottom, 20) + 24,
+        }}
       >
         <If when={props.work.error()}>
           <BannerNotice

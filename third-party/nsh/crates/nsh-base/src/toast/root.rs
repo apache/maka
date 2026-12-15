@@ -61,6 +61,9 @@ pub struct ToastProps {
     /// What the screen reader reads as it shows (its title and
     /// description).
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// What it is for screen readers (default `"alert"`; `"status"` for
+    /// advisory messages that are not urgent).
+    pub role: Prop<Option<AccessibilityRole>>,
     /// Its content.
     pub children: Prop<Children>,
 }
@@ -152,7 +155,7 @@ fn settle(moves: Signal<Moves>) {
     }
 }
 
-/// An unstyled semantic toast root (`role` alert), as `gpui-base`'s
+/// An unstyled semantic toast root (default `role` `"alert"`), as `gpui-base`'s
 /// `Toast`: the app owns its presentation and motion, by its
 /// `transitionStatus` and the state classes (`startingClass`,
 /// `endingClass`, `swipingClass`) its `class` and `style` add to. A pointer
@@ -260,7 +263,7 @@ pub fn Toast(props: ToastProps, cx: Scope<ToastEvent>) -> impl IntoElement {
     };
 
     view()
-        .role(AccessibilityRole::Alert)
+        .role(move || props.role.get().unwrap_or(AccessibilityRole::Alert))
         .optional_label(props.accessibility_label)
         .app_class(class)
         .bind_translate_x(&x)

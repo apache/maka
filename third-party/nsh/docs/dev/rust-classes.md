@@ -262,6 +262,12 @@ For that, two choices of the first version change:
   or `Instance<Other>` is a JS object (`Self` from `new` and statics; `Option<Instance<Other>>` for none). An
   instance of another app's or set's class is refused with a `TypeError`. `async` members and module functions keep
   what they take: `Instance<Other>`, not `&Other`.
+- **Animated values** (`AnimatedRef`, `AnimatedValue`): a parameter `AnimatedRef` accepts a settable JS
+  `AnimatedValue` (derived `AnimatedNode`s are refused with a `TypeError`) and retains it across calls (`Trace`
+  reports it to QuickJS's collector when unshared); `set` and `stop` queue `AnimationOp`s directly on the core
+  without crossing back into JS, and returning an `AnimatedRef` yields the original JS object. Returning a Rust
+  `AnimatedValue` from a `ModuleCx` or `async` call wraps its native node as a JS `AnimatedValue` whose finalizer
+  drops the Rust handle. TS declares both as `import("nsh").AnimatedValue`.
 - **JS functions** (callbacks), below.
 - **Not in the first version:** events emitted by an instance (`EventTarget`) and iterators. Constructors honor
   `new.target` as the web classes' do, so a TS class may extend a Rust one.

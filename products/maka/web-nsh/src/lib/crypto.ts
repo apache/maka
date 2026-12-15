@@ -89,12 +89,16 @@ export async function createDeviceEnrollmentProof(inviteToken: string): Promise<
 
 export function buildServerInviteLink(params: {
   serverUrl: string;
+  serverUrls?: string[];
   token: string;
   certSha256?: string | null;
   role?: 'host' | 'device' | 'any';
 }): string {
   const query = new URLSearchParams();
   query.set('url', params.serverUrl);
+  for (const alt of params.serverUrls ?? []) {
+    if (alt && alt !== params.serverUrl) query.append('alt', alt);
+  }
   query.set('invite', params.token);
   if (params.certSha256) query.set('pin', params.certSha256);
   if (params.role) query.set('role', params.role);

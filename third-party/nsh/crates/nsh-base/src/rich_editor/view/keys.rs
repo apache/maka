@@ -118,6 +118,10 @@ pub(crate) fn key_table(editable: bool) -> Vec<KeySpec> {
                     && !spec.event.alt
                     && !spec.event.shift
                     && matches!(spec.event.key.as_str(), "a" | "c" | "x"))
+                || (spec.event.key == "Escape"
+                    && !(spec.event.ctrl || spec.event.alt || spec.event.meta || spec.event.shift))
+                || (spec.event.key == "Tab"
+                    && !(spec.event.ctrl || spec.event.alt || spec.event.meta))
         });
     }
     out

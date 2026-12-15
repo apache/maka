@@ -19,6 +19,7 @@
 
 import { UiError } from './text';
 import { immutableAsset } from './immutableAsset';
+import { parseSafeRemoteImageUrl } from './remoteImageUrl';
 import { tr } from './locale';
 import { host as nativeHost } from 'maka/host';
 import { context } from 'nsh';
@@ -49,6 +50,7 @@ type Services = {
   setup: ServiceMethods['settingsSetup'];
   management: ServiceMethods['deploymentManager'];
   web: ServiceMethods['workspaceWeb'];
+  decisions_api: ServiceMethods['workspaceDecisionsApi'];
   notes: ServiceMethods['notes'];
   terminal: ServiceMethods['terminal'];
 };
@@ -94,6 +96,20 @@ export type FileView =
       version: string;
       digest: string;
       bytes: number;
+    }
+  | {
+      kind: 'pdf';
+      totalBytes: number;
+      version: string;
+      mimeType: string;
+      initialChunkBase64: string;
+      initialChunkBytes: number;
+    }
+  | {
+      kind: 'media';
+      totalBytes: number;
+      version: string;
+      mimeType: string;
     }
   | { kind: 'absent' }
   | { kind: 'changed' }
@@ -205,6 +221,21 @@ export function createHost(application: UiHost) {
   const hasExportNoteDocument =
     typeof (nativeHost as unknown as { exportNoteDocument?: unknown }).exportNoteDocument ===
     'function';
+  const hasExportMessageText =
+    typeof (nativeHost as unknown as { exportMessageText?: unknown }).exportMessageText ===
+    'function';
+  const hasExportMessageImage =
+    typeof (nativeHost as unknown as { exportMessageImage?: unknown }).exportMessageImage ===
+    'function';
+  const hasPdfViewerUrl =
+    typeof (nativeHost as unknown as { pdfViewerUrl?: unknown }).pdfViewerUrl === 'function';
+  const hasPdfViewerOrigin =
+    typeof (nativeHost as unknown as { pdfViewerOrigin?: unknown }).pdfViewerOrigin === 'function';
+  const hasOpenMediaViewer =
+    typeof (nativeHost as unknown as { openMediaViewer?: unknown }).openMediaViewer === 'function';
+  const hasCloseMediaViewer =
+    typeof (nativeHost as unknown as { closeMediaViewer?: unknown }).closeMediaViewer ===
+    'function';
 
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
@@ -246,6 +277,42 @@ export function createHost(application: UiHost) {
             }
           ).exportNoteDocument(format, suggestedTitle, html)
       : undefined,
+    exportMessageText: hasExportMessageText
+      ? (format: 'md' | 'txt', suggestedTitle: string, content: string) =>
+          (
+            nativeHost as unknown as {
+              exportMessageText(
+                format: 'md' | 'txt',
+                suggestedTitle: string,
+                content: string,
+              ): Promise<{
+                saved: boolean;
+                path?: string;
+                mode?: string;
+              }>;
+            }
+          ).exportMessageText(format, suggestedTitle, content)
+      : undefined,
+    exportMessageImage: hasExportMessageImage
+      ? (mode: 'save' | 'copy', suggestedTitle: string, html: string) =>
+          (
+            nativeHost as unknown as {
+              exportMessageImage(
+                mode: 'save' | 'copy',
+                suggestedTitle: string,
+                html: string,
+              ): Promise<{
+                saved?: boolean;
+                copied?: boolean;
+                path?: string;
+                openedFallback?: boolean;
+                browserUnavailable?: boolean;
+                truncated?: boolean;
+                mode?: string;
+              }>;
+            }
+          ).exportMessageImage(mode, suggestedTitle, html)
+      : undefined,
     markdownSource,
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
       nativeHost.revealWorkspaceFile(sessionId, path),
@@ -255,27 +322,84 @@ export function createHost(application: UiHost) {
             nativeHost.openWorkspaceFile(sessionId, path)
         : undefined,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
+    pdfViewerUrl: hasPdfViewerUrl
+      ? () => (nativeHost as unknown as { pdfViewerUrl(): Promise<string> }).pdfViewerUrl()
+      : undefined,
+    pdfViewerOrigin: hasPdfViewerOrigin
+      ? () => (nativeHost as unknown as { pdfViewerOrigin(): Promise<string> }).pdfViewerOrigin()
+      : undefined,
+    openMediaViewer: hasOpenMediaViewer
+      ? (request: MediaViewerRequest) =>
+          (
+            nativeHost as unknown as {
+              openMediaViewer(req: MediaViewerRequest): Promise<{ token: string; url: string }>;
+            }
+          ).openMediaViewer(request)
+      : undefined,
+    closeMediaViewer: hasCloseMediaViewer
+      ? (token: string) =>
+          (
+            nativeHost as unknown as {
+              closeMediaViewer(token: string): Promise<void>;
+            }
+          ).closeMediaViewer(token)
+      : undefined,
     async openLink(target: string, sessionId: string) {
-      const source = await markdownSource(sessionId, target);
-      if (source.kind === 'remote') {
-        await nativeHost.openBrowser(source.uri);
+      const link = nativeHost.markdownLink(target);
+      if (link.kind === 'attachment') {
+        const descriptor = await query('agent', 'attachmentDescriptor', {
+          sessionId,
+          id: link.id,
+        });
+        if (descriptor?.isImage) {
+          const read = { sessionId, source: { kind: 'artifact' as const, id: link.id }, offset: 0 };
+          let uri = nativeHost.assetUri(immutableAsset('attachment-image', read));
+          if (nativeResolveImageUri && uri.startsWith('asset:/attachment-image/')) {
+            uri = await nativeResolveImageUri(uri);
+          }
+          return { kind: 'image' as const, uri };
+        }
+        const title = descriptor?.name?.trim() || link.id;
+        return {
+          kind: 'file' as const,
+          path: { attachment: { kind: 'artifact' as const, id: link.id } } as Input<
+            'agent',
+            'readFile'
+          >['path'],
+          title,
+          line: undefined,
+          endLine: undefined,
+          column: undefined,
+        };
+      }
+      if (link.kind === 'remote') {
+        const safeImage = parseSafeRemoteImageUrl(link.uri);
+        if (safeImage) {
+          const uri = nativeHost.assetUri(
+            immutableAsset('remote-image', { sessionId, url: safeImage.url }),
+          );
+          return {
+            kind: 'remote-image' as const,
+            uri,
+            externalUrl: safeImage.url,
+            title: safeImage.filename,
+            hostname: safeImage.hostname,
+          };
+        }
+        await nativeHost.openBrowser(link.uri);
         return null;
       }
-      if (source.kind === 'image') {
-        if (
-          nativeResolveImageUri &&
-          (source.uri.startsWith('asset:/tool-image/') ||
-            source.uri.startsWith('asset:/attachment-image/'))
-        ) {
-          source.uri = await nativeResolveImageUri(source.uri);
-        }
-        return source;
-      }
+      const path = await query('agent', 'resolveFileLink', {
+        sessionId,
+        pathBytes: link.pathBytes,
+      });
       return {
-        path: source.path,
-        line: source.line ?? undefined,
-        endLine: source.endLine ?? undefined,
-        column: source.column ?? undefined,
+        kind: 'file' as const,
+        path,
+        title: undefined,
+        line: link.line ?? undefined,
+        endLine: link.endLine ?? undefined,
+        column: link.column ?? undefined,
       };
     },
     query,
@@ -287,6 +411,9 @@ export function createHost(application: UiHost) {
     },
     get localFolderPicker() {
       return nativeHost.localFolderPicker;
+    },
+    get wslDistro() {
+      return nativeHost.wslDistro ?? null;
     },
     desktopPermissionSettings: () =>
       nativeHost.desktopPermissionSettings() as Promise<
@@ -345,6 +472,9 @@ export function createHost(application: UiHost) {
     },
     beginControl: (method: string, input: unknown) =>
       nativeHost.beginControl(method, input) as Promise<OriginalMutation>,
+    async mutation(endpoint: string, method: string, input: unknown) {
+      return attempt(await nativeHost.mutation(endpoint, method, input));
+    },
     async settingsMutation(
       endpoint: string,
       method: string,
@@ -374,6 +504,18 @@ export function createHost(application: UiHost) {
     [Symbol.for('maka.hostIdentity')]: uiHost,
   };
 }
+
+export type MediaViewerRequest =
+  | {
+      kind: 'file';
+      sessionId: string;
+      path: Input<'agent', 'readFileRange'>['path'];
+    }
+  | {
+      kind: 'attachment';
+      sessionId: string;
+      source: Input<'agent', 'attachmentImage'>['source'];
+    };
 
 export type Host = ReturnType<typeof createHost>;
 export async function searchSessions(

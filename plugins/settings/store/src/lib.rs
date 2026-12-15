@@ -20,14 +20,17 @@
 //! Root-owned connection catalog and credential vault. These are control
 //! authorities, never model history, and their public revisions are independent.
 pub mod access;
+pub mod bootstrap_export;
 mod catalog;
 mod changes;
+pub mod channel_media;
+pub mod channels;
 pub mod connection_summaries;
 pub mod connection_test;
 mod database;
 mod effect_snapshot;
 mod mcp_trust;
-pub use effect_snapshot::{ConnectionObservation, UsageObservation};
+pub use effect_snapshot::{ConnectionObservation, UsageFingerprint, UsageObservation};
 pub use mcp_trust::ProjectMcpDecision;
 pub mod model_catalog;
 pub mod model_fetch;
@@ -44,7 +47,7 @@ pub mod public_catalog;
 pub mod remote_access;
 mod vault;
 
-use maka_event_log::{StoreError, connection::OwnedConnection, root::RootOwner};
+use maka_event_log::{StoreError, connection::SharedConnectionLease, root::RootOwner};
 use rusqlite::Connection;
 use std::sync::{
     Arc, Weak,
@@ -89,25 +92,43 @@ pub(crate) enum TransactionMode {
 }
 
 pub struct ConfigurationStore {
-    connection: OwnedConnection,
+    connection: SharedConnectionLease,
     owner: Weak<RootOwner>,
     change_revision: Arc<AtomicU64>,
+    runtime_policy_revision: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl ConfigurationStore {
     pub async fn for_root(owner: Arc<RootOwner>) -> Result<Self> {
         owner.validate_current()?;
         let signal_owner = Arc::downgrade(&owner);
-        let connection = database::open(owner).await?;
+        let change_revision = owner.configuration_change_revision();
+        let runtime_policy_revision = owner.runtime_policy_revision();
+        let slot = owner.configuration_connection_slot();
+        let connection = slot.acquire(|| database::open(owner)).await?;
         Ok(Self {
             connection,
             owner: signal_owner,
-            change_revision: Arc::new(AtomicU64::new(0)),
+            change_revision,
+            runtime_policy_revision,
         })
     }
 
     pub fn change_revision(&self) -> u64 {
         self.change_revision.load(Ordering::Acquire)
+    }
+
+    /// Subscribe to in-memory notifications published whenever runtime_policy commits a new revision.
+    pub fn subscribe_runtime_policy(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.runtime_policy_revision.subscribe()
+    }
+
+    pub(crate) fn notify_runtime_policy_revision(&self, revision: u64) {
+        self.runtime_policy_revision.send_replace(revision);
+    }
+
+    pub fn subscribe_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.owner.upgrade().map(|owner| owner.control_changes())
     }
 
     pub(crate) async fn transaction<T: Send + 'static>(

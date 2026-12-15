@@ -174,9 +174,7 @@ impl ShaderView {
     pub fn set_slot(&mut self, _slot: u16, _value: AnimationValue) {}
 
     /// Does nothing.
-    pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) -> SizeChange {
-        SizeChange::Unchanged
-    }
+    pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) {}
 
     /// Does nothing.
     #[doc(hidden)]
@@ -224,6 +222,27 @@ impl ShaderView {
     #[cfg(any(target_vendor = "apple", windows))]
     pub fn show_on_surfaces(&mut self, _on: bool) {}
 
+    /// `false`: there are no frames, so none go to `window`.
+    ///
+    /// # Safety
+    ///
+    /// The real view's contract: `window` must stay valid until it is
+    /// replaced or the view dropped (this one never uses it).
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        _renderer: &Renderer,
+        _window: Option<std::ptr::NonNull<std::ffi::c_void>>,
+    ) -> bool {
+        false
+    }
+
+    /// `false`: there are no frames.
+    #[cfg(target_os = "android")]
+    pub fn on_window(&self) -> bool {
+        false
+    }
+
     /// `None`: there are no frames.
     #[cfg(windows)]
     pub fn surface(&self) -> Option<SharedTexture> {
@@ -243,6 +262,21 @@ impl ShaderView {
 
     /// `false`: there are no frames.
     pub fn render(&mut self, _renderer: &Renderer, _now: Instant) -> bool {
+        false
+    }
+
+    /// None: there are no frames.
+    pub fn take_first_frame(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// No frame and no pipeline refusal: there is no renderer.
+    pub fn render_with_refusal(
+        &mut self,
+        _renderer: &Renderer,
+        _now: Instant,
+        _refused: &mut dyn FnMut(u64),
+    ) -> bool {
         false
     }
 }

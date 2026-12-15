@@ -189,7 +189,7 @@ fn typed(
 }
 
 /// `VK_PROCESSKEY`: a key the input method took.
-const VK_PROCESSKEY: u16 = 0xE5;
+pub(crate) const VK_PROCESSKEY: u16 = 0xE5;
 
 /// The text of a `WM_CHAR`'s UTF-16 unit: none for a control character
 /// (Ctrl+A's 0x01, Return) or half of a surrogate pair (a character
@@ -249,10 +249,27 @@ fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
         cmd: m.meta,
         alt_graph: false,
     };
-    Some(Keystroke {
-        modifiers,
-        key: key_of(event.vk)?,
-    })
+    virtual_keystroke(event.vk, modifiers)
+}
+
+/// The keystroke of virtual key code `vk` with `modifiers` held, as a
+/// binding names it. Bindings name keys by the US layout's characters, so
+/// a character typed with Shift there is `shift+` its key: the keypad's
+/// `+` and `*` are `shift+=` and `shift+8`, as on the main keyboard
+/// (`"+"` is no valid binding).
+pub(crate) fn virtual_keystroke(vk: u16, mut modifiers: Modifiers) -> Option<Keystroke> {
+    let key = match key_of(vk)? {
+        Key::Char('+') => {
+            modifiers.shift = true;
+            Key::Char('=')
+        }
+        Key::Char('*') => {
+            modifiers.shift = true;
+            Key::Char('8')
+        }
+        key => key,
+    };
+    Some(Keystroke { modifiers, key })
 }
 
 /// The key of virtual key code `vk` (`VK_*`).
@@ -271,6 +288,21 @@ mod tests {
         assert_eq!(super::key_of(0x74), Some(Key::F(5)));
         assert_eq!(super::key_of(0xBF), Some(Key::Char('/')));
         assert_eq!(super::key_of(0x10), None);
+    }
+
+    /// The keypad's operators match the bindings the main keyboard's
+    /// characters do: `+` is `shift+=`, `*` is `shift+8`, and `-`, `/`
+    /// and `.` are themselves (#4408).
+    #[test]
+    fn keypad_operators_match_their_bindings() {
+        use nsh_core::keymap::{Keystroke, Modifiers};
+        let stroke = |vk| super::virtual_keystroke(vk, Modifiers::default());
+        let parse = |s| Some(Keystroke::parse_with(s, false).unwrap());
+        assert_eq!(stroke(0x6B), parse("shift+="));
+        assert_eq!(stroke(0x6A), parse("shift+8"));
+        assert_eq!(stroke(0x6D), parse("-"));
+        assert_eq!(stroke(0x6F), parse("/"));
+        assert_eq!(stroke(0x6E), parse("."));
     }
 
     /// A `WM_CHAR` unit's text keeps its case and layout; control

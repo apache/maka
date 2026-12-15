@@ -18,6 +18,15 @@
  */
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        let source = "src/attachments/document_scan.m";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .compile("maka_document_scan");
+        println!("cargo:rustc-link-lib=framework=VisionKit");
+    }
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output"));
     let crate_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo = crate_dir
@@ -36,7 +45,10 @@ fn main() {
             &output.join(name),
             Some(repo),
             &compiler,
-            vec![nsh_system_controls::registry().into()],
+            vec![
+                nsh_system_controls::registry().into(),
+                nsh_extra::registry().into(),
+            ],
         )
         .unwrap_or_else(|error| panic!("bundle {entry}: {error}"));
         for input in &module.inputs {

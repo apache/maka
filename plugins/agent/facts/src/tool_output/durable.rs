@@ -52,6 +52,7 @@ pub enum ProjectionPart {
     Text { text: String },
     Artifact { image: ImageOutput },
     Audio { audio: super::AudioOutput },
+    Video { video: super::VideoOutput },
 }
 
 impl ProjectionPart {
@@ -59,6 +60,7 @@ impl ProjectionPart {
         match self {
             Self::Artifact { image } => Some((&image.reference, &image.mime_type)),
             Self::Audio { audio } => Some((&audio.reference, &audio.mime_type)),
+            Self::Video { video } => Some((&video.reference, &video.mime_type)),
             Self::Text { .. } => None,
         }
     }
@@ -66,6 +68,7 @@ impl ProjectionPart {
         match self {
             Self::Artifact { image } => Some(&mut image.reference),
             Self::Audio { audio } => Some(&mut audio.reference),
+            Self::Video { video } => Some(&mut video.reference),
             Self::Text { .. } => None,
         }
     }
@@ -125,6 +128,32 @@ pub(crate) fn freeze(
                             text: "Image read successfully.".into(),
                         },
                         ProjectionPart::Artifact { image },
+                    ],
+                },
+                Vec::new(),
+            )
+        }),
+        ToolOutput::Audio(audio) => checked_audio(audio, &execution.session_id).map(|audio| {
+            (
+                DurableToolProjection::Content {
+                    parts: vec![
+                        ProjectionPart::Text {
+                            text: "Audio read successfully.".into(),
+                        },
+                        ProjectionPart::Audio { audio },
+                    ],
+                },
+                Vec::new(),
+            )
+        }),
+        ToolOutput::Video(video) => checked_video(video, &execution.session_id).map(|video| {
+            (
+                DurableToolProjection::Content {
+                    parts: vec![
+                        ProjectionPart::Text {
+                            text: "Video read successfully.".into(),
+                        },
+                        ProjectionPart::Video { video },
                     ],
                 },
                 Vec::new(),
@@ -207,9 +236,10 @@ impl DurableToolProjection {
                             checked_image(image, session).as_ref() == Some(image)
                         }
                         ProjectionPart::Audio { audio } => {
-                            super::audio::valid_mime(&audio.mime_type)
-                                && matches!(&audio.reference, StorageRef::SessionFile { session_id, relative_path }
-                                    if session_id == session && crate::interaction::entity_id(relative_path).is_ok())
+                            checked_audio(audio, session).as_ref() == Some(audio)
+                        }
+                        ProjectionPart::Video { video } => {
+                            checked_video(video, session).as_ref() == Some(video)
                         }
                     })
             }
@@ -220,6 +250,48 @@ impl DurableToolProjection {
         }
         Ok(())
     }
+}
+
+pub(super) fn checked_audio(
+    audio: &super::AudioOutput,
+    session: &str,
+) -> Option<super::AudioOutput> {
+    let StorageRef::SessionFile {
+        session_id,
+        relative_path,
+    } = &audio.reference
+    else {
+        return None;
+    };
+    if session_id != session || crate::interaction::entity_id(relative_path).is_err() {
+        return None;
+    }
+    let mime = crate::attachment::normalize_media_mime(&audio.mime_type);
+    super::audio::valid_mime(&mime).then(|| super::AudioOutput {
+        mime_type: mime,
+        reference: audio.reference.clone(),
+    })
+}
+
+pub(super) fn checked_video(
+    video: &super::VideoOutput,
+    session: &str,
+) -> Option<super::VideoOutput> {
+    let StorageRef::SessionFile {
+        session_id,
+        relative_path,
+    } = &video.reference
+    else {
+        return None;
+    };
+    if session_id != session || crate::interaction::entity_id(relative_path).is_err() {
+        return None;
+    }
+    let mime = crate::attachment::normalize_media_mime(&video.mime_type);
+    super::audio::valid_video_mime(&mime).then(|| super::VideoOutput {
+        mime_type: mime,
+        reference: video.reference.clone(),
+    })
 }
 
 pub(super) fn checked_image(image: &ImageOutput, session: &str) -> Option<ImageOutput> {

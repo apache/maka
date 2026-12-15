@@ -26,16 +26,27 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import localeManifest from '../../locales.manifest.json' with { type: 'json' };
+import canvas from '../../products/maka/ios-shell/app/theme/canvas.json' with { type: 'json' };
 import { cargoBuild } from './cargo.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const executable = 'maka-ios-shell';
-const legalResources = ['LICENSE', 'NOTICE'];
+const legalResources = [
+  ['LICENSE', 'LICENSE'],
+  ['NOTICE', 'NOTICE'],
+  ['third-party/nsh/crates/nsh-base/fonts/katex.LICENSE.txt', 'katex.LICENSE.txt'],
+];
 const ipaName = 'Maka-ios-arm64.ipa';
 const minimumOS = '15.0';
+const launchScreen = { UIColorName: 'LaunchBackground', UIImageName: 'LaunchMark' };
 const localizedUsageDescriptions = {
   NSLocalNetworkUsageDescription: 'Connect to your Maka Host and discover a direct connection.',
-  NSCameraUsageDescription: 'Scan a QR code to pair with your Maka Host.',
+  NSMicrophoneUsageDescription:
+    'Dictate chat messages and record sound for videos you take in chat.',
+  NSSpeechRecognitionUsageDescription: 'Turn speech into editable message text on this device.',
+  NSPhotoLibraryAddUsageDescription: 'Save photos and videos you choose to your photo library.',
+  NSCameraUsageDescription:
+    'Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.',
 };
 const targets = {
   ios: {
@@ -174,7 +185,7 @@ export function appInfo({ platform, bundleId, appVersion, buildNumber }) {
     UIDeviceFamily: [1, 2],
     MinimumOSVersion: minimumOS,
     UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false },
-    UILaunchScreen: {},
+    UILaunchScreen: launchScreen,
     CADisableMinimumFrameDurationOnPhone: true,
     CFBundleURLTypes: [
       {
@@ -268,7 +279,7 @@ async function signApp(app, signing, bundleId, staging) {
 
 export function validateIpa(path) {
   const entries = new Set(command('unzip', ['-Z1', path]).trimEnd().split('\n'));
-  for (const file of ['Info.plist', executable, ...legalResources]) {
+  for (const file of ['Info.plist', executable, ...legalResources.map(([, dest]) => dest)]) {
     const entry = `Payload/Maka.app/${file}`;
     if (!entries.has(entry)) throw new Error(`IPA missing ${entry}`);
   }
@@ -463,13 +474,73 @@ export async function stageLocalizations(app) {
   }
 }
 
-async function stageApp(app, binary, settings) {
+async function compileLaunchScreen(app, platform) {
+  const catalog = join(app, 'Launch.xcassets');
+  const colors = join(catalog, launchScreen.UIColorName + '.colorset');
+  const images = join(catalog, launchScreen.UIImageName + '.imageset');
+  await mkdir(colors, { recursive: true });
+  await mkdir(images);
+  const info = { author: 'maka', version: 1 };
+  const color = (hex) => ({
+    'color-space': 'srgb',
+    components: {
+      red: '0x' + hex.slice(1, 3),
+      green: '0x' + hex.slice(3, 5),
+      blue: '0x' + hex.slice(5, 7),
+      alpha: '1.000',
+    },
+  });
+  await writeFile(
+    join(colors, 'Contents.json'),
+    JSON.stringify({
+      info,
+      colors: [
+        { idiom: 'universal', color: color(canvas.light) },
+        {
+          idiom: 'universal',
+          appearances: [{ appearance: 'luminosity', value: 'dark' }],
+          color: color(canvas.dark),
+        },
+      ],
+    }),
+  );
+  const variants = [2, 3].map((scale) => {
+    const filename = `mark@${scale}x.png`;
+    command('sips', [
+      '-Z',
+      String(80 * scale),
+      join(root, 'assets/logo.png'),
+      '--out',
+      join(images, filename),
+    ]);
+    return { idiom: 'universal', scale: `${scale}x`, filename };
+  });
+  await writeFile(join(images, 'Contents.json'), JSON.stringify({ info, images: variants }));
+  command('xcrun', [
+    'actool',
+    '--compile',
+    app,
+    '--platform',
+    platform.toLowerCase(),
+    '--minimum-deployment-target',
+    minimumOS,
+    '--target-device',
+    'iphone',
+    '--target-device',
+    'ipad',
+    catalog,
+  ]);
+  await rm(catalog, { recursive: true });
+}
+
+export async function stageApp(app, binary, settings) {
   await mkdir(app, { recursive: true });
   await copyFile(binary, join(app, executable));
   await chmod(join(app, executable), 0o755);
-  for (const file of legalResources) await copyFile(join(root, file), join(app, file));
+  for (const [source, dest] of legalResources) await copyFile(join(root, source), join(app, dest));
   await writeFile(join(app, 'Info.plist'), plist(appInfo(settings)));
   await stageLocalizations(app);
+  await compileLaunchScreen(app, settings.platform);
   for (const [name, png] of appIcons(await readFile(join(root, 'assets/logo.png'))))
     await writeFile(join(app, name), png);
   command('plutil', ['-lint', join(app, 'Info.plist')]);

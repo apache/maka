@@ -125,16 +125,26 @@ pub(super) async fn run(
     membership: &crate::server::Membership,
     stop: &CancellationToken,
 ) {
+    let fallback_key = client.server_url();
     let state_key = membership
         .config_sync_key
         .as_deref()
-        .unwrap_or(client.server_url());
+        .unwrap_or(fallback_key.as_str());
     let token = membership.host_token.as_str();
     let root = host.root_owner();
     let path = root.canonical_path().join(maka_skills::SHARED_CONFIG_STATE);
     let mut state = loop {
         match read::<AdoptionState>(&path).await {
-            Ok(Some(existing)) if existing.server_url == state_key => break existing,
+            Ok(Some(existing))
+                if existing.server_url == state_key
+                    || (membership.config_sync_key.is_none()
+                        && membership
+                            .server_urls
+                            .iter()
+                            .any(|url| url == &existing.server_url)) =>
+            {
+                break existing;
+            }
             Ok(previous) => {
                 let fresh = AdoptionState {
                     server_url: state_key.to_owned(),
@@ -284,7 +294,7 @@ async fn adopt(
             || !config.model_aliases.is_empty()
             || !config.presets.is_empty()
         {
-            let client = client.insert(Client::connect(socket, Some(host.epoch())).await?);
+            let client = client.insert(Client::connect_internal(socket, host.epoch()).await?);
             adopt_catalog(&store, client, provider_catalog, config, &mut undo).await?;
         }
         let policy_revision = if policy_changed {

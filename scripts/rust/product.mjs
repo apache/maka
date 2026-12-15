@@ -67,7 +67,14 @@ export async function productTests(root = repository) {
     if (error?.code !== 'ENOENT') throw error;
     bundleDirPresent = false;
   }
-  const pluginTests = globSync(['plugins/**/*.test.mjs'], { cwd: root })
+  const pluginTests = globSync(
+    [
+      'packages/plugin-sdk/tests/*.test.mjs',
+      'plugins/**/*.test.mjs',
+      'products/maka/workbench/tests/*.test.mjs',
+    ],
+    { cwd: root },
+  )
     .map((path) => path.replaceAll('\\', '/'))
     .sort();
   const tests = [...bundleTests, ...pluginTests];

@@ -134,7 +134,7 @@ pub struct Stream {
     prose: Prose,
     pending_annotations: Vec<UrlCitation>,
     finish: Option<(Stop, Option<String>)>,
-    usage: Option<(Usage, Value)>,
+    usage: Option<Usage>,
     pending: Vec<(f64, ToolDelta)>,
     forwarded: HashSet<String>,
     reported: response::ReportedCalls,
@@ -239,7 +239,7 @@ impl Stream {
                 self.metadata_emitted = true;
             }
             if let Some(usage) = envelope.usage {
-                self.usage = Some((usage, raw["usage"].clone()));
+                self.usage = Some(usage);
             }
 
             let Some(choice) = envelope.choices.into_iter().next() else {
@@ -376,14 +376,8 @@ impl Stream {
         events.push(Event::Finish(Finish {
             reason,
             raw_reason,
-            extensions: response::extensions(
-                self.usage.as_ref().map(|(usage, _)| usage),
-                &self.namespace,
-            ),
-            usage: self
-                .usage
-                .take()
-                .map(|(usage, raw)| usage.normalized(raw, Some(reason))),
+            extensions: response::extensions(self.usage.as_ref(), &self.namespace),
+            usage: self.usage.take().map(|usage| usage.normalized()),
         }));
         Ok(events)
     }

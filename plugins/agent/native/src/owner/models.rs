@@ -131,18 +131,28 @@ impl Owner {
                 .and_then(Value::as_str)
                 != Some("unauthenticated")
             {
-                let native = runtime_id
-                    .parse::<maka_agent_api::executor::NativeRuntime>()
-                    .map_err(|error| {
-                        ExecutorError::Provider(format!("agent_external_catalog_invalid: {error}"))
-                    })?;
+                let (source_name, label) = if let Ok(native) =
+                    runtime_id.parse::<maka_agent_api::executor::NativeRuntime>()
+                {
+                    (
+                        format!("Native CLI · {}", native.name()),
+                        format!("{} · native default", native.name()),
+                    )
+                } else {
+                    let name = runtime
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(runtime_id);
+                    (format!("ACP · {name}"), format!("{name} · default"))
+                };
                 choices.push(ModelChoice {
                     provider_id: None,
                     service_tiers: Vec::new(),
                     selection: external_selection(runtime_id, None, None),
                     aliases: Vec::new(),
-                    source_name: format!("Native CLI · {}", native.name()),
-                    label: format!("{} · native default", native.name()),
+                    source_name,
+                    label,
                     thinking_levels: vec![],
                     default_thinking_level: None,
                 });
@@ -197,7 +207,19 @@ impl Owner {
                             ExecutorError::Provider("agent_external_catalog_invalid".into())
                         })?
                         .unwrap_or_default(),
-                    source_name: format!("Native CLI · {runtime_id}"),
+                    source_name: if runtime_id
+                        .parse::<maka_agent_api::executor::NativeRuntime>()
+                        .is_ok()
+                    {
+                        format!("Native CLI · {runtime_id}")
+                    } else {
+                        let name = runtime
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(runtime_id);
+                        format!("ACP · {name}")
+                    },
                     label: model
                         .get("displayName")
                         .and_then(Value::as_str)
@@ -214,12 +236,9 @@ impl Owner {
         Ok((choices, refreshing, discovery_failed))
     }
     pub(super) async fn external_cwd(&self) -> Result<Option<String>, String> {
-        let DirectoryPage::Roots { roots } = workspace::query(
-            self.workspace_roots.clone(),
-            Directories::Roots,
-            self.home.as_deref(),
-        )
-        .await?
+        let excluded = self.private_exclusions()?;
+        let DirectoryPage::Roots { roots } =
+            workspace::browse(Directories::Roots, self.home.as_deref(), excluded).await?
         else {
             unreachable!("roots query")
         };

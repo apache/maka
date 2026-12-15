@@ -4,15 +4,20 @@
 //! `data-filled`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use nsh_base::{OtpInputCompleteEvent, OtpInputValidationType, input, otp_input};
+use nsh_base::{
+    OtpInput, OtpInputApi, OtpInputCompleteEvent, OtpInputValidationType, input, otp_input,
+};
 use nsh_core::{
     AutoFill, Color, Command, EventKind, EventPayload, MountItem, NodeId, PasteEvent, PayloadValue,
-    Size, platform::Os, prelude::*,
+    Size,
+    animation::{AnimationId, AnimationOp},
+    platform::Os,
+    prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -659,4 +664,308 @@ fn its_help_line_is_read_on_the_field() {
     );
     // The field under the cells takes the focus, not the cells' row.
     assert_eq!(screen.accessibility_described_by("id:code"), Ok(None));
+}
+
+/// The color disabled-guard tests give the caret view via `caretClass`.
+const CARET: Color = Color(0x0202_02ff);
+
+/// What [`start_tracking`] observes on a single `OtpInput`.
+#[derive(Default)]
+struct OtpState {
+    field: Option<NodeId>,
+    carets: HashMap<NodeId, bool>,
+    active_blinks: HashSet<AnimationId>,
+    focus_commands: usize,
+    input_values: Vec<String>,
+}
+
+/// [`start`], observing the OTP field, its caret view, blink animation,
+/// focus commands, and restored input values.
+fn start_tracking<C: Component<Props = ()>>() -> (Headless, Arc<Mutex<OtpState>>) {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
+    })
+    .unwrap();
+    let state = Arc::new(Mutex::new(OtpState::default()));
+    let seen = state.clone();
+    app.observe(move |_, batch| {
+        let mut seen = seen.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Input { id, config } if config.auto_fill == AutoFill::OneTimeCode => {
+                    seen.field = Some(*id);
+                }
+                MountItem::ViewStyle { id, style } => {
+                    seen.carets.insert(*id, style.background_color == CARET);
+                }
+                MountItem::Delete { id } => {
+                    seen.carets.remove(id);
+                }
+                MountItem::Animation(AnimationOp::StartComposite { animation, .. }) => {
+                    seen.active_blinks.insert(*animation);
+                }
+                MountItem::Animation(AnimationOp::StopAnimation { animation }) => {
+                    seen.active_blinks.remove(animation);
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::Focus,
+                } if seen.field == Some(*id) => {
+                    seen.focus_commands += 1;
+                }
+                MountItem::InputValue { id, text, .. } if seen.field == Some(*id) => {
+                    seen.input_values.push(text.clone());
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    (app, state)
+}
+
+fn caret_count(state: &Mutex<OtpState>) -> usize {
+    state
+        .lock()
+        .unwrap()
+        .carets
+        .values()
+        .filter(|is_caret| **is_caret)
+        .count()
+}
+
+fn blink_count(state: &Mutex<OtpState>) -> usize {
+    state.lock().unwrap().active_blinks.len()
+}
+
+/// A statically disabled OTP input with a ref focus button and event log.
+#[component]
+fn StaticDisabled() -> impl IntoElement {
+    let log = Log::new();
+    let otp_ref = component_ref::<OtpInput>();
+    view()
+        .child(
+            view().test_id("otp").child(
+                sized(otp_input())
+                    .length(4u32)
+                    .disabled(true)
+                    .default_value("12")
+                    .accessibility_label("Code")
+                    .caret_class("w-[2px] h-[20px] bg-[#020202]")
+                    .on_change(move |v: &SharedString| log.change(v))
+                    .on_complete(move |e: &OtpInputCompleteEvent| log.complete(e))
+                    .on_focus(move || log.focus.update(|f| f.0 += 1))
+                    .on_blur(move || log.focus.update(|f| f.1 += 1))
+                    .component_ref(&otp_ref),
+            ),
+        )
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(30.0))
+                .on_press(move || {
+                    if let Some(api) = otp_ref.api::<OtpInputApi>() {
+                        api.focus();
+                    }
+                })
+                .child(text("RefFocus")),
+        )
+        .child(log.view())
+}
+
+/// An OTP input whose `disabled` prop toggles dynamically, with a ref focus
+/// button and event log.
+#[component]
+fn DynamicDisabled() -> impl IntoElement {
+    let log = Log::new();
+    let disabled = signal(false);
+    let otp_ref = component_ref::<OtpInput>();
+    view()
+        .child(
+            view().test_id("otp").child(
+                sized(otp_input())
+                    .length(4u32)
+                    .disabled(move || disabled.get())
+                    .accessibility_label("Code")
+                    .caret_class("w-[2px] h-[20px] bg-[#020202]")
+                    .on_change(move |v: &SharedString| log.change(v))
+                    .on_complete(move |e: &OtpInputCompleteEvent| log.complete(e))
+                    .on_focus(move || log.focus.update(|f| f.0 += 1))
+                    .on_blur(move || log.focus.update(|f| f.1 += 1))
+                    .component_ref(&otp_ref),
+            ),
+        )
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(30.0))
+                .on_press(move || {
+                    if let Some(api) = otp_ref.api::<OtpInputApi>() {
+                        api.focus();
+                    }
+                })
+                .child(text("RefFocus")),
+        )
+        .child(
+            view()
+                .test_id("toggle")
+                .size(px(30.0))
+                .on_press(move || disabled.update(|d| *d = !*d))
+                .child(text("ToggleDisabled")),
+        )
+        .child(log.view())
+}
+
+#[test]
+fn disabled_otp_input_blocks_ref_focus_edits_and_caret() {
+    let (mut app, state) = start_tracking::<StaticDisabled>();
+    assert!(!app.screen().enabled("label:Code").unwrap());
+    assert!(app.shows("1") && app.shows("2"));
+    assert_eq!(field(&mut app, "id:otp"), "12");
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+
+    // Focusing through the ref does not send Command::Focus, show the caret,
+    // or start blinking.
+    app.press("id:focus").unwrap();
+    app.settle();
+    assert_eq!(state.lock().unwrap().focus_commands, 0);
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+    see(&mut app, "Focus 0 Blur 0");
+
+    // Typing and pasting are rejected by the read-only field.
+    assert!(app.type_text("id:otp", "34").is_err());
+    assert!(app.paste("id:otp", &PasteEvent::new("5678")).is_err());
+    assert_eq!(field(&mut app, "id:otp"), "12");
+    see(&mut app, "Changes []");
+    see(&mut app, "Completes []");
+    see(&mut app, "Focus 0 Blur 0");
+
+    // Even if native focus or text-change events arrive while disabled,
+    // state stays intact, no events fire, and the hidden field is restored.
+    let field_id = state.lock().unwrap().field.expect("the otp field");
+    app.engine()
+        .control()
+        .dispatch_event(field_id, EventKind::Focus, EventPayload::None);
+    app.settle();
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+    see(&mut app, "Focus 0 Blur 0");
+
+    state.lock().unwrap().input_values.clear();
+    app.engine().control().dispatch_event(
+        field_id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "1234".into(),
+            count: 1,
+        },
+    );
+    assert_eq!(field(&mut app, "id:otp"), "12");
+    assert_eq!(state.lock().unwrap().input_values, ["12"]);
+    assert!(!app.shows("3") && !app.shows("4"));
+    see(&mut app, "Changes []");
+    see(&mut app, "Completes []");
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+}
+
+#[test]
+fn toggling_disabled_hides_caret_stops_blink_and_restores_editing() {
+    let (mut app, state) = start_tracking::<DynamicDisabled>();
+    let field_id = state.lock().unwrap().field.expect("the otp field");
+
+    // Focus through the ref while enabled: caret shows and blinks.
+    app.press("id:focus").unwrap();
+    see(&mut app, "Focus 1 Blur 0");
+    assert_eq!(state.lock().unwrap().focus_commands, 1);
+    assert_eq!(caret_count(&state), 1);
+    assert_eq!(blink_count(&state), 1);
+
+    app.type_text("id:otp", "12").unwrap();
+    see(&mut app, "Changes [1,12]");
+    assert_eq!(field(&mut app, "id:otp"), "12");
+    assert_eq!(caret_count(&state), 1);
+    assert_eq!(blink_count(&state), 1);
+
+    // Disable while focused: blur fires once, caret hides, blink stops.
+    app.press("id:toggle").unwrap();
+    see(&mut app, "Focus 1 Blur 1");
+    app.settle();
+    see(&mut app, "Focus 1 Blur 1");
+    assert!(!app.screen().enabled("label:Code").unwrap());
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+
+    // While disabled: ref.focus(), typing, and stray native events are blocked.
+    app.press("id:focus").unwrap();
+    app.settle();
+    assert_eq!(state.lock().unwrap().focus_commands, 1);
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+    see(&mut app, "Focus 1 Blur 1");
+
+    assert!(app.type_text("id:otp", "34").is_err());
+    app.engine()
+        .control()
+        .dispatch_event(field_id, EventKind::Focus, EventPayload::None);
+    app.settle();
+    see(&mut app, "Focus 1 Blur 1");
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+
+    state.lock().unwrap().input_values.clear();
+    app.engine().control().dispatch_event(
+        field_id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "1234".into(),
+            count: 2,
+        },
+    );
+    assert_eq!(field(&mut app, "id:otp"), "12");
+    assert_eq!(state.lock().unwrap().input_values, ["12"]);
+    assert!(!app.shows("3") && !app.shows("4"));
+    see(&mut app, "Changes [1,12]");
+    see(&mut app, "Completes []");
+
+    // Re-enable: remains unfocused until focused again.
+    app.press("id:toggle").unwrap();
+    app.settle();
+    assert!(app.screen().enabled("label:Code").unwrap());
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+    see(&mut app, "Focus 1 Blur 1");
+
+    // Even when a platform does not echo a native Blur event on disable,
+    // toggling disabled still clears focus, hides the caret, and stops blink.
+    app.engine()
+        .control()
+        .dispatch_event(field_id, EventKind::Focus, EventPayload::None);
+    see(&mut app, "Focus 2 Blur 1");
+    assert_eq!(caret_count(&state), 1);
+    assert_eq!(blink_count(&state), 1);
+    app.press("id:toggle").unwrap();
+    see(&mut app, "Focus 2 Blur 2");
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+    app.press("id:toggle").unwrap();
+    app.settle();
+    assert_eq!(caret_count(&state), 0);
+    assert_eq!(blink_count(&state), 0);
+    see(&mut app, "Focus 2 Blur 2");
+
+    // Re-focusing via ref restores caret, blink, and editing through Complete.
+    app.press("id:focus").unwrap();
+    see(&mut app, "Focus 3 Blur 2");
+    assert_eq!(state.lock().unwrap().focus_commands, 2);
+    assert_eq!(caret_count(&state), 1);
+    assert_eq!(blink_count(&state), 1);
+
+    app.type_text("id:otp", "34").unwrap();
+    see(&mut app, "Changes [1,12,123,1234]");
+    see(&mut app, "Completes [1234]");
+    assert_eq!(field(&mut app, "id:otp"), "1234");
 }

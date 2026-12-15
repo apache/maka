@@ -463,16 +463,21 @@ fn a_tables_handles_follow_it_and_the_quote_it_is_in() {
     })
     .unwrap();
     let moved = top(app.screen(), "a1") - table;
-    assert_eq!(
-        top(app.screen(), "q1") - quoted,
-        moved,
-        "the quote moves with the first table"
+    // Each edge snaps to a whole pixel on its own, so with fractional line
+    // heights two boxes that move by the same amount can land a pixel apart.
+    let quote_moved = top(app.screen(), "q1") - quoted;
+    assert!(
+        (quote_moved - moved).abs() <= 1.0,
+        "the quote moves with the first table: {quote_moved} vs {moved}"
     );
     app.wait_until("the handles move", Duration::from_secs(5), |s| {
         let after = bands(s);
         after.len() == before.len()
             && after.iter().zip(&before).all(|(a, b)| {
-                a.size == b.size && a.origin.x == b.origin.x && a.origin.y.0 - b.origin.y.0 == moved
+                (a.size.width - b.size.width).0.abs() <= 1.0
+                    && (a.size.height - b.size.height).0.abs() <= 1.0
+                    && a.origin.x == b.origin.x
+                    && (a.origin.y.0 - b.origin.y.0 - moved).abs() <= 1.0
             })
     })
     .unwrap_or_else(|e| {
@@ -595,8 +600,8 @@ fn table_grips_follow_the_hovered_or_pressed_cell_by_default() {
             |s| grips(s).is_some_and(|(x, y)| x > first.0 && y > first.1),
         )
         .unwrap();
-        app.press("text:b2").unwrap();
         if idiom == Idiom::Desktop {
+            app.press("text:b2").unwrap();
             app.hover("text:above").unwrap();
             assert!(grips(app.screen()).is_some_and(|(x, y)| x > first.0 && y > first.1));
         }
@@ -994,4 +999,52 @@ fn a_long_document_of_tables_mounts_the_blocks_scrolled_to() {
     app.wait_for("text:c19.3.3").unwrap();
     app.wait_for_gone("text:p0.0", Duration::from_secs(5))
         .unwrap();
+}
+
+/// Backspace in an empty cell leaves the table alone: a cell is isolating,
+/// as `details` is, and an empty one is no fold to delete.
+#[test]
+fn backspace_in_an_empty_cell_leaves_the_table_alone() {
+    use nsh_base::rich_editor::state::TextSelection;
+
+    let manager = ExtensionManager::with_core(vec![
+        kit::starter_kit(),
+        kit::table_kit(),
+        kit::details_kit(),
+    ])
+    .expect("the kits resolve");
+    let schema = manager.schema().clone();
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [table(&[&["", "b1"]])]}))
+        .expect("a table with an empty first cell");
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(manager.plugins()),
+    )
+    .expect("a state");
+    // The start of the empty cell's paragraph: table, row, cell, paragraph.
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(state.doc(), 4, None));
+    let state = state.apply(tr).expect("the caret goes in the cell");
+
+    let mut applied = None;
+    for (name, command) in manager.keymap() {
+        if name != "Backspace" {
+            continue;
+        }
+        let mut out = None;
+        if command(&state, Some(&mut |tr| out = Some(tr))) {
+            applied = Some(out);
+            break;
+        }
+    }
+    assert!(
+        applied.is_none(),
+        "Backspace in an empty cell applies nothing: {applied:?}"
+    );
+    assert!(
+        state.doc().text_content().contains("b1"),
+        "the table still holds its other cell"
+    );
 }

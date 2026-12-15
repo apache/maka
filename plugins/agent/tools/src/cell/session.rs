@@ -25,10 +25,12 @@ use maka_agent_facts::{
     cells::*,
     durable::{ContentRef, FactId, UnixMillis},
     tool_call::ToolRejection,
-    tool_output::{ToolContent, ToolOutput, ToolSuccess},
+    tool_output::{ImageOutput, ToolContent, ToolOutput, ToolSuccess},
     tools::{ToolError, ToolExecutor, ToolFuture},
 };
-use maka_code_runtime::{CellContext, CellOutput, CellResult, CellStore, ToolMetadata};
+use maka_code_runtime::{
+    AuthorizedImages, CellContext, CellOutput, CellResult, CellStore, ImageAuthorizer, ToolMetadata,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -100,21 +102,57 @@ pub trait CellPersistence: Send + Sync {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput>;
+    ) -> ToolFuture<ChildToolOutput>;
 }
+
+#[derive(Clone, Debug)]
+pub struct ChildToolOutput {
+    pub output: ToolOutput,
+    pub images: Vec<ImageOutput>,
+}
+
+impl From<ToolOutput> for ChildToolOutput {
+    fn from(output: ToolOutput) -> Self {
+        let images = match &output {
+            ToolOutput::Image(image) => vec![image.clone()],
+            _ => Vec::new(),
+        };
+        Self { output, images }
+    }
+}
+
+#[derive(Default)]
+struct DisplayProgress {
+    shown: usize,
+    omitted_indices: Vec<usize>,
+}
+
 #[derive(Clone)]
 pub struct CodeCells(Arc<State>);
 struct State {
     executor: CodeExecutor,
     store: CellStore,
+    authorized_images: AuthorizedImages,
     live: Mutex<BTreeMap<CellId, Arc<Live>>>,
-    displayed: Mutex<BTreeMap<CellId, usize>>,
+    displayed: Mutex<BTreeMap<CellId, DisplayProgress>>,
     starting: Mutex<BTreeSet<CellId>>,
     tasks: TaskTracker,
     physical_changes: watch::Sender<()>,
+    active_nested: std::sync::atomic::AtomicUsize,
     cancellation: CancellationToken,
     execution: Arc<tokio::sync::RwLock<()>>,
     admission: tokio::sync::Mutex<()>,
+}
+impl State {
+    fn is_idle(&self) -> bool {
+        self.starting.lock().unwrap().is_empty()
+            && self
+                .live
+                .lock()
+                .unwrap()
+                .values()
+                .all(|c| c.done.borrow().is_some())
+    }
 }
 struct StartingCell {
     state: Arc<State>,
@@ -123,6 +161,28 @@ struct StartingCell {
 impl Drop for StartingCell {
     fn drop(&mut self) {
         self.state.starting.lock().unwrap().remove(&self.cell);
+        self.state.physical_changes.send_replace(());
+    }
+}
+struct ActiveNested {
+    state: Arc<State>,
+}
+impl ActiveNested {
+    fn enter(state: &Arc<State>) -> Self {
+        state
+            .active_nested
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        state.physical_changes.send_replace(());
+        Self {
+            state: state.clone(),
+        }
+    }
+}
+impl Drop for ActiveNested {
+    fn drop(&mut self) {
+        self.state
+            .active_nested
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.state.physical_changes.send_replace(());
     }
 }
@@ -187,14 +247,32 @@ impl ObservedCell {
 
 impl CodeCells {
     pub fn new(executor: CodeExecutor, store: CellStore) -> Self {
+        Self::with_authorized_images(executor, store, AuthorizedImages::default())
+    }
+
+    pub fn with_image_authorizer(
+        executor: CodeExecutor,
+        store: CellStore,
+        authorizer: Arc<dyn ImageAuthorizer>,
+    ) -> Self {
+        Self::with_authorized_images(executor, store, AuthorizedImages::with_verifier(authorizer))
+    }
+
+    fn with_authorized_images(
+        executor: CodeExecutor,
+        store: CellStore,
+        authorized_images: AuthorizedImages,
+    ) -> Self {
         Self(Arc::new(State {
             executor,
             store,
+            authorized_images,
             live: Mutex::default(),
             displayed: Mutex::default(),
             starting: Mutex::default(),
             tasks: TaskTracker::new(),
             physical_changes: watch::channel(()).0,
+            active_nested: std::sync::atomic::AtomicUsize::new(0),
             cancellation: CancellationToken::new(),
             execution: Arc::default(),
             admission: tokio::sync::Mutex::new(()),
@@ -205,6 +283,20 @@ impl CodeCells {
             super::definition(language),
             super::wait_definition(),
         ])
+    }
+
+    pub fn render_tool_declaration(
+        tool: &ToolDefinition,
+        language: maka_agent_facts::execution::CodeLanguage,
+    ) -> String {
+        match language {
+            maka_agent_facts::execution::CodeLanguage::JavaScript => {
+                super::declarations::render_entry(tool)
+            }
+            maka_agent_facts::execution::CodeLanguage::Python => {
+                super::declarations::python_entry(tool, true)
+            }
+        }
     }
 
     pub fn cell_definitions(&self, availability: &Availability) -> Vec<ToolDefinition> {
@@ -327,14 +419,35 @@ impl CodeCells {
                 .is_some_and(|live| live.done.borrow().is_none())
     }
     pub fn is_idle(&self) -> bool {
-        self.0.starting.lock().unwrap().is_empty()
-            && self
-                .0
-                .live
-                .lock()
-                .unwrap()
-                .values()
-                .all(|c| c.done.borrow().is_some())
+        self.0.is_idle()
+    }
+    pub fn has_active_nested_tools(&self) -> bool {
+        self.0
+            .active_nested
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+    // Coordinator-scoped `active_nested` intentionally bails early without waiting
+    // on an in-flight external nested tool; late completion wakes via `physical_changes()`.
+    pub async fn join_local_teardown(&self) {
+        self.cancel();
+        {
+            let _admission = self.0.admission.lock().await;
+        }
+        let mut changes = self.physical_changes();
+        loop {
+            changes.borrow_and_update();
+            if self.is_idle() || self.has_active_nested_tools() {
+                break;
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+        if self.is_idle() && !self.has_active_nested_tools() {
+            self.0.tasks.close();
+            self.0.tasks.wait().await;
+        }
     }
     pub async fn shutdown(&self) -> Result<(), ToolError> {
         self.cancel();
@@ -450,8 +563,12 @@ impl CodeCells {
                 description: super::declaration_entry(d, self.0.executor.language()),
             })
             .collect();
-        let context = CellContext::new(self.0.store.clone(), metadata)
-            .map_err(|e| ToolError::Persistence(e.message))?;
+        let context = CellContext::with_authorized_images(
+            self.0.store.clone(),
+            metadata,
+            self.0.authorized_images.clone(),
+        )
+        .map_err(|e| ToolError::Persistence(e.message))?;
         let (done, receiver) = watch::channel(None);
         let live = Arc::new(Live {
             context: context.clone(),
@@ -671,12 +788,29 @@ impl CodeCells {
         };
         let display_from = match &observation {
             CellObservation::Running { content, .. } => {
-                *self.0.displayed.lock().unwrap().entry(id).or_default() += content.len();
+                self.0
+                    .displayed
+                    .lock()
+                    .unwrap()
+                    .entry(id)
+                    .or_default()
+                    .shown += content.len();
                 0
             }
-            CellObservation::Completed { .. } | CellObservation::Interrupted { .. } => {
-                self.0.displayed.lock().unwrap().remove(&id).unwrap_or(0)
-            }
+            CellObservation::Completed { .. } | CellObservation::Interrupted { .. } => self
+                .0
+                .displayed
+                .lock()
+                .unwrap()
+                .remove(&id)
+                .map_or(0, |progress| {
+                    let removed = progress
+                        .omitted_indices
+                        .iter()
+                        .filter(|&&index| index < progress.shown)
+                        .count();
+                    progress.shown.saturating_sub(removed)
+                }),
         };
         Ok(ObservedCell {
             state: evidence,
@@ -696,6 +830,7 @@ async fn run_cell(
     port: Arc<dyn CellPersistence>,
 ) -> Result<(), ToolError> {
     let nested = Arc::new(Nested {
+        state: state.clone(),
         port: port.clone(),
         cell: id,
         catalog,
@@ -804,41 +939,86 @@ async fn run_cell(
     let published = match result {
         Ok(result @ CellResult::Success { .. }) => {
             let context = live.context.clone();
-            let (event, contents) = tokio::task::spawn_blocking(move || -> Result<_, ToolError> {
-                let observation = CellObservation::Completed {
-                    cell_id: id,
-                    content: output,
-                    result: serde_json::to_value(result).map_err(persistence)?,
-                };
-                let final_result = CellContent::json(&observation)?;
-                let draft = context
-                    .take_draft()
-                    .map_err(|e| ToolError::Persistence(e.message))?;
-                let mut values = BTreeMap::new();
-                let mut contents = vec![final_result.clone()];
-                for (key, bytes) in draft.values {
-                    let blob = CellContent::new(bytes);
-                    values.insert(key, blob.reference.clone());
-                    contents.push(blob);
-                }
-                Ok((
-                    CellEvent::Completed {
-                        cell: id,
-                        result: final_result.reference,
-                        publication: SessionPublication {
-                            values,
-                            loaded_tools: draft.loaded_tools,
+            let (event, contents, output) =
+                tokio::task::spawn_blocking(move || -> Result<_, ToolError> {
+                    let observation = CellObservation::Completed {
+                        cell_id: id,
+                        content: output,
+                        result: serde_json::to_value(result).map_err(persistence)?,
+                    };
+                    let final_result = CellContent::json(&observation)?;
+                    let CellObservation::Completed {
+                        content: output, ..
+                    } = observation
+                    else {
+                        unreachable!()
+                    };
+                    let draft = context
+                        .take_draft()
+                        .map_err(|e| ToolError::Persistence(e.message))?;
+                    let mut values = BTreeMap::new();
+                    let mut contents = vec![final_result.clone()];
+                    for (key, bytes) in draft.values {
+                        let blob = CellContent::new(bytes);
+                        values.insert(key, blob.reference.clone());
+                        contents.push(blob);
+                    }
+                    Ok((
+                        CellEvent::Completed {
+                            cell: id,
+                            result: final_result.reference,
+                            publication: SessionPublication {
+                                values,
+                                loaded_tools: draft.loaded_tools,
+                            },
                         },
-                    },
-                    contents,
-                ))
-            })
-            .await
-            .map_err(persistence)??;
+                        contents,
+                        output,
+                    ))
+                })
+                .await
+                .map_err(persistence)??;
             let change = CellChange::new(event, port.now());
             // No publication here. Engine accepts this final result and its exact
             // draft in one Root transaction, including background completions.
-            port.append(vec![change], contents).await
+            match port.append(vec![change], contents).await {
+                Ok(()) => Ok(()),
+                Err(ToolError::Failed(diagnostic)) => {
+                    let mut omitted_indices = Vec::new();
+                    let mut safe_output = Vec::with_capacity(output.len());
+                    for (index, item) in output.into_iter().enumerate() {
+                        if matches!(
+                            item,
+                            CellOutput::Image { .. }
+                                | CellOutput::Audio { .. }
+                                | CellOutput::Video { .. }
+                        ) {
+                            omitted_indices.push(index);
+                        } else {
+                            safe_output.push(item);
+                        }
+                    }
+                    if !omitted_indices.is_empty() {
+                        state
+                            .displayed
+                            .lock()
+                            .unwrap()
+                            .entry(id)
+                            .or_default()
+                            .omitted_indices = omitted_indices;
+                    }
+                    record_closed_interruption(
+                        &port,
+                        id,
+                        diagnostic,
+                        Some(CellPriorOutput {
+                            content: safe_output,
+                        }),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            }
         }
         failed => {
             let content = tokio::task::spawn_blocking(move || -> Result<CellContent, ToolError> {
@@ -1003,6 +1183,7 @@ async fn publish_notifications(
     Ok(())
 }
 struct Nested {
+    state: Arc<State>,
     port: Arc<dyn CellPersistence>,
     cell: CellId,
     catalog: ToolCatalog,
@@ -1015,6 +1196,7 @@ impl ToolExecutor for Nested {
         self.catalog.names()
     }
     fn invoke(&self, name: String, input: Value, cancel: CancellationToken) -> ToolFuture {
+        let state = self.state.clone();
         let port = self.port.clone();
         let cell = self.cell;
         let catalog = self.catalog.clone();
@@ -1023,15 +1205,26 @@ impl ToolExecutor for Nested {
         let cell_cancel = self.cell_cancel.clone();
         let parallel = catalog.semantics(&name) == Ok(crate::ToolSemantics::Parallel);
         Box::pin(async move {
+            if cancel.is_cancelled() || cell_cancel.is_cancelled() {
+                return Err(ToolError::Failed(
+                    "cell cancelled before tool dispatch".into(),
+                ));
+            }
             let _gate = if parallel {
                 futures_util::future::Either::Left(gate.read_owned().await)
             } else {
                 futures_util::future::Either::Right(gate.write_owned().await)
             };
+            if cancel.is_cancelled() || cell_cancel.is_cancelled() {
+                return Err(ToolError::Failed(
+                    "cell cancelled before tool dispatch".into(),
+                ));
+            }
             if let Some(error) = context.failure() {
                 cell_cancel.cancel();
                 return Err(error);
             }
+            let _active = ActiveNested::enter(&state);
             let result = port
                 .invoke(cell, Uuid::new_v4(), name.clone(), input, catalog, cancel)
                 .await;
@@ -1046,7 +1239,31 @@ impl ToolExecutor for Nested {
                 context.fail(error.clone());
                 cell_cancel.cancel();
             }
-            let value = result?.into_code_value().map_err(ToolError::Failed)?;
+            let returned = result?;
+            for image in &returned.images {
+                context.authorize_image(image);
+            }
+            match &returned.output {
+                ToolOutput::Audio(audio) => {
+                    context.authorize_media(
+                        &audio.reference,
+                        &audio.mime_type,
+                        maka_agent_facts::artifact::ArtifactKind::Audio,
+                    );
+                }
+                ToolOutput::Video(video) => {
+                    context.authorize_media(
+                        &video.reference,
+                        &video.mime_type,
+                        maka_agent_facts::artifact::ArtifactKind::Video,
+                    );
+                }
+                _ => {}
+            }
+            let value = returned
+                .output
+                .into_code_value()
+                .map_err(ToolError::Failed)?;
             context
                 .stage_loaded(std::collections::BTreeSet::from([name]))
                 .map_err(|_| {
@@ -1147,6 +1364,8 @@ impl CodeCells {
             parts.push(match output {
                 CellOutput::Text { text } => ToolContent::Text(text),
                 CellOutput::Image { image } => ToolContent::Image(image),
+                CellOutput::Audio { audio } => ToolContent::Audio(audio),
+                CellOutput::Video { video } => ToolContent::Video(video),
                 CellOutput::Media { content, detail } => ToolContent::Media { content, detail },
             });
         }

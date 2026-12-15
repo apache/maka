@@ -32,6 +32,7 @@ pub(super) struct Baseline {
 pub(super) struct Prepared {
     pub full: RequestBody,
     pub delta: Option<RequestBody>,
+    properties_digest: Option<[u8; 32]>,
 }
 impl Prepared {
     pub fn new(body: RequestBody, baseline: Option<Baseline>) -> Result<Self> {
@@ -39,25 +40,29 @@ impl Prepared {
             .properties
             .get("previous_response_id")
             .filter(|id| !id.is_null());
-        let delta = if let Some(previous) = previous {
+        let (delta, digest) = if let Some(previous) = previous {
             let Some(baseline) =
                 baseline.filter(|baseline| previous.as_str() == baseline.response_id.as_deref())
             else {
                 return Err(error("Responses continuation has no confirmed baseline"));
             };
-            (properties_digest(&body.properties) == baseline.properties_digest)
-                .then(|| body.clone())
+            let digest = properties_digest(&body.properties);
+            let delta = (digest == baseline.properties_digest).then(|| body.clone());
+            (delta, Some(digest))
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             full: body.full(),
             delta,
+            properties_digest: digest,
         })
     }
     pub fn cache(self) -> Baseline {
         Baseline {
-            properties_digest: properties_digest(&self.full.properties),
+            properties_digest: self
+                .properties_digest
+                .unwrap_or_else(|| properties_digest(&self.full.properties)),
             response_id: None,
         }
     }

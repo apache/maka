@@ -8,6 +8,8 @@
 //! from the platform's language from the start, and again whenever the
 //! language changes. A view's `direction` style sets its own subtree's.
 
+use std::collections::VecDeque;
+
 use super::Core;
 use crate::{Op, Prop, ROOT_ID, TextEngine, element::AnswerSlot, time::Instant};
 
@@ -15,7 +17,7 @@ use crate::{Op, Prop, ROOT_ID, TextEngine, element::AnswerSlot, time::Instant};
 #[derive(Default)]
 pub(super) struct Services {
     /// The tasks waiting for the next display frame.
-    frames: Vec<AnswerSlot<Instant>>,
+    frames: VecDeque<AnswerSlot<Instant>>,
     /// The core sets the root's direction from the language (a Rust app).
     owns_direction: bool,
 }
@@ -38,13 +40,13 @@ impl<M: TextEngine> Core<M> {
     /// the next [`Self::run_component_tasks`]).
     pub fn run_frame(&mut self, at: Instant) {
         self.blur_held = false;
-        for slot in std::mem::take(&mut self.components.services.frames) {
-            slot.borrow_mut().deliver(at);
-        }
+        self.components
+            .executor
+            .deliver_frame(&mut self.components.services.frames, at);
     }
 
     pub(super) fn wait_frame(&mut self, slot: AnswerSlot<Instant>) {
-        self.components.services.frames.push(slot);
+        self.components.services.frames.push_back(slot);
     }
 
     /// The direction components read, the platform's language being

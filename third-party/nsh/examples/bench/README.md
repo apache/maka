@@ -5,6 +5,8 @@ Button of the benchmark's own UI set, `test/ui`, with the default theme):
 
 - `GridTs.tsx`: 200 Buttons in a scroll view; the first press target updates every title.
 - `RowsTs.tsx`: a recycled list of 1000 rows with a Button each.
+- `StaticTs.tsx`: 200 cards whose content never changes, each a static subtree the JSX compiler packs into one
+  template (`Op::CreateTemplate`); `nsh test examples/bench/StaticTs.tsx --trace` shows its ops and mount items.
 
 `cargo test --release -p nsh-engine --test engine bench_components -- --ignored --nocapture` prints the JS and core
 time of each screen with both Buttons; `nsh test examples/bench/GridTs.tsx --trace` shows the mount items. Results:
@@ -108,3 +110,25 @@ Compare the presses' commits. The core's own control is
 `jank/` is the end-to-end jank benchmark: startup to the first frame, and the frame gaps while animations run and a
 10,000-row List scrolls, on the desktop's development host (`python3 examples/bench/jank/jank.py`). It fails over the
 budgets in `docs/dev/performance.md` (End-to-end jank), where its baselines are.
+
+`push-sidebar/` pushes a dense 72 × 28 formatted 2D-scrollable grid (2,016 cells, 8,064 text runs, bordered status pills,
+vector gridlines `<Canvas>`, and `<Input>` formula bar) aside with Left (240 pt) and Right (260 pt) sidebars over native
+360 ms `translateX` transitions in a 1280 × 800 desktop window. Run with `--fps -v --release` to measure idle, active
+sliding, and post-settle paint cost and memory:
+
+```sh
+nsh test examples/bench/push-sidebar/slide.test.tsx --target windows --fps -v --release
+```
+
+`falling-notes/` draws a piano roll's falling notes on a Canvas every display frame, with a glow (`shadowBlur`) on
+every note or without, about 40 notes in view or 160. `bench.test.tsx` plays each mode for 10 s while `--fps` logs
+on a desktop host; `android_bench.py` reads frames, CPU and memory per mode on an Android device:
+
+```sh
+nsh test examples/bench/falling-notes --target macos --release --fps -v
+nsh package examples/bench/falling-notes --target android --abi arm64-v8a -o out
+adb install -r "out/Falling notes bench.apk"
+python3 examples/bench/falling-notes/android_bench.py --out main.json
+```
+
+Results: `docs/dev/performance.md`.

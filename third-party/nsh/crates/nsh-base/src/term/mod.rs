@@ -429,11 +429,8 @@ impl Term {
     }
 
     fn paste(&self, text: &str) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        match self.emu.borrow().modes().bracketed_paste {
-            true => self.send(&format!("\x1b[200~{text}\x1b[201~")),
-            false => self.send(&text),
-        }
+        let bracketed = self.emu.borrow().modes().bracketed_paste;
+        self.send(&keys::encode_paste(text, bracketed));
     }
 
     fn bind_keys(&self) {
@@ -489,6 +486,37 @@ fn font_family(family: Option<SharedString>) -> SharedString {
         .unwrap_or_else(|| "monospace".into())
 }
 
+/// How much the core grows the terminal's font sizes: the user's text size
+/// (`fontScale`), 1 in a terminal (its Cells stay as they are).
+fn text_scale() -> f32 {
+    match crate::terminal::is_terminal() {
+        true => 1.0,
+        false => nsh_core::element::font_scale(),
+    }
+}
+
+/// Sizes the grid to `frame`. A box with no room for one cell (a tab out of
+/// the layout is laid out at nothing, a dock before its first layout at a
+/// sliver) is no size to fit: the terminal keeps the grid it has, so hiding
+/// it never shrinks the screen to one cell and resizes the program, and
+/// showing it again needs no replay of the output.
+fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
+    if cell_width.0 <= 0.0
+        || line_height.0 <= 0.0
+        || frame.size.width < cell_width
+        || frame.size.height < line_height
+    {
+        return;
+    }
+    let cols = (frame.size.width.0 / cell_width.0)
+        .floor()
+        .min(u16::MAX as f32) as u16;
+    let rows = (frame.size.height.0 / line_height.0)
+        .floor()
+        .min(u16::MAX as f32) as u16;
+    term.resize(TerminalSize::new(cols, rows));
+}
+
 /// A terminal: a program's output drawn with the platform's text engine,
 /// the user's keys sent back to it. It owns the emulation, the scrollback
 /// (scrolled like a list, following the end while the user is there), the
@@ -525,12 +553,17 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     term.bind_keys();
 
     let family = move || font_family(props.font_family.get());
-    let font = computed(move || font_css(&family(), props.font_size.get()));
-    let cell_width = computed(move || {
-        let css = font_css(&family(), props.font_size.get());
-        measure_text(&css, "0000000000") / 10.0
-    });
-    let lh = move || props.line_height.get();
+    let font = computed(move || font_css(&family(), props.font_size.get() * text_scale()));
+    let cell_width = computed(move || measure_text(&font.get(), "0000000000") / 10.0);
+    let lh = computed(move || crate::terminal::row_height(props.line_height.get() * text_scale()));
+
+    {
+        let term = term.clone();
+        effect(move || {
+            let (cw, lh) = (cell_width.get(), lh.get());
+            fit_cells(&term, term.rows_frame.get_untracked(), cw, lh);
+        });
+    }
 
     let count = {
         let term = term.clone();
@@ -541,10 +574,10 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     };
     let row_term = term.clone();
     let rows = list(count, move |at| {
-        row(row_term.clone(), props, font, cell_width, at)
+        row(row_term.clone(), props, font, cell_width, lh, at)
     })
     .alignment(ListAlignment::Bottom)
-    .estimated_item_size(props.line_height.get_untracked());
+    .estimated_item_size(lh.get_untracked());
 
     let (layout_term, press_term) = (term.clone(), term.clone());
     view()
@@ -565,16 +598,12 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                     if layout_term.rows_frame.get_untracked() != *b {
                         layout_term.rows_frame.set(*b);
                     }
-                    let (cw, lh) = (
+                    fit_cells(
+                        &layout_term,
+                        *b,
                         cell_width.get_untracked(),
-                        props.line_height.get_untracked(),
+                        lh.get_untracked(),
                     );
-                    if cw.0 <= 0.0 || lh.0 <= 0.0 {
-                        return;
-                    }
-                    let cols = (b.size.width.0 / cw.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    let rows = (b.size.height.0 / lh.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    layout_term.resize(TerminalSize::new(cols, rows));
                 }),
         )
         .child(sink(term, props, cell_width, lh))
@@ -586,6 +615,7 @@ fn row(
     props: TerminalProps,
     font: Memo<String>,
     cell_width: Memo<Points>,
+    lh: Memo<Points>,
     at: Position,
 ) -> impl IntoElement {
     let line = {
@@ -629,80 +659,44 @@ fn row(
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor.col)
     });
-    let backgrounds = line;
     view()
-        .h(move || Length::from(props.line_height.get()))
+        .h(move || Length::from(lh.get()))
         .justify_center()
-        // The cells' backgrounds fill the whole row, as a terminal's do
-        // (a span's background would only cover the glyphs' ink).
-        .child(dynamic(move || {
-            let cw = cell_width.get();
-            let mut col = 0usize;
-            let mut boxes = Vec::new();
-            for run in backgrounds.get().runs {
-                let cols = text_width(&run.text);
-                if let (_, Some(bg)) = colors(run.style) {
-                    boxes.push(
-                        view()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(Length::from(cw * col as f32))
-                            .w(Length::from(cw * cols as f32))
-                            .bg(bg)
-                            .into_element(),
-                    );
-                }
-                col += cols;
-            }
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .pointer_events(PointerEvents::None)
-                .children(boxes)
-        }))
-        // The text, placed by cell as the backgrounds and the cursor are:
-        // a font's own advances drift off the grid (a wide character's is
-        // rarely two cells, and the text engine spaces CJK from Latin), so
-        // the line is drawn as segments, each at its column. One selection
-        // runs across them, and a copy gives the line whole.
+        // The line's cells, made again when the line changes, straight in
+        // the row (no layer of their own: a row of a busy terminal is made
+        // again on every write, so each node here is work per update).
+        // First the cells' backgrounds, which fill the whole row as a
+        // terminal's do (a span's background would only cover the glyphs'
+        // ink), then the text, placed by cell as the backgrounds and the
+        // cursor are: a font's own advances drift off the grid (a wide
+        // character's is rarely two cells, and the text engine spaces CJK
+        // from Latin), so the line is drawn as segments, each at its
+        // column. One selection runs across them, and a copy gives the
+        // line whole.
         .child(dynamic(move || {
             let cw = cell_width.get().0;
             let font = font.get();
             let line = line.get();
+            let mut cells = backgrounds(&line, cw);
             let parts = segments(&line, cw, |g| advance(&font, g));
             if parts.is_empty() {
                 // An empty line keeps its empty text: a blank line stays in
                 // a copy.
-                return text("").select_text().into_element();
+                cells.push(text("").select_text().into_element());
+                return cells;
             }
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .justify_center()
-                .children(
-                    parts
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, part)| {
-                            text("")
-                                .select_text()
-                                .when(i > 0, |t| t.continues_text(true))
-                                .absolute()
-                                .left(px(part.x))
-                                .when(part.spacing != 0.0, |t| t.letter_spacing(px(part.spacing)))
-                                .children(part.runs.into_iter().map(run_view).collect::<Vec<_>>())
-                                .into_element()
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .into_element()
+            cells.extend(parts.into_iter().enumerate().map(|(i, part)| {
+                let (x, spacing) = (part.x, part.spacing);
+                segment_view(part.runs)
+                    .select_text()
+                    .whitespace_nowrap()
+                    .when(i > 0, |t| t.continues_text(true))
+                    .absolute()
+                    .left(px(x))
+                    .when(spacing != 0.0, |t| t.letter_spacing(px(spacing)))
+                    .into_element()
+            }));
+            cells
         }))
         // What an input method is composing, over the cells from the cursor
         // on, underlined as platforms mark it, on the theme's background.
@@ -875,9 +869,44 @@ fn colors(s: TerminalStyle) -> (Option<AdaptiveColor>, Option<AdaptiveColor>) {
     )
 }
 
-fn run_view(run: TerminalRun) -> AnyElement {
-    let s = run.style;
-    let mut el = text(run.text);
+/// The cells' backgrounds in `line`, `cell` points wide: a box under each
+/// run with a background of its own, none for the others.
+fn backgrounds(line: &TerminalLine, cell: f32) -> Vec<AnyElement> {
+    let mut col = 0usize;
+    let mut boxes = Vec::new();
+    for run in &line.runs {
+        let cols = text_width(&run.text);
+        if let (_, Some(bg)) = colors(run.style) {
+            boxes.push(
+                view()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(cell * col as f32))
+                    .w(px(cell * cols as f32))
+                    .bg(bg)
+                    .pointer_events(PointerEvents::None)
+                    .into_element(),
+            );
+        }
+        col += cols;
+    }
+    boxes
+}
+
+/// A segment's text: its runs as spans, or a lone run's text and style on
+/// the text itself (a node fewer). A dim or hidden lone run stays a span,
+/// so its opacity is its glyphs' and not a selection's over them.
+fn segment_view(mut runs: Vec<TerminalRun>) -> Text {
+    if runs.len() == 1 && !runs[0].style.dim && !runs[0].style.hidden {
+        let run = runs.pop().expect("one run");
+        return styled(text(run.text), run.style);
+    }
+    text("").children(runs.into_iter().map(run_view).collect::<Vec<_>>())
+}
+
+/// `el` in a run's style: its colors, weight, slant and lines.
+fn styled(mut el: Text, s: TerminalStyle) -> Text {
     if let (Some(fg), _) = colors(s) {
         el = el.text_color(fg);
     }
@@ -893,6 +922,12 @@ fn run_view(run: TerminalRun) -> AnyElement {
     if s.strikethrough {
         el = el.line_through();
     }
+    el
+}
+
+fn run_view(run: TerminalRun) -> AnyElement {
+    let s = run.style;
+    let mut el = styled(text(run.text), s);
     if s.dim || s.hidden {
         el = el.opacity(if s.hidden { 0.0 } else { 0.6 });
     }
@@ -942,7 +977,7 @@ fn sink(
     term: Term,
     props: TerminalProps,
     cell_width: Memo<Points>,
-    lh: impl Fn() -> Points + 'static,
+    lh: Memo<Points>,
 ) -> impl IntoElement {
     let (change, compose, paste, focus, blur, submit, key) = (
         term.clone(),
@@ -962,7 +997,7 @@ fn sink(
             term.rev.get();
             let at = term.emu.borrow().cursor_position();
             let frame = term.rows_frame.get();
-            let lh = props.line_height.get();
+            let lh = lh.get();
             let rows = term.size.get().unwrap_or_default().rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
             point(
@@ -977,7 +1012,7 @@ fn sink(
         .left(move || Length::from(place.get().x))
         .top(move || Length::from(place.get().y))
         .w(px(1.0))
-        .h(move || Length::from(lh()))
+        .h(move || Length::from(lh.get()))
         .pointer_events(PointerEvents::None)
         .p_0()
         .border(px(0.0))

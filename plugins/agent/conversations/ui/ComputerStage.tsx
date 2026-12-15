@@ -36,7 +36,9 @@ import {
   Button,
   C,
   controlHoverStyle,
+  floatingElevation,
   floatingShadow,
+  lineWidth,
   quietFocusStyle,
   radius,
   fontSizes,
@@ -330,7 +332,11 @@ export function ComputerStage(props: {
               zIndex: 6,
               padding: 4,
               borderRadius: radius(10),
-              backgroundColor: C.raised,
+              // It floats over the conversation, so it is drawn as what floats is.
+              backgroundColor: C.floating,
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+              boxShadow: floatingElevation(),
               opacity: stage.hidden() || error() || ready().length === 0 || controls() ? 1 : 0,
               transitionProperty: 'opacity',
               transitionDuration: reduceMotion() ? 0 : 150,
@@ -345,8 +351,6 @@ export function ComputerStage(props: {
                   maxWidth: 300,
                   gap: 4,
                   padding: 8,
-                  borderRadius: radius(10),
-                  backgroundColor: C.raised,
                 }}
               >
                 <Text

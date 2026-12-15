@@ -1219,6 +1219,7 @@ impl NativeComponent for StageComponent {
             "copy" => return stage.copy(),
             "save" => return stage.save(),
             "pin" => return stage.pin(),
+            "cancel" => return stage.emit("cancel"),
             _ => {}
         }
         stage.focus();

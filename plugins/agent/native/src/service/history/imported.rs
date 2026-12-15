@@ -287,6 +287,7 @@ pub(super) async fn row(
             citation_anchor: None,
             has_references: false,
             quotes: Vec::new(),
+            recommendations: None,
             final_output: false,
             reply_info: message.reply_info.clone(),
             final_answer: false,

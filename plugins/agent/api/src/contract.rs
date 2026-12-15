@@ -60,15 +60,21 @@ mod scheduler;
 pub use scheduler::*;
 mod bot;
 pub use bot::*;
+mod quick_tools;
+pub use quick_tools::*;
 mod recall;
 pub use imports::*;
 pub use recall::*;
 mod projects;
 pub use projects::*;
+mod session_groups;
+pub use session_groups::*;
 mod execution;
 pub use execution::*;
 mod compaction;
 pub use compaction::*;
+mod system_prompt;
+pub use system_prompt::*;
 mod session_tools;
 pub use session_tools::*;
 
@@ -131,8 +137,6 @@ pub struct Configuration {
     pub skill_library: Option<String>,
     /// Initial policy within the selected workspace capability.
     pub permissions: WorkspacePermissions,
-    /// Installation-published directories, captured without creating workspace markers.
-    pub workspace_roots: Vec<maka_host_runtime::DirectoryRootSpec>,
     /// Explicit read-only roots for user-selected conversation sources.
     #[serde(default)]
     pub import_roots: Vec<maka_host_runtime::DirectoryRootSpec>,
@@ -290,6 +294,8 @@ pub enum SessionListScope {
         #[schemars(length(min = 1))]
         session_id: String,
     },
+    /// Active conversations assigned to any custom session group.
+    Grouped,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -298,6 +304,8 @@ pub enum SessionFilter {
     All,
     Archived,
     NeedsYou,
+    Active,
+    ActiveOrUnread,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -309,15 +317,41 @@ pub enum SessionPosition {
         cursor: String,
     },
     After {
-        revision: String,
+        #[serde(default)]
+        revision: Option<String>,
         #[schemars(length(min = 1))]
         cursor: String,
     },
     Before {
-        revision: String,
+        #[serde(default)]
+        revision: Option<String>,
         #[schemars(length(min = 1))]
         cursor: String,
     },
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionMetadataRead")]
+pub struct SessionMetadataRead {
+    pub session_ids: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentSessionMetadataItem")]
+pub struct SessionMetadataItem {
+    pub id: String,
+    pub kind: SessionKind,
+    pub title: String,
+    pub workspace_path: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub ancestor_ids: Vec<String>,
+    pub archived: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentSessionMetadataPage")]
+pub struct SessionMetadataPage {
+    pub sessions: Vec<SessionMetadataItem>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -354,6 +388,9 @@ pub struct Create {
     #[serde(default)]
     #[schemars(extend("uniqueItems" = true))]
     pub tools: Option<Vec<String>>,
+    /// Optional conversation-specific instructions appended after workspace and role rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     /// A concise, specific task name people can recognize in navigation; avoid generic worker numbers.
     #[schemars(length(min = 1))]
     pub title: String,
@@ -382,7 +419,7 @@ pub enum WorkspaceSelection {
         path: String,
     },
     /// The directory at `path`: absolute, `~` standing for the home directory,
-    /// within the configured workspace locations.
+    /// outside Maka's private state.
     Directory {
         #[schemars(length(min = 1))]
         path: String,
@@ -413,7 +450,7 @@ pub enum CompletionTarget {
     },
 }
 /// A directory on the Host: an absolute path, `~` standing for the home
-/// directory, within the configured workspace locations.
+/// directory, outside Maka's private state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentDirectoryPath")]
@@ -871,8 +908,9 @@ pub struct Attachment {
 pub struct MarkRead {
     #[schemars(length(min = 1))]
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
-    pub message_id: String,
+    pub message_id: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -931,6 +969,8 @@ pub struct Session {
     pub backend: Option<BackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_system_prompt: bool,
     pub data_source: Box<DataSource>,
     pub permissions: WorkspacePermissions,
     pub boundary_revision: u64,
@@ -945,13 +985,18 @@ pub struct Session {
     pub updated_at: u64,
     pub archived: bool,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub has_unread: bool,
-    /// Whether at least one direct unarchived child conversation is currently working.
+    /// Whether an unarchived descendant conversation is currently working.
     #[serde(default)]
     pub has_active_children: bool,
     /// Exact durable visible tail accepted by markRead; independent of preview clocks.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub tail_message_id: Option<String>,
+    /// Message id last accepted by markRead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<String>,
     pub activity: SessionActivity,
     /// Terminal outcome of the latest settled Run when the session is idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1017,6 +1062,8 @@ pub enum SessionActivity {
 pub struct SessionPage {
     pub revision: String,
     pub needs_you_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
     #[schemars(length(max = 32))]
     pub sessions: Vec<Session>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
@@ -1057,9 +1104,6 @@ pub enum SendResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completion: Option<CompletionRegistration>,
     },
-    /// The caller may not send to this conversation: the Bot sends only to the
-    /// workers it created. Nothing was admitted.
-    NotYourWorker { session_id: String },
 }
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1068,7 +1112,7 @@ pub enum CompletionRegistration {
     /// The notification watch was persisted; delivery remains best effort.
     Registered,
 }
-#[derive(Serialize, JsonSchema, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentSendRejection")]
 pub enum SendRejection {
@@ -1594,6 +1638,9 @@ pub struct HistoryChunk {
     /// Bounded quote display, present only on the first message fragment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<maka_agent_ports::session::history::HistoryQuote>,
+    /// Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendations: Option<maka_agent_ports::session::history::HistoryTurnRecommendations>,
     /// Part of the successfully completed native Turn's final output at `through`.
     /// Includes body text and source citations; never a Thinking field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1778,6 +1825,8 @@ pub struct HistoryRequestFinished {
     pub at: u64,
     pub outcome: maka_agent_facts::accounting::Outcome,
     pub usage: maka_agent_facts::model::ModelUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_time_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
 }
@@ -2144,6 +2193,7 @@ impl From<maka_agent_ports::session::history::Page> for HistoryPage {
                     citation_anchor: chunk.citation_anchor,
                     has_references: chunk.has_references,
                     quotes: chunk.quotes,
+                    recommendations: chunk.recommendations,
                     final_output: chunk.final_output,
                     reply_info: chunk.reply_info,
                     final_answer: chunk.final_answer,
@@ -2307,6 +2357,17 @@ pub struct AttachmentIsImageRead {
     pub id: String,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentAttachmentDescriptor")]
+pub struct AttachmentDescriptor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub bytes: u64,
+    pub is_image: bool,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentAttachmentImageRead")]
@@ -2317,7 +2378,7 @@ pub struct AttachmentImageRead {
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub offset: u64,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -2360,7 +2421,9 @@ pub enum AttachmentImagePage {
         offset: u64,
         #[schemars(range(min = 1, max = 9_007_199_254_740_991u64))]
         total_bytes: u64,
-        #[schemars(regex(pattern = "^image/(png|jpeg|gif|webp|avif)$"))]
+        #[schemars(regex(
+            pattern = "^(image/(png|jpeg|gif|webp|avif)|audio/[a-z0-9.+-]+|video/[a-z0-9.+-]+)$"
+        ))]
         mime_type: String,
         #[schemars(regex(pattern = "^sha256:[a-f0-9]{64}$"))]
         digest: String,
@@ -2407,8 +2470,8 @@ pub fn contract() -> Contract {
                 ("memorySource".into(), method::<MemorySourceSelection, MemoryEvidenceReference>(MethodMode::Query)),
                 ("memoryEvidence".into(), method::<MemoryEvidenceRead, MemoryEvidencePage>(MethodMode::Query)),
                 ("memoryHistory".into(), method::<MemoryHistoryRead, MemoryHistoryPage>(MethodMode::Query)),
+                ("memorySection".into(), method::<MemorySectionRead, MemoryPage>(MethodMode::Query)),
                 ("memories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
-                ("pendingMemories".into(), method::<MemoriesRead, MemoryPage>(MethodMode::Query)),
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
                 ("reconcileMemories".into(), method::<ReconcileMemories, MemoryBatchResult>(MethodMode::Mutation)),
@@ -2496,6 +2559,10 @@ pub fn contract() -> Contract {
                     method::<BotMarkRead, BotOutbox>(MethodMode::Mutation),
                 ),
                 (
+                    "respondBotChoice".into(),
+                    method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
+                ),
+                (
                     "botOutbox".into(),
                     method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
                 ),
@@ -2528,6 +2595,14 @@ pub fn contract() -> Contract {
                     method::<List, SessionPage>(MethodMode::Subscription),
                 ),
                 (
+                    "sessionMetadata".into(),
+                    method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Query),
+                ),
+                (
+                    "watchSessionMetadata".into(),
+                    method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Subscription),
+                ),
+                (
                     "recall".into(),
                     method::<RecallQuery, RecallPage>(MethodMode::Subscription),
                 ),
@@ -2550,6 +2625,18 @@ pub fn contract() -> Contract {
                 (
                     "project".into(),
                     method::<ProjectChange, ProjectResult>(MethodMode::Mutation),
+                ),
+                (
+                    "sessionGroups".into(),
+                    method::<SessionGroupsRead, SessionGroupsView>(MethodMode::Query),
+                ),
+                (
+                    "watchSessionGroups".into(),
+                    method::<SessionGroupsRead, SessionGroupsView>(MethodMode::Subscription),
+                ),
+                (
+                    "changeSessionGroup".into(),
+                    method::<SessionGroupChange, SessionGroupResult>(MethodMode::Mutation),
                 ),
                 ("mcpConfigurations".into(), method::<McpConfigurations, McpConfigurationList>(MethodMode::Query)),
                 ("manageMcpServer".into(), method::<McpConfigurationChange, McpConfigurationResult>(MethodMode::Mutation)),
@@ -2621,6 +2708,10 @@ pub fn contract() -> Contract {
                 (
                     "attachmentIsImage".into(),
                     method::<AttachmentIsImageRead, bool>(MethodMode::Query),
+                ),
+                (
+                    "attachmentDescriptor".into(),
+                    method::<AttachmentIsImageRead, Option<AttachmentDescriptor>>(MethodMode::Query),
                 ),
                 (
                     "attachmentImage".into(),
@@ -2698,6 +2789,22 @@ pub fn contract() -> Contract {
                 (
                     "readFile".into(),
                     method::<FileRead, Option<FileReadPart>>(MethodMode::Subscription),
+                ),
+                (
+                    "readRemoteImage".into(),
+                    method::<RemoteImageRead, Option<FileReadPart>>(MethodMode::Subscription),
+                ),
+                (
+                    "readFileRange".into(),
+                    method::<FileRangeRead, FileRangeResult>(MethodMode::Query),
+                ),
+                (
+                    "readDocxPreview".into(),
+                    method::<DocxPreviewRead, DocxPreviewResult>(MethodMode::Query),
+                ),
+                (
+                    "previewSpreadsheet".into(),
+                    method::<SpreadsheetPreviewRead, SpreadsheetPreviewResult>(MethodMode::Query),
                 ),
                 (
                     "context".into(),
@@ -2871,6 +2978,14 @@ pub fn contract() -> Contract {
                     method::<SetCompactionPrompt, MetadataResult>(MethodMode::Mutation),
                 ),
                 (
+                    "systemPrompt".into(),
+                    method::<SessionRead, SessionSystemPrompt>(MethodMode::Query),
+                ),
+                (
+                    "setSystemPrompt".into(),
+                    method::<SetSessionSystemPrompt, MetadataResult>(MethodMode::Mutation),
+                ),
+                (
                     "compact".into(),
                     method::<Compact, CompactResult>(MethodMode::Mutation),
                 ),
@@ -2931,6 +3046,18 @@ pub fn contract() -> Contract {
                     method::<InteractionRespond, InteractionResult>(MethodMode::Mutation),
                 ),
                 (
+                    "quickToolsConnect".into(),
+                    method::<QuickToolsConnect, QuickToolsClientEvent>(MethodMode::Subscription),
+                ),
+                (
+                    "quickToolsSync".into(),
+                    method::<QuickToolsSync, QuickToolsSyncResult>(MethodMode::Query),
+                ),
+                (
+                    "quickToolsApplyResult".into(),
+                    method::<QuickToolsApplyReply, QuickToolsApplyAck>(MethodMode::Query),
+                ),
+                (
                     "sessionList".into(),
                     method::<SessionListInput, SessionListOutput>(MethodMode::Query),
                 ),
@@ -2986,3 +3113,56 @@ pub fn contract() -> Contract {
 pub mod cross_root;
 pub mod memory;
 pub use memory::*;
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::contract;
+    use maka_plugin_core::contract::Interface;
+
+    fn strip_property(value: &mut serde_json::Value, key: &str) -> usize {
+        let mut removed = 0;
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(props)) = map.get_mut("properties")
+                    && props.remove(key).is_some()
+                {
+                    removed += 1;
+                }
+                if let Some(serde_json::Value::Array(req)) = map.get_mut("required") {
+                    req.retain(|v| v.as_str() != Some(key));
+                }
+                for child in map.values_mut() {
+                    removed += strip_property(child, key);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    removed += strip_property(item, key);
+                }
+            }
+            _ => {}
+        }
+        removed
+    }
+
+    #[test]
+    fn older_agent_v1_snapshot_without_has_system_prompt_accepts_current_agent_export() {
+        let current = contract();
+        let mut legacy = current.clone();
+        let mut stripped = 0;
+        if let Interface::Service { methods } = &mut legacy.interface {
+            for method in methods.values_mut() {
+                let mut schema = serde_json::to_value(&method.output).unwrap();
+                stripped += strip_property(&mut schema, "hasSystemPrompt");
+                method.output = schema.into();
+            }
+        }
+        assert!(
+            stripped > 0,
+            "expected hasSystemPrompt in current Agent@1 output schemas"
+        );
+        legacy
+            .check_accepts(&current)
+            .expect("older full Agent@1 import snapshot must accept additive output field");
+    }
+}

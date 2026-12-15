@@ -60,7 +60,8 @@ pub struct TooltipProps {
     /// Classes it has in its first frame, which its `transition` classes
     /// animate from (Tailwind's `starting:`, CSS's `@starting-style`): its
     /// entrance. A state's classes apply over its `class` and `style`, as a
-    /// state's styles do.
+    /// state's styles do. Shown at once within the grace period of another
+    /// tooltip, it skips them, as it skips its delay.
     pub starting_class: Prop<Option<SharedString>>,
     /// Its inline style in its first frame, over its classes (its `style`
     /// wins where both set a property).
@@ -127,7 +128,8 @@ fn delay(ms: f64) -> Option<Duration> {
 /// it. It looks like nothing: it is the bubble, styled with its `class` /
 /// `style`, and its children are what it says; its entrance and exit are
 /// the app's `transition` classes between its look and its starting and
-/// ending looks (`startingClass`, `endingClass`). In a terminal it shows
+/// ending looks (`startingClass`, `endingClass`); shown at once within the
+/// grace period, it has no entrance. In a terminal it shows
 /// at once (no delay but an endless one) and in one frame, framed next to
 /// its trigger with the terminal's colors rather than its look: the
 /// keyboard's focus and the pointer on the trigger show it alike.
@@ -137,15 +139,21 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
     let open = OpenState::new(props.open, props.default_open);
     // A delay that never ends: the pointer never asks.
     let endless = move || delay(props.delay.get_untracked()).is_none();
-    let change = move |next: bool, reason: HintReason| {
-        let reason = match reason {
+    // The pointer came to it within the grace period of another tooltip:
+    // it shows in its look at once, without its entrance, as it skips its
+    // delay (#4824).
+    let at_once = stored(false);
+    let change = move |next: bool, why: HintReason| {
+        let reason = match why {
             HintReason::Focus => OpenChangeReason::Focus,
             HintReason::Escape => OpenChangeReason::Cancel,
             _ => OpenChangeReason::Hover,
         };
         if next && (props.disabled.get_untracked() || endless()) {
+            at_once.replace(false);
             return;
         }
+        at_once.replace(next && why == HintReason::Instant);
         open.request(next, || {
             cx.emit(TooltipEvent::OpenChange(next, reason));
         });
@@ -155,7 +163,7 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
         return terminal_tooltip(props, cx, change, shown);
     }
     // Its own `class` and `style` are the core's to give its root.
-    let presence = PopupPresence::new(
+    let presence = PopupPresence::with_at_once(
         shown,
         StateLooks {
             class: None,
@@ -165,6 +173,7 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
             ending_class: props.ending_class,
             ending_style: props.ending_style,
         },
+        at_once,
     );
     lifecycle(
         move || presence.mounted(),
@@ -174,7 +183,8 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
     // The core follows the pointer on the trigger and asks; the tooltip's
     // state decides. An endless delay waits the longest a timer can, and
     // its end asks nothing.
-    overlay()
+    presence
+        .part(overlay())
         .hint(move || delay(props.delay.get()).unwrap_or(LONGEST))
         .hint_open(move || Some(presence.mounted()))
         .placement(props.placement)
@@ -182,9 +192,6 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
         .offset(props.offset)
         .margin(props.margin)
         .pointer_events(PointerEvents::None)
-        .element_ref(&presence.popup())
-        .app_class(move || presence.class())
-        .state_inline_style(move || presence.style())
         .on_hint_show(move |reason: &HintReason| change(true, *reason))
         .on_hint_hide(move |reason: &HintReason| change(false, *reason))
         .child(props.children)

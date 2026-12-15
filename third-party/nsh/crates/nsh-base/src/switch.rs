@@ -40,21 +40,26 @@ pub struct SwitchProps {
     #[prop(default)]
     pub hit_slop: Prop<EdgeInsets>,
     /// The Tailwind classes of the track, the part the thumb moves along;
-    /// `checked:`, `disabled:` and `active:` (while the switch is held)
-    /// follow the switch.
+    /// `checked:`, `disabled:`, `hover:` (the pointer anywhere on the
+    /// switch) and `active:` (while the switch is held) follow the switch.
     pub track_class: Prop<Option<SharedString>>,
     /// The style of the track, over `trackClass`.
     #[prop(default)]
     pub track_style: Prop<Style>,
     /// The Tailwind classes of the thumb, inside the track (`checked:`
-    /// moves it: `checked:translate-x-4`); `checked:`, `disabled:` and
-    /// `active:` follow the switch, so a thumb can stretch while the
+    /// moves it: `checked:translate-x-4`); `checked:`, `disabled:`,
+    /// `hover:` and `active:` follow the switch, so a thumb can stretch while the
     /// switch is held (`origin-left active:scale-x-125
     /// checked:origin-right` with `transition-transform` to animate it).
     pub thumb_class: Prop<Option<SharedString>>,
     /// The style of the thumb, over `thumbClass`.
     #[prop(default)]
     pub thumb_style: Prop<Style>,
+    /// The content of the thumb: a mark that travels with it (a check in
+    /// Material 3's handle), which the app shows by the value it owns. It
+    /// sits inside the thumb, so `group-checked:` and the other `group-*:`
+    /// classes work in it with `group` on `thumbClass`.
+    pub thumb: Prop<Option<Slot>>,
     /// The content after the track: a label, which screen readers say.
     pub children: Prop<Children>,
 }
@@ -72,10 +77,11 @@ pub enum SwitchEvent {
 /// owns its behavior (presses, keyboard activation, the disabled state,
 /// the switch role and its value for screen readers) and leaves its look
 /// to the app: no colors, sizes, motion or label of its own. Its parts are
-/// a track and a thumb inside it, then its children; the app's `class` and
+/// a track and a thumb inside it (with the app's mark inside it: `thumb`),
+/// then its children; the app's `class` and
 /// `style` style the switch, `trackClass` / `trackStyle` and `thumbClass` /
-/// `thumbStyle` the parts, and `checked:`, `disabled:` and `active:`
-/// classes on each follow the switch's state (or `checkedStyle` and
+/// `thumbStyle` the parts, and `checked:`, `disabled:`, `hover:` and
+/// `active:` classes on each follow the switch's state (or `checkedStyle` and
 /// `disabledStyle` on the switch): `active:` while the switch is held,
 /// wherever on it the press went down, until it is released or
 /// cancelled. `hitSlop` widens where presses count past its bounds, as a
@@ -87,8 +93,12 @@ pub enum SwitchEvent {
 #[component]
 pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
     let terminal = is_terminal();
-    let part = || {
+    // The pointer over the switch, anywhere on it: the parts' `hover:`
+    // follows the switch as their other states do (#5852).
+    let hovered = signal(false);
+    let part = move || {
         view()
+            .project_hovered(hovered)
             .project_checked(props.checked)
             .project_disabled(props.disabled)
             .project_group_active(PRESS_GROUP)
@@ -110,6 +120,8 @@ pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
         })
         .checked_style(props.checked_style)
         .hit_slop(props.hit_slop)
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_press(move |_: &()| cx.emit(SwitchEvent::Change(!props.checked.get_untracked())))
         .when(terminal, |v| v.flex_row())
         .child(match terminal {
@@ -121,7 +133,8 @@ pub fn Switch(props: SwitchProps, cx: Scope<SwitchEvent>) -> impl IntoElement {
                 .child(
                     part()
                         .app_class(props.thumb_class)
-                        .inline_style(props.thumb_style),
+                        .inline_style(props.thumb_style)
+                        .child(props.thumb.place(|mark| mark)),
                 )
                 .into_element(),
         })

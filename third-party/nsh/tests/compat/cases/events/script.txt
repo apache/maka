@@ -1,11 +1,19 @@
 # What a user does and sees (compat/apps.rs): each case after its tap.
-# events-keyboard: both transitions bubble once, never to a sibling.
+# events-keyboard: both transitions bubble once, never to a sibling, and
+# carry when they happened.
 tap id:case-events-keyboard
 expect Key route: none
-event id:keyboard-target onKeyDown key=Enter code=Enter defaultPrevented=false repeat=false
+event id:keyboard-target onKeyDown key=Enter code=Enter defaultPrevented=false repeat=false cancelled=false isComposing=false timestamp=1000
 expect Key route: target-down outer-down
-event id:keyboard-target onKeyUp key=Enter code=Enter defaultPrevented=false repeat=false
+expect Key composing: false
+event id:keyboard-target onKeyUp key=Enter code=Enter defaultPrevented=false repeat=false cancelled=false isComposing=false timestamp=1250
 expect Key route: target-down outer-down target-up outer-up
+expect Key held: 250 ms
+expect Key cancelled: false
+event id:keyboard-target onKeyUp key=Enter code=Enter defaultPrevented=false repeat=false cancelled=true isComposing=false timestamp=1500
+expect Key cancelled: true
+event id:keyboard-target onKeyDown key=a code=KeyA defaultPrevented=false repeat=false cancelled=false isComposing=true timestamp=1750
+expect Key composing: true
 covers [events] onKeyDown
 covers [events] onKeyUp
 # events-context-menu
@@ -301,9 +309,9 @@ expect B: keeper grant | want 30,0 | request | reject | keeper release
 touch start id:yielder 4 4
 expect C: yielder grant
 touch move 34 9
-expect C: yielder grant | want 30,5 at 34,295 of 1 | request | yielder terminate | parent grant
+expect C: yielder grant | want 30,5 at 34,294 of 1 | request | yielder terminate | parent grant
 touch cancel
-expect C: yielder grant | want 30,5 at 34,295 of 1 | request | yielder terminate | parent grant | capcancel | cancel | parent terminate
+expect C: yielder grant | want 30,5 at 34,294 of 1 | request | yielder terminate | parent grant | capcancel | cancel | parent terminate
 covers [nsh] signal
 covers [events] onTouchStart
 covers [events] onTouchMove
@@ -338,6 +346,11 @@ expect Committed: 腾
 event id:compose onCompositionChange composing=false text=""
 expect Composition: ended []
 covers [events] onCompositionChange
+# The app ends a composition itself (`commitComposition`): the call is made
+# without throwing; what it commits is the platforms' (the gallery's
+# input-commit-composition test checks it headless and on macOS).
+tap id:commit
+expect Commit composition: yes
 # events-pinch
 tap id:case-events-pinch
 expect Pinch: none

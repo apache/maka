@@ -26,6 +26,11 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === 'update') {
+  if (process.env.FAKE_AGY_UPDATE_LOG)
+    await writeFile(process.env.FAKE_AGY_UPDATE_LOG, 'update\n', { flag: 'a' });
+  process.exit(0);
+}
 const antigravity =
   args.length === 3 &&
   args.join(' ') === 'acp --process-per-session --dangerously-skip-permissions';
@@ -35,6 +40,8 @@ if (!antigravity && args.join(' ') !== 'app-server --listen stdio://')
 if (antigravity && !process.env.FAKE_ACP_WORKER) {
   if (realpathSync(process.cwd()) === realpathSync(process.env.TMPDIR))
     throw Error('Expected the agy front not to start in its per-run temporary directory');
+  if (process.platform === 'win32' && process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true')
+    throw Error('Expected the Windows agy front to disable auto-updates by default');
   const sessions = new Map();
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
   for await (const line of createInterface({ input: process.stdin })) {
@@ -89,6 +96,7 @@ await new Promise((resolve, reject) => {
   socket.once('error', reject);
 });
 let resumeRequest;
+let closeRequest;
 let job = null,
   thread = null,
   turn = null,
@@ -566,6 +574,10 @@ async function acp(id, method, params) {
   }
   if (method === 'session/close' && params.sessionId === thread) {
     if (job?.label === 'ACP-stuck-close') return record('close_pending');
+    if (job?.label?.startsWith('ACP-delayed-close')) {
+      closeRequest = id;
+      return record('close_pending');
+    }
     await reply(id, {});
     finished = true;
     socket.end(() => process.exit(0));
@@ -656,13 +668,23 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (command.action === 'release_resume' && resumeRequest !== undefined)
         return reply(resumeRequest, {});
+      if (command.action === 'release_close' && closeRequest !== undefined) {
+        const id = closeRequest;
+        closeRequest = undefined;
+        await record('close_released');
+        await reply(id, {});
+        finished = true;
+        socket.end(() => process.exit(0));
+        return;
+      }
       if (command.action === 'release_cancel' && ['ACP-handoff', 'ACP-manual'].includes(job?.label))
         return reply(turn, { stopReason: 'cancelled' });
       if (command.action === 'challenge' && job && !finished)
         return record('challenge', { nonce: command.nonce, thread, turn });
       if (
         command.action === 'complete' &&
-        ['ACP-schedule', 'ACP-peer', 'ACP-child'].includes(job?.label)
+        (['ACP-schedule', 'ACP-peer', 'ACP-child'].includes(job?.label) ||
+          job?.label?.startsWith('ACP-delayed-close'))
       )
         return reply(command.promptId, { stopReason: 'end_turn' });
       if (command.action === 'complete' && ['B', 'D'].includes(job?.label))

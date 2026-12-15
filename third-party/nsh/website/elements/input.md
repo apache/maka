@@ -199,6 +199,7 @@ input()
 | `blur()` | `blur()` | Unfocuses it. |
 | `setSelection(start, end?)` | `set_selection(start, end)` | Selects `start..end` (UTF-16 units); a caret when they are equal. |
 | `insertText(text)` | `insert_text(text)` | Inserts `text` in place of the selection as the user's edit: `maxLength` and the line rules apply, `onChange` reports it, and it is one step of the input's undo history. iOS, macOS, Linux, the web and headless tests; other platforms do nothing yet and log a warning. |
+| `commitComposition()` | `commit_composition()` | Ends an input method's composition as the user's commit would, and applies a `value` set while the user composed now rather than when the composition ends ([forms and keyboard](../docs/forms-and-keyboard.md#input-methods)). Nothing happens without a composition. |
 
 Moving focus to the next field on return:
 

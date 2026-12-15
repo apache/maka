@@ -9,7 +9,7 @@ order: 2.1
 `nsh` 导出 `List`：一个基于原生滚动视图的虚拟化列表。只有视口附近的行才真正存在，滚动时单元格会被复用。哪些行存在、它们的位置、多列布局、吸顶标题和可见性都在原生侧计算，因此滚动一个上万条目的列表时，除了单元格被复用时变化的行绑定之外，不会运行任何 JS。
 
 ```ts
-import { List, type ListProps, type ViewToken, type ViewabilityConfig } from "nsh";
+import { List, type ListProps, type ReadonlyListSource, type ViewToken, type ViewabilityConfig } from "nsh";
 ```
 
 教程见[列表](../docs/lists.md)，元素的属性见 [`<List>`](../elements/list.md)。
@@ -60,7 +60,7 @@ mount(() => (
 
 | 属性 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `each` | `readonly T[]` | （必填） | 条目数组。传入 signal 的值（`each={items()}`）即可跟随变化；在可见行之上插入条目时，可见行保持不动。 |
+| `each` | `readonly T[] \| ReadonlyListSource<T>` | （必填） | 条目数组，或不可变索引快照（`{ length, at(index), spliceFrom?(previous) }`），仅按需读取渲染中或可见的行而不全量扫描 key。传入 signal 的值（`each={items()}`）即可跟随变化；在可见行之上插入条目时，可见行保持不动。 |
 | `children` | `(item: () => T, index: () => number) => JSX.Element` | （必填） | 渲染一行（见上文）。 |
 | `estimatedItemSize` | `number` | `50` | 尚未测量的行沿列表方向的尺寸（点）。估计越准，滚动条和 `scrollToIndex` 越准确。 |
 | `numColumns` | `number` | `1` | 每行的条目数（纵向列表）：即网格。 |
@@ -82,6 +82,16 @@ mount(() => (
 
 `ListSlot` 是一个组件（`Header`）或一个元素（`<Header />`）。
 
+```ts
+interface ReadonlyListSource<T> {
+  /** 行数：`[0, 4194304]`（2^22）范围内的整数。低于 `u32::MAX` 的上限用于避免常驻体积很小的快照对象触发原生列表每行约 12 字节稠密几何数组的超大内存分配。 */
+  readonly length: number;
+  at(index: number): T;
+  /** 相对前一个非空快照的变化区间 `[at, removed, inserted]`，返回 `undefined` 则整段替换。 */
+  spliceFrom?(previous: readonly T[] | ReadonlyListSource<T>): readonly [at: number, removed: number, inserted: number] | undefined;
+}
+```
+
 ### 加载、刷新与可见性
 
 | 属性 | 类型 | 默认值 | 说明 |
@@ -90,6 +100,7 @@ mount(() => (
 | `loadMoreThreshold` | `number` | `1` | 距离末端多近（以视口长度计）时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `() => void` | | 用户或滚动命令移动列表后，距离开头不超过 `loadMoreAtStartThreshold` 个视口时调用：加载第一项之前的内容。 |
 | `loadMoreAtStartThreshold` | `number` | `1` | 距离开头多近（以视口长度计）时触发 `onLoadMoreAtStart`。 |
+| `onPrefetch` | `(e: { first: number; last: number }) => void` | | 沿列表滚动方向、渲染范围之外的几行内出现新行时调用：接下来是第 `first` 到 `last` 项。 |
 | `refreshing` | `boolean` | | 显示下拉刷新的加载指示器。 |
 | `onRefresh` | `() => void` | | 启用下拉刷新；加载期间设置 `refreshing`。 |
 | `refreshIndicator` | `{ height: number }` | | 应用自己绘制下拉刷新指示器，高 `height`，取代转圈。 |
@@ -135,7 +146,7 @@ interface ViewabilityConfig {
 | `contentOffset` | `{ x?, y? }` | | 初始滚动位置。 |
 | `keyboardShouldPersistTaps` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | 点击是否收起键盘（`"never"`：这次点击只用来收起键盘）。 |
 | `keyboardDismissMode` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动时是否收起键盘。 |
-| `scrollEventThrottle` | `number` | | `onScroll` 事件之间的最小间隔毫秒数（无论如何每帧最多一次）。 |
+| `scrollEventThrottle` | `number` | | 同一滚动阶段内两次 `onScroll` 之间的最小毫秒数。派发已监听的拖动、惯性或滚动结束事件前，先派发该视图积累的位移。 |
 | `scrollValue` | `AnimatedValue` | | 在 UI 线程上接收滚动偏移（主轴方向）的[动画值](./nsh.md#animation)，用于与滚动联动的效果。 |
 
 ### 滚动事件
@@ -143,6 +154,7 @@ interface ViewabilityConfig {
 | 事件 | 数据 | 时机 |
 |---|---|---|
 | `onScroll` | `ScrollEvent`：`{ offset, contentSize, size, zoomScale }` | 滚动过程中。 |
+| `onContentSizeChange` | `{ size }`：`{ width, height }` | 可见行完成测量后，排版内容尺寸发生变化。 |
 | `onScrollDragStart` | `{ offset }` | 开始拖动。 |
 | `onScrollDragEnd` | `{ offset }` | 手指抬起。 |
 | `onMomentumStart` | `{ offset }` | 拖动后开始惯性滑动。 |

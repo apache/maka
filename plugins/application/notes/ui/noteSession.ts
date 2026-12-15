@@ -69,6 +69,8 @@ export interface DraftVault {
   getTab(tabKey: string): RememberedTabEntry | undefined;
   setTab(tabKey: string, entry: RememberedTabEntry): void;
   deleteTab(tabKey: string): void;
+  trackPendingFlush(docKey: string, promise: Promise<unknown>): void;
+  awaitPendingFlush(docKey: string): Promise<void>;
   migratePersonalId(fromId: string, toId: string): void;
   mergeInto(other: DraftVault): void;
 }
@@ -81,6 +83,7 @@ export function createDraftVault(): DraftVault {
   let mergedTarget: DraftVault | null = null;
   const discardedThrough = new Map<string, number>();
   const rememberedTabs = new Map<string, RememberedTabEntry>();
+  const pendingFlushes = new Map<string, Set<Promise<void>>>();
 
   const nextVersion = (): number => {
     versionCounter += 1;
@@ -159,6 +162,41 @@ export function createDraftVault(): DraftVault {
     rememberedTabs.delete(tabKey);
   };
 
+  const trackPendingFlush = (docKey: string, promise: Promise<unknown>): void => {
+    if (mergedTarget) {
+      mergedTarget.trackPendingFlush(docKey, promise);
+      return;
+    }
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    let set = pendingFlushes.get(docKey);
+    if (!set) {
+      set = new Set();
+      pendingFlushes.set(docKey, set);
+    }
+    set.add(settled);
+    void settled.finally(() => {
+      const cur = pendingFlushes.get(docKey);
+      if (!cur) return;
+      cur.delete(settled);
+      if (cur.size === 0) pendingFlushes.delete(docKey);
+    });
+  };
+
+  const awaitPendingFlush = async (docKey: string): Promise<void> => {
+    if (mergedTarget) {
+      await mergedTarget.awaitPendingFlush(docKey);
+      return;
+    }
+    while (true) {
+      const set = pendingFlushes.get(docKey);
+      if (!set || set.size === 0) return;
+      await Promise.all(Array.from(set));
+    }
+  };
+
   const migratePersonalId = (fromId: string, toId: string): void => {
     if (fromId === toId) return;
     const oldKey = docKeyOf({ kind: 'personal', id: fromId });
@@ -180,6 +218,13 @@ export function createDraftVault(): DraftVault {
       migratedTo.set(oldKey, { targetKey: newKey, editVersion: existing.editVersion });
       drafts.set(newKey, existing);
     }
+    const pending = pendingFlushes.get(oldKey);
+    if (pending) {
+      pendingFlushes.delete(oldKey);
+      for (const p of pending) {
+        trackPendingFlush(newKey, p);
+      }
+    }
     for (const [tabKey, entry] of rememberedTabs) {
       if (entry.target.kind === 'personal' && entry.target.id === fromId) {
         rememberedTabs.set(tabKey, { ...entry, target: newTarget });
@@ -197,6 +242,12 @@ export function createDraftVault(): DraftVault {
     for (const [tabKey, entry] of rememberedTabs) {
       other.setTab(tabKey, entry);
     }
+    for (const [key, set] of pendingFlushes) {
+      for (const p of set) {
+        other.trackPendingFlush(key, p);
+      }
+    }
+    pendingFlushes.clear();
     mergedTarget = other;
     for (const [id, read] of liveReaders) {
       other.registerLiveDraft(id, read);
@@ -216,6 +267,8 @@ export function createDraftVault(): DraftVault {
     getTab,
     setTab,
     deleteTab,
+    trackPendingFlush,
+    awaitPendingFlush,
     migratePersonalId,
     mergeInto,
   };
@@ -232,6 +285,13 @@ export type SaveState =
       readonly diff: DiffSummary;
     };
 
+type InflightSaveOutcome =
+  | { readonly kind: 'clean'; readonly version: string }
+  | { readonly kind: 'retry'; readonly version: string }
+  | { readonly kind: 'failed' };
+
+export type ApplyFrontmatterResult = 'saved' | 'queued' | 'conflict' | 'failed' | 'aborted';
+
 export interface LoadedDoc {
   readonly token: symbol;
   target: DocTarget;
@@ -239,11 +299,21 @@ export interface LoadedDoc {
   version: string;
   diskText: string;
   frontmatter: string;
+  hasBom: boolean;
+  frontmatterGap: string;
   rawDraft: string | null;
   lastSavedDocJson: string;
+  /** Non-null iff `splitFrontmatter(diskText).body` represents the exact body of that ProseMirror docJson. */
+  diskBodyDocJson: string | null;
   save: SaveState;
   error: string | null;
-  inflightSave: { readonly editVersion: number; readonly markdown: string } | null;
+  inflightSave: {
+    readonly editVersion: number;
+    readonly markdown: string;
+    readonly expectedVersion: string;
+    readonly docKey: string;
+    readonly promise: Promise<InflightSaveOutcome>;
+  } | null;
   pendingExternalLoad: symbol | null;
   stopWatch: () => void;
 }
@@ -293,6 +363,8 @@ export interface NotesEditorBridge {
   getDocJson(): string;
   serializeBody(): string;
   paintHighlights(diff: DiffSummary | null): void;
+  onExternalApplied?(doc: LoadedDoc, beforeText: string, afterText: string): void;
+  onUserEdited?(): void;
 }
 
 export interface NotesSessionSnapshot {
@@ -362,8 +434,15 @@ export function createNotesDocSession(options: {
     }
   };
 
-  const serializeCurrentMarkdown = (doc: LoadedDoc): string =>
-    doc.rawDraft !== null ? doc.rawDraft : joinFrontmatter(doc.frontmatter, editor.serializeBody());
+  const serializeCurrentMarkdown = (doc: LoadedDoc): string => {
+    if (doc.rawDraft !== null) return doc.rawDraft;
+    const body =
+      doc.diskBodyDocJson !== null && editor.getDocJson() === doc.diskBodyDocJson
+        ? splitFrontmatter(doc.diskText).body
+        : editor.serializeBody();
+    const joined = joinFrontmatter(doc.frontmatter, `${doc.frontmatterGap}${body}`);
+    return doc.hasBom && !joined.startsWith('\uFEFF') ? `\uFEFF${joined}` : joined;
+  };
 
   const liveDraftToken = Symbol('live-note-session');
   const unregisterLiveDraft = backend
@@ -399,6 +478,9 @@ export function createNotesDocSession(options: {
       doc.pendingExternalLoad = null;
       doc.version = nextVersion;
       doc.diskText = nextText;
+      // diskText advanced to the in-flight save while the editor holds newer/undone local edits,
+      // so diskText's body no longer matches lastSavedDocJson.
+      doc.diskBodyDocJson = null;
       emit();
       return;
     }
@@ -406,7 +488,10 @@ export function createNotesDocSession(options: {
       doc.pendingExternalLoad = null;
       doc.version = nextVersion;
       doc.diskText = nextText;
+      doc.hasBom = nextText.startsWith('\uFEFF');
+      doc.frontmatterGap = '';
       doc.lastSavedDocJson = editor.getDocJson();
+      doc.diskBodyDocJson = isRaw ? null : doc.lastSavedDocJson;
       if (doc.save.kind !== 'clean') {
         backend.vault().clear(doc.docKey, doc.save.editVersion);
       }
@@ -437,14 +522,21 @@ export function createNotesDocSession(options: {
             if (doc.save.kind !== 'clean') applyExternalUpdate(doc, nextText, nextVersion);
             return;
           }
+          const previousText = doc.diskText;
           doc.version = nextVersion;
           doc.diskText = nextText;
           doc.frontmatter = res.frontmatter;
+          doc.hasBom = nextText.startsWith('\uFEFF');
+          doc.frontmatterGap = '';
           doc.rawDraft = null;
           doc.lastSavedDocJson = res.docJson;
+          doc.diskBodyDocJson = res.docJson;
           doc.error = null;
           editor.paintHighlights(null);
           emit();
+          if (previousText !== nextText) {
+            editor.onExternalApplied?.(doc, previousText, nextText);
+          }
         });
       return;
     }
@@ -465,17 +557,44 @@ export function createNotesDocSession(options: {
     clearSaveTimer();
     const doc = current;
     if (!doc) return true;
-    if (doc.save.kind === 'conflict') return false;
-    if (doc.save.kind === 'clean') return true;
+    let saveState: SaveState = doc.save;
+    if (saveState.kind === 'conflict') return false;
+    if (saveState.kind === 'clean') return true;
     if (opening !== null) return false;
 
-    const savingVersion = doc.save.editVersion;
+    while (doc.inflightSave) {
+      const prev = await doc.inflightSave.promise;
+      if (!alive || current !== doc) return true;
+      saveState = current.save;
+      if (saveState.kind === 'clean') return true;
+      if (saveState.kind === 'conflict') return false;
+      if (opening !== null) return false;
+      if (prev.kind === 'failed') return false;
+      clearSaveTimer();
+    }
+
+    const savingVersion = saveState.editVersion;
     const savingDocJson = editor.getDocJson();
+    const savingRaw = doc.rawDraft !== null;
+    const savingFrontmatterGap = doc.frontmatterGap;
+    const savingHasBom = doc.hasBom;
     const text = serializeCurrentMarkdown(doc);
     const expectedVersion = doc.version;
+    const savingDocKey = doc.docKey;
     const vault = backend.vault();
-    const inflight = { editVersion: savingVersion, markdown: text };
+    let resolveInflight!: (outcome: InflightSaveOutcome) => void;
+    const inflightPromise = new Promise<InflightSaveOutcome>((resolve) => {
+      resolveInflight = resolve;
+    });
+    const inflight = {
+      editVersion: savingVersion,
+      markdown: text,
+      expectedVersion,
+      docKey: savingDocKey,
+      promise: inflightPromise,
+    };
     doc.inflightSave = inflight;
+    let outcome: InflightSaveOutcome = { kind: 'failed' };
 
     const recordFailedDraft = (hasConflict: boolean, errorMsg: string | null) => {
       vault.save(doc.docKey, {
@@ -487,7 +606,6 @@ export function createNotesDocSession(options: {
       });
     };
 
-    const savingDocKey = doc.docKey;
     try {
       const result =
         doc.target.kind === 'personal'
@@ -498,9 +616,23 @@ export function createNotesDocSession(options: {
 
       if (result.kind === 'saved') {
         vault.clear(doc.docKey, savingVersion);
-        if (!alive || current !== doc) return true;
         doc.version = result.version;
         doc.diskText = result.diskText;
+        doc.diskBodyDocJson = savingRaw ? null : savingDocJson;
+        if (doc.hasBom === savingHasBom) {
+          doc.hasBom = result.diskText.startsWith('\uFEFF');
+        }
+        if (
+          doc.frontmatterGap !== '' &&
+          savingFrontmatterGap === doc.frontmatterGap &&
+          splitFrontmatter(result.diskText).frontmatter !== ''
+        ) {
+          doc.frontmatterGap = '';
+        }
+        if (!alive || current !== doc) {
+          outcome = { kind: 'clean', version: result.version };
+          return true;
+        }
         doc.lastSavedDocJson = savingDocJson;
         doc.error = null;
         const currentSave: SaveState = current.save;
@@ -515,6 +647,7 @@ export function createNotesDocSession(options: {
         ) {
           doc.save = { kind: 'clean' };
           emit();
+          outcome = { kind: 'clean', version: result.version };
           return true;
         }
         if (currentSave.kind === 'clean') {
@@ -524,10 +657,18 @@ export function createNotesDocSession(options: {
           scheduleSave();
         }
         emit();
+        outcome = { kind: 'retry', version: result.version };
         return false;
       }
 
       if (result.kind === 'conflict') {
+        if (result.externalVersion === doc.version && doc.version !== expectedVersion) {
+          if (alive && current === doc && doc.save.kind === 'dirty') {
+            scheduleSave();
+          }
+          outcome = { kind: 'retry', version: doc.version };
+          return false;
+        }
         recordFailedDraft(true, null);
         if (alive && current === doc) {
           applyExternalUpdate(doc, result.externalText, result.externalVersion);
@@ -539,6 +680,7 @@ export function createNotesDocSession(options: {
         if (alive && current === doc && doc.save.kind === 'dirty') {
           scheduleSave();
         }
+        outcome = { kind: 'retry', version: doc.version };
         return false;
       }
       const msg = t('Note no longer exists on Host.');
@@ -562,6 +704,9 @@ export function createNotesDocSession(options: {
         emit();
       }
       return false;
+    } finally {
+      if (doc.inflightSave === inflight) doc.inflightSave = null;
+      resolveInflight(outcome);
     }
   };
 
@@ -621,8 +766,11 @@ export function createNotesDocSession(options: {
       version: baseVersion,
       diskText,
       frontmatter: loaded.frontmatter,
+      hasBom: (restoreDraft ? draft!.markdown : diskText).startsWith('\uFEFF'),
+      frontmatterGap: '',
       rawDraft: null,
       lastSavedDocJson: restoreDraft ? '' : loaded.docJson,
+      diskBodyDocJson: restoreDraft ? null : loaded.docJson,
       save,
       error: docError,
       inflightSave: null,
@@ -663,6 +811,8 @@ export function createNotesDocSession(options: {
     openError = null;
     emit();
     try {
+      await backend.vault().awaitPendingFlush(docKeyOf({ kind: 'workspace', target }));
+      if (!alive || opening !== attempt) return false;
       const view = await backend.readWorkspace(target);
       if (!alive || opening !== attempt) return false;
       if (view.kind === 'text') {
@@ -704,6 +854,12 @@ export function createNotesDocSession(options: {
     openError = null;
     emit();
     try {
+      if (initialTargetId) {
+        await backend
+          .vault()
+          .awaitPendingFlush(docKeyOf({ kind: 'personal', id: initialTargetId }));
+        if (!alive || opening !== attempt) return false;
+      }
       let resolvedId: string;
       let content: string;
       let revision: string;
@@ -908,8 +1064,11 @@ export function createNotesDocSession(options: {
           doc.version = externalVersion;
           doc.diskText = externalText;
           doc.frontmatter = res.frontmatter;
+          doc.hasBom = externalText.startsWith('\uFEFF');
+          doc.frontmatterGap = '';
           doc.rawDraft = null;
           doc.lastSavedDocJson = res.docJson;
+          doc.diskBodyDocJson = res.docJson;
           emit();
         });
     } else {
@@ -934,6 +1093,7 @@ export function createNotesDocSession(options: {
       return;
     }
     const v = backend.vault().nextVersion();
+    editor.onUserEdited?.();
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
     } else {
@@ -943,23 +1103,100 @@ export function createNotesDocSession(options: {
     emit();
   };
 
-  const applyFrontmatterMarkdown = (nextMarkdown: string) => {
+  const applyFrontmatterMarkdown = (nextMarkdown: string): Promise<ApplyFrontmatterResult> => {
     const doc = current;
-    if (!alive || !doc || opening !== null) return;
+    if (!alive || !doc || opening !== null) return Promise.resolve('failed');
     doc.pendingExternalLoad = null;
-    doc.frontmatter = splitFrontmatter(nextMarkdown).frontmatter;
+    const hadFrontmatter = doc.frontmatter.length > 0;
+    const nextParts = splitFrontmatter(nextMarkdown);
+    doc.hasBom = nextMarkdown.startsWith('\uFEFF') || doc.hasBom;
+    const currentBody =
+      doc.rawDraft !== null
+        ? splitFrontmatter(doc.rawDraft).body
+        : doc.diskBodyDocJson !== null && editor.getDocJson() === doc.diskBodyDocJson
+          ? splitFrontmatter(doc.diskText).body
+          : editor.serializeBody();
+    let nextGap = doc.frontmatterGap;
+    if (!hadFrontmatter && nextParts.frontmatter) {
+      if (currentBody.length > 0 && nextParts.body.endsWith(currentBody)) {
+        const prefix = nextParts.body.slice(0, nextParts.body.length - currentBody.length);
+        if (/^(?:\r?\n)+$/.test(prefix)) nextGap = prefix;
+      }
+    } else if (!nextParts.frontmatter) {
+      nextGap = '';
+    }
+    doc.frontmatter = nextParts.frontmatter;
     if (doc.rawDraft !== null) {
-      doc.rawDraft = joinFrontmatter(doc.frontmatter, splitFrontmatter(doc.rawDraft).body);
+      const joined = joinFrontmatter(doc.frontmatter, `${nextGap}${currentBody}`);
+      doc.rawDraft = doc.hasBom && !joined.startsWith('\uFEFF') ? `\uFEFF${joined}` : joined;
+      doc.frontmatterGap = '';
+    } else {
+      doc.frontmatterGap = nextGap;
     }
     const v = backend.vault().nextVersion();
+    editor.onUserEdited?.();
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
       emit();
-      return;
+      return Promise.resolve('conflict');
     }
     doc.save = { kind: 'dirty', editVersion: v };
     emit();
-    void flushSave();
+    return flushSave().then((saved) => {
+      if (saved) return 'saved';
+      if (!alive || current !== doc) return 'aborted';
+      if (doc.save.kind === 'conflict') return 'conflict';
+      if (doc.error !== null) return 'failed';
+      if (doc.save.kind === 'dirty') return 'queued';
+      return 'failed';
+    });
+  };
+
+  const replaceMarkdown = async (
+    nextMarkdown: string,
+    expectedDoc?: LoadedDoc,
+  ): Promise<boolean> => {
+    const doc = current;
+    if (
+      !alive ||
+      !doc ||
+      (expectedDoc && doc !== expectedDoc) ||
+      opening !== null ||
+      doc.save.kind === 'conflict' ||
+      doc.inflightSave !== null
+    ) {
+      return false;
+    }
+    const startEditVersion = doc.save.kind === 'clean' ? null : doc.save.editVersion;
+    const startDiskText = doc.diskText;
+    const unchanged = () =>
+      alive &&
+      current === doc &&
+      doc.diskText === startDiskText &&
+      (doc.save.kind === 'clean'
+        ? startEditVersion === null
+        : doc.save.kind === 'dirty' && doc.save.editVersion === startEditVersion);
+
+    doc.pendingExternalLoad = null;
+    const token = Symbol('replace-markdown');
+    doc.pendingExternalLoad = token;
+    const res = await editor.loadMarkdown(
+      nextMarkdown,
+      () => unchanged() && doc.pendingExternalLoad === token,
+      true,
+    );
+    if (!unchanged() || doc.pendingExternalLoad !== token) return false;
+    doc.pendingExternalLoad = null;
+    if (!res.applied) return false;
+    doc.frontmatter = res.frontmatter;
+    doc.hasBom = nextMarkdown.startsWith('\uFEFF');
+    doc.frontmatterGap = '';
+    doc.rawDraft = null;
+    const v = backend.vault().nextVersion();
+    doc.save = { kind: 'dirty', editVersion: v };
+    emit();
+    await flushSave();
+    return alive && current === doc && current.save.kind === 'clean';
   };
 
   const enterRawMarkdown = (): string => {
@@ -979,6 +1216,8 @@ export function createNotesDocSession(options: {
     doc.pendingExternalLoad = null;
     doc.rawDraft = nextMarkdown;
     doc.frontmatter = splitFrontmatter(nextMarkdown).frontmatter;
+    doc.hasBom = nextMarkdown.startsWith('\uFEFF');
+    doc.frontmatterGap = '';
     if (nextMarkdown === doc.diskText && !doc.inflightSave) {
       if (doc.save.kind === 'dirty') {
         backend.vault().clear(doc.docKey, doc.save.editVersion);
@@ -990,6 +1229,7 @@ export function createNotesDocSession(options: {
       return;
     }
     const v = backend.vault().nextVersion();
+    editor.onUserEdited?.();
     if (doc.save.kind === 'conflict') {
       doc.save = { ...doc.save, editVersion: v };
     } else {
@@ -1024,9 +1264,14 @@ export function createNotesDocSession(options: {
     }
     doc.pendingExternalLoad = null;
     doc.frontmatter = res.frontmatter;
+    doc.hasBom = raw.startsWith('\uFEFF');
+    doc.frontmatterGap = '';
     doc.rawDraft = null;
     if (!isDirty) {
       doc.lastSavedDocJson = res.docJson;
+      doc.diskBodyDocJson = res.docJson;
+    } else {
+      doc.diskBodyDocJson = null;
     }
     emit();
     return true;
@@ -1063,21 +1308,96 @@ export function createNotesDocSession(options: {
         vault.setTab(tabKey, { params, target: rememberedTarget });
       }
     }
+    let finalSnapshot: {
+      readonly target: DocTarget;
+      readonly docKey: string;
+      readonly editVersion: number;
+      readonly markdown: string;
+      readonly baseVersion: string;
+    } | null = null;
     if (doc && opening === null && doc.save.kind !== 'clean') {
+      const markdown = serializeCurrentMarkdown(doc);
       vault.save(doc.docKey, {
         editVersion: doc.save.editVersion,
-        markdown: serializeCurrentMarkdown(doc),
+        markdown,
         baseVersion: doc.version,
         hasConflict: doc.save.kind === 'conflict',
         error: doc.error,
       });
+      if (doc.save.kind === 'dirty') {
+        finalSnapshot = {
+          target: doc.target,
+          docKey: doc.docKey,
+          editVersion: doc.save.editVersion,
+          markdown,
+          baseVersion: doc.version,
+        };
+      }
     }
     unregisterLiveDraft();
-    const flushing = flushSave();
+    const inflight = doc?.inflightSave ?? null;
+    const flushing = finalSnapshot && !inflight ? flushSave() : null;
+    if (finalSnapshot && flushing) {
+      vault.trackPendingFlush(finalSnapshot.docKey, flushing);
+    }
     alive = false;
-    void flushing;
     clearSaveTimer();
     doc?.stopWatch();
+
+    if (finalSnapshot && inflight) {
+      const snap = finalSnapshot;
+      const needsFollowUp =
+        snap.markdown !== inflight.markdown ||
+        snap.baseVersion !== inflight.expectedVersion ||
+        snap.docKey !== inflight.docKey;
+      const followUp = inflight.promise.then(async (prev) => {
+        if (prev.kind === 'failed') return;
+        if (!needsFollowUp) {
+          vault.clear(snap.docKey, snap.editVersion);
+          return;
+        }
+        try {
+          const result =
+            snap.target.kind === 'personal'
+              ? await backend.savePersonal(snap.target.id, snap.markdown, prev.version)
+              : await backend.saveWorkspace(snap.target.target, snap.markdown, prev.version);
+          if (result.kind === 'saved') {
+            vault.clear(snap.docKey, snap.editVersion);
+          } else if (result.kind === 'conflict') {
+            vault.save(snap.docKey, {
+              editVersion: snap.editVersion,
+              markdown: snap.markdown,
+              baseVersion: prev.version,
+              hasConflict: true,
+              error: null,
+            });
+          } else {
+            vault.save(snap.docKey, {
+              editVersion: snap.editVersion,
+              markdown: snap.markdown,
+              baseVersion: prev.version,
+              hasConflict: false,
+              error: t('Note no longer exists on Host.'),
+            });
+          }
+        } catch (reason) {
+          const msg =
+            reason instanceof Error
+              ? reason.message
+              : snap.target.kind === 'personal'
+                ? t('Unable to save note.')
+                : t('Unable to save Markdown file.');
+          vault.save(snap.docKey, {
+            editVersion: snap.editVersion,
+            markdown: snap.markdown,
+            baseVersion: prev.version,
+            hasConflict: false,
+            error: msg,
+          });
+        }
+      });
+      vault.trackPendingFlush(snap.docKey, followUp);
+    }
   };
 
   return {
@@ -1102,6 +1422,7 @@ export function createNotesDocSession(options: {
     resolveConflict,
     markEditorUpdated,
     applyFrontmatterMarkdown,
+    replaceMarkdown,
     enterRawMarkdown,
     setRawMarkdown,
     exitRawMarkdown,

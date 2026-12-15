@@ -17,13 +17,21 @@
  * under the License.
  */
 
-use crate::bridge::AttachmentHost;
+mod document_scan;
+
+use crate::{
+    bridge::AttachmentHost,
+    media::{self, MediaPick, Playback},
+};
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
-    element::{Arg, Instance, JsIn, Later, PropError, Registry, TsTypes},
+    element::{
+        Arg, Instance, JsError, JsIn, Later, PropError, Registry, System, TsTypes, blocking,
+    },
 };
+use nsh_extra::share::{self, ShareRequest};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,7 +43,7 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct PickedBlob(ImageData);
@@ -107,6 +115,7 @@ impl Drop for UploadAttempt {
 #[nsh_core::element::class]
 struct IosAttachments {
     host: Option<AttachmentHost>,
+    scan: Option<CancellationToken>,
     attempts: Attempts,
     slot: Arc<Semaphore>,
 }
@@ -117,6 +126,7 @@ pub(crate) fn registry(host: Option<AttachmentHost>) -> Registry {
     registry.value("iosAttachments", move || {
         Instance::new(IosAttachments {
             host: host.clone(),
+            scan: None,
             attempts: Default::default(),
             slot: slot.clone(),
         })
@@ -126,6 +136,7 @@ pub(crate) fn registry(host: Option<AttachmentHost>) -> Registry {
 
 impl Drop for IosAttachments {
     fn drop(&mut self) {
+        self.cancel_scan();
         for state in self.attempts.lock().expect("upload attempts").values() {
             state.cancel.cancel();
         }
@@ -142,6 +153,51 @@ struct UploadRequest {
 
 #[nsh_core::element::class]
 impl IosAttachments {
+    pub fn pick_media(&self, camera: bool, limit: u32) -> Later<Vec<Instance<MediaPick>>> {
+        Later::new(media::pick(camera, limit))
+    }
+
+    pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
+        Later::new(media::playback(blob.0, mime_type))
+    }
+
+    pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
+        Later::new(media::share(blob.0, name))
+    }
+
+    pub fn scan_available(&self, sys: System) -> Later<bool> {
+        if !sys.access.allows_picker() {
+            return Later::new(ready(Ok::<_, JsError>(false)));
+        }
+        Later::new(document_scan::available())
+    }
+
+    pub fn scan_document(&mut self, sys: System) -> Result<Later<document_scan::Scan>, JsError> {
+        if !sys.access.allows_picker() {
+            return Err(JsError::access_denied(
+                "Picker is not granted",
+                "picker",
+                "",
+            ));
+        }
+        if self.scan.as_ref().is_some_and(|scan| !scan.is_cancelled()) {
+            return Err(JsError::Error("A document scan is already active".into()));
+        }
+        let cancel = CancellationToken::new();
+        self.scan = Some(cancel.clone());
+        let guard = cancel.clone().drop_guard();
+        Ok(Later::new(async move {
+            let _guard = guard;
+            document_scan::scan(cancel).await
+        }))
+    }
+
+    pub fn cancel_scan(&mut self) {
+        if let Some(cancel) = self.scan.take() {
+            cancel.cancel();
+        }
+    }
+
     pub fn upload(
         &self,
         root_id: String,
@@ -210,6 +266,51 @@ impl IosAttachments {
             state.cancel.cancel();
         }
     }
+
+    pub fn export_text(
+        &self,
+        sys: System,
+        format: String,
+        text: String,
+    ) -> Result<Later<()>, JsError> {
+        if !sys.access.allows_share() {
+            return Err(JsError::access_denied(
+                "Sharing is not granted",
+                "share",
+                "",
+            ));
+        }
+        let name = match format.as_str() {
+            "md" => "message.md",
+            "txt" => "message.txt",
+            _ => return Err(JsError::Type("Expected md or txt".into())),
+        };
+        if text.len() > share::MAX_TEXT_BYTES || text.trim().is_empty() {
+            return Err(JsError::Range("Invalid export length".into()));
+        }
+        Ok(Later::new(share_document(name, text)))
+    }
+}
+
+async fn share_document(name: &'static str, text: String) -> std::io::Result<()> {
+    // Only this newly written file can reach the sheet. JS never supplies or receives a path.
+    let (dir, path) = blocking(move || {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("maka-export-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        let path = dir.path().join(name);
+        std::fs::write(&path, text)?;
+        Ok::<_, std::io::Error>((dir, path))
+    })
+    .await??;
+    let result = share::show(ShareRequest::new().file(path)).await;
+    blocking(move || dir.close()).await??;
+    result.map(|_| ()).map_err(std::io::Error::other)
 }
 
 fn status(kind: &str) -> Value {

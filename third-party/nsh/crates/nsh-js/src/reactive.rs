@@ -1278,9 +1278,36 @@ pub(crate) unsafe extern "C" fn effect(
     unsafe {
         let run = qjs::JS_NewCFunctionData(cx, Some(effect_run), 0, 0, 1, data.as_mut_ptr());
         let mut args = [run];
-        let r = create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr());
+        let r = if has_owner(cx) || !crate::hot::running(cx) {
+            create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
+        } else {
+            // Made by a module's top-level code, with no owner: it would
+            // outlive the module's next hot run. A root of its own goes
+            // when the module runs again.
+            let (root, r) = with_root(cx, || {
+                create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
+            });
+            undo_on_rerun(cx, root);
+            r
+        };
         qjs::JS_FreeValue(cx, run);
         r
+    }
+}
+
+/// Disposes root `root` when the module running now runs again.
+fn undo_on_rerun(cx: *mut JsContext, root: u32) {
+    use crate::web::js;
+    let dispose = js::closure(cx, Vec::new(), move |cx, _, _| {
+        dispose_owner(cx, root);
+        Ok(js::V::undefined())
+    });
+    match dispose {
+        Ok(f) => crate::hot::undo_on_rerun(cx, f),
+        Err(js::Throw) => {
+            // SAFETY: drops the pending error: the effect just lives on.
+            unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        }
     }
 }
 

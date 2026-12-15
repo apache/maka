@@ -24,8 +24,12 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.23.1"
+jiff.workspace = true
 maka-event-log.workspace = true
 maka-app-client.workspace = true
+maka-config.workspace = true
+maka-network.workspace = true
+maka-wsl-bridge.workspace = true
 maka-host-runtime.workspace = true
 maka-updater.workspace = true
 maka-workbench.workspace = true
@@ -33,31 +37,28 @@ nsh-core = { workspace = true, features = ["svg"] }
 nsh-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
 uuid.workspace = true
+which = "8.0.6"
 
 [build-dependencies]
 embed-resource = "3.0"
 
-[target.'cfg(windows)'.dev-dependencies]
-tempfile.workspace = true
-
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+maka-process.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 maka-sandbox.workspace = true
-maka-wsl-bridge.workspace = true
-tokio = { workspace = true, features = ["process"] }
 nsh-platform-windows.workspace = true
 png = "0.18.1"
 clipboard-win = "5.4.1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 [target.'cfg(target_os = "macos")'.dependencies]
-tempfile.workspace = true
 clap.workspace = true
 maka-terminal-shell.workspace = true
 maka-ui-build.workspace = true

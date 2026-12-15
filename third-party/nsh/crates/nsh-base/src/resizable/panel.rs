@@ -8,6 +8,7 @@ use nsh_core::{
     AccessibilityActionDef, AccessibilityValue,
     element::{Style, StyleRefinement},
     geometry::{Along, Axis, Bounds},
+    platform::Os,
     prelude::*,
 };
 
@@ -16,7 +17,7 @@ use super::{
         Drag, HANDLE_PADDING, HANDLE_SIZE, ResizeHandleContext, ResizeHandleState, band,
         handle_thumb, straddle, terminal_cell,
     },
-    state::{PANEL_MAX_SIZE, PANEL_MIN_SIZE, ResizableState},
+    state::{PANEL_MAX_SIZE, PANEL_MIN_SIZE, ResizableState, normalize_range},
 };
 
 /// The props of [`ResizablePanelGroup`].
@@ -36,7 +37,7 @@ pub struct ResizablePanelGroupProps {
     /// classes say otherwise (`bg-border` for a hairline on either axis,
     /// `w-[3px]` thicker; `group-hover:` and `group-active:` restyle it
     /// while the pointer is over the band and while it is pressed or
-    /// dragged).
+    /// dragged, and `group-focus-visible:` styles its keyboard focus).
     pub handle_class: Prop<Option<SharedString>>,
     /// The style of each handle's indicator, over `handleClass`.
     #[prop(default)]
@@ -68,9 +69,9 @@ pub struct ResizablePanelGroupProps {
 /// The events of a [`ResizablePanelGroup`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum ResizablePanelGroupEvent {
-    /// A drag of a handle ended and moved it: the size of every visible
-    /// panel along the axis, in the order they are laid out (left to
-    /// right, top to bottom). Pass them back as the panels' `size` to keep the layout
+    /// A drag, keyboard step or accessibility action moved a handle.
+    /// Reports every visible panel's size along the axis in layout order
+    /// (left to right, top to bottom). Pass the sizes back to keep the layout
     /// (when the app makes the group again, saved with its settings).
     /// A main-axis resize of the group also ends an active drag and reports
     /// its last applied sizes, so the app retains the user's preference.
@@ -136,20 +137,23 @@ pub fn ResizablePanelGroup(
             false => Vec::new(),
         })
     };
-    // In a terminal the panes are a Cell apart, the handle's line between
-    // them: a column (8 points) beside each other, a row (24 points, the
-    // least a terminal gives a row of) one above the other. Without handles
-    // they touch.
+    // The handle's line takes its own room between the panes, as a split
+    // view's divider does, so it never covers a pane's edge: a point
+    // (`HANDLE_SIZE`) on a desktop; in a terminal a Cell, a column (8
+    // points) beside each other, a row (24 points, the least a terminal
+    // gives a row of) one above the other. Without handles they touch.
     let terminal = terminal_cell().is_some();
-    let (column, row) = match shows_handles {
-        true => (px(8.0), px(24.0)),
-        false => (px(0.0), px(0.0)),
+    let desktop_keys = is_desktop() && os() != Os::MacOs && !terminal;
+    let (column, row) = match (shows_handles, terminal) {
+        (false, _) => (px(0.0), px(0.0)),
+        (true, false) => (HANDLE_SIZE, HANDLE_SIZE),
+        (true, true) => (px(8.0), px(24.0)),
     };
     view()
         .size_full()
         .style_with(move |s| match (props.axis.get(), terminal) {
-            (Axis::Horizontal, false) => s.flex_row(),
-            (Axis::Vertical, false) => s.flex_col(),
+            (Axis::Horizontal, false) => s.flex_row().gap(column),
+            (Axis::Vertical, false) => s.flex_col().gap(row),
             // A terminal keeps no percentage height for a box of content:
             // the group grows to fill its parent instead.
             (Axis::Horizontal, true) => s.flex_row().flex_grow(1.0).gap(column),
@@ -178,7 +182,6 @@ pub fn ResizablePanelGroup(
             move |spot, _| {
                 let HandleSpot { axis, index, .. } = spot.get_untracked();
                 let state = signal(ResizeHandleState::Idle);
-                // What a drag's end, or a screen reader's step, changed.
                 let report = move |ended: Option<Report>| {
                     if let Some((sizes, panels)) = ended {
                         for (emit, size) in panels {
@@ -188,10 +191,39 @@ pub fn ResizablePanelGroup(
                     }
                 };
                 let (dragged, stepped, read) = (group.clone(), group.clone(), group.clone());
+                let reset = group.clone();
+                let step = move |by| {
+                    if !props.disabled.get_untracked() {
+                        report(stepped.edit(|m| m.step(index, by)));
+                    }
+                };
                 band(axis, None, props.disabled, state, move |drag| match drag {
                     Drag::Start => dragged.edit(|m| m.start_drag(index, Some(state))),
                     Drag::Move(by) => dragged.edit(|m| m.drag(by)),
                     Drag::End(_) => report(dragged.edit(Model::end_drag)),
+                })
+                // A press listener would otherwise add a Tab stop on macOS.
+                // The terminal band and desktop key bindings set their own.
+                .when(!terminal && !desktop_keys, |band| band.focusable(false))
+                .on_press(move |press: &PressEvent| {
+                    if press.clicks == 2 && !props.disabled.get_untracked() {
+                        reset.edit(|model| model.reset_at(index));
+                    }
+                })
+                .when(desktop_keys, |band| {
+                    let focused = signal(false);
+                    let keys = match axis {
+                        Axis::Horizontal => HORIZONTAL_KEYS,
+                        Axis::Vertical => VERTICAL_KEYS,
+                    };
+                    crate::keys::bind_while(
+                        move || focused.get() && !props.disabled.get() && !state.get().is_active(),
+                        keys,
+                        step.clone(),
+                    );
+                    band.focusable(move || !props.disabled.get())
+                        .on_focus(move || focused.set(true))
+                        .on_blur(move || focused.set(false))
                 })
                 .optional_label(props.handle_accessibility_label)
                 // Screen readers adjust it a step at a time, and read the
@@ -212,19 +244,23 @@ pub fn ResizablePanelGroup(
                 ])
                 .on_accessibility_action(move |action: &str| {
                     let by = match action {
-                        "increment" => ACCESSIBILITY_STEP,
-                        "decrement" => -ACCESSIBILITY_STEP,
+                        "increment" => px(RESIZE_STEP),
+                        "decrement" => px(-RESIZE_STEP),
                         _ => return,
                     };
-                    if !props.disabled.get_untracked() {
-                        report(stepped.edit(|m| m.step(index, by)));
-                    }
+                    step(by);
                 })
                 .absolute()
                 .style_with(move |s| {
                     // The spot is where a band of `HANDLE_PADDING` either
-                    // side starts; a terminal's reaches half a Cell.
-                    let at = spot.get().at + HANDLE_PADDING - straddle(axis);
+                    // side of the gap's middle starts; a terminal's reaches
+                    // half a Cell. The line is centered on that middle, so
+                    // in a gap of its own size it fills the gap exactly.
+                    let line = match terminal {
+                        true => px(0.0),
+                        false => HANDLE_SIZE / 2.0,
+                    };
+                    let at = spot.get().at + HANDLE_PADDING - straddle(axis) - line;
                     match axis {
                         Axis::Horizontal => s.top(px(0.0)).bottom(px(0.0)).left(at),
                         Axis::Vertical => s.left(px(0.0)).right(px(0.0)).top(at),
@@ -271,8 +307,9 @@ pub struct ResizablePanelProps {
     /// shrinks while the group is too small, and comes back to it when
     /// there is room. Without one, it takes its share of the space the
     /// panels with a size leave. A drag gives it the size the user chose
-    /// until the app passes a new value; pass back what `onResize`
-    /// reports to keep it when the group is made again.
+    /// until a double-click on its handle or a new value from the app.
+    /// Pass back what `onResize` reports to keep it when the group is
+    /// made again.
     pub size: Prop<Option<Points>>,
     /// The smallest it gets (default 100). In a group too short for its
     /// panels' minimums together, they share it in proportion to them.
@@ -297,8 +334,8 @@ pub struct ResizablePanelProps {
 /// The events of a [`ResizablePanel`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum ResizablePanelEvent {
-    /// A drag of a handle of its group ended and changed its size: the
-    /// new one, to pass back as its `size`.
+    /// A drag, keyboard step or accessibility action changed this
+    /// panel's size. Pass the new size back as `size` to keep it.
     #[args(size)]
     Resize(Points),
 }
@@ -428,7 +465,13 @@ struct PanelProps {
 
 impl PanelProps {
     fn range(&self) -> std::ops::Range<Points> {
-        self.min..self.max.unwrap_or(PANEL_MAX_SIZE)
+        normalize_range(self.min..self.max.unwrap_or(PANEL_MAX_SIZE))
+    }
+
+    fn max(&self) -> Option<Points> {
+        self.max
+            .filter(|max| max.is_finite())
+            .map(|max| max.max(Points::ZERO))
     }
 }
 
@@ -581,12 +624,14 @@ impl Model {
     /// short for the visible panels' minimums together; then they share
     /// its length in proportion to them, so the panels never overflow it.
     fn min_of(&self, entry: &Entry) -> Points {
-        let min = entry.props.min;
+        let min = entry.props.range().start;
         let Some(container) = self.container else {
             return min;
         };
         let panels: Vec<&Entry> = self.ids.iter().filter_map(|&id| self.entry(id)).collect();
-        let total = panels.iter().fold(Points::ZERO, |sum, e| sum + e.props.min);
+        let total = panels
+            .iter()
+            .fold(Points::ZERO, |sum, e| sum + e.props.range().start);
         // The app's gaps between the panels are not theirs to share.
         let gaps = panels
             .windows(2)
@@ -597,7 +642,7 @@ impl Model {
             })
             .fold(Points::ZERO, |sum, gap| sum + gap);
         let room = (container.size.along(self.axis) - gaps).max(Points::ZERO);
-        if total > room && total > Points::ZERO {
+        if total.is_finite() && total > room && total > Points::ZERO {
             min * (room / total)
         } else {
             min
@@ -608,7 +653,7 @@ impl Model {
     /// gives it).
     fn clamp(&self, entry: &Entry, size: Points) -> Points {
         let size = size.max(self.min_of(entry));
-        entry.props.max.map_or(size, |max| size.min(max))
+        entry.props.max().map_or(size, |max| size.min(max))
     }
 
     fn set_frame(&mut self, id: u64, frame: Bounds<Points>) {
@@ -690,7 +735,7 @@ impl Model {
             axis: self.axis,
             hidden: !props.visible,
             min: self.min_of(entry),
-            max: props.max,
+            max: props.max(),
             ..PanelFlex::default()
         };
         if flex.hidden {
@@ -755,10 +800,25 @@ impl Model {
         let size = *self.current_sizes()?.get(ix)?;
         Some(AccessibilityValue {
             min: Some(self.min_of(entry).0),
-            max: entry.props.max.map(|max| max.0),
+            max: entry.props.max().map(|max| max.0),
             now: Some(size.0.round()),
             text: None,
+            ..Default::default()
         })
+    }
+
+    /// Forget the two neighboring panels' overrides. Flex lays them out
+    /// from their declared sizes, including the case where both share space.
+    fn reset_at(&mut self, ix: usize) {
+        let Some(&[before, after]) = self.ids.get(ix..=ix + 1) else {
+            return;
+        };
+        for id in [before, after] {
+            if let Some(entry) = self.entry_mut(id) {
+                entry.dragged = None;
+            }
+        }
+        self.expected = None;
     }
 
     /// The handle after panel `ix` moved by `by` at once, as a whole drag
@@ -858,8 +918,16 @@ impl Model {
     }
 }
 
-/// How far a screen reader's increment or decrement moves a handle.
-const ACCESSIBILITY_STEP: Points = px(10.0);
+/// How far a keyboard or screen reader step moves a handle.
+const RESIZE_STEP: f32 = 10.0;
+const HORIZONTAL_KEYS: &[(&str, bool, Points)] = &[
+    ("left", true, px(-RESIZE_STEP)),
+    ("right", true, px(RESIZE_STEP)),
+];
+const VERTICAL_KEYS: &[(&str, bool, Points)] = &[
+    ("up", true, px(-RESIZE_STEP)),
+    ("down", true, px(RESIZE_STEP)),
+];
 
 /// Where a handle goes: the boundary after panel `index`, its band
 /// starting `at` along the axis.
@@ -999,6 +1067,21 @@ mod tests {
     }
 
     #[test]
+    fn the_line_fills_the_point_between_the_panels_and_covers_neither() {
+        // A desktop group lays its panels a line (`HANDLE_SIZE`) apart:
+        // the band starts `HANDLE_PADDING` before the line, centered on the
+        // gap's middle, so the line is exactly the gap, 600..601.
+        let mut m = inspector();
+        m.set_frame(
+            1,
+            Bounds::new(point(px(601.0), px(0.0)), size(px(299.0), px(100.0))),
+        );
+        let line = m.handles()[0].at + HANDLE_PADDING - HANDLE_SIZE / 2.0;
+        assert_eq!(line, px(600.0));
+        assert_eq!(line + HANDLE_SIZE, px(601.0));
+    }
+
+    #[test]
     fn the_handle_stops_where_the_panel_after_it_reaches_its_maximum() {
         let mut m = inspector();
         let at = |m: &Model| m.handles()[0].at + HANDLE_PADDING;
@@ -1074,5 +1157,71 @@ mod tests {
         assert_eq!(sizes, [px(260.0), px(340.0)]);
         assert!(m.end_drag().is_none());
         assert!(m.expected.is_none());
+    }
+
+    #[test]
+    fn inverted_or_non_finite_panel_bounds_are_normalized() {
+        let props = |size, min, max| PanelProps {
+            size,
+            min,
+            max,
+            fixed: false,
+            visible: true,
+        };
+        let mut m = Model {
+            axis: Axis::Horizontal,
+            ..Model::default()
+        };
+        m.set_container(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(400.0), px(100.0)),
+        ));
+        // Default min (100) with max (80): layout, accessibility, and drags
+        // all see 80..80 instead of panicking or expanding to 100.
+        m.register(
+            0,
+            props(None, PANEL_MIN_SIZE, Some(px(80.0))),
+            Rc::new(|_| {}),
+        );
+        m.register(1, props(None, PANEL_MIN_SIZE, None), Rc::new(|_| {}));
+        m.set_frame(
+            0,
+            Bounds::new(point(px(0.0), px(0.0)), size(px(80.0), px(100.0))),
+        );
+        m.set_frame(
+            1,
+            Bounds::new(point(px(80.0), px(0.0)), size(px(320.0), px(100.0))),
+        );
+
+        let flex = m.flex(0);
+        assert_eq!(flex.min, px(80.0));
+        assert_eq!(flex.max, Some(px(80.0)));
+        let value = m.handle_value(0).expect("handle value");
+        assert_eq!(
+            (value.min, value.max, value.now),
+            (Some(80.0), Some(80.0), Some(80.0))
+        );
+
+        m.start_drag(0, None);
+        m.drag(px(40.0));
+        m.drag(px(-40.0));
+        assert!(m.end_drag().is_none());
+        assert!(m.step(0, px(10.0)).is_none());
+        assert!(m.step(0, px(-10.0)).is_none());
+
+        // NaN and negative bounds normalize cleanly without poisoning totals.
+        m.set_props(0, props(Some(px(150.0)), px(f32::NAN), Some(px(80.0))));
+        assert_eq!(m.flex(0).min, px(80.0));
+        assert_eq!(m.flex(0).basis, Some(px(80.0)));
+
+        m.set_props(0, props(Some(px(150.0)), px(-20.0), Some(px(f32::NAN))));
+        assert_eq!(m.flex(0).min, Points::ZERO);
+        assert_eq!(m.flex(0).max, None);
+        assert_eq!(m.flex(0).basis, Some(px(150.0)));
+
+        m.set_props(0, props(Some(px(150.0)), PANEL_MIN_SIZE, Some(px(-10.0))));
+        assert_eq!(m.flex(0).min, Points::ZERO);
+        assert_eq!(m.flex(0).max, Some(Points::ZERO));
+        assert_eq!(m.flex(0).basis, Some(Points::ZERO));
     }
 }

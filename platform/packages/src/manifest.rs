@@ -26,13 +26,19 @@ use serde::{Deserialize, Serialize};
 pub struct Manifest {
     pub schema_version: u8,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub localizations:
         std::collections::BTreeMap<String, maka_plugin_core::package::PackageDescription>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     pub application: Option<maka_plugin_core::package::CheckedDeclaration>,
 }
 impl Manifest {
@@ -40,6 +46,7 @@ impl Manifest {
         maka_plugin_core::package::PackagePresentation {
             display_name: self.display_name.clone(),
             description: self.description.clone(),
+            icon: self.icon.clone(),
             localizations: self.localizations.clone(),
         }
     }
@@ -47,6 +54,13 @@ impl Manifest {
         maka_plugin_core::identifier(&self.id).map_err(|e| Error::Invalid(e.to_string()))?;
         if self.schema_version != 1 {
             return Err(Error::Invalid("unsupported manifest version".into()));
+        }
+        if let Some(version) = &self.version
+            && (version.trim().is_empty()
+                || version.len() > 64
+                || version.chars().any(|c| c.is_control()))
+        {
+            return Err(Error::Invalid("invalid package version".into()));
         }
         let application = self
             .application
@@ -62,6 +76,14 @@ impl Manifest {
         if let Some(ui) = &application.ui {
             validate_path(&ui.module)?;
         }
+        if let Some(icon) = &self.icon
+            && (icon.is_empty()
+                || !icon
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+        {
+            return Err(Error::Invalid("invalid package icon".into()));
+        }
         if self.localizations.keys().any(|locale| {
             locale.is_empty()
                 || !locale
@@ -70,6 +92,93 @@ impl Manifest {
         }) {
             return Err(Error::Invalid("invalid package locale".into()));
         }
+        let mut skill_ids = std::collections::BTreeSet::new();
+        let mut normalized_dirs = std::collections::BTreeSet::new();
+        for dir in &self.skills {
+            validate_path(dir)?;
+            let id = dir
+                .rsplit('/')
+                .next()
+                .ok_or_else(|| Error::Invalid("invalid package skill directory".into()))?;
+            if id.is_empty()
+                || !id.as_bytes()[0].is_ascii_alphanumeric()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(Error::Invalid(format!("invalid package skill id: {id}")));
+            }
+            if !skill_ids.insert(id.to_ascii_lowercase()) {
+                return Err(Error::Invalid(format!("duplicate package skill id: {id}")));
+            }
+            if !normalized_dirs.insert(dir.to_lowercase()) {
+                return Err(Error::Invalid(
+                    "package skill directories must not overlap".into(),
+                ));
+            }
+        }
+        for dir in &normalized_dirs {
+            for (index, _) in dir.match_indices('/') {
+                if normalized_dirs.contains(&dir[..index]) {
+                    return Err(Error::Invalid(
+                        "package skill directories must not overlap".into(),
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base_manifest() -> serde_json::Value {
+        json!({
+            "schemaVersion": 1,
+            "id": "community.demo",
+            "application": {
+                "ui": {
+                    "module": "ui.js",
+                    "configuration": { "type": "object" },
+                    "contributions": {}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn manifest_version_is_optional_and_validated() {
+        let omitted: Manifest = serde_json::from_value(base_manifest()).unwrap();
+        assert_eq!(omitted.version, None);
+        omitted.validate().unwrap();
+        assert!(
+            serde_json::to_value(&omitted)
+                .unwrap()
+                .get("version")
+                .is_none()
+        );
+
+        let mut with_version = base_manifest();
+        with_version["version"] = json!("0.3.0-beta.1");
+        let parsed: Manifest = serde_json::from_value(with_version).unwrap();
+        assert_eq!(parsed.version.as_deref(), Some("0.3.0-beta.1"));
+        parsed.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["version"],
+            json!("0.3.0-beta.1")
+        );
+
+        for invalid in ["", "   ", "1.0.0\n", &"1".repeat(65)] {
+            let mut bad = base_manifest();
+            bad["version"] = json!(invalid);
+            let parsed: Manifest = serde_json::from_value(bad).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "expected invalid version {invalid:?} to fail validation"
+            );
+        }
     }
 }

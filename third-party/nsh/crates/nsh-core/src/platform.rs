@@ -76,8 +76,10 @@ impl Appearance {
 /// (`focus-visible:`) by it, as browsers decide CSS's `:focus-visible`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputModality {
-    /// A key press (not a modifier alone): Tab, an arrow, a shortcut,
-    /// typing, from a hardware keyboard.
+    /// A key press from a hardware keyboard that is not a modifier alone
+    /// nor held with Command, Control or Alt
+    /// ([`crate::keymap::Modifiers::holds_shortcut`]): Tab, an arrow,
+    /// Escape, typing (AltGr's characters too).
     Keyboard,
     /// A mouse button, a pen or a finger going down.
     Pointer,
@@ -448,6 +450,12 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Light or dark appearance.
     pub color_scheme: ColorScheme,
+    /// The accent color the user chose in the system's settings, in a
+    /// shade for each appearance (macOS's accent color, Windows' accent
+    /// color, the desktop portal's `accent-color`, Android's dynamic
+    /// colors); `None` where the system has none (iOS, the terminal) or
+    /// does not say (a browser without the `AccentColor` system color).
+    pub accent_color: Option<crate::element::AdaptiveColor>,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
     /// Preferred text weight offset relative to each style's weight (-200..=200; 0 is the default).
@@ -468,6 +476,14 @@ pub struct Environment {
     /// nothing more; without it, they announce the row or move the screen
     /// reader's focus to it.
     pub reads_active_descendants: bool,
+    /// The system's setting for showing keyboard cues, where it has one
+    /// (Windows' "Underline access keys", `SPI_GETKEYBOARDCUES`):
+    /// `Some(true)` shows the keyboard focus (`focus-visible:`) whatever
+    /// moved it, `Some(false)` shows none until a key is typed (an
+    /// `autoFocus` at launch shows none). `None` where the system has no
+    /// such setting: the focus before any input shows, as a browser's
+    /// `autofocus` does.
+    pub keyboard_cues: Option<bool>,
     /// The operating system.
     pub os: Os,
     /// The platform's name where it is not the OS's: a platform built
@@ -661,6 +677,7 @@ impl Default for Environment {
             keyboard_height: Points(0.0),
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
+            accent_color: None,
             font_scale: 1.0,
             font_weight_offset: 0,
             rtl: false,
@@ -668,6 +685,7 @@ impl Default for Environment {
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             os: Os::default(),
             platform: None,
             os_version: (0, 0),
@@ -814,6 +832,22 @@ impl Locale {
     pub fn region(&self) -> Option<&str> {
         // What follows the language is a script (4 letters) or a region.
         self.as_str().split('-').skip(1).find(|s| s.len() != 4)
+    }
+
+    /// Whether the language is written right to left (`ar`, `he`, `fa`,
+    /// `ur`): by its script subtag when it has one (`az-Arab`, `pa-Arab`
+    /// are; `ku-Latn` is not), else by the language's usual script. Close to
+    /// the web runtime's `rightToLeft`, which also reads a region's script
+    /// (`pa-PK`); this one does not.
+    pub fn right_to_left(&self) -> bool {
+        const SCRIPTS: [&str; 7] = ["Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg"];
+        const LANGUAGES: [&str; 13] = [
+            "ar", "he", "iw", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ckb", "syr", "ks",
+        ];
+        match self.as_str().split('-').skip(1).find(|s| s.len() == 4) {
+            Some(script) => SCRIPTS.contains(&script),
+            None => LANGUAGES.contains(&self.language()),
+        }
     }
 }
 
@@ -1901,6 +1935,43 @@ pub fn content_type(path: &str) -> &'static str {
     }
 }
 
+/// `uri` as a web link a drag may carry beside local files
+/// (`FileDropEvent::links`): an absolute `http:` or `https:` URL with a host,
+/// at most [`crate::open_url::MAX_URL_LEN`] bytes, in its parsed form. Any
+/// other scheme (`file:`, `javascript:`, `data:`, `ftp:`) or a relative URL
+/// is `None`. Every backend classifies dragged URLs with it.
+#[doc(hidden)]
+pub fn web_link(uri: &str) -> Option<String> {
+    if uri.len() > crate::open_url::MAX_URL_LEN {
+        return None;
+    }
+    let url = crate::url_host::ParsedUrl::parse(uri).ok()?;
+    let web = matches!(url.scheme(), "http" | "https");
+    let link = String::from(url);
+    (web && link.len() <= crate::open_url::MAX_URL_LEN).then_some(link)
+}
+
+/// The URLs a test's `dropFiles` step drops, as a drag carries them: local
+/// files' `file:` URLs (in any case, spelled as given) and web links
+/// ([`web_link`]), each in its order. Any other URL is an error naming it.
+#[doc(hidden)]
+pub fn split_dropped_urls(uris: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut files = Vec::new();
+    let mut links = Vec::new();
+    for uri in uris {
+        if crate::url_host::ParsedUrl::parse(&uri).is_ok_and(|url| url.scheme() == "file") {
+            files.push(uri);
+        } else if let Some(link) = web_link(&uri) {
+            links.push(link);
+        } else {
+            return Err(format!(
+                "`{uri}` is neither a local file's `file:` URL nor an `http:` or `https:` link"
+            ));
+        }
+    }
+    Ok((files, links))
+}
+
 /// The MIME type of a local file by its name's extension, `""` when the
 /// name says none (a directory, no extension, one this table lacks), as the
 /// DOM's `File.type`. File drags and drops report it beside each URL
@@ -2184,6 +2255,17 @@ mod tests {
         env.font_weight_offset = 0;
         HostEnvironment::default().apply(&mut env);
         assert_eq!(env.font_weight_offset, 0);
+    }
+
+    #[test]
+    fn locales_know_their_writing_direction() {
+        let rtl = |tag: &str| Locale::parse(tag).unwrap().right_to_left();
+        for tag in ["ar", "he-IL", "fa-IR", "ur", "ckb", "az-Arab", "pa-Arab-PK"] {
+            assert!(rtl(tag), "{tag}");
+        }
+        for tag in ["en-US", "zh-Hans-CN", "ja", "ku-Latn", "uz-Latn", "arn"] {
+            assert!(!rtl(tag), "{tag}");
+        }
     }
 
     #[test]

@@ -14,6 +14,28 @@ use std::{fmt, rc::Rc, sync::Arc};
 use super::{cleanup, desktop, menus::MenuHandler, reactive::Owner, view_menus};
 use crate::{HeaderItemContent, HeaderSystemItem};
 
+/// Shared by a JS menu, its native actions and queued selections.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MenuLifetime {
+    pub screen: crate::NodeId,
+    pub release: std::sync::Weak<dyn Fn(crate::NodeId) + Send + Sync>,
+}
+
+impl PartialEq for MenuLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Drop for MenuLifetime {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.upgrade() {
+            release(self.screen);
+        }
+    }
+}
+
 /// An iOS bar button for [`super::host::Screen::header_left_items`] and
 /// [`super::host::Screen::header_right_items`]:
 /// what it shows, an optional native menu of [`desktop::MenuItem`]s, and
@@ -23,6 +45,10 @@ use crate::{HeaderItemContent, HeaderSystemItem};
 /// ```ignore
 /// HeaderItem::system(HeaderSystemItem::Edit).on_press(edit)
 /// HeaderItem::symbol_title("sparkles", "Upgrade").on_press(upgrade)
+/// HeaderItem::symbol("envelope")
+///     .label("Messages")
+///     .badge("3")
+///     .on_press(open_messages)
 /// HeaderItem::symbol("ellipsis.circle")
 ///     .label("More")
 ///     .menu([
@@ -41,19 +67,23 @@ pub struct HeaderItem {
     disabled: bool,
     on_press: Option<MenuHandler>,
     menu: Option<Vec<desktop::MenuItem>>,
+    transition_id: Option<Arc<str>>,
     shares_background: bool,
+    badge: Option<Arc<str>>,
 }
 
 impl HeaderItem {
     fn of(content: HeaderItemContent) -> Self {
         Self {
             key: None,
+            transition_id: None,
             content,
             label: None,
             disabled: false,
             on_press: None,
             menu: None,
             shares_background: true,
+            badge: None,
         }
     }
 
@@ -89,6 +119,12 @@ impl HeaderItem {
         self
     }
 
+    /// Match this button across iOS 26+ navigation transitions without sharing handlers.
+    pub fn transition_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.transition_id = Some(id.into());
+        self
+    }
+
     /// VoiceOver's label when the content is a system item or symbol.
     pub fn label(mut self, label: impl Into<Arc<str>>) -> Self {
         self.label = Some(label.into());
@@ -102,6 +138,19 @@ impl HeaderItem {
     /// it.
     pub fn shares_background(mut self, shares: bool) -> Self {
         self.shares_background = shares;
+        self
+    }
+
+    /// Its badge, on the button's corner: a text (`"3"`, `"New"`), or `""`
+    /// for a badge with no text, a dot. Without one (the default) it shows
+    /// none. iOS 26 and later draw the system's badge
+    /// (`UIBarButtonItem.badge`). Earlier versions have no badge on bar
+    /// buttons: a symbol button shows the symbol's badge variant instead
+    /// (`bell` → `bell.badge`, `bell.fill` → `bell.badge.fill`, its badge
+    /// in red) where SF Symbols has one, a dot for a text too, and other
+    /// buttons show none.
+    pub fn badge(mut self, text: impl Into<Arc<str>>) -> Self {
+        self.badge = Some(text.into());
         self
     }
 
@@ -129,10 +178,12 @@ impl fmt::Debug for HeaderItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeaderItem")
             .field("key", &self.key)
+            .field("transition_id", &self.transition_id)
             .field("content", &self.content)
             .field("label", &self.label)
             .field("disabled", &self.disabled)
             .field("shares_background", &self.shares_background)
+            .field("badge", &self.badge)
             .field("menu", &self.menu.as_ref().map(|m| m.len()))
             .finish_non_exhaustive()
     }
@@ -183,12 +234,15 @@ fn decode_item(
     });
     crate::HeaderItem {
         key: item.key,
+        transition_id: item.transition_id,
         content: item.content,
         label: item.label,
         disabled: item.disabled,
         press_id,
         menu,
+        menu_lifetime: None,
         shares_background: item.shares_background,
+        badge: item.badge,
     }
 }
 
@@ -196,8 +250,8 @@ fn decode_item(
 /// keys (or unkeyed contents), content kind that can update in place, and
 /// whether each has a menu. A label's title or a symbol's image can change
 /// without rebuilding; a system-item change or a content-kind change needs
-/// a new button. Menus' contents, accessibility labels and `disabled` can
-/// change either way.
+/// a new button. Menus' contents, accessibility labels, `disabled` and
+/// badges can change either way ([`kept_button`]).
 #[doc(hidden)]
 pub fn same_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
     a.len() == b.len()
@@ -208,7 +262,8 @@ pub fn same_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
 
 /// What a kept button ([`same_buttons`]) shows once updated to an
 /// item: the platforms apply it to the button they kept, so a changed
-/// label, symbol, accessibility label or `disabled` reaches the screen.
+/// label, symbol, accessibility label, `disabled` or badge reaches the
+/// screen.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptButton<'a> {
@@ -218,6 +273,9 @@ pub struct KeptButton<'a> {
     pub enabled: bool,
     /// Whether it shares its background with its neighbors (iOS 26+).
     pub shares_background: bool,
+    /// Its badge's text (`""`: a dot); `None` takes the one set before
+    /// away.
+    pub badge: Option<&'a str>,
 }
 
 /// A kept button's content after an update.
@@ -257,6 +315,7 @@ pub fn kept_button(item: &crate::HeaderItem) -> KeptButton<'_> {
         label: item.label.as_deref(),
         enabled: !item.disabled,
         shares_background: item.shares_background,
+        badge: item.badge.as_deref(),
     }
 }
 
@@ -292,12 +351,15 @@ mod tests {
     fn keyed(key: &str, content: HeaderItemContent) -> PlatformHeaderItem {
         PlatformHeaderItem {
             key: Some(Arc::from(key)),
+            transition_id: None,
             content,
             label: None,
             disabled: false,
             press_id: 0,
             menu: None,
+            menu_lifetime: None,
             shares_background: true,
+            badge: None,
         }
     }
 
@@ -381,6 +443,42 @@ mod tests {
         // A symbol alone is a different button (an image, no title).
         let c = keyed("plan", HeaderItemContent::Symbol(Arc::from("star")));
         assert!(!same_buttons(&[b], &[c]));
+    }
+
+    #[test]
+    fn a_badge_change_keeps_the_button_and_reaches_it() {
+        let plain = keyed("inbox", HeaderItemContent::Symbol(Arc::from("bell")));
+        let mut dot = plain.clone();
+        dot.badge = Some(Arc::from(""));
+        let mut count = plain.clone();
+        count.badge = Some(Arc::from("3"));
+        // No badge → a dot → a text → none: one button throughout, and
+        // each update differs from the one before (the platform applies
+        // only a changed list).
+        for (a, b) in [(&plain, &dot), (&dot, &count), (&count, &plain)] {
+            assert!(same_buttons(
+                std::slice::from_ref(a),
+                std::slice::from_ref(b)
+            ));
+            assert_ne!(a, b);
+        }
+        assert_eq!(kept_button(&dot).badge, Some(""));
+        assert_eq!(kept_button(&count).badge, Some("3"));
+        assert_eq!(kept_button(&plain).badge, None);
+        // Unkeyed, the same content keeps the button whatever its badge.
+        let mut unkeyed = dot.clone();
+        unkeyed.key = None;
+        let mut unkeyed_plain = plain.clone();
+        unkeyed_plain.key = None;
+        assert!(same_buttons(&[unkeyed], &[unkeyed_plain]));
+    }
+
+    #[test]
+    fn the_badge_builder_sets_it() {
+        assert_eq!(HeaderItem::symbol("bell").badge, None);
+        let item = HeaderItem::symbol("bell").badge("12");
+        assert_eq!(item.badge.as_deref(), Some("12"));
+        assert_eq!(item.badge("").badge.as_deref(), Some(""));
     }
 
     #[test]

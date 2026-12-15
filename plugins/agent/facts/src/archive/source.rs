@@ -328,6 +328,7 @@ async fn mixed_media_parts(
             .text()?;
         if json::text_eq(&part_kind, "artifact", budget.clone()).await?
             || json::text_eq(&part_kind, "audio", budget.clone()).await?
+            || json::text_eq(&part_kind, "video", budget.clone()).await?
         {
             return Ok(Some(parts.source.clone()));
         }
@@ -538,6 +539,7 @@ async fn excluded(projection: &JsonSource, budget: Arc<dyn SourceBudget>) -> io:
                 .text()?;
             if json::text_eq(&kind, "artifact", budget.clone()).await?
                 || json::text_eq(&kind, "audio", budget.clone()).await?
+                || json::text_eq(&kind, "video", budget.clone()).await?
             {
                 return Ok(true);
             }

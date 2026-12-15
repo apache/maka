@@ -17,7 +17,10 @@ use nsh_core::{
     },
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::canvas_image::{bitmap_context, encode};
+use nsh_platform_apple::{
+    canvas_colors::DrawingColors,
+    canvas_image::{bitmap_context, encode},
+};
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext, CGImage};
 
@@ -77,12 +80,12 @@ impl Offscreen {
         for uri in uris {
             // The root waits in the loader: it tells the mounter, which
             // hands every finished image to `image_loaded`.
-            match loader.request(ROOT_ID, &uri, None, 0, display_scale, Look::default()) {
+            match loader.request(ROOT_ID, &uri, None, 0, None, display_scale, Look::default()) {
                 Request::Ready(decoded) => {
                     job.images.insert(uri, decoded.image);
                 }
                 Request::Pending => {
-                    waiting.push((ImageLoader::key(&uri, 0, Look::default()), uri));
+                    waiting.push((ImageLoader::key(&uri, 0, None, Look::default()), uri));
                 }
             }
         }
@@ -177,7 +180,8 @@ impl Job {
         // The bitmap's base space (its pixels, y up) from the canvas's,
         // where shadows are cast.
         let base = CGContext::ctm(Some(&cx));
-        super::paint(&cx, &self.drawing, &[], &self.images, base);
+        let colors = DrawingColors::new(&self.drawing.ops);
+        super::paint(&cx, &self.drawing, &[], &self.images, &colors, base);
         CGBitmapContextCreateImage(Some(&cx)).ok_or_else(|| "the canvas could not be drawn".into())
     }
 }

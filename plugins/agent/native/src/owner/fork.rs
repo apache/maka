@@ -218,13 +218,9 @@ impl Owner {
         {
             return Ok(rejected(Rejection::SessionUnavailable));
         }
-        if workspace::validate(
-            &self.workspace_roots,
-            &source.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .is_err()
+        if workspace::validate(&source.configuration.workspace, &self.managed_worktrees)
+            .await
+            .is_err()
         {
             return Ok(rejected(Rejection::WorkspaceUnavailable));
         }
@@ -288,7 +284,7 @@ impl Owner {
             let floor = self.capture_sandbox(&parent, scope.sandbox_floor()).await?;
             self.mcp_projects.capture(&parent.workspace, &floor).await?
         } else {
-            self.mcp_projects.base.clone()
+            self.mcp_projects.base_ready().await
         };
         let (incognito, parent_session_id, tools, permissions, caller_fence) =
             match self.agent_caller(scope).await? {
@@ -324,12 +320,19 @@ impl Owner {
             .is_none()
             .then_some(parent.native_access_before_external)
             .flatten();
+        let backend = match parent.backend {
+            Some(backend) => Some(backend),
+            None => {
+                resolve_inherited_backend(None, self.remembered_backend(&input.session_id).await)?
+            }
+        };
         let configuration = StoredSessionConfiguration {
             incognito,
             parent_session_id,
-            backend: parent.backend,
+            backend,
             applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,
+            system_prompt: parent.system_prompt,
             collaboration_mode: CollaborationMode::Agent,
             tools,
             title: input.title,
@@ -707,4 +710,60 @@ fn fork_failure(error: StoreError) -> String {
         _ => "agent_fork_failed",
     }
     .into()
+}
+
+fn resolve_inherited_backend(
+    parent: Option<BackendPreference>,
+    remembered: Result<Option<BackendPreference>, String>,
+) -> Result<Option<BackendPreference>, String> {
+    if let Some(backend) = parent {
+        return Ok(Some(backend));
+    }
+    match remembered {
+        Ok(backend) => Ok(backend),
+        Err(error) if error == "agent_message_backend_unavailable" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_backend(model: &str) -> BackendPreference {
+        BackendPreference::Model {
+            connection_id: "conn-1".into(),
+            model_id: model.into(),
+            service_tier: None,
+            thinking_level: None,
+        }
+    }
+
+    #[test]
+    fn inherited_backend_maps_historical_unavailable_to_none_and_propagates_real_errors() {
+        let explicit = sample_backend("gpt-4.1");
+        assert_eq!(
+            resolve_inherited_backend(Some(explicit.clone()), Err("unused".into())),
+            Ok(Some(explicit))
+        );
+
+        let remembered = sample_backend("gpt-4.1-mini");
+        assert_eq!(
+            resolve_inherited_backend(None, Ok(Some(remembered.clone()))),
+            Ok(Some(remembered))
+        );
+        assert_eq!(resolve_inherited_backend(None, Ok(None)), Ok(None));
+        assert_eq!(
+            resolve_inherited_backend(None, Err("agent_message_backend_unavailable".into())),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_inherited_backend(None, Err("database disk image is malformed".into())),
+            Err("database disk image is malformed".into())
+        );
+        assert_eq!(
+            resolve_inherited_backend(None, Err("agent_executor_descriptor_changed".into())),
+            Err("agent_executor_descriptor_changed".into())
+        );
+    }
 }

@@ -151,16 +151,7 @@ public final class DevActivity extends Activity {
     /** Draw behind the system bars: the app gets them as `safeArea()`. */
     @SuppressWarnings("deprecation")
     static void edgeToEdge(Activity activity) {
-        if (Build.VERSION.SDK_INT >= 30) {
-            activity.getWindow().setDecorFitsSystemWindows(false);
-        } else {
-            activity.getWindow().getDecorView().setSystemUiVisibility(
-                    android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-        }
-        activity.getWindow().setStatusBarColor(0);
-        activity.getWindow().setNavigationBarColor(0);
+        WindowSetup.apply(activity);
         systemBars(activity);
     }
 

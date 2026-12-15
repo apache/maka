@@ -37,14 +37,19 @@ export function StatusDot(props: { kind: StatusKind; size?: number }) {
         return token('offline');
     }
   };
+  const hollow = () => props.kind === 'offline';
+  const radius = () =>
+    props.kind === 'error' ? Math.max(1.5, Math.round(size() * 0.25)) : size() / 2;
   return (
     <View
       accessibilityElementsHidden
       style={{
         width: size(),
         height: size(),
-        borderRadius: size() / 2,
-        backgroundColor: color(),
+        borderRadius: radius(),
+        backgroundColor: hollow() ? 'transparent' : color(),
+        borderWidth: hollow() ? 1.5 : 0,
+        borderColor: hollow() ? color() : undefined,
       }}
     />
   );

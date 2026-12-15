@@ -37,6 +37,16 @@ const isChoice = (value: unknown): value is CommandChoice => {
   );
 };
 
+const LEGACY_ENTRY_KEYS: readonly (readonly [legacy: string, current: string])[] = [
+  ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
+  ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/bot'],
+  ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
+  ['quick-library-ui/tool/links', 'quick-library-ui/links/links'],
+  ['quick-library-ui/tool/snippets', 'quick-library-ui/snippets/snippets'],
+  ['quick-library-ui/tool/notes', 'quick-notes-ui/tool/notes'],
+  ['quick-library-ui/notes/notes', 'quick-notes-ui/tool/notes'],
+];
+
 /** Stored choices; damaged data is an error, not an empty set that would drop them on save. */
 export function parseChoices(stored: string | null): CommandChoices {
   if (stored === null) return {};
@@ -46,6 +56,25 @@ export function parseChoices(stored: string | null): CommandChoices {
   for (const choice of Object.values(value))
     if (!isChoice(choice)) throw new Error('The quick tool shortcuts are damaged.');
   return value as CommandChoices;
+}
+
+export function migrateChoices(choices: CommandChoices): {
+  value: CommandChoices;
+  migrated: boolean;
+} {
+  let migrated = false;
+  let next: Record<string, CommandChoice> | null = null;
+  for (const [legacyKey, currentKey] of LEGACY_ENTRY_KEYS) {
+    if (!Object.hasOwn(choices, legacyKey)) continue;
+    if (next === null) next = { ...choices };
+    const legacy = next[legacyKey];
+    delete next[legacyKey];
+    if (legacy !== undefined && !Object.hasOwn(next, currentKey)) {
+      next[currentKey] = legacy;
+    }
+    migrated = true;
+  }
+  return { value: next ?? choices, migrated };
 }
 
 /** `choices` with `key`'s choice changed; an emptied choice is dropped. */

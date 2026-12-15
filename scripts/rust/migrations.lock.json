@@ -46,6 +46,30 @@
         "version": 82,
         "sha384": "c816a816acd4576e12af4ac9887e168fa9e11aad5634edf96c1763e3a98a89d78e8eb4a7e5e5ac2d7ffcae0e39fec295"
       },
+      "platform/event-log/migrations/0084_bot_watch_notified.sql": {
+        "version": 84,
+        "sha384": "177bda618ff024baf5cee6e6e4b675252a0453f2c03aee642df4f3346b548f7928982e977e0efcd57963ebcc2bd87716"
+      },
+      "platform/event-log/migrations/0085_remove_workspace_roots.sql": {
+        "version": 85,
+        "sha384": "48c512fcf85106aabc0f9fb75e3cbfb1fcfc53f3b4d5cbe56f32a98c604c659cd46c04288f0da7d0572dbc3b8990ee95"
+      },
+      "platform/event-log/migrations/0091_content_packs.sql": {
+        "version": 91,
+        "sha384": "391356147671d0246dec0616c530a21b6bcbcf5f06a88a25933b26495977aedf19a1d09ea0148dc86af66be5bc5105fc"
+      },
+      "platform/event-log/migrations/0094_loose_contents.sql": {
+        "version": 94,
+        "sha384": "5271b664d6a0bdfd4f57ab39f651d7c087289f35b17111c528cbe6bbb3794ec8c6dd68c2dacd9b9bf753137ff41b40a7"
+      },
+      "platform/event-log/migrations/0097_converge_legacy_archive_retirements.sql": {
+        "version": 97,
+        "sha384": "22c76451ed7fafc8297eb836146ada49483432bf7dbee6bba0618fca25acc6159d8793ca180923752ea0b1ca9a869c2c"
+      },
+      "platform/event-log/migrations/0099_content_packs_gc.sql": {
+        "version": 99,
+        "sha384": "d0804cb7b9185adeac44f006bee5d806fa79b5679171806131a44640b7e17891c3af8c878430b360cd016bdf7657c839"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -325,6 +349,54 @@
       "plugins/agent/state/migrations/0080_automation_script_codemode.sql": {
         "version": 80,
         "sha384": "b592871dd43ad6f6f9f5e921e953e3d9f0cc969f46773c0ce85aef8565bdedeeb0543b60edef8f6b758110615aeb78fa"
+      },
+      "plugins/agent/state/migrations/0083_session_groups.sql": {
+        "version": 83,
+        "sha384": "d5ea7b3f2923911504da2c3d95531814cdfb9c00667bb37e7e4468dda5a51774565f21ba2c3b1b734d13c2e366a98a10"
+      },
+      "plugins/agent/state/migrations/0086_remove_not_your_worker.sql": {
+        "version": 86,
+        "sha384": "58346e9ee3475a5c2164573f33c81826c95850670f8fd7c3b77455a5da2fa8f3667fd2fd832cb8108fd2bd6a69055849"
+      },
+      "plugins/agent/state/migrations/0087_archive_former_bot_descendants.sql": {
+        "version": 87,
+        "sha384": "f699d2dea911d536efacfc4e20b80a90d0cb7d10aa6ef6e3e2f88950a81a0a9d92e908de027aaebdea3da543f3de5fec"
+      },
+      "plugins/agent/state/migrations/0088_reclaim_ephemeral_prompts.sql": {
+        "version": 88,
+        "sha384": "7d761dc51f3b9384fd55851bcb21d69ab7d17dc9991d4b4a9c305ebc78bbe916feee80cbf9cf71d29072f6dfd70b4f8a"
+      },
+      "plugins/agent/state/migrations/0089_compress_recall_store.sql": {
+        "version": 89,
+        "sha384": "083d49b1b628d18ddb6606f7b6037e11d4546dc927de3e0223bd760b6dd7d13a8accb08e98bcd0899270d2b712a61601"
+      },
+      "plugins/agent/state/migrations/0090_normalize_runtime_storage.sql": {
+        "version": 90,
+        "sha384": "b8997cd36572b368034ae34decc4ed356da15be24486faa3c1aa6d49cc817df688cbc9f01163fc387f8c2e8b2724db31"
+      },
+      "plugins/agent/state/migrations/0092_cold_session_archives.sql": {
+        "version": 92,
+        "sha384": "af068acef7ebde19a3f6ac15d9b1fc7630d64ed123adc91cca7ae67b6eb51837e206ce0376c7e9bae8783e17be893445"
+      },
+      "plugins/agent/state/migrations/0093_restore_session_history_namespace_index.sql": {
+        "version": 93,
+        "sha384": "b9a4bda979c3beee726d4462feb8129ef3bc50e904e4050dcc44b4e0cdd5be62ac8994d20e4e27559526e5eabf381e16"
+      },
+      "plugins/agent/state/migrations/0095_narrow_catalog_revision_triggers.sql": {
+        "version": 95,
+        "sha384": "d7de83c5634e6f7781874343512d83b3be925dc5ee6020d088c67ab73ad5019a4f3105f5fdb77911bf8fd3f93c16100b"
+      },
+      "plugins/agent/state/migrations/0096_artifact_media_kinds.sql": {
+        "version": 96,
+        "sha384": "ba4c61fc54b277a2846b1cf81e2e0320e77b0c2fdded82db45a247137a58f76319f834ea6f6e20f8a033ad4e984cc755"
+      },
+      "plugins/agent/state/migrations/0098_retire_pending_memories.sql": {
+        "version": 98,
+        "sha384": "14b1b3332ad28dc3b0815293f742e88fdd20d110061511c741714a1970079f18c57adbfcabfc5343fa0d9a8baac16529"
+      },
+      "plugins/agent/state/migrations/0100_catalog_sort_projection.sql": {
+        "version": 100,
+        "sha384": "e1b08289a62ba38c7a8bec4cef7c31d66209b121842a4fb885f46515086e04b805d0113e8c565c873d7a278922883b93"
       }
     },
     "checkpoint-repository": {
@@ -377,6 +449,30 @@
       "plugins/settings/store/migrations/0008_memory_epoch.sql": {
         "version": 8,
         "sha384": "66695fd5cbd33d3fce97f767b28e3ef6edf82c04f225a9ec729f3407b8cc508c158997f9080a686500b7a927d3018941"
+      },
+      "plugins/settings/store/migrations/0009_decisions_policy.sql": {
+        "version": 9,
+        "sha384": "11ae12452ed85a779902c9a0855fc0bcf1e0a9815237f4dd71f97fdc47b56959505e2ed445fbaf7f2f1237f71e23f0ff"
+      },
+      "plugins/settings/store/migrations/0010_channels.sql": {
+        "version": 10,
+        "sha384": "6269266b68e292c86505acaf3e5fb13a1757c7c27f5020bbfd26ca86dd0bf1315272bd0e363ea282bc2f0eb05e27e01c"
+      },
+      "plugins/settings/store/migrations/0011_channel_proactive_routing.sql": {
+        "version": 11,
+        "sha384": "11d0244602ca64d70f05f847e36a26bdf7a45e028dda962d37638381539394a5db28739824440fe875b7ea7c351c506b"
+      },
+      "plugins/settings/store/migrations/0012_global_memory_extraction.sql": {
+        "version": 12,
+        "sha384": "d073cd7ee673836b9148d8f073fc4e2808b1d60591c57536f7c56dbf698c5a4b318cdb856c789dd91390f2b3f77329ea"
+      },
+      "plugins/settings/store/migrations/0013_channel_attachments.sql": {
+        "version": 13,
+        "sha384": "248debbde69ae6e54e29644368e3ea5629c6a487dabcfa96273c7c5e17eaebeb0e48dae2c57931271b323b8485685964"
+      },
+      "plugins/settings/store/migrations/0014_channel_outbox_recipient_seq.sql": {
+        "version": 14,
+        "sha384": "7f85161333c123b51fb6be9d9a218909e7b911520456c772b313043dd17b031307feb4751da6831e431edf7927832020"
       }
     },
     "deployment": {
@@ -387,6 +483,10 @@
       "products/maka/cli/migrations/deployment/0002_retire_rust_preview_policy.sql": {
         "version": 2,
         "sha384": "5164908f4ff688042c2b7c0735593d84704359e3c4010288d2a7b74e5bbee0a0466385ccce3e6122929290ef1b2003bb"
+      },
+      "products/maka/cli/migrations/deployment/0003_remove_project_directory_roots.sql": {
+        "version": 3,
+        "sha384": "2d80e78276573bab03401275503338873b5836f702fd19fac927fb3afd3dbfc4ebefafb26ec8fee43082e36a544c1784"
       }
     },
     "maka-server": {
@@ -409,6 +509,10 @@
       "platform/remote-transport/migrations/0005_host_liveness.sql": {
         "version": 5,
         "sha384": "3ffdb874e07f271fb8fedfedfe6bb57b922d32c582ae4b5c5d1f888cc6a350813ed84e1a16f7c2d956d1d68b23810d04"
+      },
+      "platform/remote-transport/migrations/0006_repair_default_host_display_name.sql": {
+        "version": 6,
+        "sha384": "110ae352726007ae28f42060c53296814dc7eb300fdcd2bb7209ba4cb54bb5a333acb25a95f291dc43534460e2d08c54"
       }
     }
   }

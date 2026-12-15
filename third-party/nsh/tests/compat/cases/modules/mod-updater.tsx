@@ -3,14 +3,18 @@
 // from, so the checks resolve `null`, a channel's included, the code ran from no package, and
 // downloading or restarting into a package, or installing an update as the
 // app quits, rejects; the built-in prompt has nothing to ask and resolves; the shell has no packaged
-// version but says which NSH runs it. Its script checks them.
+// version but says which NSH runs it; no extension is installed, none is offered
+// and none downloads. Its script checks them.
 import { Text, View, signal } from "nsh";
 import {
+  checkForExtension,
   checkForPackage,
   checkForUpdate,
+  downloadExtension,
   downloadPackage,
   downloadUpdate,
   installAndRestart,
+  installedExtensions,
   installOnQuit,
   promptForUpdate,
   restartToPackage,
@@ -28,6 +32,8 @@ function App() {
   const downloadApp = signal("pending");
   const installApp = signal("pending");
   const prompt = signal("pending");
+  const extension = signal("pending");
+  const extensionDownload = signal("pending");
   const running = runningPackage();
   const shell = shellInfo();
   checkForUpdate({ channel: "beta" }).then(
@@ -62,6 +68,15 @@ function App() {
     () => installApp.set("resolved"),
     () => installApp.set("rejected"),
   );
+  checkForExtension("com.example.tools", { url: "https://updates.example/tools/latest.json" }).then(
+    (found) => extension.set(found === null ? "null" : `build ${found.build}`),
+    () => extension.set("rejected"),
+  );
+  const unchecked = { id: "com.example.tools", version: "1.0.0", build: 2 };
+  downloadExtension(unchecked as Parameters<typeof downloadExtension>[0], () => {}).then(
+    () => extensionDownload.set("resolved"),
+    () => extensionDownload.set("rejected"),
+  );
   promptForUpdate({ quiet: true }).then(
     () => prompt.set("resolved"),
     () => prompt.set("rejected"),
@@ -80,6 +95,9 @@ function App() {
       <Text>{`Prompt: ${prompt()}`}</Text>
       <Text>{`Download update: ${downloadApp()}`}</Text>
       <Text>{`Install and restart: ${installApp()}`}</Text>
+      <Text>{`Extensions: ${installedExtensions().length}`}</Text>
+      <Text>{`Extension: ${extension()}`}</Text>
+      <Text>{`Download extension: ${extensionDownload()}`}</Text>
     </View>
   );
 }

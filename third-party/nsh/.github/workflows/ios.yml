@@ -34,6 +34,8 @@ on:
       - "crates/nsh-platform-ios/**"
       - "crates/nsh-testing/**"
       - "crates/nsh-updater/**"
+      - "examples/gallery/fonts/**"
+      - "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"

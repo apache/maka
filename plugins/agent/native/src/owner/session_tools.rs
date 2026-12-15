@@ -119,9 +119,6 @@ pub(crate) fn humanize_agent_error(err: String) -> String {
         "agent_cursor_invalid" | "invalid history read" => {
             "Invalid history cursor or position; omit cursor to read from tail/start, or pass beforeCursor/afterCursor unchanged".into()
         }
-        "agent_not_your_worker" => {
-            "Permission denied: an Agent session can only control worker sessions it created".into()
-        }
         _ => err,
     }
 }
@@ -206,6 +203,17 @@ fn chunk_to_entry(
             offset,
             total_bytes,
             source_citation: false,
+            attachments: chunk
+                .attachments
+                .into_iter()
+                .map(|att| SessionAttachmentEntry {
+                    name: att.name,
+                    mime_type: att.mime_type,
+                    bytes: att.bytes,
+                    kind: att.kind,
+                    resource_path: None,
+                })
+                .collect(),
             text: chunk.text,
         }),
         wire::Role::Assistant => {
@@ -227,6 +235,7 @@ fn chunk_to_entry(
                 offset,
                 total_bytes,
                 source_citation: chunk.source_citation,
+                attachments: Vec::new(),
                 text: chunk.text,
             })
         }
@@ -244,6 +253,7 @@ fn chunk_to_entry(
                     offset,
                     total_bytes,
                     source_citation: false,
+                    attachments: Vec::new(),
                     text: chunk.text,
                 })
             }
@@ -262,6 +272,7 @@ fn chunk_to_entry(
                     offset,
                     total_bytes,
                     source_citation: false,
+                    attachments: Vec::new(),
                     text: chunk.text,
                 })
             }
@@ -278,6 +289,7 @@ fn chunk_to_entry(
                     offset,
                     total_bytes,
                     source_citation: false,
+                    attachments: Vec::new(),
                     text: chunk.text,
                 });
             };
@@ -330,6 +342,7 @@ fn chunk_to_entry(
                 offset,
                 total_bytes,
                 source_citation: false,
+                attachments: Vec::new(),
                 text: summary_text,
             })
         }
@@ -353,6 +366,7 @@ fn chunk_to_entry(
                     offset,
                     total_bytes,
                     source_citation: false,
+                    attachments: Vec::new(),
                     text: chunk.text,
                 })
             }
@@ -582,6 +596,7 @@ impl Owner {
                 .filter(|b| b.decision.is_none() && b.resolved_by.is_none())
                 .map(|b| format!("{:?}", b.reason))
                 .collect();
+            let artifacts = self.run_produced_artifacts(session_id, active.run_id).await;
             return Ok(Some((
                 SessionRunOverview {
                     run_id: active.run_id,
@@ -590,6 +605,7 @@ impl Owner {
                     error: None,
                     reply_preview: None,
                     blockers,
+                    artifacts,
                 },
                 None,
             )));
@@ -639,6 +655,7 @@ impl Owner {
         if error.is_none() {
             error = failure.as_ref().and_then(|f| serde_json::to_string(f).ok());
         }
+        let artifacts = self.run_produced_artifacts(session_id, latest_id).await;
         Ok(Some((
             SessionRunOverview {
                 run_id: latest_id,
@@ -647,9 +664,203 @@ impl Owner {
                 error,
                 reply_preview,
                 blockers: Vec::new(),
+                artifacts,
             },
             terminal_run,
         )))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keeps Agent transcript pagination off session_read_tool's stack frame"
+    )]
+    async fn read_agent_transcript(
+        self: &Arc<Self>,
+        session_id: &str,
+        observed_through: u64,
+        row: Option<SessionRowLookup>,
+        cursor: Option<&str>,
+        view: SessionTranscriptView,
+        position: Option<SessionWindowPosition>,
+        scope: &Scope,
+    ) -> Result<Option<SessionTranscript>, String> {
+        let (through, pos, hist_view, is_raw, include_thinking) = if let Some(row) = row {
+            let inc_thinking = row.field == wire::HistoryField::Thinking;
+            (
+                Some(row.through.unwrap_or(observed_through)),
+                wire::Position::Row {
+                    position: row.position,
+                    field: row.field,
+                },
+                wire::HistoryView::Text,
+                true,
+                inc_thinking,
+            )
+        } else if let Some(cur) = cursor {
+            let explicit_raw = matches!(view, SessionTranscriptView::Raw);
+            match decode_cursor(cur)? {
+                OpaqueSessionCursor::AgentBefore {
+                    through,
+                    cursor,
+                    raw,
+                    include_thinking,
+                } => {
+                    let use_raw = raw || explicit_raw;
+                    let view = if use_raw {
+                        wire::HistoryView::Text
+                    } else {
+                        wire::HistoryView::Conversation
+                    };
+                    (
+                        through,
+                        wire::Position::Before { cursor },
+                        view,
+                        use_raw,
+                        include_thinking,
+                    )
+                }
+                OpaqueSessionCursor::AgentAfter {
+                    through,
+                    cursor,
+                    raw,
+                    include_thinking,
+                } => {
+                    let use_raw = raw || explicit_raw;
+                    let view = if use_raw {
+                        wire::HistoryView::Text
+                    } else {
+                        wire::HistoryView::Conversation
+                    };
+                    (
+                        through,
+                        wire::Position::After { cursor },
+                        view,
+                        use_raw,
+                        include_thinking,
+                    )
+                }
+                _ => return Err("Cursor belongs to a Room, not an Agent session".into()),
+            }
+        } else {
+            let use_raw = matches!(view, SessionTranscriptView::Raw);
+            let view = if use_raw {
+                wire::HistoryView::Text
+            } else {
+                wire::HistoryView::Conversation
+            };
+            let p = match position.unwrap_or(SessionWindowPosition::Tail) {
+                SessionWindowPosition::Tail => wire::Position::Tail,
+                SessionWindowPosition::Start => wire::Position::Start,
+            };
+            (None, p, view, use_raw, false)
+        };
+
+        // Isolate deep history projection on a fresh Tokio worker stack so
+        // debug builds never overflow the 2 MiB thread stack underneath SessionRead.
+        let owner = Arc::clone(self);
+        let task_scope = scope.clone();
+        let req = History {
+            session_id: session_id.to_owned(),
+            through,
+            position: pos,
+            include_thinking,
+            view: hist_view,
+            thought: None,
+        };
+        let handle =
+            tokio::spawn(
+                async move { crate::service::history::read(&owner, &task_scope, req).await },
+            );
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut guard = AbortOnDrop(handle);
+        let page = (&mut guard.0)
+            .await
+            .map_err(|_| "agent_history_read_failed".to_owned())?
+            .map_err(humanize_agent_error)?;
+
+        Ok(match page {
+            HistoryPage::Ready {
+                through,
+                chunks,
+                before,
+                after,
+                ..
+            } => {
+                let before_cursor = before.and_then(|cursor| {
+                    encode_cursor(&OpaqueSessionCursor::AgentBefore {
+                        through,
+                        cursor,
+                        raw: is_raw,
+                        include_thinking,
+                    })
+                });
+                let after_cursor = after.and_then(|cursor| {
+                    encode_cursor(&OpaqueSessionCursor::AgentAfter {
+                        through,
+                        cursor,
+                        raw: is_raw,
+                        include_thinking,
+                    })
+                });
+                let items = chunks
+                    .into_iter()
+                    .filter_map(|c| chunk_to_entry(session_id, c, is_raw, include_thinking))
+                    .collect();
+                Some(SessionTranscript::Agent {
+                    items,
+                    before_cursor,
+                    after_cursor,
+                })
+            }
+            HistoryPage::Room { .. } => None,
+        })
+    }
+
+    async fn run_produced_artifacts(
+        &self,
+        session_id: &str,
+        run_id: RunId,
+    ) -> Vec<SessionAttachmentEntry> {
+        self.durable
+            .artifacts()
+            .list_produced_for_run(
+                maka_agent_state::artifacts::SessionScope {
+                    owner: self.run_owner(),
+                    session: session_id.to_owned(),
+                },
+                run_id,
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|artifact| {
+                let mime_type = artifact
+                    .mime_type
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                let kind = maka_agent_facts::attachment::AttachmentKind::from_metadata(
+                    &mime_type,
+                    &artifact.name,
+                );
+                let resource_path = ResourceAddress::SessionAttachment {
+                    session_id: session_id.to_owned(),
+                    attachment_id: artifact.id,
+                }
+                .canonical_path()
+                .ok();
+                SessionAttachmentEntry {
+                    name: artifact.name,
+                    mime_type,
+                    bytes: artifact.size_bytes,
+                    kind,
+                    resource_path,
+                }
+            })
+            .collect()
     }
 
     pub async fn session_read_tool(
@@ -716,9 +927,12 @@ impl Owner {
                 }
                 live_output_preview = Some(preview);
             }
-            if let Some((overview, terminal)) = self
-                .session_run_overview_with_terminal(&session_id, observed.run.as_ref(), scope)
-                .await?
+            if let Some((overview, terminal)) = Box::pin(self.session_run_overview_with_terminal(
+                &session_id,
+                observed.run.as_ref(),
+                scope,
+            ))
+            .await?
             {
                 run_overview = Some(overview);
                 terminal_run = terminal;
@@ -864,128 +1078,16 @@ impl Owner {
                 })
             }
         } else {
-            let (through, pos, hist_view, is_raw, include_thinking) = if let Some(row) = input.row {
-                let inc_thinking = row.field == wire::HistoryField::Thinking;
-                (
-                    Some(row.through.unwrap_or(observed.through)),
-                    wire::Position::Row {
-                        position: row.position,
-                        field: row.field,
-                    },
-                    wire::HistoryView::Text,
-                    true,
-                    inc_thinking,
-                )
-            } else if let Some(cur) = cursor.as_deref() {
-                let explicit_raw = matches!(input.view, SessionTranscriptView::Raw);
-                match decode_cursor(cur)? {
-                    OpaqueSessionCursor::AgentBefore {
-                        through,
-                        cursor,
-                        raw,
-                        include_thinking,
-                    } => {
-                        let use_raw = raw || explicit_raw;
-                        let view = if use_raw {
-                            wire::HistoryView::Text
-                        } else {
-                            wire::HistoryView::Conversation
-                        };
-                        (
-                            through,
-                            wire::Position::Before { cursor },
-                            view,
-                            use_raw,
-                            include_thinking,
-                        )
-                    }
-                    OpaqueSessionCursor::AgentAfter {
-                        through,
-                        cursor,
-                        raw,
-                        include_thinking,
-                    } => {
-                        let use_raw = raw || explicit_raw;
-                        let view = if use_raw {
-                            wire::HistoryView::Text
-                        } else {
-                            wire::HistoryView::Conversation
-                        };
-                        (
-                            through,
-                            wire::Position::After { cursor },
-                            view,
-                            use_raw,
-                            include_thinking,
-                        )
-                    }
-                    _ => return Err("Cursor belongs to a Room, not an Agent session".into()),
-                }
-            } else {
-                let use_raw = matches!(input.view, SessionTranscriptView::Raw);
-                let view = if use_raw {
-                    wire::HistoryView::Text
-                } else {
-                    wire::HistoryView::Conversation
-                };
-                let p = match input.position.unwrap_or(SessionWindowPosition::Tail) {
-                    SessionWindowPosition::Tail => wire::Position::Tail,
-                    SessionWindowPosition::Start => wire::Position::Start,
-                };
-                (None, p, view, use_raw, false)
-            };
-
-            let page = crate::service::history::read(
-                self,
+            Box::pin(self.read_agent_transcript(
+                &session_id,
+                observed.through,
+                input.row,
+                cursor.as_deref(),
+                input.view,
+                input.position,
                 scope,
-                History {
-                    session_id: session_id.clone(),
-                    through,
-                    position: pos,
-                    include_thinking,
-                    view: hist_view,
-                    thought: None,
-                },
-            )
-            .await
-            .map_err(humanize_agent_error)?;
-
-            match page {
-                HistoryPage::Ready {
-                    through,
-                    chunks,
-                    before,
-                    after,
-                    ..
-                } => {
-                    let before_cursor = before.and_then(|cursor| {
-                        encode_cursor(&OpaqueSessionCursor::AgentBefore {
-                            through,
-                            cursor,
-                            raw: is_raw,
-                            include_thinking,
-                        })
-                    });
-                    let after_cursor = after.and_then(|cursor| {
-                        encode_cursor(&OpaqueSessionCursor::AgentAfter {
-                            through,
-                            cursor,
-                            raw: is_raw,
-                            include_thinking,
-                        })
-                    });
-                    let items = chunks
-                        .into_iter()
-                        .filter_map(|c| chunk_to_entry(&session_id, c, is_raw, include_thinking))
-                        .collect();
-                    Some(SessionTranscript::Agent {
-                        items,
-                        before_cursor,
-                        after_cursor,
-                    })
-                }
-                HistoryPage::Room { .. } => None,
-            }
+            ))
+            .await?
         };
 
         if requested_tail
@@ -1008,8 +1110,20 @@ impl Owner {
                 .map_err(humanize_agent_error)?;
         }
 
+        let system_prompt = if !is_room && summary.has_system_prompt {
+            self.system_prompt(SessionRead {
+                session_id: session_id.clone(),
+            })
+            .await
+            .ok()
+            .and_then(|value| value.prompt)
+        } else {
+            None
+        };
+
         Ok(SessionReadOutput {
             session: summary,
+            system_prompt,
             run: run_overview,
             pending_interactions,
             queued_messages,
@@ -1348,9 +1462,10 @@ impl Owner {
                 || input.backend.is_some()
                 || input.tools.is_some()
                 || input.automatic_title.is_some()
+                || input.system_prompt.is_some()
             {
                 return Err(
-                    "forkFrom clones the source conversation's workspace, backend, and tool configuration; omit workspace, kind, role, roleLocation, backend, tools, and automaticTitle when forking".into(),
+                    "forkFrom clones the source conversation's workspace, backend, tool, and systemPrompt configuration; omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt when forking".into(),
                 );
             }
             let expected_revision = match fork_source.expected_revision {
@@ -1467,6 +1582,7 @@ impl Owner {
                 backend: input.backend,
                 automatic_title,
                 tools: input.tools,
+                system_prompt: input.system_prompt,
                 title: input.title,
                 labels: input.labels,
                 workspace,
@@ -1540,16 +1656,6 @@ impl Owner {
         operation: &RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SessionStopOutput>, String> {
-        if !self
-            .may_control(scope, &input.session_id)
-            .await
-            .map_err(humanize_agent_error)?
-        {
-            return Ok(NativeMutation::Returned(SessionStopOutput {
-                requested: false,
-                run_id: None,
-            }));
-        }
         let target_run = match input.run_id {
             Some(run) => Some(run),
             None => {
@@ -1593,14 +1699,6 @@ impl Owner {
                 pinned,
                 expected_revision,
             } => {
-                if scope.identity.agent().is_some()
-                    && !self
-                        .may_control(scope, &session_id)
-                        .await
-                        .map_err(humanize_agent_error)?
-                {
-                    return Err(humanize_agent_error("agent_not_your_worker".into()));
-                }
                 let current = self
                     .scoped_session(scope, &session_id)
                     .await
@@ -1633,17 +1731,44 @@ impl Owner {
                     MetadataResult::Rejected { reason } => SessionManageOutput::Rejected { reason },
                 })
             }
+            SessionManageAction::SetSystemPrompt {
+                prompt,
+                expected_revision,
+            } => {
+                let rev = match expected_revision {
+                    Some(r) => r,
+                    None => {
+                        self.scoped_session(scope, &session_id)
+                            .await
+                            .map_err(humanize_agent_error)?
+                            .revision
+                    }
+                };
+                let res = self
+                    .set_system_prompt(
+                        SetSessionSystemPrompt {
+                            session_id,
+                            expected_revision: rev,
+                            prompt,
+                        },
+                        scope,
+                        operation,
+                    )
+                    .await
+                    .map_err(humanize_agent_error)?;
+                res.map_fixed(|m| match m {
+                    MetadataResult::Committed { session } => SessionManageOutput::Updated {
+                        session: Box::new(SessionSummary::from(*session)),
+                    },
+                    MetadataResult::RevisionConflict { expected, actual } => {
+                        SessionManageOutput::RevisionConflict { expected, actual }
+                    }
+                    MetadataResult::Rejected { reason } => SessionManageOutput::Rejected { reason },
+                })
+            }
             SessionManageAction::Archive { expected_revision }
             | SessionManageAction::Restore { expected_revision }
             | SessionManageAction::Remove { expected_revision } => {
-                if scope.identity.agent().is_some()
-                    && !self
-                        .may_control(scope, &session_id)
-                        .await
-                        .map_err(humanize_agent_error)?
-                {
-                    return Err(humanize_agent_error("agent_not_your_worker".into()));
-                }
                 let action = match input.action {
                     SessionManageAction::Archive { .. } => SessionAction::Archive,
                     SessionManageAction::Restore { .. } => SessionAction::Restore,

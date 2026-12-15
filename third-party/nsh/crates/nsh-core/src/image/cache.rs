@@ -61,7 +61,7 @@
 
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, BufReader, IoSlice, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -423,39 +423,25 @@ impl DiskCache {
 
     fn lookup_at(&self, url: &str, access: &Access, now: u64) -> Lookup {
         let path = self.path(url);
-        let Some(meta) = self.read_meta(&path, url) else {
+        let Some(entry) = EntryReader::open(&path, url) else {
             return Lookup::Miss;
         };
         // Not revalidated either: a `304` would serve the body that came
         // from where the app may not load.
-        if self.refused(url, access, &meta.redirects).is_some() {
+        if let Some(refusal) = refused_redirect(url, access, &entry.meta.redirects) {
+            drop(entry);
+            self.drop_refused(url, &refusal);
             return Lookup::Miss;
         }
-        if now < meta.fresh_until {
-            return match self.read(&path, url) {
-                // Checked again: another handle may have replaced the file
-                // since its header was read, with a copy that came another
-                // way.
-                Some((meta, _)) if self.refused(url, access, &meta.redirects).is_some() => {
-                    Lookup::Miss
-                }
-                Some((_, body)) => {
-                    touch(&path);
-                    Lookup::Fresh(body.into())
-                }
-                None => Lookup::Miss,
-            };
+        if now < entry.meta.fresh_until {
+            return entry
+                .read_fresh(&path)
+                .map_or(Lookup::Miss, |body| Lookup::Fresh(body.into()));
         }
-        let validators = Validators {
-            etag: meta.headers.etag.clone(),
-            last_modified: meta.headers.last_modified.clone(),
-        };
-        if validators.etag.is_none() && validators.last_modified.is_none() {
-            // Nothing to revalidate with: requested in full (and served if
-            // that fails).
-            return Lookup::Stale(Validators::default());
-        }
-        Lookup::Stale(validators)
+        Lookup::Stale(Validators {
+            etag: entry.meta.headers.etag,
+            last_modified: entry.meta.headers.last_modified,
+        })
     }
 
     fn complete_at(
@@ -488,8 +474,8 @@ impl DiskCache {
             }
             304 => {
                 let path = self.path(url);
-                let (meta, body) = self
-                    .read(&path, url)
+                let (meta, body) = EntryReader::open(&path, url)
+                    .and_then(|entry| entry.read(&path))
                     .ok_or_else(|| "HTTP 304 without a cached copy".to_owned())?;
                 // The copy the `304` answers for is the one on disk now,
                 // which another handle may have stored since the lookup:
@@ -530,7 +516,8 @@ impl DiskCache {
     /// The stored copy of `url` when it may be served stale (the request
     /// failed) and `access` may still load it.
     fn stale(&self, url: &str, access: &Access) -> Option<ImageData> {
-        let (meta, body) = self.read(&self.path(url), url)?;
+        let path = self.path(url);
+        let (meta, body) = EntryReader::open(&path, url)?.read(&path)?;
         if self.refused(url, access, &meta.redirects).is_some() || meta.strict {
             return None;
         }
@@ -542,16 +529,14 @@ impl DiskCache {
     /// through, if it does: the entry is dropped then. The check is the one
     /// a download makes of each hop as it follows it.
     fn refused(&self, url: &str, access: &Access, redirects: &[String]) -> Option<String> {
-        let mut from = url;
-        for hop in redirects {
-            if let Err(refusal) = access.media_redirect(from, hop) {
-                log::debug!("image cache: dropping {url}: {refusal}");
-                self.remove(url);
-                return Some(refusal);
-            }
-            from = hop;
-        }
-        None
+        let refusal = refused_redirect(url, access, redirects)?;
+        self.drop_refused(url, &refusal);
+        Some(refusal)
+    }
+
+    fn drop_refused(&self, url: &str, refusal: &str) {
+        log::debug!("image cache: dropping {url}: {refusal}");
+        self.remove(url);
     }
 
     fn store(
@@ -585,24 +570,13 @@ impl DiskCache {
             self.remove(url);
             return;
         }
-        let header = encode_header(url, redirects, headers, policy);
-        // Nor an entry whose header would not read back (many long hops).
-        if header.len() > MAX_HEADER {
+        let Some(frame) = encode_frame(url, redirects, headers, policy, body) else {
             self.remove(url);
             return;
-        }
-        let mut crc = crc32fast::Hasher::new();
-        crc.update(&header);
-        crc.update(body);
-        let mut file = Vec::with_capacity(MAGIC.len() + 16 + header.len() + body.len());
-        file.extend_from_slice(MAGIC);
-        file.extend_from_slice(&(header.len() as u32).to_le_bytes());
-        file.extend_from_slice(&header);
-        file.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        file.extend_from_slice(&crc.finalize().to_le_bytes());
-        file.extend_from_slice(body);
-        let written = file.len() as u64;
-        if let Err(e) = self.write_file(&self.path(url), &file) {
+        };
+        let written = frame.len() as u64 + body.len() as u64;
+        let mut parts = [IoSlice::new(&frame), IoSlice::new(body)];
+        if let Err(e) = self.write_file(&self.path(url), &mut parts) {
             log::debug!("image cache: cannot store {url}: {e}");
             return;
         }
@@ -624,7 +598,7 @@ impl DiskCache {
 
     /// Writes `bytes` to `path` whole: under a temporary name, renamed into
     /// place.
-    fn write_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn write_file(&self, path: &Path, mut parts: &mut [IoSlice<'_>]) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(&self.0.dir)?;
         let nanos = SystemTime::now()
@@ -636,7 +610,17 @@ impl DiskCache {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let result = fs::File::create(&temporary)
-            .and_then(|mut f| f.write_all(bytes))
+            .and_then(|mut file| {
+                while parts.iter().any(|part| !part.is_empty()) {
+                    match file.write_vectored(parts) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(n) => IoSlice::advance_slices(&mut parts, n),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })
             .and_then(|()| fs::rename(&temporary, path));
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -695,55 +679,74 @@ impl DiskCache {
         }
         self.0.dir.join(name)
     }
+}
 
-    /// The header of the entry at `path` if it is `url`'s (its body
-    /// unread and unchecked: enough to decide what to request).
-    fn read_meta(&self, path: &Path, url: &str) -> Option<Meta> {
-        let mut file = fs::File::open(path).ok()?;
-        let header = read_header(&mut file);
-        drop(file);
-        match header.as_ref().and_then(|h| decode_header(h)) {
-            Some(meta) if meta.url == url => Some(meta),
-            Some(_) => None,
-            None => {
-                corrupt(path);
-                None
-            }
-        }
+/// Keeps the file that supplied the header open, so its freshness, redirects
+/// and encoded bytes describe one entry even during an atomic replacement.
+struct EntryReader {
+    file: BufReader<fs::File>,
+    header: Vec<u8>,
+    meta: Meta,
+}
+
+impl EntryReader {
+    fn open(path: &Path, url: &str) -> Option<Self> {
+        let mut file = BufReader::with_capacity(1024, fs::File::open(path).ok()?);
+        let entry = read_header(&mut file).and_then(|header| {
+            let meta = decode_header(&header)?;
+            Some((header, meta))
+        });
+        let Some((header, meta)) = entry else {
+            drop(file);
+            corrupt(path);
+            return None;
+        };
+        (meta.url == url).then_some(Self { file, header, meta })
     }
 
-    /// The entry at `path` if it is `url`'s and reads back whole.
-    fn read(&self, path: &Path, url: &str) -> Option<(Meta, Vec<u8>)> {
-        let mut file = fs::File::open(path).ok()?;
+    fn read(self, path: &Path) -> Option<(Meta, Vec<u8>)> {
+        let (meta, body, _) = self.read_inner(path)?;
+        Some((meta, body))
+    }
+
+    fn read_fresh(self, path: &Path) -> Option<Vec<u8>> {
+        let (_, body, modified) = self.read_inner(path)?;
+        touch_if_old(path, modified);
+        Some(body)
+    }
+
+    fn read_inner(self, path: &Path) -> Option<(Meta, Vec<u8>, Option<SystemTime>)> {
+        let Self {
+            mut file,
+            header,
+            meta,
+        } = self;
         let entry = (|| {
-            let header = read_header(&mut file)?;
             let mut fixed = [0u8; 12];
             file.read_exact(&mut fixed).ok()?;
             let len = u64::from_le_bytes(fixed[..8].try_into().ok()?);
             let crc = u32::from_le_bytes(fixed[8..].try_into().ok()?);
-            let expected = file.metadata().ok()?.len();
+            let fs_meta = file.get_ref().metadata().ok()?;
             let offset = (MAGIC.len() + 4 + header.len() + 12) as u64;
-            if offset.checked_add(len)? != expected {
+            if offset.checked_add(len)? != fs_meta.len() {
                 return None;
             }
-            let mut body = Vec::with_capacity(len as usize);
-            file.read_to_end(&mut body).ok()?;
+            let mut body = Vec::with_capacity(usize::try_from(len).ok()?);
+            file.by_ref().take(len).read_to_end(&mut body).ok()?;
             let mut hasher = crc32fast::Hasher::new();
             hasher.update(&header);
             hasher.update(&body);
             if hasher.finalize() != crc || body.len() as u64 != len {
                 return None;
             }
-            Some((decode_header(&header)?, body))
+            Some((body, fs_meta.modified().ok()))
         })();
         drop(file);
-        match entry {
-            Some((meta, body)) if meta.url == url => Some((meta, body)),
-            Some(_) => None,
-            None => {
-                corrupt(path);
-                None
-            }
+        if let Some((body, modified)) = entry {
+            Some((meta, body, modified))
+        } else {
+            corrupt(path);
+            None
         }
     }
 }
@@ -834,28 +837,46 @@ struct Meta {
     headers: CacheHeaders,
 }
 
-fn encode_header(
+fn refused_redirect(url: &str, access: &Access, redirects: &[String]) -> Option<String> {
+    let mut from = url;
+    for hop in redirects {
+        if let Err(refusal) = access.media_redirect(from, hop) {
+            return Some(refusal);
+        }
+        from = hop;
+    }
+    None
+}
+
+/// Encodes everything ahead of `body`: the magic, header length, header, body
+/// length, and CRC32 over the header and `body`. `None` when the header would
+/// exceed [`MAX_HEADER`].
+fn encode_frame(
     url: &str,
     redirects: &[String],
     headers: &CacheHeaders,
     policy: &Policy,
-) -> Vec<u8> {
-    let mut text = String::new();
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(MAGIC);
+    frame.extend_from_slice(&0u32.to_le_bytes());
     let mut line = |name: &str, value: &str| {
         // Values never hold line breaks (HTTP forbids them); a URL is one
         // line too.
         if !value.contains(['\n', '\t']) {
-            text.push_str(name);
-            text.push('\t');
-            text.push_str(value);
-            text.push('\n');
+            frame.extend_from_slice(name.as_bytes());
+            frame.push(b'\t');
+            frame.extend_from_slice(value.as_bytes());
+            frame.push(b'\n');
         }
     };
     line("url", url);
     for hop in redirects {
         line("via", hop);
     }
-    line("fresh", &policy.fresh_until.to_string());
+    let fresh = policy.fresh_until.to_string();
+    line("fresh", &fresh);
     line("strict", if policy.strict { "1" } else { "0" });
     for (name, value) in [
         ("cache-control", &headers.cache_control),
@@ -869,7 +890,18 @@ fn encode_header(
             line(name, value);
         }
     }
-    text.into_bytes()
+    let header_len = frame.len() - (MAGIC.len() + 4);
+    // Nor an entry whose header would not read back (many long hops).
+    if header_len > MAX_HEADER {
+        return None;
+    }
+    frame[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&(header_len as u32).to_le_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&frame[MAGIC.len() + 4..]);
+    crc.update(body);
+    frame.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    frame.extend_from_slice(&crc.finalize().to_le_bytes());
+    Some(frame)
 }
 
 fn decode_header(bytes: &[u8]) -> Option<Meta> {
@@ -899,7 +931,7 @@ fn decode_header(bytes: &[u8]) -> Option<Meta> {
 }
 
 /// The header of an entry file, after checking its format.
-fn read_header(file: &mut fs::File) -> Option<Vec<u8>> {
+fn read_header(file: &mut impl Read) -> Option<Vec<u8>> {
     let mut start = [0u8; 12];
     file.read_exact(&mut start).ok()?;
     if &start[..8] != MAGIC {
@@ -923,10 +955,12 @@ fn corrupt(path: &Path) {
 /// Refreshes `path`'s place in the LRU order (not more often than
 /// [`TOUCH_AFTER`]).
 fn touch(path: &Path) {
+    touch_if_old(path, fs::metadata(path).and_then(|m| m.modified()).ok());
+}
+
+fn touch_if_old(path: &Path, modified: Option<SystemTime>) {
     let now = SystemTime::now();
-    let old = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .is_ok_and(|m| now.duration_since(m).unwrap_or_default() >= TOUCH_AFTER);
+    let old = modified.is_some_and(|m| now.duration_since(m).unwrap_or_default() >= TOUCH_AFTER);
     if old && let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(now);
     }

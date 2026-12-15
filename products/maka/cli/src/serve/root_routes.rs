@@ -20,13 +20,11 @@
 use maka_agent_api::contract::cross_root::{DELIVER, ENDPOINT, LIST, READ};
 use maka_host_runtime::application::{
     Attachments, PeerRootSummary, RootCallError, RootIngressGrant, RootRouter,
-    host::{Client, PeerId},
-    transport::wire::Reply,
+    host::{PeerId, call_root_client},
 };
-use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt};
 use maka_remote_pairing::directory::{RevokedHost, ServerHostEntry};
 use maka_remote_transport::PeerEndpoint;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -210,7 +208,7 @@ impl RootRouter for DirectoryRouter {
                         "Root {root} is absent from the enrolled directory"
                     )))
                 } else if client.source().state_domain == root {
-                    call(&client, endpoint, method, input, attachments, mutation).await
+                    call_root_client(&client, endpoint, method, input, attachments, mutation).await
                 } else {
                     Err(RootCallError::Rejected(format!(
                         "authenticated target did not publish Root {root}"
@@ -225,65 +223,6 @@ impl RootRouter for DirectoryRouter {
             connection.close();
             result
         })
-    }
-}
-
-async fn call(
-    client: &Client,
-    endpoint: &str,
-    method: &str,
-    input: Value,
-    attachments: Attachments,
-    mutation: Option<Uuid>,
-) -> Result<Value, RootCallError> {
-    let mut call = client
-        .call_with_id(
-            endpoint,
-            method.into(),
-            input,
-            attachments,
-            mutation.unwrap_or_else(Uuid::new_v4),
-        )
-        .await
-        .map_err(RootCallError::Unavailable)?;
-    call.start().await.map_err(RootCallError::Unavailable)?;
-    let first = call.receive().await.map_err(RootCallError::Unavailable)?;
-    let reply = if mutation.is_some() && matches!(first, Reply::Prepared { .. }) {
-        call.confirm(json!({"source":"enrolled_root"}))
-            .await
-            .map_err(RootCallError::Unavailable)?
-    } else {
-        first
-    };
-    match reply {
-        Reply::Finished { result, cleanup } if mutation.is_none() => {
-            cleanup.map_err(RootCallError::Unavailable)?;
-            result.map_err(RootCallError::Rejected)
-        }
-        Reply::Mutation { reply, cleanup } => {
-            cleanup.map_err(RootCallError::Unavailable)?;
-            match reply.receipt {
-                Receipt::Recorded {
-                    outcome: OperationOutcome::Returned { result },
-                    cleanup: OperationCleanup::Confirmed,
-                } => match result {
-                    OperationResult::Success { value } => Ok(value),
-                    OperationResult::Failure { diagnostic } => {
-                        Err(RootCallError::Rejected(diagnostic))
-                    }
-                },
-                receipt => Err(RootCallError::Unavailable(format!(
-                    "unsettled Root call: {receipt:?}"
-                ))),
-            }
-        }
-        Reply::Aborted { reason, cleanup } => {
-            cleanup.map_err(RootCallError::Unavailable)?;
-            Err(RootCallError::Rejected(reason))
-        }
-        reply => Err(RootCallError::Unavailable(format!(
-            "unexpected Root reply: {reply:?}"
-        ))),
     }
 }
 

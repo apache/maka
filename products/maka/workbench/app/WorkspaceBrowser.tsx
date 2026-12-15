@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { LoadingIndicator, SidebarListSkeleton } from './Loading';
+import { delayed } from './delayed';
+import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
   Button,
   radius,
@@ -30,7 +31,8 @@ import {
   menuDetailTextStyle,
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
-import { message, renderText } from './text';
+import { appUpdater } from './appUpdater';
+import { errorText, message, renderText } from './text';
 import { toast } from './toastStore';
 import { tr } from './locale';
 import {
@@ -51,7 +53,7 @@ import {
   reduceMotion,
 } from 'nsh';
 import type { JSX, ListRef, Signal, ViewRef } from 'nsh';
-import { ContextMenu, Menu, Popover, Switch, Tab, Tabs } from 'nsh/base';
+import { MenuItem, Switch, Tab, Tabs } from 'nsh/base';
 import logo from './assets/maka.png';
 import { keymap } from 'nsh';
 import {
@@ -64,29 +66,67 @@ import {
   controlDisabledStyle,
   floatingStyle,
   ink,
+  lineWidth,
   PILL,
   quietFocusStyle,
   layered,
+  menuRowHoverStyle,
+  menuRowStyle,
   raisedControlStyle,
   selectedRowStyle,
   stateLayer,
 } from './ui';
+import { createDropSession, DragGhostOverlay } from './dragDrop';
 import { Icon } from './Icon';
-import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from './browsing';
+import type {
+  Browsing,
+  BrowserProject,
+  BrowserScope,
+  BrowserSessionGroup,
+  BrowserWorkspace,
+} from './browsing';
+import { createHost, HostProvider, useHost, type Host } from './host';
+import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
+import { ComputerFilterPopover, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import { scopeRoot } from './rootClient';
+import {
+  buildSessionSubtitle,
+  collectMultiComputerBotWorkers,
+  hasAnyBotUnread,
+  isAnyBotSelected,
+  isRemoteRowKey,
+  mergeMultiComputerSidebar,
+  remoteRowKey,
+  type MultiComputerBotWorker,
+  type UnifiedSessionEntry,
+  type UnifiedSidebarGroup,
+} from './sidebarMultiComputer';
+import { sessionKey, type ScopedSessionRef } from './scopedRoots';
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
+import {
+  SessionGroupCreateDialog,
+  SessionGroupDeleteDialog,
+  SessionGroupMenuItems,
+  SessionGroupRenameDialog,
+  SessionMoveToGroupDialog,
+} from './SessionGroupActions';
+import { assignSessionToGroup } from './sessionGroups';
 import { evaluateAutoLoad, type AutoLoadRequest } from './scopedRoots';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 
 import {
   desktopSidebarGroups,
   groupWorkspace,
+  mergeGroupedSessions,
+  mergeUnreadSessions,
   projectSessionLimit,
-  topLevelCount,
+  projectUnreadSessions,
   withinLimit,
   type ConversationGroup,
 } from './conversationGroups';
+import type { UnreadSummary } from './notifications';
 import {
   sidebarPreferences,
   type SidebarFeature,
@@ -101,18 +141,27 @@ import { workspaceSessions } from './sessionNesting';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   hasForkPrefix,
+  performSessionAction,
   sessionActionTarget,
+  unwrapControlReceipt,
   type SessionAction,
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
 import { inlineTitleBar, ownTitleBar, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
+import { WhatsNewSidebarCard } from './WhatsNew';
+import { ContextMenu, Menu, Popover, holdSidebarHover } from './Workbench';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
-  openComputers?: (() => void) | undefined;
-
+  modeSwitch?: (() => JSX.Element) | undefined;
+  fleet?: WorkspaceBrowserFleet | undefined;
+  /** Present while the browser floats on hover over the collapsed sidebar: docks it. */
+  pinSidebar?: (() => void) | undefined;
+  sidebarHover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
+  initialScrollY?: (() => number) | undefined;
+  onScrollYChange?: ((y: number) => void) | undefined;
   docked(): boolean;
   connectionLost(): boolean;
   browsing: Browsing;
@@ -123,11 +172,12 @@ export type WorkspaceBrowserProps = {
   attach(node: ViewRef): void;
   onFocusChange?(focused: boolean): void;
   active?(): boolean;
+  visible?(): boolean;
   close(): void;
   /** Collapses the docked browser, from the toggle in its top row. */
   collapse(expectedSessionId: string | null): void;
   /** Resolves whether it opened; a side question opens as its card beside its conversation. */
-  selectSession(id: string, expectedSessionId: string | null): Promise<boolean>;
+  selectSession(id: string, expectedSessionId: string | null): Promise<boolean | 'superseded'>;
   create(
     workspace: BrowserWorkspace,
     expectedSessionId: string | null,
@@ -172,6 +222,18 @@ export type WorkspaceBrowserProps = {
    * The keys of the collapsed workspace groups, kept by the owner, whose
    * next and previous conversation skip them.
    */
+  /** Shared unread summary driving the app badge and sidebar mark-read controls. */
+  unread?(): UnreadSummary;
+  /** Root-catalog unread conversations eligible to merge into top-level sidebar groups. */
+  rootUnread?(): readonly AgentSession[];
+  /** Whether the full app-wide unread snapshot (catalog + Bot head) is ready for bulk clear. */
+  unreadReady?(): boolean;
+  /** Marks specific conversations as read without switching to them. */
+  markSessionsRead?(sessions: readonly AgentSession[]): void;
+  /** Marks every unread conversation (including Bot outbox) as read. */
+  markAllRead?(): void;
+  /** Whether a bulk mark-read action is currently in flight. */
+  markingRead?(): boolean;
   collapsedGroups?: Signal<ReadonlySet<string>>;
   expandedProjects?: Signal<ReadonlySet<string>>;
 };
@@ -224,6 +286,7 @@ function ConversationSortSwitch(props: {
 }) {
   const options = (): readonly { value: SidebarSortMode; label: string }[] => [
     { value: 'project', label: tr('Group conversations by project') },
+    { value: 'group', label: tr('Group conversations by group') },
     { value: 'time', label: tr('Group conversations by time') },
   ];
   return (
@@ -295,66 +358,243 @@ function ConversationSortSwitch(props: {
 }
 
 /** What a branch is, for its row. Forks renamed or titled before the prefix still read as forks. */
-function branchCaption(session: AgentSession): string {
+function branchCaption(session: { title: string; branch?: AgentSession['branch'] }): string {
   if (session.branch?.side) return tr('Side question');
   return session.branch && !hasForkPrefix(session.title) ? tr('Fork') : '';
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
-  const titleBarRow = () => inlineTitleBar && props.docked();
+  const titleBarRow = () => inlineTitleBar && (props.docked() || Boolean(props.pinSidebar));
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
     fontSize: fontSizes.body,
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
     fontWeight: selected && platform.idiom !== 'terminal' ? fontWeights.medium : undefined,
   });
-  const automationsSelected = () => Boolean(props.automationsActive?.());
-  const botSelected = () =>
-    !automationsSelected() &&
-    props.botSession?.() != null &&
-    props.selected() === props.botSession?.();
+  const automationsSelected = () =>
+    Boolean(props.fleet?.automationsActive?.() || props.automationsActive?.());
+  const botSelected = () => {
+    const fleet = props.fleet;
+    return isAnyBotSelected({
+      automationsActive: automationsSelected(),
+      localRootId: fleet?.localRootId ?? null,
+      localBotSessionId: props.botSession?.() ?? null,
+      localSelectedId: props.selected(),
+      selectedRef: fleet?.selectedRef() ?? null,
+      botStates: fleet?.catalog.botStates() ?? new Map(),
+    });
+  };
   // Desktop rows hold one line; the terminal's also name the workspace.
   const rowHeight = () => (compact() ? 32 : platform.idiom === 'terminal' ? 48 : 36);
   const navigationRowHeight = () => (platform.idiom === 'terminal' && !compact() ? 40 : 32);
   const browser = props.browsing;
+  const host = useHost();
+  const listDockHeight = signal<number | null>(null);
+  const listDockWidth = signal<number | null>(null);
+  const unreadSummary = computed<UnreadSummary>(() => {
+    if (props.unread) return props.unread();
+    const bot = props.botSession?.() ?? null;
+    const sessions = browser
+      .sessions()
+      .filter((session) => !session.archived && session.id !== bot && session.hasUnread);
+    return { sessions, bot: null, count: sessions.length };
+  });
+  const canMarkAllRead = () => {
+    if (!props.markAllRead) return false;
+    if (props.unreadReady && !props.unreadReady()) return false;
+    const summary = unreadSummary();
+    return (
+      summary.bot !== null || summary.sessions.some((session) => Boolean(session.tailMessageId))
+    );
+  };
+  const sortMode = (): SidebarSortMode =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all'
+      ? sidebarPreferences.sortMode()
+      : 'project';
+  const sortByTime = () => sortMode() === 'time';
+  const sortByGroup = () => sortMode() === 'group';
+  const showProjectsSection = () =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'project';
+  const showGroupsSection = () =>
+    platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'group';
   const visibleSessions = computed(() => {
     const bot = props.botSession?.() ?? null;
-    const sessions = browser.sessions();
-    return workspaceSessions(sessions, bot, browser.filter(), platform.idiom !== 'terminal');
+    const loaded = browser.sessions();
+    const rootUnread = props.rootUnread?.() ?? [];
+    const merged =
+      browser.filter() === 'all' && browser.scope().kind === 'all'
+        ? mergeUnreadSessions(
+            sortByGroup() ? mergeGroupedSessions(loaded, browser.groupedSessions()) : loaded,
+            rootUnread,
+          )
+        : loaded;
+    return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
   });
-  // Running and waiting first-hand work of the Bot, waiting first; the open
-  // one stays while it is open. The rest are on the Bot's page.
-  const activeBotWorkers = computed(() => {
-    if (platform.idiom === 'terminal') return [];
-    const selected = props.selected();
-    return (props.botWorkers?.() ?? [])
-      .filter(
-        (session) => !session.archived && (session.activity !== 'idle' || session.id === selected),
-      )
-      .sort(
-        (a, b) =>
-          Number(b.activity === 'waiting') - Number(a.activity === 'waiting') ||
-          b.updatedAt - a.updatedAt,
-      );
+  const unreadIds = computed(() => {
+    const ids = new Set<string>();
+    for (const session of visibleSessions()) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    for (const session of unreadSummary().sessions) {
+      if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    return ids;
   });
-  const shownBotWorkers = () => activeBotWorkers().slice(0, botWorkerCap);
-  const moreBotWorkers = () => Math.max(0, activeBotWorkers().length - botWorkerCap);
+  const botUnread = computed(() => {
+    const fleet = props.fleet;
+    const localBotUnread = unreadSummary().bot !== null;
+    if (!fleet) return !botSelected() && localBotUnread;
+    return hasAnyBotUnread({
+      localRootId: fleet.localRootId,
+      localBotUnread,
+      roots: fleet.roots(),
+      botStates: fleet.catalog.botStates(),
+      computerFilter: fleet.computerFilter(),
+      excludeRootId: botSelected() ? fleet.activeRootId() : null,
+    });
+  });
+  // Running and waiting first-hand work of the Bot across connected computers, waiting first;
+  // the open one stays while it is open. The rest are on each Bot's page.
+  const botWorkersSummary = computed<{
+    visible: MultiComputerBotWorker[];
+    overflowCount: number;
+  }>(() => {
+    if (platform.idiom === 'terminal') return { visible: [], overflowCount: 0 };
+    const fleet = props.fleet;
+    if (!fleet) {
+      const selected = props.selected();
+      const sorted = (props.botWorkers?.() ?? [])
+        .filter(
+          (session) =>
+            !session.archived && (session.activity !== 'idle' || session.id === selected),
+        )
+        .sort(
+          (a, b) =>
+            Number(b.activity === 'waiting') - Number(a.activity === 'waiting') ||
+            b.updatedAt - a.updatedAt,
+        )
+        .map(
+          (session): MultiComputerBotWorker => ({
+            key: session.id,
+            rootId: null,
+            sessionId: session.id,
+            title: session.title,
+            activity: session.activity,
+            updatedAt: session.updatedAt,
+            computerLabel: null,
+            rootKind: 'local',
+          }),
+        );
+      return {
+        visible: sorted.slice(0, botWorkerCap),
+        overflowCount: Math.max(0, sorted.length - botWorkerCap),
+      };
+    }
+    return collectMultiComputerBotWorkers({
+      localRootId: fleet.localRootId,
+      roots: fleet.roots(),
+      localWorkers: props.botWorkers?.() ?? [],
+      botStates: fleet.catalog.botStates(),
+      selectedRef: fleet.selectedRef(),
+      localSelectedId: props.selected(),
+      computerFilter: fleet.computerFilter(),
+      limit: botWorkerCap,
+    });
+  });
+  const shownBotWorkers = () => botWorkersSummary().visible;
+  const moreBotWorkers = () => botWorkersSummary().overflowCount;
+  const activeBotWorkers = () => shownBotWorkers();
+  const isBotWorkerSelected = (worker: MultiComputerBotWorker) => {
+    if (automationsSelected()) return false;
+    const fleet = props.fleet;
+    if (fleet && worker.rootId !== null) {
+      const ref = fleet.selectedRef();
+      return ref?.rootId === worker.rootId && ref.sessionId === worker.sessionId;
+    }
+    return props.selected() === worker.sessionId;
+  };
+  const openBotNav = (origin: string | null) => {
+    if (props.fleet?.openBotOn) props.fleet.openBotOn();
+    else props.openBot?.(origin);
+  };
+  const openAutomationsNav = () => {
+    if (props.fleet?.openAutomationsOn) props.fleet.openAutomationsOn();
+    else props.openAutomations?.();
+  };
   const choosingWorkspace = signal(false);
 
   const moreFeaturesOpen = signal(false);
   const addingProject = () => Boolean(props.addingProject?.());
   const setMoreFeaturesOpen = (open: boolean) => moreFeaturesOpen.set(open);
-  const sortByTime = () =>
-    platform.idiom !== 'terminal' &&
-    browser.filter() === 'all' &&
-    sidebarPreferences.sortMode() === 'time';
-  const showProjectsSection = () =>
-    platform.idiom !== 'terminal' && browser.filter() === 'all' && !sortByTime();
+  const groupDialog = signal<
+    | { kind: 'create' }
+    | { kind: 'rename'; group: BrowserSessionGroup }
+    | { kind: 'delete'; group: BrowserSessionGroup }
+    | { kind: 'move'; sessionId: string; currentGroupId: string | null }
+    | null
+  >(null);
+  const groupBusyCount = signal(0);
+  const groupBusy = () => groupBusyCount() > 0;
   const actions = signal<{
     session: SessionActionTarget;
     origin: string | null;
     action: SessionMenuAction;
   } | null>(null);
+  type PendingRemoteAction = {
+    ref: ScopedSessionRef;
+    session: SessionActionTarget;
+    action: SessionMenuAction;
+    host: Host;
+  };
+  const remoteActions = signal<PendingRemoteAction | null>(null);
+  let remoteActionIntent = 0;
+  const invalidateRemoteActionIntent = () => {
+    remoteActionIntent += 1;
+  };
+  cleanup(invalidateRemoteActionIntent);
+  const isFleetRootConnected = (rootId: string) =>
+    Boolean(props.fleet?.roots().some((root) => root.rootId === rootId && root.connected));
+  const openRemoteSessionAction = (entry: UnifiedSessionEntry, action: SessionMenuAction) => {
+    if (!alive || entry.mirrored || !isFleetRootConnected(entry.ref.rootId)) return;
+    const intent = ++remoteActionIntent;
+    void Promise.resolve(scopeRoot(entry.ref.rootId))
+      .then((scopedApplication) => {
+        if (!alive || intent !== remoteActionIntent || !isFleetRootConnected(entry.ref.rootId))
+          return;
+        const scoped = createHost(scopedApplication as unknown as UiHost);
+        remoteActions.set({
+          ref: entry.ref,
+          session: sessionActionTarget(entry.session),
+          action,
+          host: scoped,
+        });
+      })
+      .catch((cause) => {
+        if (!alive || intent !== remoteActionIntent) return;
+        toast.show({
+          id: 'workbench.remote-session-action-error',
+          tone: 'danger',
+          message: renderText(errorText(cause, 'Could not open the conversation.')),
+        });
+      });
+  };
+  const runRemoteSessionAction = async (target: PendingRemoteAction, action: SessionAction) => {
+    const result = await performSessionAction(
+      async (method, input) =>
+        unwrapControlReceipt(method, (await target.host.control(method, input)).reply),
+      action,
+    );
+    props.fleet?.catalog.refresh();
+    if (result.kind === 'forked') {
+      props.fleet?.openSession({
+        rootId: target.ref.rootId,
+        sessionId: result.session.id,
+        kind: result.session.kind === 'room' ? 'room' : 'agent',
+      });
+    } else if (result.kind === 'removed') {
+      props.fleet?.onRemoteSessionRemoved?.(target.ref);
+    }
+  };
 
   const viewportHeight = signal(160);
   // One shared minute-aligned clock for all desktop conversation rows, paused only while backgrounded.
@@ -443,21 +683,105 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const projectsById = computed(
     () => new Map(browser.projects().map((project) => [project.reference.id, project])),
   );
-  const groups = computed(() => {
+  type SessionDropTarget =
+    | { kind: 'pin' }
+    | { kind: 'unpin' }
+    | { kind: 'group'; groupId: string }
+    | { kind: 'ungroup' }
+    | { kind: 'row'; sessionId: string };
+  type ResolvedDropTarget =
+    | { kind: 'pin'; label: string }
+    | { kind: 'unpin'; label: string }
+    | { kind: 'group'; groupId: string; label: string }
+    | { kind: 'ungroup'; label: string };
+  const draggingGroupedSession = signal(false);
+  const hasMultipleComputers = () => {
+    const fleet = props.fleet;
+    if (!fleet) return false;
+    return fleet.roots().length > 1 || fleet.wslEnvs().length > 0;
+  };
+  const hasLocalRoot = () =>
+    props.fleet ? props.fleet.roots().some((root) => root.kind === 'local') : true;
+  const localWorkspaceLabel = (workspace: { projectId?: string | null; path: string }) => {
+    const project = workspace.projectId ? projectsById().get(workspace.projectId) : undefined;
+    return project?.name ?? (workspace.path.split('/').filter(Boolean).at(-1) || workspace.path);
+  };
+  const localGroups = computed(() => {
     const raw = desktopSidebarGroups(visibleSessions(), browser.projects(), bubbledChildren(), {
-      byTime: sortByTime(),
+      mode: sortMode(),
+      customGroups: browser.sessionGroups(),
       withEmpty: browser.filter() === 'all',
       attachBubbles: browser.filter() === 'all' && platform.idiom !== 'terminal',
+      showEmptyUngrouped: sortByGroup() && draggingGroupedSession(),
     });
     return raw.map((group): WorkspaceGroup => {
       const name = group.pinned
         ? tr('Pinned')
         : group.key === 'time:recent'
           ? tr('Recent')
-          : (group.project?.name ?? (group.path!.split('/').filter(Boolean).at(-1) || group.path!));
+          : group.key === 'ungrouped'
+            ? tr('Ungrouped')
+            : group.customGroup
+              ? group.customGroup.name
+              : (group.project?.name ??
+                (group.path!.split('/').filter(Boolean).at(-1) || group.path!));
       return { ...group, name };
     });
   });
+  const unifiedSidebar = computed(() => {
+    const fleet = props.fleet;
+    if (!fleet) {
+      const entries = new Map<string, UnifiedSessionEntry>();
+      for (const [id, session] of sessionsById()) {
+        entries.set(id, {
+          key: id,
+          ref: { rootId: '', sessionId: id, kind: 'agent' },
+          session,
+          isLocal: true,
+          mirrored: false,
+          root: null,
+          projectLabel: localWorkspaceLabel(session.workspace),
+        });
+      }
+      const groups: UnifiedSidebarGroup[] = localGroups().map((g) => ({
+        ...g,
+        checkouts: [],
+        headerComputer: null,
+        remoteOnly: false,
+      }));
+      return { groups, entriesByKey: entries };
+    }
+    const useFleetData = hasMultipleComputers() || fleet.localRootId === null;
+    const merged = mergeMultiComputerSidebar({
+      localRootId: fleet.localRootId,
+      activeRootId: fleet.activeRootId(),
+      roots: fleet.roots(),
+      localGroups: localGroups(),
+      localSessionsById: sessionsById(),
+      localWorkspaceLabel,
+      remoteRows: useFleetData ? fleet.catalog.merged().rows : [],
+      remoteProjectGroups: useFleetData ? fleet.catalog.groups() : [],
+      repoIdentity: (rId, p) => fleet.catalog.repoIdentity(rId, p),
+      computerFilter: fleet.computerFilter(),
+      sortMode: sortMode(),
+      filter: browser.filter(),
+    });
+    return {
+      ...merged,
+      groups: merged.groups.map((group) => {
+        const name = group.pinned
+          ? tr('Pinned')
+          : group.key === 'time:recent'
+            ? tr('Recent')
+            : group.key === 'ungrouped'
+              ? tr('Ungrouped')
+              : group.name;
+        return name === group.name ? group : { ...group, name };
+      }),
+    };
+  });
+  const groups = computed(() => unifiedSidebar().groups);
+  const entriesByKey = computed(() => unifiedSidebar().entriesByKey);
   const nestedRows = computed(() => new Set(groups().flatMap((group) => [...group.nested])));
   const pinnedRows = computed(
     () => new Set(groups().find((group) => group.pinned)?.sessions ?? []),
@@ -473,6 +797,122 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     return last;
   });
   const groupsById = computed(() => new Map(groups().map((group) => [group.key, group])));
+  const sessionGroupById = computed(() => {
+    const map = new Map<string, UnifiedSidebarGroup>();
+    for (const group of groups()) {
+      for (const id of group.sessions) map.set(id, group);
+    }
+    return map;
+  });
+  const resolveDropTarget = (data: SessionDropTarget): ResolvedDropTarget | null => {
+    if (data.kind === 'pin') return { kind: 'pin', label: tr('Pinned') };
+    if (data.kind === 'unpin') return { kind: 'unpin', label: tr('Unpin') };
+    if (data.kind === 'ungroup') return { kind: 'ungroup', label: tr('Ungrouped') };
+    if (data.kind === 'group') {
+      const target = browser.sessionGroups().find((item) => item.id === data.groupId);
+      return target ? { kind: 'group', groupId: target.id, label: target.name } : null;
+    }
+    if (!sortByGroup()) return null;
+    const enclosing = sessionGroupById().get(data.sessionId);
+    if (!enclosing) return null;
+    if (enclosing.pinned) return { kind: 'pin', label: tr('Pinned') };
+    if (enclosing.customGroup) {
+      return {
+        kind: 'group',
+        groupId: enclosing.customGroup.id,
+        label: enclosing.customGroup.name,
+      };
+    }
+    if (enclosing.key === 'ungrouped') return { kind: 'ungroup', label: tr('Ungrouped') };
+    return null;
+  };
+  const runGroupAssignment = (
+    session: AgentSession,
+    groupId: string | null,
+    unpinFirst: boolean,
+  ) => {
+    void (async () => {
+      groupBusyCount.set(groupBusyCount() + 1);
+      try {
+        if (unpinFirst && session.pinned) {
+          await props.changeSession(
+            { kind: 'unpin', session: sessionActionTarget(session) },
+            props.selected(),
+          );
+        }
+        await assignSessionToGroup(host, session.id, groupId);
+        if (groupId !== null && collapsed().has(`custom:${groupId}`)) {
+          const next = new Set(collapsed());
+          next.delete(`custom:${groupId}`);
+          collapsed.set(next);
+        }
+      } catch (reason) {
+        toast.show({
+          id: 'workbench.session-group-error',
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not update the conversation group.')),
+        });
+      } finally {
+        if (alive) groupBusyCount.set(Math.max(0, groupBusyCount() - 1));
+      }
+    })();
+  };
+  const sessionDrop = createDropSession<AgentSession, SessionDropTarget>({
+    canDrop: (session, target) => {
+      if (session.archived || props.connectionLost() || groupBusy()) return false;
+      const resolved = resolveDropTarget(target.data);
+      if (!resolved) return false;
+      if (resolved.kind === 'pin') return !session.pinned;
+      if (resolved.kind === 'unpin') return session.pinned;
+      if (resolved.kind === 'group') {
+        return session.pinned || (session.groupId ?? null) !== resolved.groupId;
+      }
+      return session.pinned || Boolean(session.groupId);
+    },
+    onHoverDwell: (target) => {
+      const resolved = resolveDropTarget(target.data);
+      if (resolved?.kind !== 'group') return false;
+      const key = `custom:${resolved.groupId}`;
+      if (!collapsed().has(key)) return false;
+      const next = new Set(collapsed());
+      next.delete(key);
+      collapsed.set(next);
+      return true;
+    },
+    onDrop: (session, target) => {
+      const resolved = resolveDropTarget(target.data);
+      if (!resolved) return;
+      if (resolved.kind === 'pin' || resolved.kind === 'unpin') {
+        void props.changeSession(
+          { kind: resolved.kind, session: sessionActionTarget(session) },
+          props.selected(),
+        );
+        return;
+      }
+      if (resolved.kind === 'group') {
+        runGroupAssignment(session, resolved.groupId, session.pinned);
+        return;
+      }
+      runGroupAssignment(session, null, session.pinned);
+    },
+  });
+  effect(() => {
+    const active = sessionDrop.state();
+    draggingGroupedSession.set(Boolean(active?.item.groupId));
+  });
+  holdSidebarHover(
+    () => addingProject() || Boolean(props.projectActionBusy?.()) || sessionDrop.state() !== null,
+  );
+  const isDropTargetHovered = (id: string) => sessionDrop.hoveredTargetId() === id;
+  const activeResolvedDropTarget = computed(() => {
+    const target = sessionDrop.state()?.target;
+    return target ? resolveDropTarget(target.data) : null;
+  });
+  const hoveredCustomGroupId = () => {
+    const resolved = activeResolvedDropTarget();
+    return resolved?.kind === 'group' ? resolved.groupId : null;
+  };
+  const hoveredUngrouped = () => activeResolvedDropTarget()?.kind === 'ungroup';
   const renderedSessionIds = computed(() =>
     platform.idiom === 'terminal'
       ? new Set(visibleSessions().map((session) => session.id))
@@ -482,9 +922,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // otherwise highlight its visible root without inserting a row.
   const highlightedId = computed(() => {
     if (automationsSelected()) return null;
+    const fleet = props.fleet;
+    const selectedRef = fleet?.selectedRef() ?? null;
+    const rendered = renderedSessionIds();
+    if (selectedRef && (fleet?.localRootId === null || selectedRef.rootId !== fleet?.localRootId)) {
+      const rKey = remoteRowKey(selectedRef);
+      return rendered.has(rKey) ? rKey : null;
+    }
     const id = props.selected();
     if (!id) return null;
-    const rendered = renderedSessionIds();
     if (rendered.has(id)) return id;
     const root = props.selectedRoot?.() ?? null;
     return root && rendered.has(root) ? root : null;
@@ -497,11 +943,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     const items: string[] = [];
     const includeProjectsSection = showProjectsSection();
+    const includeGroupsSection = showGroupsSection();
+    const hasCustomGroups = browser.sessionGroups().length > 0;
     let projectsSectionInserted = false;
+    let groupsSectionInserted = false;
     for (const group of groups()) {
       if (includeProjectsSection && !group.pinned && !projectsSectionInserted) {
         items.push('section:projects');
         projectsSectionInserted = true;
+      }
+      if (includeGroupsSection && !group.pinned && !groupsSectionInserted) {
+        items.push('section:groups');
+        if (
+          !hasCustomGroups &&
+          browser.sessionGroupsLoaded() &&
+          !browser.loading() &&
+          !browser.error() &&
+          !browser.sessionGroupsError()
+        ) {
+          items.push('empty:groups');
+        }
+        groupsSectionInserted = true;
       }
       const heading = `group:${group.key}`;
       if (collapsed().has(group.key)) {
@@ -510,14 +972,28 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       }
       const all = group.sessions;
       const limit = projectSessionLimit(group);
-      const more = topLevelCount(group) > limit;
-      const sessions = !more || expanded().has(group.key) ? all : withinLimit(group, all, limit);
+      const keep = unreadIds();
+      const collapsedSessions = withinLimit(group, all, limit, keep);
+      const more = collapsedSessions.length < all.length;
+      const sessions = !more || expanded().has(group.key) ? all : collapsedSessions;
       items.push(heading, ...sessions, ...(more ? [`show-more:${group.key}`] : []));
     }
+    if (items.length === 0 && browser.loading()) return items;
     if (includeProjectsSection && !projectsSectionInserted) {
       items.push('section:projects');
       if (!browser.loading() && !browser.hasMore() && !browser.error() && !browser.projectError())
         items.push('empty:projects');
+    }
+    if (includeGroupsSection && !groupsSectionInserted) {
+      items.push('section:groups');
+      if (
+        !hasCustomGroups &&
+        browser.sessionGroupsLoaded() &&
+        !browser.loading() &&
+        !browser.error() &&
+        !browser.sessionGroupsError()
+      )
+        items.push('empty:groups');
     }
     return items;
   });
@@ -531,13 +1007,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (!next.delete(key)) next.add(key);
     expanded.set(next);
   };
-  const select = async ({ id, origin }: { id: string; origin: string | null }) => {
-    if (!alive || props.selected() !== origin || props.switching()) return;
+  const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
+  let selectSequence = 0;
+  const select = async ({ id }: { id: string; origin: string | null }) => {
+    if (!alive) return;
+    const sequence = ++selectSequence;
+    const origin = props.selected();
     const bubble = nestedRows().has(id) ? (sessionsById().get(id) ?? null) : null;
-    const opened = await props.selectSession(id, origin);
-    if (alive && opened) props.onSelectBubble?.(bubble);
+    const result = await props.selectSession(id, origin);
+    if (!alive || sequence !== selectSequence || result === 'superseded') return;
+    if (result === true) props.onSelectBubble?.(bubble);
     // In Desktop docked mode the conversation stays visible and reports draft blocks directly.
-    if (alive && !opened && id !== origin && props.selected() === origin && !props.docked()) {
+    if (result === false && id !== origin && props.selected() === origin && !props.docked()) {
       toast.show({
         id: 'workbench.draft-not-ready',
         tone: 'warning',
@@ -555,14 +1036,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     origin: string | null;
     action: SessionMenuAction;
   }) => {
-    if (
-      alive &&
-      !props.switching() &&
-      props.selected() === target.origin &&
-      sessionsById().get(target.session.id)?.revision === target.session.revision
-    ) {
-      actions.set(target);
-    }
+    if (!alive) return;
+    const latest = sessionsById().get(target.session.id);
+    if (!latest) return;
+    actions.set({
+      ...target,
+      origin: props.selected(),
+      session: sessionActionTarget(latest),
+    });
   };
   const closeActions = () => {
     batch(() => {
@@ -605,8 +1086,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // Automatically load additional pages driven by visible-row progress and active paging
   // demand (scroll-to-end or underfilled viewport) so large collapsed/capped projects never
   // stall NSH List's onLoadMore on an unchanged row count.
+  effect(() => {
+    const fleet = props.fleet;
+    if (!fleet) return;
+    fleet.catalog.setFilter(browser.filter());
+    fleet.catalog.setComputerFilter(fleet.computerFilter());
+    if (fleet.localRootId !== null) fleet.catalog.setLocalSessions(browser.sessions());
+  });
   const endRequest = signal<AutoLoadRequest<string> | null>(null);
-  const pagingContextKey = () => `${browser.scope()}:${browser.filter()}`;
+  const useFleetPaging = () =>
+    Boolean(props.fleet) && (hasMultipleComputers() || props.fleet?.localRootId === null);
+  const pagingContextKey = () =>
+    `${browser.scope()}:${browser.filter()}:${props.fleet?.computerFilter() ?? ''}`;
   const loadMore = () => {
     if (!choosingWorkspace()) {
       endRequest.set({
@@ -618,14 +1109,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   };
   effect(() => {
     const requested = endRequest();
+    const fleetMerged = useFleetPaging() ? props.fleet!.catalog.merged() : null;
+    const fleetHasMore = fleetMerged !== null && fleetMerged.hasMore;
+    const fleetLoading =
+      fleetMerged !== null && (fleetMerged.loading || fleetMerged.waitingFor !== null);
     const step = evaluateAutoLoad({
       request: requested,
       contextKey: pagingContextKey(),
       visibleRows: rowIds().length,
       viewportRows: Math.ceil(viewportHeight() / rowHeight()),
-      hasMore: browser.hasMore(),
-      loading: browser.loading(),
-      blocked: choosingWorkspace() || Boolean(browser.error()) || browser.waitingForRevision(),
+      hasMore: browser.hasMore() || fleetHasMore,
+      loading: browser.loading() || fleetLoading,
+      blocked: choosingWorkspace() || Boolean(browser.error()),
     });
     if (step.kind === 'clear') {
       endRequest.set(null);
@@ -636,17 +1131,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       return;
     }
     if (step.kind === 'fetch' && requested) {
-      void browser.loadMore().then((result) => {
-        if (!alive || endRequest() !== requested) return;
-        if (result === 'complete') {
-          endRequest.set(null);
-        } else if (result === 'advanced') {
-          endRequest.set({
-            ...requested,
-            pagesWithoutProgress: requested.pagesWithoutProgress + 1,
-          });
-        }
-      });
+      const fetchLocal = browser.hasMore();
+      const fetchFleet = fleetHasMore && props.fleet !== undefined;
+      if (fetchFleet) props.fleet!.catalog.more();
+      if (fetchLocal) {
+        void browser.loadMore().then((result) => {
+          if (!alive || endRequest() !== requested) return;
+          if (result === 'complete' && !fetchFleet) {
+            endRequest.set(null);
+          } else if (result === 'advanced') {
+            endRequest.set({
+              ...requested,
+              pagesWithoutProgress: requested.pagesWithoutProgress + 1,
+            });
+          }
+        });
+      } else if (fetchFleet) {
+        endRequest.set({
+          ...requested,
+          pagesWithoutProgress: requested.pagesWithoutProgress + 1,
+        });
+      }
     }
   });
   const createWorkspace = ({
@@ -668,22 +1173,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     void browser.refresh();
   };
   const showBotNav = () =>
-    props.openBot !== undefined &&
+    (props.openBot !== undefined || props.fleet?.openBotOn !== undefined) &&
     (platform.idiom === 'terminal' ||
       sidebarPreferences.isPinned('bot') ||
       botSelected() ||
+      botUnread() ||
       activeBotWorkers().length > 0);
   const showAutomationsNav = () =>
-    props.openAutomations !== undefined &&
+    (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
     (platform.idiom === 'terminal' ||
       sidebarPreferences.isPinned('automations') ||
       automationsSelected());
   const showRoomsNav = () =>
     props.openRooms !== undefined &&
     (platform.idiom === 'terminal' || sidebarPreferences.isPinned('rooms'));
-  const showComputersNav = () =>
-    props.openComputers !== undefined &&
-    (platform.idiom === 'terminal' || sidebarPreferences.isPinned('computers'));
+  const roomsSwitch = () =>
+    platform.idiom !== 'terminal' && props.modeSwitch !== undefined && showRoomsNav();
+
   const optionalFeatures = computed<
     Array<{
       id: SidebarFeature;
@@ -693,7 +1199,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       open(): void;
     }>
   >(() => [
-    ...(props.openBot !== undefined
+    ...(props.openBot !== undefined || props.fleet?.openBotOn !== undefined
       ? [
           {
             id: 'bot' as const,
@@ -702,12 +1208,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabled: props.switching(),
             open: () => {
               setMoreFeaturesOpen(false);
-              props.openBot?.(props.selected());
+              openBotNav(props.selected());
             },
           },
         ]
       : []),
-    ...(props.openAutomations !== undefined
+    ...(props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined
       ? [
           {
             id: 'automations' as const,
@@ -716,7 +1222,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabled: props.connectionLost(),
             open: () => {
               setMoreFeaturesOpen(false);
-              props.openAutomations?.();
+              openAutomationsNav();
             },
           },
         ]
@@ -727,7 +1233,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             id: 'rooms' as const,
             icon: 'rooms' as const,
             label: tr('Rooms'),
-            disabled: props.switching(),
+            disabled: false,
             open: () => {
               setMoreFeaturesOpen(false);
               props.openRooms?.();
@@ -735,25 +1241,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           },
         ]
       : []),
-    ...(props.openComputers !== undefined
-      ? [
-          {
-            id: 'computers' as const,
-            icon: 'globe' as const,
-            label: tr('All computers'),
-            disabled: props.switching(),
-            open: () => {
-              setMoreFeaturesOpen(false);
-              props.openComputers?.();
-            },
-          },
-        ]
-      : []),
   ]);
-  const workspaceLabel = (workspace: { projectId?: string | null; path: string }) => {
-    const project = workspace.projectId ? projectsById().get(workspace.projectId) : undefined;
-    return project?.name ?? (workspace.path.split('/').filter(Boolean).at(-1) || workspace.path);
-  };
   return (
     <View
       ref={(node) => {
@@ -796,8 +1284,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </View>
       </If>
       <If when={platform.idiom !== 'terminal' && titleBarRow()}>
-        <SidebarTitleRow toggle={inputAction(props.collapse, props.selected())} />
+        <SidebarTitleRow
+          toggle={inputAction(props.collapse, props.selected())}
+          pin={props.pinSidebar}
+          hover={props.sidebarHover}
+        />
       </If>
+      <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
         <Button
           accessibilityLabel={tr('New conversation')}
@@ -807,7 +1300,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             focusBrowser();
           }}
           disabled={props.switching()}
-          onPress={inputAction(props.newConversation, props.selected())}
+          onPress={() => {
+            const fleet = props.fleet;
+            if (fleet) {
+              const filter = fleet.computerFilter();
+              if (
+                filter &&
+                (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
+              ) {
+                fleet.newConversationOn(filter);
+                return;
+              }
+              const connectedRoots = fleet
+                .roots()
+                .filter((r) => r.connected && r.endpoints.includes('agent'));
+              if (filter === null && (connectedRoots.length > 1 || fleet.localRootId === null)) {
+                fleet.newConversationMulti();
+                return;
+              }
+            }
+            inputAction(props.newConversation, props.selected())();
+          }}
           style={{
             // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
             // its icon stays on the rows' lane.
@@ -910,10 +1423,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           <Button
             accessibilityLabel={tr('Maka Bot')}
             disabled={props.switching()}
-            onPress={inputAction(
-              (origin: string | null) => props.openBot?.(origin),
-              props.selected(),
-            )}
+            onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
             style={{
               ...(!botSelected()
                 ? { backgroundColor: 'transparent' }
@@ -935,14 +1445,25 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="bot" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
-            <Text style={selectedNavText(botSelected())}>{tr('Maka Bot')}</Text>
+            <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Maka Bot')}</Text>
+            <If when={botUnread()}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: C.accent,
+                  flexShrink: 0,
+                }}
+              />
+            </If>
           </Button>
-          <Each of={shownBotWorkers()} key={(worker) => worker.id}>
+          <Each of={shownBotWorkers()} key={(worker) => worker.key}>
             {(worker) => (
               <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
                 <GuideLine
                   last={() =>
-                    moreBotWorkers() === 0 && shownBotWorkers().at(-1)?.id === worker().id
+                    moreBotWorkers() === 0 && shownBotWorkers().at(-1)?.key === worker().key
                   }
                   height={navigationRowHeight}
                 />
@@ -950,17 +1471,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   accessibilityLabel={tr('Open conversation {title}', {
                     title: worker().title || tr('Untitled conversation'),
                   })}
-                  disabled={props.switching()}
-                  selected={!automationsSelected() && props.selected() === worker().id}
-                  onPress={inputAction(select, { id: worker().id, origin: props.selected() })}
+                  selected={isBotWorkerSelected(worker())}
+                  onPress={() => {
+                    const current = worker();
+                    if (
+                      props.fleet &&
+                      current.rootId !== null &&
+                      current.rootId !== props.fleet.localRootId
+                    ) {
+                      props.fleet.openSession({
+                        rootId: current.rootId,
+                        sessionId: current.sessionId,
+                        kind: 'agent',
+                      });
+                      return;
+                    }
+                    select({ id: current.sessionId, origin: props.selected() });
+                  }}
                   style={{
                     flex: 1,
                     flexDirection: 'row',
                     alignItems: 'center',
-                    gap: 8,
+                    gap: 6,
                     paddingHorizontal: 8,
                     borderRadius: radius(8),
-                    ...(!automationsSelected() && props.selected() === worker().id
+                    ...(isBotWorkerSelected(worker())
                       ? selectedRowStyle()
                       : { backgroundColor: 'transparent' }),
                   }}
@@ -976,6 +1511,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   >
                     {worker().title || tr('Untitled conversation')}
                   </Text>
+                  <If when={worker().computerLabel !== null}>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.muted, flexShrink: 0, maxWidth: 84 },
+                        { numberOfLines: 1, textOverflow: 'ellipsis' },
+                      ]}
+                    >
+                      {worker().computerLabel!}
+                    </Text>
+                  </If>
                   <Text
                     style={{
                       ...captionTextStyle,
@@ -995,7 +1540,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 accessibilityLabel={tr('{count} more in Maka Bot', { count: moreBotWorkers() })}
                 disabled={props.switching()}
                 onPress={inputAction(
-                  (origin: string | null) => props.openBot?.(origin),
+                  (origin: string | null) => openBotNav(origin),
                   props.selected(),
                 )}
                 style={{
@@ -1019,7 +1564,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             accessibilityLabel={tr('Automations')}
             selected={automationsSelected()}
             disabled={props.connectionLost()}
-            onPress={() => props.openAutomations?.()}
+            onPress={openAutomationsNav}
             style={{
               ...(!automationsSelected()
                 ? { backgroundColor: 'transparent' }
@@ -1050,10 +1595,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Text>
           </Button>
         </If>
-        <If when={showRoomsNav()}>
+        <If when={showRoomsNav() && !roomsSwitch()}>
           <Button
             accessibilityLabel={tr('Rooms')}
-            disabled={props.switching()}
             onPress={() => props.openRooms?.()}
             style={{
               ...controlStyle(),
@@ -1074,30 +1618,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Text>
           </Button>
         </If>
-        <If when={showComputersNav()}>
-          <Button
-            accessibilityLabel={tr('All computers')}
-            disabled={props.switching()}
-            onPress={() => props.openComputers?.()}
-            style={{
-              ...controlStyle(),
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
-              paddingHorizontal: 8,
-              height: navigationRowHeight(),
-              borderRadius: radius(8),
-            }}
-            surface="subtle"
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Icon name="globe" color={C.secondary} />
-            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
-              {tr('All computers')}
-            </Text>
-          </Button>
-        </If>
+
         <If when={platform.idiom === 'terminal' && browser.filter() !== 'archived'}>
           <Button
             accessibilityLabel={tr('Waiting for you')}
@@ -1216,14 +1737,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       justifyContent: 'center',
                       borderRadius: radius(8),
                     }}
-                    trackClass="w-[32px] h-[16px] p-[3px] rounded-full flex-row items-center checked:justify-end"
+                    trackClass="w-[32px] h-[16px] p-[3px] flex-row items-center checked:justify-end"
                     trackStyle={{
+                      borderRadius: radius(PILL),
                       backgroundColor: sidebarPreferences.isPinned(item().id)
                         ? C.accent
                         : C.pressed,
                     }}
-                    thumbClass="size-[10px] rounded-full"
+                    thumbClass="size-[10px]"
                     thumbStyle={{
+                      borderRadius: Math.max(0, radius(PILL) - 3),
                       backgroundColor: sidebarPreferences.isPinned(item().id)
                         ? C.onAccent
                         : C.secondary,
@@ -1247,24 +1770,47 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             gap: 4,
           }}
         >
-          <Text
-            role="header"
-            style={[
-              {
-                ...sectionHeaderTextStyle(),
-                flex: 1,
-                minWidth: 0,
-                paddingLeft: 8,
-              },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
-          >
-            {tr('Conversations')}
-          </Text>
           <ConversationSortSwitch
             value={sidebarPreferences.sortMode()}
             onChange={(mode) => sidebarPreferences.setSortMode(mode)}
           />
+          <View style={{ flex: 1, minWidth: 4 }} />
+          <If when={canMarkAllRead()}>
+            <Button
+              accessibilityLabel={tr('Mark all as read')}
+              tooltip={textTooltip(() => tr('Mark all as read'))}
+              disabled={props.connectionLost() || Boolean(props.markingRead?.())}
+              onPress={() => props.markAllRead?.()}
+              style={{
+                width: 28,
+                height: 28,
+                flexShrink: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: radius(8),
+              }}
+              surface="subtle"
+              focusStyle={quietFocusStyle()}
+              disabledStyle={controlDisabledStyle}
+            >
+              <If
+                when={Boolean(props.markingRead?.())}
+                else={<Icon name="doneAll" size={15} color={C.muted} />}
+              >
+                <LoadingIndicator size={12} label={tr('Mark all as read')} />
+              </If>
+            </Button>
+          </If>
+          <If
+            when={
+              props.fleet !== undefined &&
+              (hasMultipleComputers() ||
+                props.fleet.localRootId === null ||
+                props.fleet.computerFilter() !== null)
+            }
+          >
+            <ComputerFilterPopover fleet={props.fleet!} />
+          </If>
         </View>
       </If>
       <If when={platform.idiom === 'terminal'}>
@@ -1332,76 +1878,296 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         when={
           rowIds().length > 0 &&
           !props.connectionLost() &&
-          Boolean(browser.error() || browser.projectError())
+          !appUpdater.isInstalling() &&
+          Boolean(
+            browser.error() ||
+              browser.projectError() ||
+              (sortByGroup() && browser.sessionGroupsError()),
+          )
         }
       >
         <InlineCallout
           surface="chrome"
           tone="danger"
-          message={String(browser.error() || browser.projectError())}
+          message={String(
+            browser.error() ||
+              browser.projectError() ||
+              (sortByGroup() ? browser.sessionGroupsError() : ''),
+          )}
           action={{ label: tr('Refresh'), onPress: inputAction(refresh, null) }}
         />
       </If>
-      <List
-        ref={(node) => {
-          list = node;
+      <DragGhostOverlay
+        active={() => {
+          const s = sessionDrop.state();
+          if (!s) return null;
+          const resolved = s.target ? resolveDropTarget(s.target.data) : null;
+          return {
+            label: s.label,
+            point: s.point,
+            icon: sessionDrop.icon(),
+            targetLabel: resolved?.label ?? s.target?.label,
+          };
         }}
-        each={rowIds()}
-        // The scrollbar floats over the list's trailing edge; reach into the
-        // sidebar padding so it runs there, clear of the rows' times and buttons,
-        // and 2pt in from the edge, clear of the docked sidebar's resize handle.
-        contentStyle={platform.idiom === 'terminal' ? undefined : { paddingRight: sidebarPadding }}
-        scrollbarInset={platform.idiom === 'terminal' ? undefined : { right: 2 }}
-        estimatedItemSize={rowHeight()}
-        empty={() => (
-          <View
+      />
+      <If
+        when={
+          platform.idiom !== 'terminal' &&
+          !choosingWorkspace() &&
+          browser.filter() === 'all' &&
+          Boolean(sessionDrop.state()) &&
+          !sessionDrop.state()!.item.pinned &&
+          !hasPinned()
+        }
+      >
+        <View
+          ref={sessionDrop.registerTarget(
+            'drop:pin-banner',
+            { kind: 'pin' },
+            { label: tr('Pinned'), priority: 10 },
+          )}
+          onLayout={() => sessionDrop.invalidate()}
+          style={{
+            height: 30,
+            marginBottom: 6,
+            paddingHorizontal: 10,
+            borderRadius: radius(8),
+            borderWidth: lineWidth(),
+            borderStyle: isDropTargetHovered('drop:pin-banner') ? 'solid' : 'dashed',
+            borderColor: isDropTargetHovered('drop:pin-banner') ? C.accent : C.line,
+            backgroundColor: isDropTargetHovered('drop:pin-banner')
+              ? stateLayer('selected')
+              : C.card,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
+          <Icon
+            name="pin"
+            size={13}
+            color={isDropTargetHovered('drop:pin-banner') ? C.accentText : C.muted}
+          />
+          <Text
             style={{
-              height: viewportHeight(),
-              alignItems: browser.loading() ? 'stretch' : 'center',
-              justifyContent: browser.loading() ? 'flex-start' : 'center',
+              ...captionTextStyle,
+              color: isDropTargetHovered('drop:pin-banner') ? C.accentText : C.secondary,
+              fontWeight: fontWeights.medium,
             }}
           >
-            <If
-              when={!props.connectionLost() && Boolean(browser.error() || browser.projectError())}
-              else={
-                <If when={!browser.loading()} else={<SidebarListSkeleton />}>
-                  <Text style={{ color: C.muted }}>
-                    {browser.filter() === 'archived'
-                      ? tr('No archived conversations.')
-                      : tr('No conversations yet.')}
-                  </Text>
-                </If>
-              }
-            >
-              <RegionEmptyError
-                compact
-                surface="chrome"
-                tone="danger"
-                title={String(browser.error() || browser.projectError())}
-                retry={inputAction(refresh, null)}
-                retryLabel={tr('Refresh browser')}
-              />
-            </If>
-          </View>
-        )}
-        onLayout={({ bounds: frame }) => viewportHeight.set(frame.size.height)}
-        onLoadMore={loadMore}
-        style={{
-          flex: 1,
-          minHeight: 32,
-          marginRight: platform.idiom === 'terminal' ? 0 : -sidebarPadding,
+            {tr('Pinned')}
+          </Text>
+        </View>
+      </If>
+      <View
+        style={{ flex: 1, minHeight: 0, gap: 8 }}
+        onLayout={({ bounds }) => {
+          listDockHeight.set(bounds.size.height);
+          listDockWidth.set(bounds.size.width);
         }}
-        accessibilityLabel={choosingWorkspace() ? tr('Workspace scopes') : tr('Conversations')}
       >
-        {(id) => (
-          <Each of={[id()]} key={(key: string) => key}>
-            {(key) => {
-              if (choosingWorkspace()) {
-                if (key() === 'action:add-project') {
+        <List
+          ref={(node) => {
+            list = node;
+            sessionDrop.registerClip('list')(node);
+          }}
+          contentOffset={
+            (props.initialScrollY?.() ?? 0) > 0 ? { y: props.initialScrollY!() } : undefined
+          }
+          onScroll={({ offset }) => {
+            props.onScrollYChange?.(offset.y);
+            sessionDrop.invalidate();
+          }}
+          each={rowIds()}
+          // The scrollbar floats over the list's trailing edge; reach into the
+          // sidebar padding so it runs there, clear of the rows' times and buttons,
+          // and 2pt in from the edge, clear of the docked sidebar's resize handle.
+          contentStyle={
+            platform.idiom === 'terminal' ? undefined : { paddingRight: sidebarPadding }
+          }
+          scrollbarInset={platform.idiom === 'terminal' ? undefined : { right: 2 }}
+          estimatedItemSize={rowHeight()}
+          empty={() => (
+            <View
+              style={{
+                height: viewportHeight(),
+                alignItems: browser.loading() ? 'stretch' : 'center',
+                justifyContent: browser.loading() ? 'flex-start' : 'center',
+              }}
+            >
+              <If
+                when={
+                  !props.connectionLost() &&
+                  !appUpdater.isInstalling() &&
+                  Boolean(
+                    browser.error() ||
+                      browser.projectError() ||
+                      (sortByGroup() && browser.sessionGroupsError()),
+                  )
+                }
+                else={
+                  <If when={!browser.loading()} else={<SidebarListSkeleton />}>
+                    <Text style={{ color: C.muted }}>
+                      {browser.filter() === 'archived'
+                        ? tr('No archived conversations.')
+                        : tr('No conversations yet.')}
+                    </Text>
+                  </If>
+                }
+              >
+                <RegionEmptyError
+                  compact
+                  surface="chrome"
+                  tone="danger"
+                  title={String(
+                    browser.error() ||
+                      browser.projectError() ||
+                      (sortByGroup() ? browser.sessionGroupsError() : ''),
+                  )}
+                  retry={inputAction(refresh, null)}
+                  retryLabel={tr('Refresh browser')}
+                />
+              </If>
+            </View>
+          )}
+          onLayout={({ bounds: frame }) => viewportHeight.set(frame.size.height)}
+          onLoadMore={loadMore}
+          style={{
+            flex: 1,
+            minHeight: 32,
+            marginRight: platform.idiom === 'terminal' ? 0 : -sidebarPadding,
+          }}
+          accessibilityLabel={choosingWorkspace() ? tr('Workspace scopes') : tr('Conversations')}
+        >
+          {(id) => (
+            <Each of={[id()]} key={(key: string) => key}>
+              {(key) => {
+                if (choosingWorkspace()) {
+                  if (key() === 'action:add-project') {
+                    return (
+                      <View style={{ flexDirection: 'row', height: 32 }}>
+                        <Button
+                          accessibilityLabel={tr('Add project')}
+                          disabled={
+                            !props.addProject ||
+                            addingProject() ||
+                            Boolean(props.projectActionBusy?.()) ||
+                            props.connectionLost()
+                          }
+                          onPress={
+                            props.addProject ? inputAction(props.addProject, null) : undefined
+                          }
+                          style={{
+                            flex: 1,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 8,
+                            paddingHorizontal: 8,
+                            borderRadius: 0,
+                          }}
+                          surface="subtle"
+                          focusStyle={quietFocusStyle()}
+                          disabledStyle={controlDisabledStyle}
+                        >
+                          <Icon name="plus" color={C.accent} />
+                          <Text style={{ color: C.accent }}>
+                            {addingProject() ? tr('Adding project…') : tr('Add project…')}
+                          </Text>
+                        </Button>
+                      </View>
+                    );
+                  }
+                  const initial = scopesById().get(key());
+                  if (!initial) return <View />;
+                  const scope = () => scopesById().get(key()) ?? initial;
+                  const project = () =>
+                    browser.projects().find((project) => project.reference.id === key());
                   return (
-                    <View style={{ flexDirection: 'row', height: 32 }}>
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        height: compact() ? 32 : 48,
+                        paddingVertical: compact() ? 0 : 2,
+                      }}
+                    >
+                      <Button
+                        disabled={!scopesById().has(key())}
+                        onPress={inputAction(chooseScope, scope().scope)}
+                        style={{
+                          flex: 1,
+                          paddingHorizontal: 8,
+                          justifyContent: 'center',
+                          borderRadius: radius(8),
+                        }}
+                        surface="subtle"
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Text style={[{ color: C.text }, { numberOfLines: 1 }]}>
+                          {scope()?.title}
+                        </Text>
+                        <Text style={[{ color: C.muted }, { numberOfLines: 1 }]}>
+                          {scope()?.detail}
+                        </Text>
+                      </Button>
+                      <If when={project()}>
+                        <Button
+                          accessibilityLabel={tr('New conversation in {name}', {
+                            name: project()?.name ?? '',
+                          })}
+                          disabled={props.switching() || !project()?.available || !project()?.path}
+                          onPress={
+                            project()?.path
+                              ? inputAction(createWorkspace, {
+                                  workspace: {
+                                    kind: 'project',
+                                    projectId: project()!.reference.id,
+                                    path: project()!.path!,
+                                  },
+                                  origin: props.selected(),
+                                  label: project()!.path ?? project()!.name,
+                                })
+                              : undefined
+                          }
+                        >
+                          <Text style={{ color: C.accentText }}> + </Text>
+                        </Button>
+                      </If>
+                    </View>
+                  );
+                }
+                if (key() === 'section:projects') {
+                  const unpinHovered = () => isDropTargetHovered('drop:projects');
+                  return (
+                    <View
+                      ref={sessionDrop.registerTarget(
+                        'drop:projects',
+                        { kind: 'unpin' },
+                        { label: tr('Unpin'), priority: 10, clip: 'list' },
+                      )}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        height: 28,
+                        marginTop: key() === rowIds()[0] ? 0 : 8,
+                        borderRadius: radius(8),
+                        borderWidth: lineWidth(),
+                        borderColor: unpinHovered() ? C.accent : 'transparent',
+                        backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
+                        <Text
+                          role="header"
+                          style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
+                        >
+                          {tr('Projects')}
+                        </Text>
+                      </View>
                       <Button
                         accessibilityLabel={tr('Add project')}
+                        tooltip={textTooltip(() =>
+                          addingProject() ? tr('Adding project…') : tr('Add project'),
+                        )}
                         disabled={
                           !props.addProject ||
                           addingProject() ||
@@ -1410,787 +2176,1385 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         }
                         onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
                         style={{
-                          flex: 1,
-                          flexDirection: 'row',
+                          width: 32,
+                          height: 28,
                           alignItems: 'center',
-                          gap: 8,
-                          paddingHorizontal: 8,
-                          borderRadius: 0,
+                          justifyContent: 'center',
+                          borderRadius: radius(8),
                         }}
-                        surface="subtle"
+                        hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
                         focusStyle={quietFocusStyle()}
                         disabledStyle={controlDisabledStyle}
                       >
-                        <Icon name="plus" color={C.accent} />
-                        <Text style={{ color: C.accent }}>
-                          {addingProject() ? tr('Adding project…') : tr('Add project…')}
-                        </Text>
+                        <If when={addingProject()} else={<Icon name="plus" color={C.muted} />}>
+                          <LoadingIndicator size={12} label={tr('Adding project…')} />
+                        </If>
                       </Button>
                     </View>
                   );
                 }
-                const initial = scopesById().get(key());
-                if (!initial) return <View />;
-                const scope = () => scopesById().get(key()) ?? initial;
-                const project = () =>
-                  browser.projects().find((project) => project.reference.id === key());
-                return (
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      height: compact() ? 32 : 48,
-                      paddingVertical: compact() ? 0 : 2,
-                    }}
-                  >
-                    <Button
-                      disabled={!scopesById().has(key())}
-                      onPress={inputAction(chooseScope, scope().scope)}
-                      style={{
-                        flex: 1,
-                        paddingHorizontal: 8,
-                        justifyContent: 'center',
-                        borderRadius: radius(8),
-                      }}
-                      surface="subtle"
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <Text style={[{ color: C.text }, { numberOfLines: 1 }]}>
-                        {scope()?.title}
-                      </Text>
-                      <Text style={[{ color: C.muted }, { numberOfLines: 1 }]}>
-                        {scope()?.detail}
-                      </Text>
-                    </Button>
-                    <If when={project()}>
-                      <Button
-                        accessibilityLabel={tr('New conversation in {name}', {
-                          name: project()?.name ?? '',
-                        })}
-                        disabled={props.switching() || !project()?.available || !project()?.path}
-                        onPress={
-                          project()?.path
-                            ? inputAction(createWorkspace, {
-                                workspace: {
-                                  kind: 'project',
-                                  projectId: project()!.reference.id,
-                                  path: project()!.path!,
-                                },
-                                origin: props.selected(),
-                                label: project()!.path ?? project()!.name,
-                              })
-                            : undefined
-                        }
-                      >
-                        <Text style={{ color: C.accentText }}> + </Text>
-                      </Button>
-                    </If>
-                  </View>
-                );
-              }
-              if (key() === 'section:projects') {
-                return (
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      height: 28,
-                      marginTop: key() === rowIds()[0] ? 0 : 8,
-                    }}
-                  >
-                    <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
-                      <Text role="header" style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}>
-                        {tr('Projects')}
+                if (key() === 'empty:projects') {
+                  return (
+                    <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+                      <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                        {tr('No projects yet.')}
                       </Text>
                     </View>
-                    <Button
-                      accessibilityLabel={tr('Add project')}
-                      tooltip={textTooltip(() =>
-                        addingProject() ? tr('Adding project…') : tr('Add project'),
-                      )}
-                      disabled={
-                        !props.addProject ||
-                        addingProject() ||
-                        Boolean(props.projectActionBusy?.()) ||
-                        props.connectionLost()
-                      }
-                      onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
-                      style={{
-                        width: 32,
-                        height: 28,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        borderRadius: radius(8),
-                      }}
-                      hoverStyle={{ backgroundColor: stateLayer('quiet') }}
-                      activeStyle={{ backgroundColor: stateLayer('press') }}
-                      focusStyle={quietFocusStyle()}
-                      disabledStyle={controlDisabledStyle}
-                    >
-                      <If when={addingProject()} else={<Icon name="plus" color={C.muted} />}>
-                        <LoadingIndicator size={12} label={tr('Adding project…')} />
-                      </If>
-                    </Button>
-                  </View>
-                );
-              }
-              if (key() === 'empty:projects') {
-                return (
-                  <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
-                    <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-                      {tr('No projects yet.')}
-                    </Text>
-                  </View>
-                );
-              }
-              if (key().startsWith('show-more:')) {
-                const groupKey = key().slice('show-more:'.length);
-                const open = () => expanded().has(groupKey);
-                const hiddenCount = () => {
-                  const group = groupsById().get(groupKey);
-                  if (!group) return 0;
-                  const all = group.sessions;
-                  return Math.max(
-                    0,
-                    all.length - withinLimit(group, all, projectSessionLimit(group)).length,
                   );
-                };
-                return (
-                  <View style={{ flexDirection: 'row', height: 28 }}>
-                    <Button
-                      accessibilityLabel={tr(
-                        open()
-                          ? 'Show fewer conversations in {name}'
-                          : 'Show more conversations in {name}',
-                        { name: groupsById().get(groupKey)?.name ?? '' },
-                      )}
-                      onPress={inputAction(toggleProjectSessions, groupKey)}
-                      style={{
-                        flex: 1,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 6,
-                        paddingLeft: showProjectsSection() ? 8 + projectIndent : 8,
-                        paddingRight: 8,
-                        borderRadius: radius(8),
-                      }}
-                      surface="subtle"
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
-                        {open()
-                          ? tr('Show fewer project conversations')
-                          : tr('Show {count} more conversations', { count: hiddenCount() })}
-                      </Text>
-                      <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
-                    </Button>
-                  </View>
-                );
-              }
-              const groupKey = key().startsWith('group:') ? key().slice('group:'.length) : '';
-              const initialGroup = groupsById().get(groupKey);
-              if (initialGroup) {
-                const group = () => groupsById().get(groupKey) ?? initialGroup;
-                if (initialGroup.key.startsWith('time:')) {
+                }
+                if (key() === 'section:groups') {
+                  const unpinHovered = () => isDropTargetHovered('drop:groups');
                   return (
                     <View
+                      ref={sessionDrop.registerTarget(
+                        'drop:groups',
+                        { kind: 'unpin' },
+                        { label: tr('Unpin'), priority: 10, clip: 'list' },
+                      )}
                       style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
                         height: 28,
-                        justifyContent: 'center',
-                        paddingHorizontal: 8,
                         marginTop: key() === rowIds()[0] ? 0 : 8,
+                        borderRadius: radius(8),
+                        borderWidth: lineWidth(),
+                        borderColor: unpinHovered() ? C.accent : 'transparent',
+                        backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
                       }}
                     >
-                      <Text role="header" style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}>
-                        {group().name}
+                      <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
+                        <Text
+                          role="header"
+                          style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
+                        >
+                          {tr('Groups')}
+                        </Text>
+                      </View>
+                      <Button
+                        accessibilityLabel={tr('New group')}
+                        tooltip={textTooltip(() => tr('New group'))}
+                        disabled={props.connectionLost() || groupBusy()}
+                        onPress={() => groupDialog.set({ kind: 'create' })}
+                        style={{
+                          width: 32,
+                          height: 28,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: radius(8),
+                        }}
+                        hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        focusStyle={quietFocusStyle()}
+                        disabledStyle={controlDisabledStyle}
+                      >
+                        <Icon name="plus" color={C.muted} />
+                      </Button>
+                    </View>
+                  );
+                }
+                if (key() === 'empty:groups') {
+                  return (
+                    <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+                      <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                        {tr('No groups yet.')}
                       </Text>
                     </View>
                   );
                 }
-                const open = () => !collapsed().has(group().key);
-                const pinned = initialGroup.pinned;
-                const workspace = () => (pinned ? null : groupWorkspace(group()));
-                const afterProjectsSection = () =>
-                  !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
-                const projectRow = () => !pinned && showProjectsSection();
-                const groupHeight = pinned ? 28 : 32;
-                const canCreate = () => workspace() !== null && browser.filter() === 'all';
-                const canRename = () =>
-                  projectRow() &&
-                  Boolean(props.renameProject) &&
-                  group().project !== null &&
-                  !group().project!.archived;
-                const removeTarget = (): SidebarProjectRemoveTarget | null => {
-                  const current = group();
-                  if (current.project !== null) {
-                    return {
-                      kind: 'project',
-                      key: current.key,
-                      name: current.name,
-                      project: current.project,
-                      knownSessionCount: current.sessions.length,
-                      maybeMore: browser.hasMore(),
-                    };
+                if (key().startsWith('show-more:')) {
+                  const groupKey = key().slice('show-more:'.length);
+                  const open = () => expanded().has(groupKey);
+                  const hiddenCount = () => {
+                    const group = groupsById().get(groupKey);
+                    if (!group) return 0;
+                    const all = group.sessions;
+                    return Math.max(
+                      0,
+                      all.length -
+                        withinLimit(group, all, projectSessionLimit(group), unreadIds()).length,
+                    );
+                  };
+                  return (
+                    <View style={{ flexDirection: 'row', height: 28 }}>
+                      <Button
+                        accessibilityLabel={tr(
+                          open()
+                            ? 'Show fewer conversations in {name}'
+                            : 'Show more conversations in {name}',
+                          { name: groupsById().get(groupKey)?.name ?? '' },
+                        )}
+                        onPress={inputAction(toggleProjectSessions, groupKey)}
+                        style={{
+                          flex: 1,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 6,
+                          paddingLeft:
+                            showProjectsSection() || groupKey.startsWith('custom:')
+                              ? 8 + projectIndent
+                              : 8,
+                          paddingRight: 8,
+                          borderRadius: radius(8),
+                        }}
+                        surface="subtle"
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          {open()
+                            ? tr('Show fewer project conversations')
+                            : tr('Show {count} more conversations', { count: hiddenCount() })}
+                        </Text>
+                        <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                      </Button>
+                    </View>
+                  );
+                }
+                const groupKey = key().startsWith('group:') ? key().slice('group:'.length) : '';
+                const initialGroup = groupsById().get(groupKey);
+                if (initialGroup) {
+                  const group = () => groupsById().get(groupKey) ?? initialGroup;
+                  if (initialGroup.key.startsWith('time:')) {
+                    const unpinHovered = () => isDropTargetHovered(`drop:${group().key}`);
+                    return (
+                      <View
+                        ref={sessionDrop.registerTarget(
+                          `drop:${group().key}`,
+                          { kind: 'unpin' },
+                          { label: tr('Unpin'), priority: 10, clip: 'list' },
+                        )}
+                        style={{
+                          height: 28,
+                          justifyContent: 'center',
+                          paddingHorizontal: 8,
+                          marginTop: key() === rowIds()[0] ? 0 : 8,
+                          borderRadius: radius(8),
+                          borderWidth: lineWidth(),
+                          borderColor: unpinHovered() ? C.accent : 'transparent',
+                          backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
+                        }}
+                      >
+                        <Text
+                          role="header"
+                          style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
+                        >
+                          {group().name}
+                        </Text>
+                      </View>
+                    );
                   }
-                  const seed = current.sessions[0];
-                  if (current.key.startsWith('path:') && current.path !== null && seed) {
-                    return {
-                      kind: 'path',
-                      key: current.key,
-                      name: current.name,
-                      path: current.path,
-                      seedSessionId: seed,
-                      knownSessionCount: current.sessions.length,
-                      maybeMore: browser.hasMore(),
-                    };
+                  if (initialGroup.key === 'ungrouped') {
+                    const ungroupedDropHovered = () => hoveredUngrouped();
+                    const open = () => !collapsed().has(group().key);
+                    const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
+                    return (
+                      <View
+                        ref={sessionDrop.registerTarget(
+                          'drop:ungrouped',
+                          { kind: 'ungroup' },
+                          { label: tr('Ungrouped'), priority: 20, clip: 'list' },
+                        )}
+                        onLayout={() => sessionDrop.invalidate()}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          height: 28,
+                          marginTop: key() === rowIds()[0] ? 0 : 8,
+                          borderRadius: radius(8),
+                          borderWidth: lineWidth(),
+                          borderColor: ungroupedDropHovered() ? C.accent : 'transparent',
+                          backgroundColor: ungroupedDropHovered()
+                            ? stateLayer('selected')
+                            : 'transparent',
+                        }}
+                      >
+                        <Button
+                          accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
+                            name: group().name,
+                          })}
+                          onPress={inputAction(toggleGroup, group().key)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            height: 28,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                            paddingHorizontal: 8,
+                            borderRadius: radius(8),
+                          }}
+                          surface="subtle"
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Text
+                            role="header"
+                            style={[
+                              sectionHeaderTextStyle(),
+                              { flex: 1, minWidth: 0 },
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {group().name}
+                          </Text>
+                          <If when={!open() && groupHasUnread()}>
+                            <Icon name="unread" color={C.accentText} />
+                          </If>
+                          <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                        </Button>
+                      </View>
+                    );
                   }
-                  return null;
-                };
-                const canRemove = () =>
-                  projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
-                const hasMenu = () => projectRow() && (canCreate() || canRename() || canRemove());
-                const row = (
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      height: groupHeight,
-                      // Each workspace after the first starts its own block.
-                      marginTop: key() === rowIds()[0] || afterProjectsSection() ? 0 : 8,
-                    }}
-                  >
-                    <Button
-                      accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
-                        name: group().name,
-                      })}
-                      onPress={inputAction(toggleGroup, group().key)}
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        height: groupHeight,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: pinned ? 6 : 8,
-                        paddingHorizontal: 8,
-                        borderRadius: radius(8),
-                      }}
-                      surface="subtle"
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <If when={projectRow()}>
-                        <Icon name="folderOpen" size={16} color={C.secondary} />
-                      </If>
-                      <Text
-                        role={pinned ? 'header' : undefined}
-                        style={[
-                          projectRow()
-                            ? {
+                  if (initialGroup.customGroup) {
+                    const customId = initialGroup.customGroup.id;
+                    const open = () => !collapsed().has(group().key);
+                    const afterGroupsSection = () =>
+                      rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
+                    const groupUnread = () =>
+                      projectUnreadSessions(group(), [
+                        ...unreadSummary().sessions,
+                        ...sessionsById().values(),
+                      ]);
+                    const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
+                    const canMarkRead = () =>
+                      Boolean(props.markSessionsRead) && groupUnread().length > 0;
+                    const customDropHovered = () => hoveredCustomGroupId() === customId;
+                    const currentGroupObj = () =>
+                      browser.sessionGroups().find((item) => item.id === customId) ?? null;
+                    const row = (
+                      <View
+                        ref={sessionDrop.registerTarget(
+                          `drop:custom:${customId}`,
+                          { kind: 'group', groupId: customId },
+                          { label: initialGroup.customGroup.name, priority: 20, clip: 'list' },
+                        )}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          height: 32,
+                          marginTop: key() === rowIds()[0] || afterGroupsSection() ? 0 : 8,
+                          borderRadius: radius(8),
+                          borderWidth: lineWidth(),
+                          borderColor: customDropHovered() ? C.accent : 'transparent',
+                          backgroundColor: customDropHovered()
+                            ? stateLayer('selected')
+                            : 'transparent',
+                        }}
+                      >
+                        <Button
+                          accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
+                            name: group().name,
+                          })}
+                          onPress={inputAction(toggleGroup, group().key)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            height: 32,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 8,
+                            paddingHorizontal: 8,
+                            borderRadius: radius(8),
+                          }}
+                          surface="subtle"
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Icon
+                            name={open() ? 'folderOpen' : 'folder'}
+                            size={16}
+                            color={C.secondary}
+                          />
+                          <Text
+                            style={[
+                              {
                                 fontSize: fontSizes.body,
                                 lineHeight: 20,
                                 fontWeight: fontWeights.medium,
                                 color: C.text,
                                 flex: 1,
                                 minWidth: 0,
-                              }
-                            : {
-                                ...sectionHeaderTextStyle(),
-                                ...(pinned ? { flexShrink: 1 } : { flex: 1, minWidth: 0 }),
                               },
-                          { numberOfLines: 1 },
-                        ]}
+                              { numberOfLines: 1 },
+                            ]}
+                          >
+                            {group().name}
+                          </Text>
+                          <If when={!open() && groupHasUnread()}>
+                            <Icon name="unread" color={C.accentText} />
+                          </If>
+                          <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                        </Button>
+                      </View>
+                    );
+                    return (
+                      <ContextMenu
+                        disabled={props.switching() || props.connectionLost() || groupBusy()}
+                        offset={4}
+                        margin={8}
+                        popupStyle={floatingStyle()}
+                        trigger={row}
                       >
-                        {group().name}
-                      </Text>
-                      <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
-                    </Button>
-                    <If when={canCreate()}>
+                        <SessionGroupMenuItems
+                          name={group().name}
+                          canMarkRead={canMarkRead()}
+                          markReadDisabled={
+                            props.connectionLost() || Boolean(props.markingRead?.())
+                          }
+                          onMarkRead={() => {
+                            const targets = groupUnread();
+                            if (targets.length > 0) props.markSessionsRead?.(targets);
+                          }}
+                          onRename={() => {
+                            const target = currentGroupObj();
+                            if (target) groupDialog.set({ kind: 'rename', group: target });
+                          }}
+                          onDelete={() => {
+                            const target = currentGroupObj();
+                            if (!target) return;
+                            groupDialog.set({ kind: 'delete', group: target });
+                          }}
+                        />
+                      </ContextMenu>
+                    );
+                  }
+                  const open = () => !collapsed().has(group().key);
+                  const pinned = initialGroup.pinned;
+                  const workspace = () =>
+                    pinned || group().remoteOnly ? null : groupWorkspace(group());
+                  const connectedCheckouts = () => {
+                    const fleet = props.fleet;
+                    if (!fleet || pinned) return [];
+                    return group().checkouts.filter((checkout) =>
+                      fleet
+                        .roots()
+                        .some(
+                          (root) =>
+                            root.rootId === checkout.rootId &&
+                            root.connected &&
+                            root.endpoints.includes('agent'),
+                        ),
+                    );
+                  };
+                  const afterProjectsSection = () =>
+                    !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
+                  const projectRow = () => !pinned && showProjectsSection();
+                  const hasHeaderComputer = () => projectRow() && group().headerComputer !== null;
+                  const groupHeight = () => (pinned ? 28 : hasHeaderComputer() ? 46 : 32);
+                  const canCreate = () =>
+                    browser.filter() === 'all' &&
+                    (workspace() !== null || connectedCheckouts().length > 0);
+                  const canRename = () =>
+                    projectRow() &&
+                    !group().remoteOnly &&
+                    Boolean(props.renameProject) &&
+                    group().project !== null &&
+                    !group().project!.archived;
+                  const removeTarget = (): SidebarProjectRemoveTarget | null => {
+                    const current = group();
+                    if (current.remoteOnly) return null;
+                    if (current.project !== null) {
+                      return {
+                        kind: 'project',
+                        key: current.key,
+                        name: current.name,
+                        project: current.project,
+                        knownSessionCount: current.sessions.length,
+                        maybeMore: browser.hasMore(),
+                      };
+                    }
+                    const seed = current.sessions.find((id) => !isRemoteRowKey(id));
+                    if (current.key.startsWith('path:') && current.path !== null && seed) {
+                      return {
+                        kind: 'path',
+                        key: current.key,
+                        name: current.name,
+                        path: current.path,
+                        seedSessionId: seed,
+                        knownSessionCount: current.sessions.length,
+                        maybeMore: browser.hasMore(),
+                      };
+                    }
+                    return null;
+                  };
+                  const canRemove = () =>
+                    projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
+                  const groupUnread = () =>
+                    projectUnreadSessions(group(), [
+                      ...unreadSummary().sessions,
+                      ...sessionsById().values(),
+                    ]);
+                  const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
+                  const canMarkRead = () =>
+                    projectRow() &&
+                    browser.filter() === 'all' &&
+                    Boolean(props.markSessionsRead) &&
+                    groupUnread().length > 0;
+                  const hasMenu = () =>
+                    projectRow() && (canCreate() || canMarkRead() || canRename() || canRemove());
+                  const dropId = `drop:group:${group().key}`;
+                  const groupDropHovered = () =>
+                    isDropTargetHovered(dropId) ||
+                    (pinned && activeResolvedDropTarget()?.kind === 'pin');
+                  const row = (
+                    <View
+                      ref={sessionDrop.registerTarget(
+                        dropId,
+                        { kind: pinned ? 'pin' : 'unpin' },
+                        { label: pinned ? tr('Pinned') : tr('Unpin'), priority: 10, clip: 'list' },
+                      )}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: hasHeaderComputer() ? 'flex-start' : 'center',
+                        height: groupHeight(),
+                        // Each workspace after the first starts its own block.
+                        marginTop: key() === rowIds()[0] || afterProjectsSection() ? 0 : 8,
+                        borderRadius: radius(8),
+                        borderWidth: lineWidth(),
+                        borderColor: groupDropHovered() ? C.accent : 'transparent',
+                        backgroundColor: groupDropHovered()
+                          ? stateLayer('selected')
+                          : 'transparent',
+                      }}
+                    >
                       <Button
-                        accessibilityLabel={tr('New conversation in {name}', {
+                        accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
                           name: group().name,
                         })}
-                        tooltip={textTooltip(() =>
-                          tr('New conversation in {name}', { name: group().name }),
-                        )}
-                        disabled={props.switching()}
-                        onPress={inputAction(createWorkspace, {
-                          workspace: workspace()!,
-                          origin: props.selected(),
-                          label: group().project?.path ?? group().name,
-                        })}
+                        onPress={inputAction(toggleGroup, group().key)}
                         style={{
-                          width: 32,
-                          height: 32,
-                          alignItems: 'center',
+                          flex: 1,
+                          minWidth: 0,
+                          height: groupHeight(),
+                          flexDirection: hasHeaderComputer() ? 'column' : 'row',
+                          alignItems: hasHeaderComputer() ? 'stretch' : 'center',
                           justifyContent: 'center',
+                          gap: hasHeaderComputer() ? 1 : pinned ? 6 : 8,
+                          paddingHorizontal: 8,
                           borderRadius: radius(8),
                         }}
                         surface="subtle"
                         focusStyle={quietFocusStyle()}
-                        disabledStyle={controlDisabledStyle}
                       >
-                        <Icon name="squarePen" color={C.muted} />
-                      </Button>
-                    </If>
-                  </View>
-                );
-                if (pinned) return row;
-                return (
-                  <ContextMenu
-                    disabled={
-                      !hasMenu() ||
-                      props.switching() ||
-                      props.connectionLost() ||
-                      Boolean(props.projectActionBusy?.())
-                    }
-                    offset={4}
-                    margin={8}
-                    popupStyle={floatingStyle()}
-                    trigger={row}
-                  >
-                    <ProjectMenuItems
-                      name={group().name}
-                      canCreate={canCreate()}
-                      canRename={canRename()}
-                      canRemove={canRemove()}
-                      removeConfirms={
-                        group().sessions.length > 0 || browser.hasMore() || group().project === null
-                      }
-                      onCreate={() => {
-                        const target = workspace();
-                        if (!target) return;
-                        createWorkspace({
-                          workspace: target,
-                          origin: props.selected(),
-                          label: group().project?.path ?? group().name,
-                        });
-                      }}
-                      onRename={() => {
-                        const project = group().project;
-                        if (project && !project.archived) props.renameProject?.(project);
-                      }}
-                      onRemove={() => {
-                        const target = removeTarget();
-                        if (target) props.removeProject?.(target);
-                      }}
-                    />
-                  </ContextMenu>
-                );
-              }
-              const session = () => sessionsById().get(key());
-              const showActions = (target: {
-                session: SessionActionTarget;
-                origin: string | null;
-                action: SessionMenuAction;
-              }) => {
-                if (target.session.id === key()) openActions(target);
-              };
-              // On the desktop the More button sits inside the row and shows on
-              // the selected row, while the pointer is on the row, while keyboard
-              // focus is inside the row, or while its menu is open.
-              const hovered = signal(false);
-              const focusedWithin = signal(false);
-              const menuOpen = signal(false);
-              const menuItems = () => {
-                const target = {
-                  session: sessionActionTarget(session()!),
-                  origin: props.selected(),
-                };
-                return (
-                  <SessionMenuItems
-                    session={target.session}
-                    childrenAvailable
-                    besideAvailable={Boolean(
-                      props.canOpenBeside?.() &&
-                        target.session.id !== props.selected() &&
-                        !props.beside?.().includes(target.session.id),
-                    )}
-                    select={(action) => showActions({ ...target, action })}
-                  />
-                );
-              };
-              // Title of the conversation that created this one, including when the
-              // immediate parent is an unpinned intermediate session outside the current page.
-              const creatorTitle = () => {
-                const current = session();
-                if (!current?.parentSessionId || nestedRows().has(key())) return '';
-                const listed = sessionsById().get(current.parentSessionId);
-                if (listed) return listed.title || tr('Untitled conversation');
-                if (current.parentTitle !== undefined) {
-                  return current.parentTitle || tr('Untitled conversation');
-                }
-                return '';
-              };
-              // The Bot is not in this list, so its workers cannot nest under it; mark them
-              // with the Bot's own icon (a text caption would shorten the title).
-              const botWorker = () => {
-                const parent = session()?.parentSessionId;
-                return parent != null && parent === props.botSession?.();
-              };
-              const activityKnown = () => !props.connectionLost() && !browser.error();
-              const isBubble = () => platform.idiom !== 'terminal' && nestedRows().has(key());
-              const bubbleWaiting = () =>
-                isBubble() && activityKnown() && session()?.activity === 'waiting';
-              // Bubbled waiting rows show only the Waiting signal; explicitly pinned
-              // children show their parent; other rows name the workspace only when
-              // the group header does not.
-              const desktopCaption = () => {
-                const current = session();
-                if (!current || isBubble()) return '';
-                const parentLabel = current.pinned ? creatorTitle() : '';
-                const pinnedFrom = parentLabel ? tr('From {title}', { title: parentLabel }) : '';
-                return [
-                  activityKnown() && current.activity === 'waiting'
-                    ? sessionStatusCaption.waiting
-                    : '',
-                  branchCaption(current),
-                  pinnedFrom ||
-                    (current.pinned || sortByTime() ? workspaceLabel(current.workspace) : ''),
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
-              };
-              const actionsShown = () =>
-                platform.idiom === 'terminal' ||
-                hovered() ||
-                focusedWithin() ||
-                menuOpen() ||
-                highlightedId() === key() ||
-                actions()?.session.id === key();
-              const current = () => highlightedId() === key();
-              const updatedAt = () => session()?.updatedAt;
-              // What the row's end shows while its More button is away: the
-              // desktop's one lane for a running thread (self or active child),
-              // an unread one, or its compact relative timestamp (bubbled child
-              // rows show only their Waiting signal).
-              const lane = () =>
-                activityKnown() &&
-                (session()?.activity === 'working' || session()?.hasActiveChildren)
-                  ? 'working'
-                  : session()?.hasUnread
-                    ? 'unread'
-                    : !isBubble() && isValidRelativeTimestamp(updatedAt())
-                      ? 'time'
-                      : null;
-              const nested = () => platform.idiom !== 'terminal' && nestedRows().has(key());
-              const inProject = () => showProjectsSection() && !pinnedRows().has(key());
-              const nestedOffset = () => (inProject() ? projectIndent : 0);
-              return (
-                <View>
-                  <If
-                    when={
-                      platform.idiom === 'terminal' &&
-                      hasPinned() &&
-                      (key() === visibleSessions()[0]?.id || key() === firstUnpinned())
-                    }
-                  >
-                    <Text
-                      style={{
-                        ...captionTextStyle,
-                        color: C.muted,
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                      }}
-                    >
-                      {session()?.pinned ? tr('Pinned') : tr('Conversations')}
-                    </Text>
-                  </If>
-                  <ContextMenu
-                    disabled={!session() || props.switching()}
-                    offset={4}
-                    margin={8}
-                    popupStyle={floatingStyle()}
-                    onOpenChange={({ open }) => menuOpen.set(open)}
-                    trigger={
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          height: rowHeight(),
-                          paddingVertical: compact() ? 0 : 2,
-                          // Under the conversation that created it.
-                          paddingLeft: nested() ? nestInset + nestedOffset() : 0,
-                        }}
-                      >
-                        <If when={nested()}>
-                          <GuideLine
-                            last={() => lastNestedRows().has(key())}
-                            height={rowHeight}
-                            offset={nestedOffset}
-                          />
-                        </If>
-                        <View
-                          onMouseEnter={() => hovered.set(true)}
-                          onMouseLeave={() => hovered.set(false)}
-                          onFocusIn={() => focusedWithin.set(true)}
-                          onFocusOut={() => focusedWithin.set(false)}
-                          style={{
-                            flex: 1,
-                            minWidth: 0,
-                            flexDirection: 'row',
-                            borderRadius: radius(8),
-                            ...(platform.idiom === 'terminal'
-                              ? {}
-                              : current()
-                                ? selectedRowStyle()
-                                : {
-                                    backgroundColor: props.beside?.().includes(key())
-                                      ? stateLayer('selected')
-                                      : hovered()
-                                        ? stateLayer('quiet')
-                                        : 'transparent',
-                                  }),
-                          }}
-                        >
-                          <Button
-                            accessibilityLabel={tr('Open conversation {title}', {
-                              title: session()?.title || tr('Untitled conversation'),
-                            })}
-                            disabled={props.switching() || !session()}
-                            selected={highlightedId() === key()}
-                            tooltip={
-                              platform.idiom === 'terminal'
-                                ? undefined
-                                : textTooltip(() => {
-                                    const parentLabel = creatorTitle();
-                                    return parentLabel
-                                      ? tr('From {title}', { title: parentLabel })
-                                      : botWorker()
-                                        ? tr('From {title}', { title: tr('Maka Bot') })
-                                        : undefined;
-                                  })
-                            }
-                            onPress={inputAction(select, { id: key(), origin: props.selected() })}
-                            style={{
-                              flex: 1,
-                              minWidth: 0,
-                              paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
-                              // Reserve proportional clearance ahead of the trailing timestamp lane
-                              // (inset 8pt from the row's right edge) across both in-app and OS
-                              // accessibility text scales so titles and captions never shift or
-                              // collide with timestamps across idle/hover/focus/selected states.
-                              paddingRight:
-                                platform.idiom === 'terminal' || isBubble()
-                                  ? 8
-                                  : Math.max(16, Math.ceil(40 * fontScale()) - 24),
-                              justifyContent: 'center',
-                              borderRadius: radius(8),
-                              backgroundColor:
-                                platform.idiom === 'terminal'
-                                  ? highlightedId() === key()
-                                    ? C.line
-                                    : C.surface
-                                  : 'transparent',
-                            }}
-                            hoverStyle={
-                              platform.idiom === 'terminal'
-                                ? { backgroundColor: C.line }
-                                : undefined
-                            }
-                            activeStyle={{ backgroundColor: stateLayer('press') }}
-                            focusStyle={quietFocusStyle()}
-                          >
-                            <View
-                              style={[
-                                { flexDirection: 'row', alignItems: 'center', gap: 8 },
-                                { pointerEvents: 'none' },
-                              ]}
-                            >
+                        <If
+                          when={hasHeaderComputer()}
+                          else={
+                            <>
+                              <If when={projectRow()}>
+                                <Icon name="folderOpen" size={16} color={C.secondary} />
+                              </If>
                               <Text
+                                role={pinned ? 'header' : undefined}
                                 style={[
-                                  platform.idiom === 'terminal'
+                                  projectRow()
                                     ? {
-                                        color:
-                                          current() || session()?.hasUnread ? C.accentText : C.text,
+                                        fontSize: fontSizes.body,
+                                        lineHeight: 20,
+                                        fontWeight: fontWeights.medium,
+                                        color: C.text,
                                         flex: 1,
+                                        minWidth: 0,
                                       }
                                     : {
-                                        color: C.text,
-                                        fontWeight: current() ? fontWeights.medium : undefined,
-                                        flex: 1,
+                                        ...sectionHeaderTextStyle(),
+                                        ...(pinned ? { flexShrink: 1 } : { flex: 1, minWidth: 0 }),
                                       },
                                   { numberOfLines: 1 },
                                 ]}
                               >
-                                {session()?.title || tr('Untitled conversation')}
+                                {group().name}
                               </Text>
-                              <If when={bubbleWaiting()}>
-                                <Text
-                                  style={[
-                                    {
-                                      ...captionTextStyle,
-                                      color: C.accentText,
-                                      fontWeight: fontWeights.medium,
-                                      flexShrink: 0,
-                                    },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {sessionStatusCaption.waiting}
-                                </Text>
-                              </If>
-                              <If when={platform.idiom !== 'terminal' && desktopCaption()}>
-                                <Text
-                                  style={[
-                                    { ...captionTextStyle, color: C.muted, flexShrink: 1 },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {desktopCaption()}
-                                </Text>
-                              </If>
-                              <If when={platform.idiom !== 'terminal' && botWorker()}>
-                                <Icon name="bot" color={C.muted} />
-                              </If>
-                              <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
+                              <If when={!open() && groupHasUnread()}>
                                 <Icon name="unread" color={C.accentText} />
                               </If>
-                            </View>
-                            <If when={platform.idiom === 'terminal'}>
-                              <Text
-                                style={[
-                                  { color: C.muted, ...menuDetailTextStyle },
-                                  { numberOfLines: 1 },
-                                ]}
-                              >
-                                {props.connectionLost() || browser.error()
-                                  ? ''
-                                  : session()?.activity === 'waiting'
-                                    ? `${sessionStatusCaption.waiting} · `
-                                    : session()?.activity === 'working' ||
-                                        session()?.hasActiveChildren
-                                      ? `${sessionStatusCaption.working} · `
-                                      : ''}
-                                {session() && branchCaption(session()!)
-                                  ? `${branchCaption(session()!)} · `
-                                  : ''}
-                                {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
-                                  session()?.workspace.path}
-                              </Text>
-                            </If>
-                          </Button>
-                          <If
-                            when={
-                              platform.idiom !== 'terminal' && lane() !== null && !actionsShown()
-                            }
+                              <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                            </>
+                          }
+                        >
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 8,
+                            }}
                           >
-                            <If
-                              when={lane() === 'time'}
-                              else={
-                                <View
-                                  style={[
-                                    {
-                                      position: 'absolute',
-                                      right: 8,
-                                      top: 0,
-                                      bottom: 0,
-                                      width: 16,
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                    },
-                                    { pointerEvents: 'none' },
-                                  ]}
-                                >
-                                  <If
-                                    when={lane() === 'working'}
-                                    else={
-                                      <View
-                                        style={{
-                                          width: 6,
-                                          height: 6,
-                                          borderRadius: 3,
-                                          backgroundColor: C.accent,
-                                        }}
-                                      />
-                                    }
-                                  >
-                                    <LoadingIndicator
-                                      size={12}
-                                      label={sessionStatusCaption.working}
-                                    />
-                                  </If>
-                                </View>
-                              }
+                            <Icon name="folderOpen" size={16} color={C.secondary} />
+                            <Text
+                              style={[
+                                {
+                                  fontSize: fontSizes.body,
+                                  lineHeight: 20,
+                                  fontWeight: fontWeights.medium,
+                                  color: C.text,
+                                  flex: 1,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
                             >
-                              <View
-                                accessibilityElementsHidden
-                                style={[
-                                  {
-                                    position: 'absolute',
-                                    right: 8,
-                                    top: 0,
-                                    bottom: 0,
-                                    justifyContent: 'center',
-                                  },
-                                  { pointerEvents: 'none' },
-                                ]}
-                              >
-                                <Text
-                                  style={[
-                                    {
-                                      ...menuDetailTextStyle,
-                                      color: C.muted,
-                                      textAlign: 'right',
-                                      fontVariant: ['tabular-nums'],
-                                    },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {formatSidebarRelativeTime(
-                                    updatedAt(),
-                                    relativeTimeNow(),
-                                    tr('now'),
-                                  )}
-                                </Text>
-                              </View>
+                              {group().name}
+                            </Text>
+                            <If when={!open() && groupHasUnread()}>
+                              <Icon name="unread" color={C.accentText} />
                             </If>
-                          </If>
+                            <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                          </View>
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              paddingLeft: 24,
+                            }}
+                          >
+                            <Icon
+                              name={
+                                group().headerComputer!.rootKind === 'wsl' ? 'terminal' : 'globe'
+                              }
+                              size={11}
+                              color={group().headerComputer!.offline ? C.warning : C.muted}
+                            />
+                            <Text
+                              style={[
+                                {
+                                  ...menuDetailTextStyle,
+                                  lineHeight: 15,
+                                  color: group().headerComputer!.offline ? C.warning : C.muted,
+                                  flex: 1,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {group().headerComputer!.name}
+                            </Text>
+                          </View>
+                        </If>
+                      </Button>
+                      <If when={canCreate()}>
+                        <If
+                          when={connectedCheckouts().length > 1 && props.fleet !== undefined}
+                          else={
+                            <Button
+                              accessibilityLabel={tr('New conversation in {name}', {
+                                name: group().name,
+                              })}
+                              tooltip={textTooltip(() =>
+                                tr('New conversation in {name}', { name: group().name }),
+                              )}
+                              disabled={props.switching()}
+                              onPress={() => {
+                                const localWs = workspace();
+                                if (localWs) {
+                                  inputAction(createWorkspace, {
+                                    workspace: localWs,
+                                    origin: props.selected(),
+                                    label: group().project?.path ?? group().name,
+                                  })();
+                                  return;
+                                }
+                                const remoteCheckout = connectedCheckouts()[0];
+                                if (remoteCheckout) {
+                                  props.fleet?.newConversationOn(
+                                    remoteCheckout.rootId,
+                                    remoteCheckout,
+                                  );
+                                }
+                              }}
+                              style={{
+                                width: 32,
+                                height: 32,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                borderRadius: radius(8),
+                              }}
+                              surface="subtle"
+                              focusStyle={quietFocusStyle()}
+                              disabledStyle={controlDisabledStyle}
+                            >
+                              <Icon name="squarePen" color={C.muted} />
+                            </Button>
+                          }
+                        >
                           <Menu
                             offset={4}
                             margin={8}
                             align="end"
                             popupStyle={floatingStyle()}
-                            onOpenChange={({ open }) => menuOpen.set(open)}
                             trigger={
                               <Button
-                                accessibilityLabel={tr('Actions for {title}', {
-                                  title: session()?.title || tr('Untitled conversation'),
+                                accessibilityLabel={tr('New conversation in {name}', {
+                                  name: group().name,
                                 })}
-                                disabled={props.switching() || !session()}
+                                tooltip={textTooltip(() =>
+                                  tr('New conversation in {name}', { name: group().name }),
+                                )}
+                                disabled={props.switching()}
                                 style={{
                                   width: 32,
+                                  height: 32,
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  borderRadius: radius(8),
+                                }}
+                                surface="subtle"
+                                focusStyle={quietFocusStyle()}
+                                disabledStyle={controlDisabledStyle}
+                              >
+                                <Icon name="squarePen" color={C.muted} />
+                              </Button>
+                            }
+                          >
+                            <Each
+                              of={connectedCheckouts()}
+                              key={(item) => `${item.rootId}:${item.path}`}
+                            >
+                              {(checkout) => {
+                                const root = () =>
+                                  props.fleet?.roots().find((r) => r.rootId === checkout().rootId);
+                                const label = () => {
+                                  const base =
+                                    root()?.kind === 'local'
+                                      ? tr('This computer')
+                                      : (root()?.name ?? checkout().rootId);
+                                  const sameRootCount = connectedCheckouts().filter(
+                                    (c) => c.rootId === checkout().rootId,
+                                  ).length;
+                                  if (sameRootCount <= 1) return base;
+                                  const segments = checkout().path.split(/[\\/]/).filter(Boolean);
+                                  const tail = segments.slice(-2).join('/') || checkout().path;
+                                  return `${base} · ${tail}`;
+                                };
+                                return (
+                                  <MenuItem
+                                    onSelect={() => {
+                                      if (
+                                        checkout().rootId === props.fleet?.localRootId &&
+                                        workspace()
+                                      ) {
+                                        inputAction(createWorkspace, {
+                                          workspace: workspace()!,
+                                          origin: props.selected(),
+                                          label: group().project?.path ?? group().name,
+                                        })();
+                                      } else {
+                                        props.fleet?.newConversationOn(
+                                          checkout().rootId,
+                                          checkout(),
+                                        );
+                                      }
+                                    }}
+                                    style={menuRowStyle()}
+                                    hoverStyle={menuRowHoverStyle()}
+                                  >
+                                    <Icon
+                                      name={
+                                        root()?.kind === 'wsl'
+                                          ? 'terminal'
+                                          : root()?.kind === 'remote'
+                                            ? 'globe'
+                                            : 'app'
+                                      }
+                                      size={14}
+                                      color={C.secondary}
+                                    />
+                                    <Text style={{ fontSize: fontSizes.body, color: C.text }}>
+                                      {label()}
+                                    </Text>
+                                  </MenuItem>
+                                );
+                              }}
+                            </Each>
+                          </Menu>
+                        </If>
+                      </If>
+                    </View>
+                  );
+                  if (pinned) return row;
+                  return (
+                    <ContextMenu
+                      disabled={
+                        !hasMenu() ||
+                        props.switching() ||
+                        props.connectionLost() ||
+                        Boolean(props.projectActionBusy?.())
+                      }
+                      offset={4}
+                      margin={8}
+                      popupStyle={floatingStyle()}
+                      trigger={row}
+                    >
+                      <ProjectMenuItems
+                        name={group().name}
+                        canCreate={canCreate()}
+                        canMarkRead={canMarkRead()}
+                        markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
+                        canRename={canRename()}
+                        canRemove={canRemove()}
+                        removeConfirms={
+                          group().sessions.length > 0 ||
+                          browser.hasMore() ||
+                          group().project === null
+                        }
+                        onCreate={() => {
+                          const target = workspace();
+                          if (target) {
+                            createWorkspace({
+                              workspace: target,
+                              origin: props.selected(),
+                              label: group().project?.path ?? group().name,
+                            });
+                            return;
+                          }
+                          const remoteCheckout = connectedCheckouts()[0];
+                          if (remoteCheckout) {
+                            props.fleet?.newConversationOn(remoteCheckout.rootId, remoteCheckout);
+                          }
+                        }}
+                        onMarkRead={() => {
+                          const targets = groupUnread();
+                          if (targets.length > 0) props.markSessionsRead?.(targets);
+                        }}
+                        onRename={() => {
+                          const project = group().project;
+                          if (project && !project.archived) props.renameProject?.(project);
+                        }}
+                        onRemove={() => {
+                          const target = removeTarget();
+                          if (target) props.removeProject?.(target);
+                        }}
+                      />
+                    </ContextMenu>
+                  );
+                }
+                const entry = () => entriesByKey().get(key());
+                const localSession = () => sessionsById().get(key());
+                const session = () => entry()?.session ?? localSession();
+                const isRemote = () => Boolean(entry() && !entry()!.isLocal);
+                const isMirrored = () => Boolean(entry()?.mirrored);
+                const canActRemote = () =>
+                  isRemote() && !isMirrored() && isFleetRootConnected(entry()!.ref.rootId);
+                const showActions = (target: {
+                  session: SessionActionTarget;
+                  origin: string | null;
+                  action: SessionMenuAction;
+                }) => {
+                  if (target.session.id === key()) openActions(target);
+                };
+                // On the desktop the More button sits inside the row and shows on
+                // the selected row, while the pointer is on the row, while keyboard
+                // focus is inside the row, or while its menu is open.
+                const hovered = signal(false);
+                const focusedWithin = signal(false);
+                const menuOpen = signal(false);
+                const menuItems = () => {
+                  if (isRemote()) {
+                    const remoteEntry = entry()!;
+                    const canMoveWebActive =
+                      props.fleet?.localRootId === null &&
+                      remoteEntry.ref.rootId === props.fleet.activeRootId() &&
+                      !remoteEntry.session.archived &&
+                      !nestedRows().has(key());
+                    return (
+                      <SessionMenuItems
+                        session={sessionActionTarget(remoteEntry.session)}
+                        select={(action) => openRemoteSessionAction(remoteEntry, action)}
+                        onMoveToGroup={
+                          canMoveWebActive && platform.idiom !== 'terminal'
+                            ? () =>
+                                groupDialog.set({
+                                  kind: 'move',
+                                  sessionId: remoteEntry.session.id,
+                                  currentGroupId:
+                                    sessionsById().get(remoteEntry.session.id)?.groupId ?? null,
+                                })
+                            : undefined
+                        }
+                        groupActionDisabled={props.connectionLost() || groupBusy()}
+                      />
+                    );
+                  }
+                  const current = localSession()!;
+                  const target = {
+                    session: sessionActionTarget(current),
+                    origin: props.selected(),
+                  };
+                  return (
+                    <SessionMenuItems
+                      session={target.session}
+                      childrenAvailable
+                      besideAvailable={Boolean(
+                        props.canOpenBeside?.() &&
+                          target.session.id !== props.selected() &&
+                          !props.beside?.().includes(target.session.id),
+                      )}
+                      onMarkRead={
+                        props.markSessionsRead &&
+                        current.hasUnread &&
+                        !current.archived &&
+                        current.tailMessageId
+                          ? () => props.markSessionsRead?.([current])
+                          : undefined
+                      }
+                      markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
+                      onMoveToGroup={
+                        platform.idiom !== 'terminal' &&
+                        !current.archived &&
+                        !nestedRows().has(key())
+                          ? () =>
+                              groupDialog.set({
+                                kind: 'move',
+                                sessionId: current.id,
+                                currentGroupId: current.groupId ?? null,
+                              })
+                          : undefined
+                      }
+                      onRemoveFromGroup={
+                        platform.idiom !== 'terminal' &&
+                        !current.archived &&
+                        !nestedRows().has(key()) &&
+                        Boolean(current.groupId)
+                          ? () => runGroupAssignment(current, null, false)
+                          : undefined
+                      }
+                      groupActionDisabled={props.connectionLost() || groupBusy()}
+                      select={(action) => showActions({ ...target, action })}
+                    />
+                  );
+                };
+                // Title of the conversation that created this one, including when the
+                // immediate parent is an unpinned intermediate session outside the current page.
+                const creatorTitle = () => {
+                  const current = localSession();
+                  if (!current?.parentSessionId || nestedRows().has(key())) return '';
+                  const listed = sessionsById().get(current.parentSessionId);
+                  if (listed) return listed.title || tr('Untitled conversation');
+                  if (current.parentTitle !== undefined) {
+                    return current.parentTitle || tr('Untitled conversation');
+                  }
+                  return '';
+                };
+                // The Bot is not in this list, so its workers cannot nest under it; mark them
+                // with the Bot's own icon (a text caption would shorten the title).
+                const botWorker = () => {
+                  const parent = localSession()?.parentSessionId;
+                  return parent != null && parent === props.botSession?.();
+                };
+                const activityKnown = () =>
+                  isRemote() ? !isMirrored() : !props.connectionLost() && !browser.error();
+                const isBubble = () => platform.idiom !== 'terminal' && nestedRows().has(key());
+                const bubbleWaiting = () =>
+                  isBubble() && activityKnown() && session()?.activity === 'waiting';
+                const nested = () => platform.idiom !== 'terminal' && nestedRows().has(key());
+                const enclosingGroup = () => sessionGroupById().get(key());
+                const inProject = () =>
+                  (showProjectsSection() && !pinnedRows().has(key())) ||
+                  Boolean(enclosingGroup()?.customGroup);
+                const inProjectsGroup = () => showProjectsSection() && !pinnedRows().has(key());
+                const subtitleTokens = () => {
+                  const current = session();
+                  if (!current || isBubble() || platform.idiom === 'terminal') return [];
+                  const parentLabel = current.pinned ? creatorTitle() : '';
+                  const pinnedFrom = parentLabel ? tr('From {title}', { title: parentLabel }) : '';
+                  return buildSessionSubtitle({
+                    root: entry()?.root ?? null,
+                    hasMultipleComputers: hasMultipleComputers(),
+                    hasLocalRoot: hasLocalRoot(),
+                    inProject: inProjectsGroup(),
+                    projectHeaderShowsComputer: Boolean(
+                      inProjectsGroup() && enclosingGroup()?.headerComputer,
+                    ),
+                    waitingLabel:
+                      activityKnown() && current.activity === 'waiting'
+                        ? sessionStatusCaption.waiting
+                        : undefined,
+                    projectLabel: entry()?.projectLabel || localWorkspaceLabel(current.workspace),
+                    branchLabel: branchCaption(current) || undefined,
+                    pinnedFromLabel: pinnedFrom || undefined,
+                    mirrored: isMirrored(),
+                  });
+                };
+                const isTwoLine = () =>
+                  platform.idiom !== 'terminal' && !isBubble() && subtitleTokens().length > 0;
+                const itemHeight = () =>
+                  compact()
+                    ? isTwoLine()
+                      ? 46
+                      : 32
+                    : platform.idiom === 'terminal'
+                      ? 48
+                      : isTwoLine()
+                        ? 52
+                        : 36;
+                const canOpenMenu = () => (isRemote() ? canActRemote() : Boolean(session()));
+                const actionsShown = () =>
+                  canOpenMenu() &&
+                  (platform.idiom === 'terminal' ||
+                    hovered() ||
+                    focusedWithin() ||
+                    menuOpen() ||
+                    highlightedId() === key() ||
+                    actions()?.session.id === key() ||
+                    (isRemote() &&
+                      remoteActions()?.ref.rootId === entry()?.ref.rootId &&
+                      remoteActions()?.session.id === entry()?.ref.sessionId));
+                const current = () => highlightedId() === key();
+                const updatedAt = () => session()?.updatedAt;
+                const lane = () =>
+                  activityKnown() &&
+                  (session()?.activity === 'working' || session()?.hasActiveChildren)
+                    ? 'working'
+                    : session()?.hasUnread
+                      ? 'unread'
+                      : !isBubble() && isValidRelativeTimestamp(updatedAt())
+                        ? 'time'
+                        : null;
+                const nestedOffset = () => (inProject() ? projectIndent : 0);
+                const row = (
+                  <View
+                    ref={
+                      isRemote()
+                        ? undefined
+                        : sessionDrop.registerTarget(
+                            `drop:row:${key()}`,
+                            { kind: 'row', sessionId: key() },
+                            { priority: 15, clip: 'list' },
+                          )
+                    }
+                    style={{
+                      flexDirection: 'row',
+                      height: itemHeight(),
+                      paddingVertical: compact() ? 0 : 2,
+                      // Under the conversation that created it.
+                      paddingLeft: nested() ? nestInset + nestedOffset() : 0,
+                    }}
+                  >
+                    <If when={nested()}>
+                      <GuideLine
+                        last={() => lastNestedRows().has(key())}
+                        height={itemHeight}
+                        offset={nestedOffset}
+                      />
+                    </If>
+                    <View
+                      onMouseEnter={() => hovered.set(true)}
+                      onMouseLeave={() => hovered.set(false)}
+                      onFocusIn={() => focusedWithin.set(true)}
+                      onFocusOut={() => focusedWithin.set(false)}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        flexDirection: 'row',
+                        borderRadius: radius(8),
+                        ...(platform.idiom === 'terminal'
+                          ? {}
+                          : current()
+                            ? selectedRowStyle()
+                            : {
+                                backgroundColor: props.beside?.().includes(key())
+                                  ? stateLayer('selected')
+                                  : hovered()
+                                    ? stateLayer('quiet')
+                                    : 'transparent',
+                              }),
+                      }}
+                    >
+                      <View
+                        {...sessionDrop.draggableProps(
+                          () => localSession()!,
+                          () => ({
+                            label: session()?.title || tr('Untitled conversation'),
+                            icon: 'conversation',
+                            disabled:
+                              isRemote() ||
+                              !localSession() ||
+                              localSession()!.archived ||
+                              isBubble() ||
+                              browser.filter() !== 'all' ||
+                              props.connectionLost() ||
+                              groupBusy(),
+                          }),
+                        )}
+                        style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
+                      >
+                        <Button
+                          accessibilityLabel={
+                            isRemote() && entry()?.root
+                              ? tr('{title} on {computer}', {
+                                  title: session()?.title || tr('Untitled conversation'),
+                                  computer: entry()!.root!.name,
+                                })
+                              : tr('Open conversation {title}', {
+                                  title: session()?.title || tr('Untitled conversation'),
+                                })
+                          }
+                          disabled={!session()}
+                          selected={highlightedId() === key()}
+                          tooltip={
+                            platform.idiom === 'terminal'
+                              ? undefined
+                              : textTooltip(() => {
+                                  if (isMirrored()) return tr('Offline mirror · Read only');
+                                  const parentLabel = creatorTitle();
+                                  return parentLabel
+                                    ? tr('From {title}', { title: parentLabel })
+                                    : botWorker()
+                                      ? tr('From {title}', { title: tr('Maka Bot') })
+                                      : undefined;
+                                })
+                          }
+                          onPress={() => {
+                            if (isRemote()) {
+                              selectSequence += 1;
+                              invalidateRemoteActionIntent();
+                              props.fleet?.openSession(entry()!.ref);
+                              return;
+                            }
+                            inputAction(select, { id: key(), origin: props.selected() })();
+                          }}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
+                            paddingRight:
+                              platform.idiom === 'terminal' || isBubble()
+                                ? 8
+                                : Math.max(48, Math.ceil(40 * fontScale()) + 8),
+                            paddingVertical: isTwoLine() ? 4 : 0,
+                            justifyContent: 'center',
+                            gap: isTwoLine() ? 2 : 0,
+                            borderRadius: radius(8),
+                            opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
+                            backgroundColor:
+                              platform.idiom === 'terminal'
+                                ? highlightedId() === key()
+                                  ? C.line
+                                  : C.surface
+                                : 'transparent',
+                          }}
+                          hoverStyle={
+                            platform.idiom === 'terminal' ? { backgroundColor: C.line } : undefined
+                          }
+                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <View
+                            style={[
+                              { flexDirection: 'row', alignItems: 'center', gap: 6 },
+                              { pointerEvents: 'none' },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                platform.idiom === 'terminal'
+                                  ? {
+                                      color:
+                                        current() || session()?.hasUnread ? C.accentText : C.text,
+                                      flex: 1,
+                                    }
+                                  : {
+                                      color: C.text,
+                                      fontWeight: current() ? fontWeights.medium : undefined,
+                                      flex: 1,
+                                      minWidth: 0,
+                                    },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {session()?.title || tr('Untitled conversation')}
+                            </Text>
+                            <If when={bubbleWaiting()}>
+                              <Text
+                                style={[
+                                  {
+                                    ...captionTextStyle,
+                                    color: C.accentText,
+                                    fontWeight: fontWeights.medium,
+                                    flexShrink: 0,
+                                  },
+                                  { numberOfLines: 1 },
+                                ]}
+                              >
+                                {sessionStatusCaption.waiting}
+                              </Text>
+                            </If>
+                            <If when={platform.idiom !== 'terminal' && botWorker()}>
+                              <Icon name="bot" color={C.muted} />
+                            </If>
+                            <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
+                              <Icon name="unread" color={C.accentText} />
+                            </If>
+                          </View>
+                          <If when={isTwoLine()}>
+                            <View
+                              style={[
+                                {
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  minWidth: 0,
+                                },
+                                { pointerEvents: 'none' },
+                              ]}
+                            >
+                              <Each
+                                of={subtitleTokens().map((token, idx) => ({ token, idx }))}
+                                key={(item) => `${item.idx}:${item.token.kind}`}
+                              >
+                                {(item) => {
+                                  const tok = () => item().token;
+                                  const computerTok = () => {
+                                    const t = tok();
+                                    return t.kind === 'computer' ? t : null;
+                                  };
+                                  const labelText = () => {
+                                    const t = tok();
+                                    return t.kind === 'computer' ? t.name : t.text;
+                                  };
+                                  return (
+                                    <View
+                                      style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        gap: 4,
+                                        flexShrink: tok().kind === 'text' ? 1 : 0,
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      <If when={item().idx > 0}>
+                                        <Text
+                                          style={{
+                                            ...menuDetailTextStyle,
+                                            color: C.muted,
+                                            flexShrink: 0,
+                                          }}
+                                        >
+                                          ·
+                                        </Text>
+                                      </If>
+                                      <If when={computerTok() !== null}>
+                                        <Icon
+                                          name={
+                                            computerTok()!.rootKind === 'wsl' ? 'terminal' : 'globe'
+                                          }
+                                          size={11}
+                                          color={computerTok()!.offline ? C.warning : C.muted}
+                                        />
+                                      </If>
+                                      <Text
+                                        style={[
+                                          {
+                                            ...menuDetailTextStyle,
+                                            color:
+                                              tok().kind === 'waiting'
+                                                ? C.accentText
+                                                : computerTok()?.offline
+                                                  ? C.warning
+                                                  : C.muted,
+                                            fontWeight:
+                                              tok().kind === 'waiting'
+                                                ? fontWeights.medium
+                                                : undefined,
+                                            flexShrink: tok().kind === 'text' ? 1 : 0,
+                                            minWidth: 0,
+                                          },
+                                          { numberOfLines: 1 },
+                                        ]}
+                                      >
+                                        {labelText()}
+                                      </Text>
+                                    </View>
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          </If>
+                          <If when={platform.idiom === 'terminal'}>
+                            <Text
+                              style={[
+                                { color: C.muted, ...menuDetailTextStyle },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {props.connectionLost() || browser.error()
+                                ? ''
+                                : session()?.activity === 'waiting'
+                                  ? `${sessionStatusCaption.waiting} · `
+                                  : session()?.activity === 'working' ||
+                                      session()?.hasActiveChildren
+                                    ? `${sessionStatusCaption.working} · `
+                                    : ''}
+                              {session() && branchCaption(session()!)
+                                ? `${branchCaption(session()!)} · `
+                                : ''}
+                              {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
+                                session()?.workspace.path}
+                            </Text>
+                          </If>
+                        </Button>
+                      </View>
+                      <If
+                        when={platform.idiom !== 'terminal' && lane() !== null && !actionsShown()}
+                      >
+                        <If
+                          when={lane() === 'time'}
+                          else={
+                            <View
+                              style={[
+                                {
+                                  position: 'absolute',
+                                  right: 8,
+                                  top: 0,
+                                  ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                                  width: 16,
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                },
+                                { pointerEvents: 'none' },
+                              ]}
+                            >
+                              <If
+                                when={lane() === 'working'}
+                                else={
+                                  <View
+                                    style={{
+                                      width: 6,
+                                      height: 6,
+                                      borderRadius: 3,
+                                      backgroundColor: C.accent,
+                                    }}
+                                  />
+                                }
+                              >
+                                <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                              </If>
+                            </View>
+                          }
+                        >
+                          <View
+                            accessibilityElementsHidden
+                            style={[
+                              {
+                                position: 'absolute',
+                                right: 8,
+                                top: 0,
+                                ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                                justifyContent: 'center',
+                              },
+                              { pointerEvents: 'none' },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                {
+                                  ...menuDetailTextStyle,
+                                  color: C.muted,
+                                  textAlign: 'right',
+                                  fontVariant: ['tabular-nums'],
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {formatSidebarRelativeTime(updatedAt(), relativeTimeNow(), tr('now'))}
+                            </Text>
+                          </View>
+                        </If>
+                      </If>
+                      <If when={canOpenMenu()}>
+                        <Menu
+                          offset={4}
+                          margin={8}
+                          align="end"
+                          popupStyle={floatingStyle()}
+                          onOpenChange={({ open }) => menuOpen.set(open)}
+                          trigger={
+                            <Button
+                              accessibilityLabel={tr('Actions for {title}', {
+                                title: session()?.title || tr('Untitled conversation'),
+                              })}
+                              disabled={!session()}
+                              style={[
+                                {
+                                  ...(platform.idiom === 'terminal'
+                                    ? {
+                                        width: 32,
+                                        alignSelf: isTwoLine() ? 'flex-start' : 'stretch',
+                                        height: isTwoLine() ? 28 : undefined,
+                                      }
+                                    : {
+                                        position: 'absolute',
+                                        right: 0,
+                                        top: 0,
+                                        width: 32,
+                                        ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
+                                      }),
                                   alignItems: 'center',
                                   justifyContent: 'center',
                                   borderRadius: radius(8),
                                   opacity: actionsShown() ? 1 : 0,
-                                }}
-                                surface="subtle"
-                                // Closing the menu returns focus here, and a click elsewhere
-                                // keeps it, so the desktop shows focus as the icon alone.
-                                focusStyle={
-                                  platform.idiom === 'terminal'
-                                    ? controlFocusStyle()
-                                    : { opacity: 1 }
-                                }
-                              >
-                                <Icon name="more" color={C.muted} />
-                              </Button>
-                            }
-                          >
-                            {menuItems()}
-                          </Menu>
-                        </View>
-                      </View>
-                    }
-                  >
-                    {menuItems()}
-                  </ContextMenu>
-                </View>
-              );
-            }}
-          </Each>
-        )}
-      </List>
-      <If when={browser.loading() && rowIds().length > 0}>
-        <LoadingIndicator />
-      </If>
+                                },
+                                { pointerEvents: actionsShown() ? 'auto' : 'none' },
+                              ]}
+                              surface="subtle"
+                              // Closing the menu returns focus here, and a click elsewhere
+                              // keeps it, so the desktop shows focus as the icon alone.
+                              focusStyle={
+                                platform.idiom === 'terminal' ? controlFocusStyle() : { opacity: 1 }
+                              }
+                            >
+                              <Icon name="more" color={C.muted} />
+                            </Button>
+                          }
+                        >
+                          {menuItems()}
+                        </Menu>
+                      </If>
+                    </View>
+                  </View>
+                );
+                return (
+                  <View>
+                    <If
+                      when={
+                        platform.idiom === 'terminal' &&
+                        hasPinned() &&
+                        (key() === visibleSessions()[0]?.id || key() === firstUnpinned())
+                      }
+                    >
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.muted,
+                          paddingHorizontal: 8,
+                          paddingVertical: 4,
+                        }}
+                      >
+                        {session()?.pinned ? tr('Pinned') : tr('Conversations')}
+                      </Text>
+                    </If>
+                    <ContextMenu
+                      disabled={!canOpenMenu()}
+                      offset={4}
+                      margin={8}
+                      popupStyle={floatingStyle()}
+                      onOpenChange={({ open }) => menuOpen.set(open)}
+                      trigger={row}
+                    >
+                      {menuItems()}
+                    </ContextMenu>
+                  </View>
+                );
+              }}
+            </Each>
+          )}
+        </List>
+        <If when={showLoadingMore()}>
+          <LoadingIndicator />
+        </If>
+        <WhatsNewSidebarCard
+          eligible={() => props.docked() && !props.pinSidebar && (props.visible?.() ?? true)}
+          availableHeight={listDockHeight}
+          availableWidth={listDockWidth}
+        />
+      </View>
 
       <View
         style={{
@@ -2288,6 +3652,82 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   ? () => props.openBeside?.(target.session.id)
                   : undefined
               }
+            />
+          );
+        }}
+      </Each>
+      <Each of={remoteActions() ? [remoteActions()!] : []} key={(target) => target}>
+        {(item) => {
+          const target = item();
+          return (
+            <HostProvider value={target.host}>
+              <SessionActions
+                session={target.session}
+                action={target.action}
+                current={() => alive && remoteActions() === target}
+                close={() => {
+                  invalidateRemoteActionIntent();
+                  if (remoteActions() === target) remoteActions.set(null);
+                }}
+                notice={(msg) =>
+                  toast.show({
+                    id: 'workbench.remote-session-action-error',
+                    tone: 'danger',
+                    message: renderText(msg),
+                  })
+                }
+                change={(action) => runRemoteSessionAction(target, action)}
+                openSession={(sessionId) => {
+                  props.fleet?.openSession({
+                    rootId: target.ref.rootId,
+                    sessionId,
+                    kind: target.ref.kind,
+                  });
+                }}
+              />
+            </HostProvider>
+          );
+        }}
+      </Each>
+      <Each of={groupDialog() ? [groupDialog()!] : []} key={(dialog) => dialog}>
+        {(item) => {
+          const dialog = item();
+          const closeDialog = () => groupDialog.set(null);
+          if (dialog.kind === 'create') {
+            return (
+              <SessionGroupCreateDialog
+                blocked={() => props.connectionLost() || groupBusy()}
+                close={closeDialog}
+              />
+            );
+          }
+          if (dialog.kind === 'rename') {
+            return (
+              <SessionGroupRenameDialog
+                group={dialog.group}
+                blocked={() => props.connectionLost() || groupBusy()}
+                close={closeDialog}
+              />
+            );
+          }
+          if (dialog.kind === 'delete') {
+            return (
+              <SessionGroupDeleteDialog
+                group={dialog.group}
+                blocked={() => props.connectionLost() || groupBusy()}
+                close={closeDialog}
+              />
+            );
+          }
+          return (
+            <SessionMoveToGroupDialog
+              sessionId={dialog.sessionId}
+              currentGroupId={dialog.currentGroupId}
+              groups={() => browser.sessionGroups()}
+              groupsLoaded={() => browser.sessionGroupsLoaded()}
+              groupsError={() => browser.sessionGroupsError()}
+              blocked={() => props.connectionLost() || groupBusy()}
+              close={closeDialog}
             />
           );
         }}

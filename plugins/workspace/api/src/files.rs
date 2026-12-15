@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 
 pub const IMPLEMENTATION: &str = "maka.workspace.files";
 pub const EXPORT: &str = "files";
+pub const CONTRACT_NAME: &str = "maka.workspace.Files";
+pub const CONTRACT_VERSION: u32 = 1;
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -39,11 +41,63 @@ pub enum FileResult {
     },
 }
 
+impl FileResult {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn method_is_error(method: &str, value: &Value) -> bool {
+        if !matches!(method, "read" | "write" | "edit" | "applyPatch") {
+            return false;
+        }
+        match value.get("kind").and_then(Value::as_str) {
+            Some("failed") => Self::deserialize(value).is_ok_and(|result| result.is_error()),
+            Some("completed") if method == "applyPatch" => value
+                .get("value")
+                .is_some_and(maka_fs_tools::patch_result_is_error),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "WorkspaceMediaRefFrame")]
+pub enum MediaRefFrame {
+    MediaRef {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        #[serde(rename = "ref")]
+        reference: maka_agent_facts::attachment::StorageRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<maka_agent_facts::tool_output::ImageDetail>,
+    },
+}
+
+pub const MAX_CROSS_SESSION_AUDIO_READ_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "WorkspaceAudioFrame")]
+pub enum AudioFrame {
+    AudioChunk {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        #[serde(rename = "totalBytes")]
+        total_bytes: usize,
+        offset: usize,
+        data: String,
+    },
+    AudioComplete {},
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "WorkspaceReadFrame")]
 pub enum ReadFrame {
+    MediaRef(MediaRefFrame),
     Image(maka_agent_api::contract::ImageFrame),
+    Audio(AudioFrame),
     File(FileResult),
 }
 
@@ -101,8 +155,8 @@ pub fn contract() -> Contract {
         },
     );
     Contract {
-        name: "maka.workspace.Files".into(),
-        version: 1,
+        name: CONTRACT_NAME.into(),
+        version: CONTRACT_VERSION,
         transport: Transport::Remote,
         interface: Interface::Service { methods },
     }

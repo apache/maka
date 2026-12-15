@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.settings-authentication',
   displayName: 'Provider sign-in',
+  icon: 'lock',
   description: 'Sign in to supported model providers.',
   application: {
     host: native(sdk.nativeImplementations.settingsAuthentication),

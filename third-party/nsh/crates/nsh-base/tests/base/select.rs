@@ -102,7 +102,9 @@ fn props(items: Vec<SelectItem>) -> HarnessProps {
 /// query `onQueryChange` reported as `Query: …`; F5 replaces the items with
 /// Celery and Kiwi; F6 toggles the `invalid` the app's trigger says; F7
 /// toggles `searchable`; F8 sets the app's query to `ri`; F9 closes the
-/// list as the app (its `open`, when it controls it).
+/// list as the app (its `open`, when it controls it); F10 toggles
+/// `disabled`; F12 opens the list as the app (its `open`, when it controls
+/// it).
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let value = signal(props.value.clone().map(SharedString::from));
@@ -112,10 +114,13 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let items = signal(props.items.clone());
     let invalid = signal(props.invalid);
     let searchable = signal(props.searchable);
+    let disabled = signal(props.disabled);
     on_key("f7", move |_| searchable.update(|s| *s = !*s));
     let query = signal(SharedString::default());
     on_key("f8", move |_| query.set("ri".into()));
     on_key("f9", move |_| open.set(false));
+    on_key("f10", move |_| disabled.update(|d| *d = !*d));
+    on_key("f12", move |_| open.set(true));
     // Only the trigger that starts invalid is busy too, so that the other
     // tests' trigger carries no state of the app's.
     let busy = props.invalid;
@@ -156,7 +161,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let mut el = select()
         .items(items)
         .searchable(searchable)
-        .disabled(props.disabled)
+        .disabled(disabled)
         .default_open(props.default_open)
         .search_placeholder("Search")
         .search_accessibility_label("Search food")
@@ -227,6 +232,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(
             view()
                 .test_id("elsewhere")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
                 .w(px(40.0))
                 .h(px(40.0))
                 .on_press(|| {}),
@@ -635,6 +643,182 @@ fn a_disabled_select_neither_opens_nor_takes_the_focus() {
     app.wait(Duration::from_millis(100)).unwrap();
     assert!(!app.shows("Apple"));
     assert_eq!(app.log(), "");
+}
+
+#[test]
+fn disabling_an_open_select_closes_it_blocks_selection_and_does_not_reopen() {
+    for searchable in [false, true] {
+        let mut app = focused(HarnessProps {
+            searchable,
+            ..props(fruits())
+        });
+        let trigger = app.id("role:combobox");
+        app.key("down");
+        app.see_row(">Apple");
+        app.log_ends("open");
+        if searchable {
+            app.wait_for("id:food-search").unwrap();
+        }
+        // Flipping `disabled` to true while open closes the popup, drops
+        // focus without returning it to the disabled trigger, and clears
+        // keyboard/typeahead bindings.
+        app.key("f10");
+        app.gone("role:listbox");
+        if searchable {
+            app.gone("id:food-search");
+        }
+        app.log_ends("close");
+        if !searchable {
+            assert!(app.sent(trigger, &Command::Blur));
+        }
+        assert!(
+            !app.sent(trigger, &Command::Focus),
+            "searchable {searchable}: disabled trigger must not regain focus"
+        );
+        let trigger_props = app.trigger();
+        assert_eq!(trigger_props.accessibility.state.expanded, Some(false));
+        assert!(trigger_props.accessibility.state.disabled);
+        assert_eq!(
+            app.screen().accessibility_controls("role:combobox"),
+            Ok(None)
+        );
+        assert_eq!(app.screen().active_descendant("role:combobox"), Ok(None));
+
+        let log_after_disable = app.log();
+        app.key("down");
+        app.key("enter");
+        app.key("space");
+        app.key("c");
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert_eq!(app.log(), log_after_disable, "searchable {searchable}");
+        assert!(!app.log().contains("change:"));
+        assert!(!app.shows("Apple"));
+        app.see("Value: none");
+
+        // Re-enabling must not ghost-reopen an uncontrolled list.
+        app.key("f10");
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            app.screen().count("role:listbox").unwrap(),
+            0,
+            "searchable {searchable}: re-enabling does not ghost-reopen"
+        );
+        assert!(!app.shows("Apple"));
+        // Afterwards the select opens and chooses normally.
+        app.open_list();
+        app.see("Carrot");
+        app.press("role:option[Carrot]").unwrap();
+        app.gone("role:listbox");
+        app.see("Value: carrot");
+    }
+}
+
+#[test]
+fn a_disabled_select_with_default_open_stays_closed_and_blocks_selection() {
+    let mut app = desktop(HarnessProps {
+        disabled: true,
+        default_open: true,
+        ..props(fruits())
+    });
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(!app.shows("Apple"));
+    let trigger = app.trigger();
+    assert_eq!(trigger.accessibility.state.expanded, Some(false));
+    assert!(trigger.accessibility.state.disabled);
+    assert!(app.press("role:combobox").is_err());
+
+    app.key("down");
+    app.key("enter");
+    app.key("space");
+    app.key("c");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), "");
+    app.see("Value: none");
+
+    // Enabling later must not ghost-open a `default_open` list that was
+    // suppressed while disabled.
+    app.key("f10");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(!app.shows("Apple"));
+    app.open_list();
+    app.see("Apple");
+    app.press("role:option[Apple]").unwrap();
+    app.gone("role:listbox");
+    app.see("Value: apple");
+}
+
+#[test]
+fn a_controlled_open_select_hides_and_blocks_selection_while_disabled() {
+    // Disabling while controlled `open` is true hides the list and blocks
+    // selection; re-enabling while `open` is still true shows it cleanly.
+    let mut app = focused(HarnessProps {
+        controlled_open: true,
+        ..props(fruits())
+    });
+    let trigger = app.id("role:combobox");
+    app.key("down");
+    app.see_row(">Apple");
+    app.log_ends("open");
+
+    app.key("f10");
+    app.gone("role:listbox");
+    app.log_ends("close");
+    assert!(app.sent(trigger, &Command::Blur));
+    assert!(!app.sent(trigger, &Command::Focus));
+    let trigger_props = app.trigger();
+    assert_eq!(trigger_props.accessibility.state.expanded, Some(false));
+    assert!(trigger_props.accessibility.state.disabled);
+
+    let log_after_disable = app.log();
+    app.key("down");
+    app.key("enter");
+    app.key("c");
+    app.key("tab");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), log_after_disable);
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    app.see("Value: none");
+
+    app.key("f10");
+    app.wait_for("role:listbox").unwrap();
+    app.see("Carrot");
+    app.log_ends("open");
+    app.press("role:option[Carrot]").unwrap();
+    app.gone("role:listbox");
+    app.see("Value: carrot");
+    app.log_ends("change:carrot openChange:false:Select close");
+
+    // Setting controlled `open = true` while already disabled stays hidden
+    // and blocks selection until re-enabled.
+    let mut app = desktop(HarnessProps {
+        controlled_open: true,
+        disabled: true,
+        ..props(fruits())
+    });
+    app.key("f12");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    assert!(!app.shows("Apple"));
+    assert_eq!(app.trigger().accessibility.state.expanded, Some(false));
+
+    app.key("down");
+    app.key("enter");
+    app.key("c");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), "");
+    app.see("Value: none");
+
+    app.key("f10");
+    app.wait_for("role:listbox").unwrap();
+    app.see("Apple");
+    app.log_ends("open");
+    app.key("down");
+    app.see_row(">Apple");
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: apple");
 }
 
 // 2. What opening highlights.
@@ -1775,6 +1959,22 @@ fn the_highlight_follows_its_item_when_the_items_change() {
     app.see_row(">Kiwi");
 }
 
+#[test]
+fn items_arriving_for_a_query_that_matched_none_highlight_the_first_match() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.type_text("Search", "ki").unwrap();
+    app.see("No match");
+    // The items are replaced by ones the query matches (a search that
+    // answers late).
+    app.key("f5");
+    app.see("Kiwi");
+    app.see_row(">Kiwi");
+}
+
 // 13. What a move of the highlight costs.
 
 /// The `renderItem` calls of each app (by its `run`): tests run side by
@@ -2033,4 +2233,68 @@ fn a_keys_highlight_stays_when_the_pointer_leaves_the_row_it_had_highlighted() {
     assert_eq!(app.highlighted().as_deref(), Some("Blueberry"));
     app.key("enter");
     app.see("Value: blueberry");
+}
+
+const LONG: &str = "A very long option label that runs well past the width of the list it sits in, so it must be cut";
+
+/// An open select whose rows are `flex-row px-3`, an item far longer than
+/// the screen, drawn by `renderItem` as a shrinking row around a one-line
+/// text.
+#[component]
+fn NarrowSelect() -> impl IntoElement {
+    select()
+        .items(vec![
+            SelectItem::new("long", LONG),
+            SelectItem::new("short", "Short"),
+        ])
+        .default_open(true)
+        .accessibility_label("Narrow")
+        .item_class("flex-row px-3 py-2")
+        .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
+        .render_item(|e: &SelectEntry| {
+            view()
+                .test_id(&format!("content-{}", e.value))
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text(e.title.clone())
+                        .test_id(&format!("text-{}", e.value))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1),
+                )
+        })
+        .w(px(200.0))
+}
+
+#[test]
+fn render_item_content_is_held_to_its_row() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NarrowSelect>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("role:option[Short]").unwrap();
+    app.idle(Duration::from_millis(400)).unwrap();
+    let screen = app.screen();
+    let row = screen
+        .layout(&format!("role:option[{LONG}]"))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        row.size.width.0 <= 390.0,
+        "the row is within the screen: {row:?}"
+    );
+    for id in ["id:content-long", "id:text-long"] {
+        let inner = screen.layout(id).unwrap().unwrap().bounds;
+        assert!(inner.origin.x >= row.origin.x, "{id}: {inner:?} in {row:?}");
+        assert!(
+            inner.origin.x.0 + inner.size.width.0 <= row.origin.x.0 + row.size.width.0 - 12.0 + 0.5,
+            "{id}: {inner:?} in {row:?}"
+        );
+    }
 }

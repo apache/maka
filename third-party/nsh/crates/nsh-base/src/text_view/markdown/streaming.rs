@@ -8,11 +8,12 @@
 //! a heading, a fence being opened or closed) is held back until its line
 //! ends; a finished document is parsed as written.
 
+#[cfg(test)]
 use std::borrow::Cow;
 
 use super::{
     cjk::is_cjk,
-    container::{fence_closes, fence_opens, strip_containers},
+    container::{fence_closes, fence_opens, is_blank_line, strip_containers},
     mapped::Source,
 };
 
@@ -28,15 +29,7 @@ pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn repair_mapped(source: Source) -> Source {
-    let tail_start = match last_block(&source, &mut |_| {}) {
-        Last::Block(start) => start,
-        Last::Fenced => return source,
-        Last::Hold(at) => {
-            let keep = source[..at].trim_end().len();
-            return repair_mapped(source.slice(0..keep));
-        }
-    };
-    repair_block(source, tail_start)
+    repair_tail(source, &mut |_| {}).unwrap_or_default()
 }
 
 fn repair_block(source: Source, tail_start: usize) -> Source {
@@ -60,42 +53,29 @@ fn repair_block(source: Source, tail_start: usize) -> Source {
     out
 }
 
-pub(super) fn repair_tail<'s>(tail: &'s str, blank: &mut dyn FnMut(usize)) -> Option<Cow<'s, str>> {
-    repair_plain(tail, true, blank)
+/// Returns no tail when holding its last line would reach the preceding block.
+pub(super) fn repair_tail(mut source: Source, blank: &mut dyn FnMut(usize)) -> Option<Source> {
+    let mut last = last_block(&source, blank);
+    loop {
+        match last {
+            Last::Block(start) => return Some(repair_block(source, start)),
+            Last::Fenced => return Some(source),
+            Last::Hold(at) => {
+                let keep = source[..at].trim_end().len();
+                if keep == 0 {
+                    return None;
+                }
+                source.truncate(keep);
+                last = last_block(&source, &mut |_| {});
+            }
+        }
+    }
 }
 
 /// The blank lines of `source` outside its fenced blocks, as the repair's
 /// scan reads them: where the line after each starts goes to `blank`.
 pub(super) fn blank_lines(source: &str, blank: &mut dyn FnMut(usize)) {
     last_block(source, blank);
-}
-
-/// `source` repaired; with `tail`, `None` when the repair would reach the
-/// text before `source` ([`repair_tail`]).
-fn repair_plain<'s>(
-    source: &'s str,
-    tail: bool,
-    blank: &mut dyn FnMut(usize),
-) -> Option<Cow<'s, str>> {
-    let start = match last_block(source, blank) {
-        Last::Block(start) => start,
-        Last::Fenced => return Some(Cow::Borrowed(source)),
-        Last::Hold(at) => {
-            // The rest is repaired as if the held line had not arrived.
-            let kept = source[..at].trim_end();
-            if tail && kept.is_empty() {
-                return None;
-            }
-            let repaired = repair_plain(kept, tail, &mut |_| {})?;
-            return Some(Cow::Owned(repaired.into_owned()));
-        }
-    };
-    let repaired = repair_block(Source::original(source), start);
-    Some(if &*repaired == source {
-        Cow::Borrowed(source)
-    } else {
-        Cow::Owned(repaired.to_string())
-    })
 }
 
 /// Where the last block of a streamed source starts.
@@ -152,7 +132,7 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
             .is_some_and(|rest| !rest.contains('$'))
         {
             math = true;
-        } else if line.trim().is_empty() && !open_end {
+        } else if is_blank_line(line) && !open_end {
             // Markers alone on the last line (`- `) are no blank line yet.
             tail = next;
             blank(next);
@@ -169,7 +149,7 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
 /// Whether `line` is the start of a closing fence of `len` characters
 /// `ch`, fewer of them so far.
 fn closer_typed(line: &str, ch: u8, len: usize) -> bool {
-    let rest = line.trim_end();
+    let rest = line.trim_end_matches([' ', '\t']);
     !rest.is_empty() && rest.len() < len && rest.bytes().all(|b| b == ch)
 }
 
@@ -270,7 +250,7 @@ fn cells(row: &str) -> Vec<&str> {
     if row.starts_with('|') {
         out.remove(0);
     }
-    if row.ends_with('|') && row.len() > 1 && !out.is_empty() {
+    if start == row.len() && row.len() > 1 {
         out.pop();
     }
     out
@@ -869,6 +849,36 @@ mod tests {
         // line ends.
         check("Title\n---", "Title");
         check("Title\n---\n", "Title\n---\n");
+    }
+
+    #[test]
+    fn table_headers_ending_in_a_pipe() {
+        use crate::text_view::{Block, MarkdownOptions, Parser};
+
+        let complete = Parser::new();
+        let streaming = Parser::new().options(MarkdownOptions {
+            streaming: true,
+            ..Default::default()
+        });
+        for header in [
+            r"Left | Right\|",
+            r"| Left | Right\|",
+            "Left | Right|",
+            r"Left | Right\\|",
+        ] {
+            let expected = complete.markdown(&format!("{header}\n| --- | --- |"));
+            assert!(matches!(&expected.blocks[..], [Block::Table(t)] if t.head.len() == 2));
+            assert_eq!(
+                streaming.markdown(&format!("{header}\n| --")),
+                expected,
+                "{header}"
+            );
+        }
+        assert_eq!(super::cells(r"\|"), [r"\|"]);
+        assert_eq!(
+            streaming.markdown("\\|\n| --"),
+            complete.markdown("\\|\n| --- |")
+        );
     }
 
     #[test]

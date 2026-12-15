@@ -30,7 +30,8 @@ use std::sync::Arc;
 mod catalog;
 mod worker_progress;
 use catalog::{
-    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_revision, wait_for_catalog_refresh,
+    CATALOG_REFRESH_MIN_INTERVAL, catalog_page, catalog_structure_revision, session_metadata,
+    wait_for_catalog_refresh, watch_session_metadata,
 };
 pub(crate) use catalog::{summary, summary_for};
 
@@ -164,6 +165,13 @@ impl Handler for Agent {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
                     .set_compaction_prompt(decode(input)?, operation)
+                    .await?
+                    .complete(&context)
+            }),
+            "setSystemPrompt" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .set_system_prompt(decode(input)?, context.scope(), operation)
                     .await?
                     .complete(&context)
             }),
@@ -320,12 +328,6 @@ impl Handler for Agent {
             "stop" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 let input: Stop = decode(input)?;
-                if !owner
-                    .may_control(context.scope(), &input.session_id)
-                    .await?
-                {
-                    return Ok(HandlerValue::Json(encode(Stopped { requested: false })?));
-                }
                 owner
                     .prepare_stop_run(&input.session_id, input.run_id, operation, context.scope())
                     .await?
@@ -442,6 +444,13 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "changeSessionGroup" => handler_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .change_session_group(decode(input)?, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
             "changeGoal" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
@@ -526,6 +535,11 @@ impl Handler for Agent {
             "attachmentIsImage" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::attachment_is_image(&owner, context.scope(), decode(input)?).await?)
             }),
+            "attachmentDescriptor" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    history::attachment_descriptor(&owner, context.scope(), decode(input)?).await?,
+                )
+            }),
             "attachmentImage" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::attachment_image(&owner, context.scope(), decode(input)?).await?)
             }),
@@ -596,68 +610,58 @@ impl Handler for Agent {
             "list" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(catalog_page(&owner, &decode(input)?, &context.scope().cancellation).await?)
             }),
-            "catalog" => json_rpc(&mut args, |owner, input, context| async move {
-                let mut input: List = decode(input)?;
-                let mut changes = owner
-                    .durable
-                    .subscribe()
-                    .map_err(|error| error.to_string())?;
-                let mut physical = owner.physical_changes();
-                let mut revision = None;
-                let mut physical_changed = false;
-                loop {
-                    // Observe notifications before reading so a racing commit
-                    // remains available to wake the next attempt.
-                    changes.borrow_and_update();
-                    physical_changed |= physical.borrow_and_update().has_changed();
-                    let unchanged = if let Some(revision) = &revision {
-                        catalog_revision(&owner, &input).await? == *revision
-                    } else {
-                        false
-                    };
-                    let mut retry_immediately = false;
-                    if !unchanged || physical_changed {
-                        match catalog_page(&owner, &input, &context.scope().cancellation).await {
-                            Ok(page) => {
-                                revision = Some(page.revision.clone());
-                                if !matches!(input.position, SessionPosition::Start) {
-                                    input.position = page.sessions.first().map_or(
-                                        SessionPosition::Start,
-                                        |session| SessionPosition::At {
-                                            cursor: session.id.clone(),
-                                        },
-                                    );
-                                }
-                                context.emit(encode(page)?).await?;
-                                physical_changed = false;
-                            }
-                            // Start/At can race an internal snapshot read.
-                            // After/Before require the caller's exact revision
-                            // and cannot be retried after it becomes stale.
-                            Err(error)
-                                if error == "agent_catalog_changed"
-                                    && matches!(
-                                        input.position,
-                                        SessionPosition::Start | SessionPosition::At { .. }
-                                    ) =>
-                            {
-                                retry_immediately = true;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    let throttle_until = (!retry_immediately)
-                        .then(|| tokio::time::Instant::now() + CATALOG_REFRESH_MIN_INTERVAL);
-                    wait_for_catalog_refresh(
-                        &mut changes,
-                        &mut physical,
-                        &mut physical_changed,
-                        &context.scope().cancellation,
-                        throttle_until,
-                    )
-                    .await?;
-                }
+            "sessionMetadata" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(session_metadata(&owner, &decode(input)?).await?)
             }),
+            "watchSessionMetadata" => json_rpc(&mut args, |owner, input, context| async move {
+                watch_session_metadata(&owner, &decode(input)?, &context).await?;
+                Ok(Value::Null)
+            }),
+            "catalog" => {
+                json_rpc(&mut args, |owner, input, context| async move {
+                    let mut input: List = decode(input)?;
+                    let mut changes = owner
+                        .durable
+                        .subscribe()
+                        .map_err(|error| error.to_string())?;
+                    let mut physical = owner.physical_changes();
+                    let mut structure_revision = None;
+                    let mut physical_changed = false;
+                    loop {
+                        // Observe notifications before reading so a racing commit
+                        // remains available to wake the next attempt.
+                        changes.borrow_and_update();
+                        physical_changed |= physical.borrow_and_update().has_changed();
+                        let next_structure = catalog_structure_revision(&owner, &input).await?;
+                        let unchanged = structure_revision.as_ref() == Some(&next_structure);
+                        if !unchanged || physical_changed {
+                            let page =
+                                catalog_page(&owner, &input, &context.scope().cancellation).await?;
+                            structure_revision = Some(next_structure);
+                            if !matches!(input.position, SessionPosition::Start) {
+                                input.position = page.sessions.first().map_or(
+                                    SessionPosition::Start,
+                                    |session| SessionPosition::At {
+                                        cursor: session.id.clone(),
+                                    },
+                                );
+                            }
+                            context.emit(encode(page)?).await?;
+                            physical_changed = false;
+                        }
+                        let throttle_until =
+                            Some(tokio::time::Instant::now() + CATALOG_REFRESH_MIN_INTERVAL);
+                        wait_for_catalog_refresh(
+                            &mut changes,
+                            &mut physical,
+                            &mut physical_changed,
+                            &context.scope().cancellation,
+                            throttle_until,
+                        )
+                        .await?;
+                    }
+                })
+            }
             "recall" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.recall.query(decode(input)?, context.scope()).await?)
             }),
@@ -674,6 +678,34 @@ impl Handler for Agent {
             "projects" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.projects(decode(input)?).await?)
             }),
+            "sessionGroups" => json_rpc(&mut args, |owner, input, _context| async move {
+                let _: SessionGroupsRead = decode(input)?;
+                encode(owner.session_groups().await?)
+            }),
+            "watchSessionGroups" => json_rpc(&mut args, |owner, input, context| async move {
+                let _: SessionGroupsRead = decode(input)?;
+                let mut changes = owner
+                    .store
+                    .subscribe_topic(maka_event_log::CommitTopic::SessionGroups);
+                let mut revision: Option<String> = None;
+                loop {
+                    changes.borrow_and_update();
+                    let view = owner.session_groups().await?;
+                    if revision.as_deref() != Some(view.revision.as_str()) {
+                        revision = Some(view.revision.clone());
+                        context.emit(encode(view)?).await?;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = context.scope().cancellation.cancelled() => {
+                            return Err("agent_observation_cancelled".into());
+                        }
+                        result = changes.changed() => {
+                            result.map_err(|_| "agent_observation_closed")?;
+                        }
+                    }
+                }
+            }),
             "tools" => json_rpc(&mut args, |owner, _input, context| async move {
                 encode(owner.tool_names(context.scope()).await?)
             }),
@@ -689,6 +721,9 @@ impl Handler for Agent {
             }),
             "compactionPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.compaction_prompt(decode(input)?).await?)
+            }),
+            "systemPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.system_prompt(decode(input)?).await?)
             }),
             "computerApps" => json_rpc(&mut args, |owner, input, _context| async move {
                 let input: SessionRead = decode(input)?;
@@ -875,18 +910,18 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "memorySection" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .memory_section(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "memories" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memories(decode(input)?, context.scope()).await?)
             }),
             "memory" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memory(decode(input)?, context.scope()).await?)
-            }),
-            "pendingMemories" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .pending_memories(decode(input)?, context.scope())
-                        .await?,
-                )
             }),
             "globalInstructions" => json_rpc(&mut args, |owner, input, context| async move {
                 let _: GlobalInstructionsRead = decode(input)?;
@@ -1024,6 +1059,19 @@ impl Handler for Agent {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.mark_bot_read(decode(input)?).await?)
             }),
+            "respondBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BotChoiceRespond = decode(input).map_err(HandlerError::from)?;
+                let operation = context
+                    .operation()
+                    .ok_or("agent_mutation_required")
+                    .map_err(HandlerError::from)?;
+                owner
+                    .respond_bot_choice(input, operation, context.scope())
+                    .await
+                    .map_err(HandlerError::from)?
+                    .complete(&context)
+                    .map_err(HandlerError::from)
+            }),
             "botOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.bot_outbox(&decode(input)?).await?)
             }),
@@ -1034,7 +1082,15 @@ impl Handler for Agent {
                 loop {
                     changes.borrow_and_update();
                     let page = owner.bot_outbox(&input).await?;
-                    let observed = (page.session_id.clone(), page.through, page.read_through);
+                    let observed = (
+                        page.session_id.clone(),
+                        page.through,
+                        page.read_through,
+                        page.discovery_link.as_ref().map(|link| link.revision),
+                        page.choice_resolution
+                            .as_ref()
+                            .map(|update| update.revision),
+                    );
                     if through.as_ref() != Some(&observed) {
                         through = Some(observed);
                         context.emit(encode(page)?).await?;
@@ -1203,6 +1259,15 @@ impl Handler for Agent {
                 encode(owner.context(decode(input)?, context.scope()).await?)
             }),
             // workspace
+            "quickToolsConnect" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.quick_tools_connect(decode(input)?, context).await
+            }),
+            "quickToolsSync" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.quick_tools_sync(decode(input)?, context.scope())?)
+            }),
+            "quickToolsApplyResult" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.quick_tools_apply_result(decode(input)?, context.scope())?)
+            }),
             "sessionMcp" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.session_mcp(decode(input)?, context).await
             }),
@@ -1269,13 +1334,10 @@ impl Handler for Agent {
                 )
             }),
             "directories" => json_rpc(&mut args, |owner, input, _context| async move {
+                let excluded = owner.private_exclusions()?;
                 encode(
-                    maka_workspace_support::query(
-                        owner.workspace_roots.clone(),
-                        decode(input)?,
-                        owner.home.as_deref(),
-                    )
-                    .await?,
+                    maka_workspace_support::browse(decode(input)?, owner.home.as_deref(), excluded)
+                        .await?,
                 )
             }),
             "listFiles" => json_rpc(&mut args, |owner, input, context| async move {
@@ -1303,6 +1365,39 @@ impl Handler for Agent {
             }),
             "readFile" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.read_file(decode(input)?, context).await
+            }),
+            "readRemoteImage" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.read_remote_image(decode(input)?, context).await
+            }),
+            "readFileRange" => json_rpc(&mut args, |owner, input, context| async move {
+                let result = encode(
+                    owner
+                        .read_file_range(decode(input)?, context.scope())
+                        .await?,
+                )?;
+                maka_plugin_core::json::exact_numbers(&result)
+                    .map_err(|_| "agent_files_output_unavailable")?;
+                Ok(result)
+            }),
+            "readDocxPreview" => json_rpc(&mut args, |owner, input, context| async move {
+                let result = encode(
+                    owner
+                        .read_docx_preview(decode(input)?, context.scope())
+                        .await?,
+                )?;
+                maka_plugin_core::json::exact_numbers(&result)
+                    .map_err(|_| "agent_files_output_unavailable")?;
+                Ok(result)
+            }),
+            "previewSpreadsheet" => json_rpc(&mut args, |owner, input, context| async move {
+                let result = encode(
+                    owner
+                        .preview_spreadsheet(decode(input)?, context.scope())
+                        .await?,
+                )?;
+                maka_plugin_core::json::exact_numbers(&result)
+                    .map_err(|_| "agent_files_output_unavailable")?;
+                Ok(result)
             }),
             "codeDefinition" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
@@ -1496,6 +1591,7 @@ async fn execution_admission(args: &CallArgs) -> Result<(), String> {
             | "metadata"
             | "selectBackend"
             | "setCompactionPrompt"
+            | "setSystemPrompt"
             | "changeSession"
             | "saveFile"
             | "snapshotPatch"
@@ -1605,6 +1701,9 @@ impl maka_host_runtime::application::NativeOwner for Agent {
     }
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         self.0.close()
+    }
+    fn cleanup_recovery(&self) -> Option<BoxFuture<'static, Result<(), String>>> {
+        self.0.cleanup_recovery()
     }
 }
 

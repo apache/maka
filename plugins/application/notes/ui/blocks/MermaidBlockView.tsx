@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { signal, Text, View } from 'nsh';
-import { Input, type RichNodeViewProps } from 'nsh/base';
+import { effect, keymap, signal, Text, View } from 'nsh';
+import { Editor, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../../products/maka/workbench/app/locale';
 import { MermaidView } from '../../../../../products/maka/workbench/app/MermaidView';
@@ -26,7 +26,6 @@ import {
   Button,
   C,
   captionTextStyle,
-  codeTextStyle,
   fontWeights,
   lineWidth,
   radius,
@@ -40,19 +39,39 @@ export interface MermaidBlockCallbacks {
 export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
   return function MermaidBlockView(props: RichNodeViewProps) {
     const editing = signal(false);
+    const focused = signal(false);
     const draft = signal('');
+
     const source = () =>
       typeof props.node.attrs.source === 'string' ? props.node.attrs.source : '';
 
     const openEditor = () => {
+      focused.set(false);
       draft.set(source());
       editing.set(true);
     };
 
     const commit = () => {
+      focused.set(false);
       props.updateAttributes({ source: draft() });
       editing.set(false);
     };
+
+    effect(() => {
+      if (!editing() || !focused()) return;
+      const unbindSave = keymap.bind('mod+enter', () => commit(), {
+        when: 'always',
+        overFocused: true,
+      });
+      const unbindCancel = keymap.bind('escape', () => editing.set(false), {
+        when: 'always',
+        overFocused: true,
+      });
+      return () => {
+        unbindSave();
+        unbindCancel();
+      };
+    });
 
     return (
       <View
@@ -60,7 +79,7 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
           marginVertical: 8,
           borderRadius: radius(10),
           borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
+          borderColor: props.selected ? C.accent : C.lineSoft,
           backgroundColor: C.panel,
           overflow: 'hidden',
         }}
@@ -100,6 +119,7 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
               </Button>
             </If>
             <Button
+              focusable={editing() ? false : undefined}
               accessibilityLabel={editing() ? tr('Apply diagram') : tr('Edit Mermaid source')}
               onPress={() => (editing() ? commit() : openEditor())}
               style={{
@@ -127,21 +147,20 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
               backgroundColor: C.card,
             }}
           >
-            <Input
-              multiline
+            <Editor
+              language="markdown"
+              softWrap
               value={draft()}
-              onChange={({ value }) => {
-                draft.set(value);
-                props.updateAttributes({ source: value });
-              }}
-              placeholder="flowchart LR&#10;  A[Start] --> B[End]"
+              onChange={({ value }) => draft.set(value)}
+              onFocus={() => focused.set(true)}
+              onBlur={() => focused.set(false)}
               style={{
-                ...codeTextStyle,
-                minHeight: 110,
-                padding: 8,
+                height: 140,
                 borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
                 backgroundColor: C.panel,
-                color: C.text,
+                overflow: 'hidden',
               }}
             />
           </View>

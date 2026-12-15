@@ -29,7 +29,7 @@ import { SettingsButton } from './SettingsPage';
 import { Icon } from './Icon';
 import { InlineSkeletonLine } from './Loading';
 import { sessionStatusCaption } from './sessionStatus';
-import type { SessionActionTarget } from './sessionLifecycle';
+import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import {
   Button,
   C,
@@ -196,6 +196,7 @@ export function SessionTree(props: {
     <ModalDialog
       size="editor"
       height={640}
+      dismissOnBackdrop
       onCancel={close}
       outside={
         // Create menus inside the tree's modal scope.
@@ -292,15 +293,9 @@ export function SessionTree(props: {
                 const present = () => tree().rowsByKey.has(key());
                 const showActions = (target: SessionActionTarget, action: SessionMenuAction) => {
                   const current = session();
-                  if (
-                    !interactive() ||
-                    !present() ||
-                    current.id !== target.id ||
-                    current.revision !== target.revision
-                  )
-                    return;
+                  if (!interactive() || !present() || current.id !== target.id) return;
                   const menu: TreeActions = {
-                    session: target,
+                    session: sessionActionTarget(current),
                     action,
                     run: async (operation) => {
                       busy.set(true);

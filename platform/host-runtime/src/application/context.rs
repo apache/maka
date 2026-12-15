@@ -190,7 +190,7 @@ impl Context {
             attachments,
         )
     }
-    fn call_binding(
+    pub fn call_binding(
         &self,
         binding: Binding,
         method: String,
@@ -331,6 +331,30 @@ impl Context {
             self.scope.clone(),
         )?
         .await
+    }
+
+    /// Enqueues a durable mutation directly against one captured or dynamically
+    /// rebound capability belonging to this consumer activation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_mutation_with_binding(
+        &self,
+        binding: Binding,
+        method: String,
+        input: Value,
+        operation: Uuid,
+        recovery: Value,
+        attachments: impl Into<CallResources>,
+    ) -> Result<BoxFuture<'static, Result<Mutation>>> {
+        self.begin_mutation_binding(
+            binding,
+            method,
+            input,
+            operation,
+            recovery,
+            attachments.into(),
+            None,
+            self.scope.clone(),
+        )
     }
 
     /// Enqueues the same durable mutation and exposes its original progress
@@ -525,6 +549,9 @@ impl Context {
     ) -> Result<()> {
         if self.scope.cancellation.is_cancelled() {
             return Err("Host request was revoked".into());
+        }
+        if binding.consumer() != &self.consumer {
+            return Err("binding does not belong to this consumer activation".into());
         }
         let dispatch = self.dispatch.upgrade().ok_or("Host deployment is closed")?;
         attachments.check_scope(&scope)?;

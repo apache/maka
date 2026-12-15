@@ -70,6 +70,8 @@ pub enum Content {
     Text(String),
     Image { url: String, detail: String },
     Audio { url: String },
+    AudioFile { file_id: String },
+    VideoReference { file_id: String },
     File { data: String, filename: String },
 }
 #[derive(Debug, Clone)]
@@ -102,6 +104,7 @@ pub enum Tool {
         kind: SearchKind,
         args: Value,
     },
+    VideoRead,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchKind {
@@ -118,6 +121,10 @@ impl Content {
                 json!({"type":"input_image", "image_url":url, "detail":detail})
             }
             Self::Audio { url } => json!({"type":"input_audio", "audio_url":url}),
+            Self::AudioFile { file_id } => json!({"type":"input_audio", "file_id":file_id}),
+            Self::VideoReference { file_id } => {
+                json!({"type":"input_video_reference", "execution":"server", "file_id":file_id})
+            }
             Self::File { data, filename } => {
                 json!({"type":"input_file", "file_data":data, "filename":filename})
             }
@@ -181,6 +188,7 @@ impl Tool {
                 }
                 value
             }
+            Self::VideoRead => json!({"type":"video_read", "execution":"server"}),
         })
     }
 }

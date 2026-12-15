@@ -20,11 +20,12 @@
 use maka_agent_facts::{
     accounting::Outcome,
     context::{
-        CheckpointContent, CompactedContext, CompactionOptions, ModelClosureProtocol,
-        ModelOperation, ModelPurpose, RequestContextEvidence, SummaryOrigin, SummaryResult,
+        CheckpointContent, CheckpointMode, CompactedContext, CompactionOptions,
+        ModelClosureProtocol, ModelOperation, ModelPurpose, RequestContextEvidence, SummaryOrigin,
+        SummaryResult,
     },
     durable::*,
-    history_snapshot::RequestSource,
+    history_snapshot::{HistoryCut, RequestSource},
     model::ModelFinishReason,
 };
 use maka_event_log::{StoreError, connection::Query};
@@ -163,16 +164,20 @@ impl Query for CountMatchingFailedProactiveSummaries {
             .optional()?
             .ok_or_else(|| invalid("proactive summary history namespace missing"))?;
         let mut statement = c.prepare_cached(
-            "SELECT a.body
-             FROM agent_session_history h INDEXED BY agent_session_history_kind
-             JOIN agent_attempts a ON a.run=h.run AND a.key=h.attempt
-             WHERE h.namespace_id=?1
-               AND h.kind='proactive_summary_prepared'
-               AND h.run=?2
-               AND h.sequence>=?3
-               AND (json_extract(a.body,'$.sourceFailure') IS NOT NULL
-                    OR json_extract(a.body,'$.closed.outcome')='error')
-             ORDER BY h.sequence DESC",
+            "SELECT body_text
+             FROM (
+                 SELECT h.sequence, maka_content_text(a.body,a.body_encoding) AS body_text
+                 FROM agent_session_history h INDEXED BY agent_session_history_kind
+                 JOIN agent_attempts a ON a.run=h.run AND a.key=h.attempt
+                 WHERE h.namespace_id=?1
+                   AND h.kind='proactive_summary_prepared'
+                   AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+                   AND h.run=?2
+                   AND h.sequence>=?3
+             )
+             WHERE json_extract(body_text,'$.sourceFailure') IS NOT NULL
+                OR json_extract(body_text,'$.closed.outcome')='error'
+             ORDER BY sequence DESC",
         )?;
         let mut rows = statement.query(params![
             namespace_id,
@@ -230,15 +235,20 @@ fn previous_proactive_summary(
 ) -> Result<Option<SummaryOrigin>, StoreError> {
     let candidate: Option<(String, String)> = c
         .query_row(
-            "SELECT r.run,r.proactive_summary FROM agent_runs current
-         JOIN agent_runs r ON r.owner=current.owner AND r.session=current.session
-         JOIN agent_attempts a ON a.run=r.run AND a.key=r.proactive_summary
-         WHERE current.run=? AND r.admission_sequence<current.admission_sequence
-           AND r.local=1 AND r.cancelled_by_risk=0 AND r.proactive_summary IS NOT NULL
-           AND json_extract(r.terminal,'$') IN ('completed','cancelled')
-           AND json_extract(a.body,'$.closed.outcome')='success'
-           AND json_extract(a.body,'$.cleanup.kind')='confirmed'
-         ORDER BY r.admission_sequence DESC LIMIT 1",
+            "SELECT run, proactive_summary
+         FROM (
+             SELECT r.run, r.proactive_summary, r.admission_sequence,
+                    jsonb(maka_content_text(a.body,a.body_encoding)) AS doc
+             FROM agent_runs current
+             JOIN agent_runs r ON r.owner=current.owner AND r.session=current.session
+             JOIN agent_attempts a ON a.run=r.run AND a.key=r.proactive_summary
+             WHERE current.run=? AND r.admission_sequence<current.admission_sequence
+               AND r.local=1 AND r.cancelled_by_risk=0 AND r.proactive_summary IS NOT NULL
+               AND json_extract(r.terminal,'$') IN ('completed','cancelled')
+         )
+         WHERE json_extract(doc,'$.closed.outcome')='success'
+           AND json_extract(doc,'$.cleanup.kind')='confirmed'
+         ORDER BY admission_sequence DESC LIMIT 1",
             [run.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -378,13 +388,50 @@ fn proactive_summary(
     Ok(Some((producer, summary, attempt)))
 }
 
+pub(super) struct CheckpointSource {
+    producer: RunId,
+    cut: HistoryCut,
+    adopting_main: Option<StepId>,
+}
+
+impl CheckpointSource {
+    pub(super) fn enqueue(
+        self,
+        c: &Connection,
+        view: &RunView,
+        checkpoint: FactId,
+        at: UnixMillis,
+        master_epoch: u64,
+    ) -> Result<bool, StoreError> {
+        if let Some(step) = self.adopting_main {
+            let main = request(c, view.run, step)?;
+            let context: RequestContextEvidence = original(c, view.run, &main.provenance)?;
+            if context.compaction_request.is_some() {
+                return Ok(false);
+            }
+        }
+        crate::memory::automatic::checkpoint(
+            c,
+            view.run,
+            &view.spec,
+            self.producer,
+            crate::memory::automatic::Checkpoint {
+                id: checkpoint,
+                cut: self.cut,
+            },
+            master_epoch,
+            at,
+        )
+    }
+}
+
 pub(super) fn validate(
     c: &Connection,
     view: &RunView,
     reference: &ContentRef,
     at: UnixMillis,
     saving_for_next_run: bool,
-) -> Result<(), StoreError> {
+) -> Result<Option<CheckpointSource>, StoreError> {
     if view.stopped && !saving_for_next_run {
         return Err(invalid(
             "stopped Run can only save compaction for the next Run",
@@ -557,7 +604,16 @@ pub(super) fn validate(
         }
     }
     pin(c, view.run, &material.source_capture)?;
-    Ok(())
+    let automatic = checkpoint.mode != CheckpointMode::Standalone
+        && provenance.compaction_request.is_none()
+        && crate::memory::automatic::checkpoint_run(&view.spec);
+    Ok(automatic.then_some(CheckpointSource {
+        producer,
+        cut: source.current,
+        adopting_main: view
+            .current_step
+            .filter(|step| *step != checkpoint.summary_step_id),
+    }))
 }
 
 // A second pre-turn compaction consumes the installed first result without

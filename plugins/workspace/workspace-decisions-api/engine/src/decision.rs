@@ -131,7 +131,7 @@ impl Evaluation {
         Ok(())
     }
 }
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DecisionsEvaluationResult")]
 pub struct EvaluationResult {
@@ -146,7 +146,7 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
 }
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "DecisionsAnswer")]
 pub enum Answer {
@@ -166,14 +166,14 @@ pub enum Answer {
     },
     Refusal,
 }
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DecisionsChoiceProbability")]
 pub struct ChoiceProbability {
     pub value: ChoiceValue,
     pub probability: f64,
 }
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DecisionsScoreProbability")]
 pub struct ScoreProbability {

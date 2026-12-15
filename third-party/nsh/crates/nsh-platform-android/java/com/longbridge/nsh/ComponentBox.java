@@ -32,6 +32,19 @@ final class ComponentBox extends Box {
         if (component instanceof TabBarComponent) ((TabBarComponent) component).setElementBackground(decor.fill);
     }
 
+    /**
+     * A component that takes the box's fill as its own color ({@link #filled}) is that look: out of sight, the box
+     * draws nothing either. {@code TabBar}'s bar keeps its element's frame while it is hidden ({@code hidden}, or a
+     * pushed page's {@code hidesBottomBarWhenPushed}), and the element's background, borders and shadows would
+     * otherwise stay over the strip it leaves to the page below. The box draws them until the bar is gone (through
+     * its slide out) and again from the moment it comes back.
+     */
+    @Override
+    public void draw(android.graphics.Canvas canvas) {
+        if (component instanceof TabBarComponent && component.view().getVisibility() == GONE) return;
+        super.draw(canvas);
+    }
+
     /** Hands animated slot {@code slot} to the component when it changed (outputs come on every frame). */
     void setAnimated(int slot, boolean color, float value) {
         NshComponent c = component;
