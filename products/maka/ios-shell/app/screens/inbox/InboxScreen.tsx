@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, platform, safeAreaInsets, Scroll, signal, View, token } from 'nsh';
+import { computed, platform, Scroll, signal, View, token } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import {
@@ -55,8 +55,10 @@ import { ListSkeleton } from '../../ui/Skeleton';
 
 type CategoryFilter = 'all' | 'approvals' | 'questions';
 
-export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
-  const insets = safeAreaInsets();
+export function InboxScreen(props: {
+  bottomPadding: number;
+  onOpenItem: (item: InboxItem) => void;
+}) {
   const category = signal<CategoryFilter>('all');
   const listStatus = computed(() => hostListStatus(savedHosts()));
   const allCaughtUp = () =>
@@ -139,7 +141,7 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
           contentStyle={{
             flexGrow: 1,
             paddingTop: 8,
-            paddingBottom: insets().bottom + spacing.tabBarClearance,
+            paddingBottom: props.bottomPadding,
           }}
         >
           <If
