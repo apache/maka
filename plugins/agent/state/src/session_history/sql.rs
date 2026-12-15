@@ -2070,7 +2070,10 @@ pub(super) fn item(
         resolve_cut(c, history, cut)?;
         return Ok(None);
     }
-    Ok(window_items(c, history, cut, &[sequence])?.remove(&sequence))
+    Ok(page(c, history, cut, sequence - 1, 1)?
+        .items
+        .into_iter()
+        .find(|item| item.sequence == sequence))
 }
 pub(super) fn latest(
     c: &Connection,
