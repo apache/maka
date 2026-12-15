@@ -3877,6 +3877,7 @@ export function createConversationUi(
         <WorkspaceBrowser
           {...browserProps}
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
+          visible={() => shell()?.visible() ?? true}
           openRooms={input.openRooms}
           modeSwitch={input.modeSwitch}
           fleet={nextFleet}
