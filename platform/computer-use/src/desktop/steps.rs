@@ -200,7 +200,7 @@ pub(super) struct Desktop {
     geometry: Option<FrameGeometry>,
     refs: HashMap<u64, RetainedElement>,
     next: u64,
-    cursor: crate::cursor::Host,
+    pub(super) cursor: Arc<crate::cursor::Host>,
 }
 fn inventory(apps: bool) -> Value {
     if apps {
@@ -360,6 +360,7 @@ fn evidence(step: &Step, id: &Identity, point: Option<[f64; 2]>) -> Result<Evide
         action,
         keys,
         application: window.app.clone(),
+        anchor: point,
         role: String::new(),
         name: String::new(),
         secure,
@@ -489,6 +490,7 @@ impl Desktop {
                     let info = platform_macos::apps::resolve_app_info(app).map_err(failed)?;
                     let launch = Evidence {
                         action: "open",
+                        anchor: None,
                         application: info.name.clone(),
                         name: String::new(),
                         role: String::new(),
@@ -694,6 +696,9 @@ impl Desktop {
                             let screen = point.map(|p| now.screen_point(p)).transpose()?;
                             if !matches!(step, Step::Wait { .. } | Step::Release { .. }) {
                                 let mut ev = evidence(step, &id, screen)?;
+                                if ev.anchor.is_none() {
+                                    ev.anchor = Some(now.screen_point(center)?);
+                                }
                                 if ev.action == "press" && !held.is_empty() {
                                     ev.keys = format!("{}+{}", held.join("+"), ev.keys)
                                 }

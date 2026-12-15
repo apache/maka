@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: el navegador se reinició o la pestaña se cerró; vincula la pestaña actual",
     "tab_selection_ambiguous": "la selección de la pestaña es ambigua o falta; elige un ID exacto de tabs.list",
     "unknown_outcome_suffix": "; repetir una mutación puede duplicar sus efectos"
+  },
+  "confirmation": {
+    "allow": "Permitir",
+    "cancel": "Cancelar",
+    "click": "Hacer clic",
+    "drag": "Arrastrar",
+    "submit": "Enviar",
+    "press": "Pulsar tecla",
+    "paste": "Pegar",
+    "quit": "Cerrar aplicación",
+    "delete": "Eliminar",
+    "action": "Confirmar acción"
   }
 }

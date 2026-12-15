@@ -26,6 +26,7 @@ publish.workspace = true
 maka-fs-tools.workspace = true
 hex.workspace = true
 maka-agent-facts.workspace = true
+maka-computer-use.workspace = true
 maka-plugin-core.workspace = true
 uuid.workspace = true
 maka-agent-api.workspace = true

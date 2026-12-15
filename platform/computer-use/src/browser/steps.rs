@@ -369,7 +369,12 @@ impl Browsers {
                                         let ev = crate::Evidence {
                                             action: if keys.is_empty() { "type" } else { "press" },
                                             keys,
-                                            application: tab.provider.id().into(),
+                                            anchor: None,
+                                            application: match &tab.origin_proof {
+                                                Some(proof) => proof.access().origin()?,
+                                                None => None,
+                                            }
+                                            .unwrap_or_else(|| tab.provider.id().into()),
                                             role: "dialog".into(),
                                             name: dialog.message.clone(),
                                             secure: false,

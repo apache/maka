@@ -32,5 +32,5 @@ function hit(point) {
   const label = node.getAttribute('aria-label') || node.title ||
     (node.matches('button,[role=button],[role=menuitem]') ? node.textContent :
      node.matches('input[type=submit],input[type=button]') ? node.value : '');
-  return {role, name: secure ? '' : label.trim(), secure};
+  return {role, name: secure ? '' : label.trim(), secure, anchor: [window.screenX + window.outerWidth / 2, window.screenY + window.outerHeight / 2]};
 }

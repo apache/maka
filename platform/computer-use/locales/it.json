@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: il browser è stato riavviato o la scheda è stata chiusa; associa la scheda corrente",
     "tab_selection_ambiguous": "la selezione della scheda è ambigua o mancante; scegli un ID esatto da tabs.list",
     "unknown_outcome_suffix": "; ripetere una modifica potrebbe duplicarne gli effetti"
+  },
+  "confirmation": {
+    "allow": "Consenti",
+    "cancel": "Annulla",
+    "click": "Fai clic",
+    "drag": "Trascina",
+    "submit": "Invia",
+    "press": "Premi tasto",
+    "paste": "Incolla",
+    "quit": "Esci dall’app",
+    "delete": "Elimina",
+    "action": "Conferma azione"
   }
 }

@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: browser restarted or tab closed; bind the current tab",
     "tab_selection_ambiguous": "tab selection is ambiguous or missing; choose an exact ID from tabs.list",
     "unknown_outcome_suffix": "; repeating a mutation may duplicate its effects"
+  },
+  "confirmation": {
+    "allow": "Allow",
+    "cancel": "Cancel",
+    "click": "Click",
+    "drag": "Drag",
+    "submit": "Submit",
+    "press": "Press key",
+    "paste": "Paste",
+    "quit": "Quit application",
+    "delete": "Delete",
+    "action": "Confirm action"
   }
 }

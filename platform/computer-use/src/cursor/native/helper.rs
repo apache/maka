@@ -19,11 +19,7 @@
 
 use super::{MAX_MESSAGE, RenderState, RenderStatus, Request, Response, Spec};
 use cursor_overlay::{CursorConfig, OverlayCommand, ReducedMotion};
-use std::{
-    collections::HashMap,
-    io::{BufRead, Read, Write},
-    time::Duration,
-};
+use std::{collections::HashMap, io::Write, time::Duration};
 
 #[cfg(target_os = "linux")]
 use platform_linux::overlay as platform;
@@ -79,6 +75,12 @@ pub(super) fn run() -> Result<(), String> {
             return Err("cursor_unavailable: no interactive graphic session".into());
         }
         crate::macos::ensure_background_process();
+        objc2_app_kit::NSApplication::sharedApplication(
+            objc2::MainThreadMarker::new().expect("cursor main thread"),
+        );
+        if let Err(error) = platform_macos::confirm_pill::ConfirmPill::prepare() {
+            eprintln!("Maka confirmation panel unavailable: {error}");
+        }
     }
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -131,8 +133,18 @@ pub(super) fn run() -> Result<(), String> {
     }
 }
 fn serve() -> Result<(), String> {
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
+    #[cfg(target_os = "macos")]
+    use platform_macos::confirm_pill::{ConfirmOutcome, ConfirmPill, ConfirmPrompt};
+    #[cfg(not(target_os = "macos"))]
+    use std::io::{BufRead, Read};
+    #[cfg(target_os = "macos")]
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    #[cfg(target_os = "macos")]
+    let mut active: Option<(ConfirmPill, tokio::sync::oneshot::Receiver<ConfirmOutcome>)> = None;
+    #[cfg(not(target_os = "macos"))]
+    let mut reader = std::io::stdin().lock();
+    #[cfg(target_os = "macos")]
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
     let mut entries: HashMap<String, Entry> = HashMap::new();
@@ -142,11 +154,33 @@ fn serve() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     loop {
         let mut line = String::new();
+        #[cfg(not(target_os = "macos"))]
         let count = reader
             .by_ref()
             .take(MAX_MESSAGE + 1)
             .read_line(&mut line)
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let count = runtime.block_on(async {
+            let mut input = (&mut reader).take(MAX_MESSAGE + 1);
+            let read = input.read_line(&mut line);
+            tokio::pin!(read);
+            if let Some((_, result)) = &mut active {
+                tokio::select! {
+                    count = &mut read => return count,
+                    outcome = result => {
+                        active = None;
+                        let outcome = match outcome {
+                            Ok(ConfirmOutcome::Allowed) => crate::ConfirmOutcome::Allowed,
+                            Ok(ConfirmOutcome::Cancelled) => crate::ConfirmOutcome::Cancelled,
+                            Ok(ConfirmOutcome::Dismissed) | Err(_) => crate::ConfirmOutcome::Dismissed,
+                        };
+                        respond(&mut writer, &Response::Confirm { outcome })?;
+                    }
+                }
+            }
+            read.await
+        }).map_err(|e| e.to_string())?;
         if count == 0 {
             return Ok(());
         }
@@ -155,6 +189,30 @@ fn serve() -> Result<(), String> {
         }
         let request: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         let response = match request {
+            #[cfg(target_os = "macos")]
+            Request::ShowConfirm { prompt } => {
+                if active.is_some() {
+                    Response::Confirm {
+                        outcome: crate::ConfirmOutcome::Dismissed,
+                    }
+                } else {
+                    active = Some(ConfirmPill::show(ConfirmPrompt {
+                        title: prompt.title,
+                        detail: Some(prompt.detail),
+                        allow_label: prompt.allow_label,
+                        cancel_label: prompt.cancel_label,
+                        anchor: prompt.anchor,
+                    }));
+                    continue;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Request::DismissConfirm => {
+                if let Some((pill, _)) = &active {
+                    pill.dismiss();
+                }
+                continue;
+            }
             Request::Remove { id } => {
                 platform::remove_cursor(id.clone());
                 entries.remove(&id);
@@ -304,10 +362,12 @@ fn serve() -> Result<(), String> {
                 }
             }
         };
-        serde_json::to_writer(&mut writer, &response).map_err(|e| e.to_string())?;
-        writer
-            .write_all(b"\n")
-            .and_then(|_| writer.flush())
-            .map_err(|e| e.to_string())?;
+        respond(&mut writer, &response).map_err(|e| e.to_string())?;
     }
+}
+
+fn respond(mut writer: impl Write, response: &Response) -> std::io::Result<()> {
+    serde_json::to_writer(&mut writer, response)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }

@@ -80,3 +80,23 @@ impl Color {
         }
     }
 }
+
+#[derive(Clone)]
+pub struct Confirmation {
+    #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+    pub(crate) host: std::sync::Arc<Host>,
+}
+
+impl Confirmation {
+    pub async fn show(&self, prompt: crate::ConfirmPrompt) -> crate::ConfirmOutcome {
+        #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+        {
+            self.host.confirm(prompt).await
+        }
+        #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
+        {
+            let _ = prompt;
+            crate::ConfirmOutcome::Dismissed
+        }
+    }
+}

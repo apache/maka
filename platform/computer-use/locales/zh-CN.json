@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: 浏览器已重启或标签页已关闭；请绑定当前标签页",
     "tab_selection_ambiguous": "标签页选择不明确或缺失；请从 tabs.list 选择确切 ID",
     "unknown_outcome_suffix": "；重复变更操作可能产生重复效果"
+  },
+  "confirmation": {
+    "allow": "允许",
+    "cancel": "取消",
+    "click": "点击",
+    "drag": "拖动",
+    "submit": "提交",
+    "press": "按键",
+    "paste": "粘贴",
+    "quit": "退出应用",
+    "delete": "删除",
+    "action": "确认操作"
   }
 }

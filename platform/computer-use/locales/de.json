@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: Browser neu gestartet oder Tab geschlossen; den aktuellen Tab binden",
     "tab_selection_ambiguous": "Tab-Auswahl ist mehrdeutig oder fehlt; eine exakte ID aus tabs.list auswählen",
     "unknown_outcome_suffix": "; das Wiederholen einer Änderung kann deren Auswirkungen duplizieren"
+  },
+  "confirmation": {
+    "allow": "Erlauben",
+    "cancel": "Abbrechen",
+    "click": "Klicken",
+    "drag": "Ziehen",
+    "submit": "Absenden",
+    "press": "Taste drücken",
+    "paste": "Einfügen",
+    "quit": "App beenden",
+    "delete": "Löschen",
+    "action": "Aktion bestätigen"
   }
 }

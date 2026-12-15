@@ -19,20 +19,61 @@
 
 use super::*;
 use maka_agent_authority::computer::ComputerRiskEvidence;
-use maka_agent_facts::interaction::{
-    Decision as Answer, InteractionOutcome, InteractionRecord, InteractionRequest,
-};
 use maka_computer_use::{Decision, Evidence, Safety};
-use std::time::Duration;
 
 pub(super) struct Policy {
     pub call: Call,
-    pub store: Arc<maka_event_log::RootStore>,
+    pub surface: maka_computer_use::cursor::Confirmation,
     pub context: Arc<Context>,
     pub stop: CancellationToken,
     pub tool: &'static str,
     pub basis: maka_sandbox::workspace::PermissionBasis,
 }
+fn risk_label(name: &str) -> Option<&'static str> {
+    [
+        "send",
+        "publish",
+        "purchase",
+        "buy",
+        "pay",
+        "place order",
+        "post",
+        "delete",
+        "erase",
+        "trash",
+        "paste",
+        "submit",
+        "transfer",
+        "remove permanently",
+        "发送",
+        "傳送",
+        "發送",
+        "发布",
+        "發佈",
+        "购买",
+        "購買",
+        "支付",
+        "付款",
+        "下单",
+        "下單",
+        "删除",
+        "刪除",
+        "清空",
+        "粘贴",
+        "貼上",
+        "提交",
+        "转账",
+        "轉帳",
+    ]
+    .into_iter()
+    .find(|word| {
+        name.split(|c: char| !c.is_alphanumeric())
+            .any(|t| t == *word)
+            || (word.contains(' ') && name.contains(word))
+            || (!word.is_ascii() && name.contains(word))
+    })
+}
+
 fn local(e: &Evidence) -> Decision {
     let app = e.application.to_lowercase();
     if app == "maka" || app.starts_with("maka://") {
@@ -97,48 +138,7 @@ fn local(e: &Evidence) -> Decision {
     if matches!(e.action, "click" | "submit" | "drag")
         || matches!(keys.as_str(), "enter" | "return" | "space")
     {
-        if [
-            "send",
-            "publish",
-            "purchase",
-            "buy",
-            "pay",
-            "place order",
-            "post",
-            "delete",
-            "erase",
-            "trash",
-            "paste",
-            "submit",
-            "transfer",
-            "remove permanently",
-            "发送",
-            "傳送",
-            "發送",
-            "发布",
-            "發佈",
-            "购买",
-            "購買",
-            "支付",
-            "付款",
-            "下单",
-            "下單",
-            "删除",
-            "刪除",
-            "清空",
-            "粘贴",
-            "貼上",
-            "提交",
-            "转账",
-            "轉帳",
-        ]
-        .iter()
-        .any(|word| {
-            name.split(|c: char| !c.is_alphanumeric())
-                .any(|t| t == *word)
-                || (word.contains(' ') && name.contains(word))
-                || (!word.is_ascii() && name.contains(word))
-        }) {
+        if risk_label(&name).is_some() {
             return Decision::Confirm;
         }
         if e.action == "submit" {
@@ -190,68 +190,24 @@ impl Safety for Policy {
     fn confirm<'a>(&'a self, e: &'a Evidence) -> BoxFuture<'a, Result<bool, ToolError>> {
         Box::pin(async move {
             let authority = self.call.authority.as_ref();
-            let through = maka_agent_state::session_history::SessionHistory::new(
-                self.store.data_writer().map_err(failed)?,
-                authority.run_owner().clone(),
-                authority.call().execution.session_id.clone(),
-            )
-            .capture()
-            .await
-            .map_err(failed)?
-            .through_sequence;
-            let record = InteractionRecord {
-                execution: authority.call().execution.clone(),
-                request_id: format!("computer_{}", uuid::Uuid::new_v4().simple()),
-                created_at: maka_agent_authority::now(),
-                outcome: None,
-                request: InteractionRequest::ServiceApproval {
-                    tool_use_id: authority.call().tool_use_id(),
-                    tool_name: self.tool.into(),
-                    service: if e.application.is_empty() {
-                        self.tool.into()
-                    } else {
-                        e.application.clone()
-                    },
-                    method: format!(
-                        "{} {}",
-                        e.action,
-                        if e.keys.is_empty() { &e.name } else { &e.keys }
-                    ),
-                    binding: authority.call().operation_id.to_string(),
-                    through,
-                },
-            };
-            authority.establish(&record).await.map_err(failed)?;
-            let result = tokio::time::timeout(
-                Duration::from_secs(60),
-                maka_agent_authority::interaction_wait::wait(authority, &record, &self.stop),
-            )
-            .await;
-            match result {
-                Ok(Ok(InteractionOutcome::ServiceApprovalDecision {
-                    decision: Answer::Allow,
-                    ..
-                })) if !self.stop.is_cancelled() => {
-                    let current = authority.current().await?;
-                    Ok(current.permission_basis() == self.basis
-                        && match self.tool {
-                            "Browser" => current.host_capabilities.browser,
-                            _ => current.host_capabilities.desktop,
-                        })
-                }
-                Ok(Ok(_)) => Ok(false),
-                other => {
-                    maka_agent_authority::interaction_wait::withdraw(authority, &record)
-                        .await
-                        .map_err(failed)?;
-                    if let Ok(Err(e)) = other
-                        && !self.stop.is_cancelled()
-                    {
-                        return Err(failed(e));
-                    }
-                    Ok(false)
-                }
+            let prompt = e.prompt(
+                authority.language(),
+                self.tool,
+                risk_label(&e.name.to_lowercase()),
+            );
+            if !authority
+                .confirm_action(&self.surface, prompt, &self.stop)
+                .await?
+            {
+                return Ok(false);
             }
+            let current = authority.current().await?;
+            Ok(!self.stop.is_cancelled()
+                && current.permission_basis() == self.basis
+                && match self.tool {
+                    "Browser" => current.host_capabilities.browser,
+                    _ => current.host_capabilities.desktop,
+                })
         })
     }
 }
@@ -268,6 +224,7 @@ mod tests {
             keys: "cmd+v".into(),
             name: String::new(),
             secure: false,
+            anchor: None,
         };
         assert_eq!(local(&e), Decision::Confirm);
         e.secure = true;
@@ -275,6 +232,33 @@ mod tests {
         e.application = "Maka".into();
         assert_eq!(local(&e), Decision::Deny);
     }
+    #[test]
+    fn confirmation_copy_uses_only_the_action_and_matched_control_semantics() {
+        use maka_agent_facts::language::Language;
+        let mut e = Evidence {
+            action: "click",
+            application: "Postcard".into(),
+            role: "AXButton".into(),
+            name: "发送 private message".into(),
+            keys: String::new(),
+            secure: false,
+            anchor: Some([-120.5, 318.0]),
+        };
+        let prompt = e.prompt(Language::ZH_CN, "Desktop", risk_label(&e.name));
+        assert_eq!(prompt.title, "点击 “发送”");
+        assert_eq!(prompt.detail, "Postcard");
+        assert_eq!(prompt.anchor, Some([-120.5, 318.0]));
+        assert_eq!(prompt.allow_label, "允许");
+        assert_eq!(prompt.cancel_label, "取消");
+        e.action = "press";
+        e.keys = "cmd+v".into();
+        e.name = "clipboard content".into();
+        assert_eq!(
+            e.prompt(Language::EN, "Desktop", risk_label(&e.name)).title,
+            "Paste"
+        );
+    }
+
     #[test]
     fn ordinary_actions_and_external_commit_are_distinct() {
         let mut e = Evidence {
@@ -284,6 +268,7 @@ mod tests {
             keys: String::new(),
             name: "发送邮件".into(),
             secure: false,
+            anchor: None,
         };
         assert_eq!(local(&e), Decision::Confirm);
         e.action = "scroll";

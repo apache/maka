@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: o navegador foi reiniciado ou a aba foi fechada; vincule a aba atual",
     "tab_selection_ambiguous": "a seleção da aba está ambígua ou ausente; escolha um ID exato em tabs.list",
     "unknown_outcome_suffix": "; repetir uma mutação pode duplicar seus efeitos"
+  },
+  "confirmation": {
+    "allow": "Permitir",
+    "cancel": "Cancelar",
+    "click": "Clicar",
+    "drag": "Arrastar",
+    "submit": "Enviar",
+    "press": "Pressionar tecla",
+    "paste": "Colar",
+    "quit": "Sair do aplicativo",
+    "delete": "Excluir",
+    "action": "Confirmar ação"
   }
 }

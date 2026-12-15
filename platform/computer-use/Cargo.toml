@@ -61,13 +61,13 @@ maka-i18n.workspace = true
 maka-plugin-core.workspace = true
 futures-util.workspace = true
 cua-driver-contract = { workspace = true, optional = true }
-cua-driver-core = { git = "https://github.com/maka-agent/cua", rev = "168c8320360074958c539cbd0a649f5786a37127", optional = true }
+cua-driver-core = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8", optional = true }
 serde.workspace = true
 uuid.workspace = true
 libc = { workspace = true, optional = true }
 reqwest.workspace = true
 base64 = "0.23.1"
-cursor-overlay = { git = "https://github.com/maka-agent/cua", rev = "168c8320360074958c539cbd0a649f5786a37127", features = ["theme-authoring"], optional = true }
+cursor-overlay = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8", features = ["theme-authoring"], optional = true }
 sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 serde_json.workspace = true
@@ -90,7 +90,7 @@ tiny-skia = { version = "0.11.4", features = ["png-format"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Ole", "Win32_Graphics_Dwm"], optional = true }
-platform-windows = { git = "https://github.com/maka-agent/cua", rev = "168c8320360074958c539cbd0a649f5786a37127", optional = true }
+platform-windows = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8", optional = true }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx"], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
@@ -98,18 +98,18 @@ windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13.2", optional = true }
-platform-linux = { git = "https://github.com/maka-agent/cua", rev = "168c8320360074958c539cbd0a649f5786a37127", optional = true }
+platform-linux = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8", optional = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 imagesize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-segmentation = { workspace = true, optional = true }
-platform-macos = { git = "https://github.com/maka-agent/cua", rev = "168c8320360074958c539cbd0a649f5786a37127", optional = true }
+platform-macos = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8", optional = true }
 core-foundation = { version = "0.10.1", optional = true }
 objc2 = { version = "0.6.5" }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication"], optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication"], optional = true }
 
 [[example]]
 name = "cursor-preview"

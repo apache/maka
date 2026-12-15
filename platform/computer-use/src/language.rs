@@ -17,13 +17,12 @@
  * under the License.
  */
 
-use maka_agent_facts::language::Language;
-
 #[allow(unused_imports)]
 mod generated_catalog {
     include!(concat!(env!("OUT_DIR"), "/i18n_catalog.rs"));
 }
 pub use generated_catalog::i18n_catalog;
-pub(crate) fn browser_unknown(language: Language) -> &'static str {
+#[cfg(feature = "native-desktop")]
+pub(crate) fn browser_unknown(language: maka_agent_facts::language::Language) -> &'static str {
     i18n_catalog::browser::unknown_outcome_suffix(language)
 }

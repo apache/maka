@@ -237,6 +237,7 @@ impl Input {
                     .origin()?
                     .unwrap_or_else(|| "Browser".into()),
                 role,
+                anchor: serde_json::from_value(hit["anchor"].clone()).map_err(failed)?,
                 name: hit["name"].as_str().unwrap_or_default().to_owned(),
                 secure,
             },

@@ -27,6 +27,7 @@ use maka_agent_facts::{
     interaction::{PermissionSource, SessionGrant, SystemPermissionGrant},
 };
 use maka_agent_state::artifacts::{ArtifactStore, SessionArtifactWrite, SessionScope};
+use maka_computer_use::ConfirmOutcome;
 use maka_host_runtime::application::Context;
 use maka_plugin_core::{
     authorization::{Boundary, SessionBoundary},
@@ -506,7 +507,93 @@ impl maka_agent_authority::computer::SessionAudioRetention for RetainedAudioPoli
         })
     }
 }
+async fn wait_for_confirmation(
+    chat: impl Future<Output = Result<InteractionOutcome, &'static str>>,
+    pill: impl Future<Output = ConfirmOutcome>,
+    commit: impl AsyncFnOnce(InteractionOutcome) -> Result<InteractionOutcome, ToolError>,
+    cancel: &CancellationToken,
+) -> Result<Option<InteractionOutcome>, ToolError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(None),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => Ok(None),
+        outcome = chat => outcome.map(Some).map_err(|error| ToolError::Failed(error.into())),
+        click @ (ConfirmOutcome::Allowed | ConfirmOutcome::Cancelled) = pill => {
+            let decision = if click == ConfirmOutcome::Allowed { Decision::Allow } else { Decision::Deny };
+            commit(InteractionOutcome::ServiceApprovalDecision { decision, committed_at: now() }).await.map(Some)
+        }
+    }
+}
+
 impl ComputerAccess for BoundCall {
+    fn confirm_action<'a>(
+        &'a self,
+        surface: &'a maka_computer_use::cursor::Confirmation,
+        prompt: maka_computer_use::ConfirmPrompt,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<bool, ToolError>> {
+        Box::pin(async move {
+            use maka_agent_authority::interaction_wait::{wait, withdraw};
+            let owner = self.access.owner().map_err(ToolError::Failed)?;
+            let session = &self.call.execution.session_id;
+            let through = owner
+                .durable
+                .session_history(owner.run_owner(), session.clone())
+                .capture()
+                .await
+                .map_err(|e| ToolError::Persistence(e.to_string()))?
+                .through_sequence;
+            let record = self
+                .establish(&InteractionRecord {
+                    execution: self.call.execution.clone(),
+                    request_id: format!("computer_{}", Uuid::new_v4().simple()),
+                    created_at: now(),
+                    outcome: None,
+                    request: InteractionRequest::ServiceApproval {
+                        tool_use_id: self.call.tool_use_id(),
+                        tool_name: self.tool.clone(),
+                        service: prompt.detail.clone(),
+                        method: prompt.title.clone(),
+                        binding: self.call.operation_id.to_string(),
+                        through,
+                    },
+                })
+                .await
+                .map_err(ToolError::Persistence)?;
+            let result = wait_for_confirmation(
+                wait(self, &record, cancel),
+                surface.show(prompt),
+                async |outcome| {
+                    let committed = owner
+                        .durable
+                        .interactions()
+                        .commit_outcome(session, &record.request_id, outcome)
+                        .await
+                        .map_err(|e| ToolError::Persistence(e.to_string()))?;
+                    self.settled(&committed);
+                    committed
+                        .outcome
+                        .ok_or_else(|| ToolError::Persistence("interaction_outcome_missing".into()))
+                },
+                cancel,
+            )
+            .await;
+            match result {
+                Ok(Some(InteractionOutcome::ServiceApprovalDecision {
+                    decision: Decision::Allow,
+                    ..
+                })) => Ok(!cancel.is_cancelled()),
+                Ok(Some(_)) => Ok(false),
+                other => {
+                    withdraw(self, &record)
+                        .await
+                        .map_err(|e| ToolError::Persistence(e.into()))?;
+                    other.map(|_| false)
+                }
+            }
+        })
+    }
+
     fn assess_risk<'a>(
         &'a self,
         evidence: maka_agent_authority::computer::ComputerRiskEvidence<'a>,
@@ -716,5 +803,102 @@ impl ComputerAccess for BoundCall {
                 provenance,
             )))
         })
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use tokio::sync::oneshot;
+
+    fn answer(decision: Decision) -> InteractionOutcome {
+        InteractionOutcome::ServiceApprovalDecision {
+            decision,
+            committed_at: 123,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_submits_a_service_decision_and_uses_the_committed_winner() {
+        for (click, expected, winner) in [
+            (ConfirmOutcome::Allowed, Decision::Allow, Decision::Allow),
+            (ConfirmOutcome::Cancelled, Decision::Deny, Decision::Deny),
+            (ConfirmOutcome::Allowed, Decision::Allow, Decision::Deny),
+        ] {
+            let (tx, rx) = oneshot::channel();
+            let result = wait_for_confirmation(
+                pending(),
+                ready(click),
+                async move |outcome| {
+                    tx.send(outcome).unwrap();
+                    Ok(answer(winner))
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let InteractionOutcome::ServiceApprovalDecision { decision, .. } = rx.await.unwrap()
+            else {
+                panic!("expected a service approval decision");
+            };
+            assert_eq!(decision, expected);
+            assert_eq!(result, Some(answer(winner)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_panel_leaves_chat_pending() {
+        let (tx, rx) = oneshot::channel();
+        let stop = CancellationToken::new();
+        let waiting = wait_for_confirmation(
+            async { Ok(rx.await.unwrap()) },
+            ready(ConfirmOutcome::Dismissed),
+            async |_| panic!("dismissal cannot answer"),
+            &stop,
+        );
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        tx.send(answer(Decision::Deny)).unwrap();
+        assert_eq!(waiting.await.unwrap(), Some(answer(Decision::Deny)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chat_stop_and_timeout_close_the_display_channel() {
+        for event in ["chat", "stop", "timeout"] {
+            let stop = CancellationToken::new();
+            let (chat, answer_rx) = oneshot::channel();
+            let (pill, click_rx) = oneshot::channel();
+            let waiting = wait_for_confirmation(
+                async { Ok(answer_rx.await.unwrap()) },
+                async { click_rx.await.unwrap() },
+                async |_| panic!("no click"),
+                &stop,
+            );
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert!(!pill.is_closed());
+            let expected = match event {
+                "chat" => {
+                    chat.send(answer(Decision::Allow)).unwrap();
+                    Some(answer(Decision::Allow))
+                }
+                "stop" => {
+                    stop.cancel();
+                    None
+                }
+                _ => {
+                    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+                    assert!(futures_util::poll!(&mut waiting).is_pending());
+                    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+                    None
+                }
+            };
+            assert_eq!(
+                futures_util::poll!(&mut waiting).map(Result::unwrap),
+                std::task::Poll::Ready(expected)
+            );
+            assert!(pill.is_closed());
+        }
     }
 }

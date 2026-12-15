@@ -1,3 +1,7 @@
 {
-  "browser": {}
+  "browser": {},
+  "confirmation": {
+    "click": "按一下",
+    "submit": "提交"
+  }
 }

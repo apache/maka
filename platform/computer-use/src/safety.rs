@@ -29,6 +29,7 @@ pub struct Evidence {
     pub name: String,
     pub keys: String,
     pub secure: bool,
+    pub anchor: Option<[f64; 2]>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Decision {
@@ -53,3 +54,67 @@ fn action<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Err
 }
 
 type Action = &'static str;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmPrompt {
+    pub title: String,
+    pub detail: String,
+    pub allow_label: String,
+    pub cancel_label: String,
+    #[serde(deserialize_with = "crate::protocol::deserialize_numbers")]
+    pub anchor: Option<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmOutcome {
+    Allowed,
+    Cancelled,
+    Dismissed,
+}
+
+impl Evidence {
+    pub fn prompt(
+        &self,
+        language: maka_agent_facts::language::Language,
+        tool: &str,
+        control: Option<&'static str>,
+    ) -> ConfirmPrompt {
+        use crate::language::i18n_catalog::confirmation as labels;
+        let action = match self.action {
+            "click" => labels::click(language),
+            "drag" => labels::drag(language),
+            "submit" => labels::submit(language),
+            "press" => match self
+                .keys
+                .to_ascii_lowercase()
+                .replace(' ', "")
+                .rsplit('+')
+                .next()
+            {
+                Some("v" | "insert") => labels::paste(language),
+                Some("q" | "f4") => labels::quit(language),
+                Some("delete" | "backspace") => labels::delete(language),
+                Some("enter" | "return") => labels::submit(language),
+                _ => labels::press(language),
+            },
+            _ => labels::action(language),
+        };
+        let title = match control {
+            Some(label) => format!("{action} “{label}”"),
+            None => action.to_owned(),
+        };
+        ConfirmPrompt {
+            title,
+            detail: if self.application.is_empty() {
+                tool.into()
+            } else {
+                self.application.clone()
+            },
+            allow_label: labels::allow(language).into(),
+            cancel_label: labels::cancel(language).into(),
+            anchor: self.anchor,
+        }
+    }
+}

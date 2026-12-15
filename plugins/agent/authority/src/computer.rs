@@ -111,6 +111,12 @@ pub struct ComputerRiskEvidence<'a> {
 }
 
 pub trait ComputerAccess: NativeCallAccess {
+    fn confirm_action<'a>(
+        &'a self,
+        surface: &'a maka_computer_use::cursor::Confirmation,
+        prompt: maka_computer_use::ConfirmPrompt,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'a, Result<bool, ToolError>>;
     fn assess_risk<'a>(
         &'a self,
         evidence: ComputerRiskEvidence<'a>,

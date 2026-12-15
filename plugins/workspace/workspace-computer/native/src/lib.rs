@@ -163,14 +163,6 @@ impl Computer {
         let cancel = context.scope().cancellation.child_token();
         let _guard = cancel.drop_guard_ref();
         let context = Arc::new(context);
-        let safety = Arc::new(safety::Policy {
-            call: call.clone(),
-            context: context.clone(),
-            stop: cancel.clone(),
-            tool,
-            basis,
-            store: self.store.clone(),
-        });
         let operation = call.authority.call().operation_id.clone();
         let execute = async {
             let mut native = tokio::select! {biased;_=cancel.cancelled()=>return Err(failed("Computer call stopped")),native=run.native.lock()=>native};
@@ -179,6 +171,14 @@ impl Computer {
             {
                 return Err(failed("Run ended"));
             }
+            let safety = Arc::new(safety::Policy {
+                call: call.clone(),
+                context: context.clone(),
+                stop: cancel.clone(),
+                tool,
+                basis,
+                surface: native.confirmation.clone(),
+            });
             let mut value = if name == "desktop" {
                 let request: api::DesktopRequest = serde_json::from_value(input).map_err(failed)?;
                 let required = maka_computer_use::system_permission::required(&request);

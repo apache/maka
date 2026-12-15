@@ -123,6 +123,7 @@ mod steps;
 mod steps;
 
 pub struct Session {
+    pub confirmation: crate::cursor::Confirmation,
     #[cfg(feature = "native-desktop")]
     browsers: crate::browser::Browsers,
     #[cfg(feature = "native-desktop")]
@@ -143,7 +144,13 @@ impl Session {
         let cursor = Arc::new(crate::cursor::Spec::default());
         #[cfg(not(feature = "native-desktop"))]
         let _ = driver;
+        #[cfg(feature = "native-desktop")]
+        let desktop = steps::Desktop::default();
         Self {
+            confirmation: crate::cursor::Confirmation {
+                #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+                host: desktop.cursor.clone(),
+            },
             #[cfg(feature = "native-desktop")]
             browsers: crate::browser::Browsers::with_epoch(
                 driver,
@@ -155,7 +162,7 @@ impl Session {
             #[cfg(feature = "native-desktop")]
             cursor,
             #[cfg(feature = "native-desktop")]
-            desktop: Default::default(),
+            desktop: Arc::new(std::sync::Mutex::new(desktop)),
             #[cfg(target_os = "linux")]
             bridge: Default::default(),
             preview,

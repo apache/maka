@@ -423,6 +423,7 @@ impl Desktop {
             action,
             keys,
             application: window.app.clone(),
+            anchor: None,
             role: el.map(|e| e.role.clone()).unwrap_or_default(),
             name: el.map(|e| e.name.clone()).unwrap_or_default(),
             secure: el.is_some_and(|e| e.secure),
@@ -597,6 +598,7 @@ impl Desktop {
                         .context("Unknown application")?;
                     let evidence = Evidence {
                         action: "open",
+                        anchor: None,
                         application: info.name.clone(),
                         role: String::new(),
                         name: String::new(),

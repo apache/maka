@@ -35,7 +35,6 @@ mod host_handoff;
 mod identity;
 pub use execution::ExecutionCorrelation;
 mod invocation;
-#[cfg(feature = "native-desktop")]
 mod language;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 mod macos;

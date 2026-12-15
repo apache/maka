@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: ブラウザーが再起動されたかタブが閉じられました。現在のタブをバインドしてください",
     "tab_selection_ambiguous": "タブの選択が曖昧か未指定です。tabs.list から正確な ID を選択してください",
     "unknown_outcome_suffix": "。変更操作を繰り返すと効果が重複する可能性があります"
+  },
+  "confirmation": {
+    "allow": "許可",
+    "cancel": "キャンセル",
+    "click": "クリック",
+    "drag": "ドラッグ",
+    "submit": "送信",
+    "press": "キーを押す",
+    "paste": "ペースト",
+    "quit": "アプリを終了",
+    "delete": "削除",
+    "action": "操作を確認"
   }
 }

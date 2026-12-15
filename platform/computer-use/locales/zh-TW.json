@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: 瀏覽器已重新啟動或分頁已關閉；請綁定目前分頁",
     "tab_selection_ambiguous": "分頁選擇不明確或缺少；請從 tabs.list 選擇確切 ID",
     "unknown_outcome_suffix": "；重複變更操作可能產生重複效果"
+  },
+  "confirmation": {
+    "allow": "允許",
+    "cancel": "取消",
+    "click": "點擊",
+    "drag": "拖曳",
+    "submit": "送出",
+    "press": "按鍵",
+    "paste": "貼上",
+    "quit": "結束應用程式",
+    "delete": "刪除",
+    "action": "確認操作"
   }
 }

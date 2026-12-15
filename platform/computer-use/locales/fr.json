@@ -7,5 +7,17 @@
     "stale_tab_closed_or_restarted": "stale_tab: le navigateur a redémarré ou l'onglet a été fermé ; liez l'onglet actuel",
     "tab_selection_ambiguous": "la sélection de l'onglet est ambiguë ou manquante ; choisissez un ID exact depuis tabs.list",
     "unknown_outcome_suffix": " ; répéter une mutation peut en dupliquer les effets"
+  },
+  "confirmation": {
+    "allow": "Autoriser",
+    "cancel": "Annuler",
+    "click": "Cliquer",
+    "drag": "Faire glisser",
+    "submit": "Envoyer",
+    "press": "Appuyer sur une touche",
+    "paste": "Coller",
+    "quit": "Quitter l’application",
+    "delete": "Supprimer",
+    "action": "Confirmer l’action"
   }
 }

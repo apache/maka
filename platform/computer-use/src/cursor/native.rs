@@ -139,6 +139,12 @@ enum Request {
         action: cursor_overlay::CursorAction,
         window: Option<u64>,
     },
+    #[cfg(target_os = "macos")]
+    ShowConfirm {
+        prompt: crate::ConfirmPrompt,
+    },
+    #[cfg(target_os = "macos")]
+    DismissConfirm,
     Remove {
         id: String,
     },
@@ -147,6 +153,10 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Response {
+    #[cfg(target_os = "macos")]
+    Confirm {
+        outcome: crate::ConfirmOutcome,
+    },
     Render {
         state: RenderState,
     },
@@ -159,7 +169,7 @@ enum Response {
 
 pub(crate) struct Host {
     executable: Option<PathBuf>,
-    sender: Option<tokio::sync::mpsc::Sender<Job>>,
+    sender: OnceLock<tokio::sync::mpsc::Sender<Job>>,
 }
 struct Job {
     command: Request,
@@ -169,14 +179,14 @@ impl Default for Host {
     fn default() -> Self {
         Self {
             executable: HOST_EXECUTABLE.get().cloned(),
-            sender: None,
+            sender: OnceLock::new(),
         }
     }
 }
 impl Host {
-    fn sender(&mut self) -> tokio::sync::mpsc::Sender<Job> {
+    fn sender(&self) -> tokio::sync::mpsc::Sender<Job> {
         self.sender
-            .get_or_insert_with(|| {
+            .get_or_init(|| {
                 let (sender, mut receiver) = tokio::sync::mpsc::channel::<Job>(32);
                 let mut transport = Transport {
                     executable: self.executable.clone(),
@@ -184,8 +194,8 @@ impl Host {
                     last_error: None,
                 };
                 tokio::spawn(async move {
-                    while let Some(job) = receiver.recv().await {
-                        let result = transport.request(job.command).await;
+                    while let Some(mut job) = receiver.recv().await {
+                        let result = transport.request(&mut job).await;
                         let _ = job.reply.send(result);
                     }
                     if let Err(error) = transport.stop().await {
@@ -197,12 +207,12 @@ impl Host {
             .clone()
     }
     fn schedule(
-        &mut self,
+        &self,
         command: Request,
     ) -> impl std::future::Future<Output = Result<Response, ToolError>> + Send + 'static {
         let sender = if self
             .sender
-            .as_ref()
+            .get()
             .is_some_and(tokio::sync::mpsc::Sender::is_closed)
         {
             Err(cleanup_unconfirmed(
@@ -221,8 +231,28 @@ impl Host {
             })?
         }
     }
+    #[cfg(target_os = "macos")]
+    pub(super) async fn confirm(&self, prompt: crate::ConfirmPrompt) -> crate::ConfirmOutcome {
+        use crate::ConfirmOutcome;
+        static VISIBLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let Ok(_visible) = VISIBLE.try_lock() else {
+            return ConfirmOutcome::Dismissed;
+        };
+        match self.schedule(Request::ShowConfirm { prompt }).await {
+            Ok(Response::Confirm { outcome }) => outcome,
+            Ok(_) => {
+                tracing::warn!("unexpected cursor confirmation response");
+                ConfirmOutcome::Dismissed
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cursor confirmation unavailable");
+                ConfirmOutcome::Dismissed
+            }
+        }
+    }
+
     pub(crate) fn update(
-        &mut self,
+        &self,
         cursor: &Spec,
         point: Option<[f64; 2]>,
         action: cursor_overlay::CursorAction,
@@ -237,17 +267,20 @@ impl Host {
         async move {
             match response.await? {
                 Response::Render { state } => Ok(state),
+                #[cfg(target_os = "macos")]
+                Response::Confirm { .. } => Err(failed("unexpected confirmation response")),
                 Response::UpdateFailed { error } => Err(failed(error)),
             }
         }
     }
     /// Remove a logical cursor while preserving any helper cleanup uncertainty.
     pub(crate) fn remove(
-        &mut self,
+        &self,
         id: &str,
     ) -> impl std::future::Future<Output = Result<(), ToolError>> + Send + 'static {
         let pending = self
             .sender
+            .get()
             .is_some()
             .then(|| self.schedule(Request::Remove { id: id.into() }));
         async move {
@@ -285,6 +318,77 @@ impl Drop for Process {
             && let Err(error) = self.child.start_kill()
         {
             tracing::error!(%error, "cursor helper best-effort termination failed");
+        }
+    }
+}
+
+impl Process {
+    async fn exchange(&mut self, job: &mut Job, timeout: Duration) -> Result<Response, ToolError> {
+        let input = self.input.as_mut().ok_or_else(|| {
+            cleanup_unconfirmed("cursor renderer input is closed before cleanup was confirmed")
+        })?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut bytes = serde_json::to_vec(&job.command).map_err(failed)?;
+        bytes.push(b'\n');
+        tokio::time::timeout_at(deadline, input.write_all(&bytes))
+            .await
+            .map_err(|_| failed("cursor renderer timed out sending request"))?
+            .map_err(failed)?;
+
+        let mut line = String::new();
+        let mut output = (&mut self.output).take(MAX_MESSAGE + 1);
+        let read = output.read_line(&mut line);
+        match &job.command {
+            #[cfg(target_os = "macos")]
+            Request::ShowConfirm { .. } => {
+                // read_line is not cancellation-safe. Finish the same frame even if
+                // dismissal crosses a click already in the pipe.
+                tokio::pin!(read);
+                tokio::select! {
+                    result = &mut read => result.map_err(failed)?,
+                    _ = job.reply.closed() => {
+                        let mut dismiss = serde_json::to_vec(&Request::DismissConfirm).map_err(failed)?;
+                        dismiss.push(b'\n');
+                        tokio::time::timeout(timeout, async {
+                            input.write_all(&dismiss).await?;
+                            read.await
+                        })
+                        .await
+                        .map_err(|_| failed("cursor renderer timed out dismissing confirmation"))?
+                        .map_err(failed)?
+                    }
+                }
+            }
+            _ => {
+                let name = if matches!(job.command, Request::Update { .. }) {
+                    "cursor update"
+                } else {
+                    "cursor removal"
+                };
+                tokio::time::timeout_at(deadline, read)
+                    .await
+                    .map_err(|_| {
+                        let pid = self.child.id().map_or_else(|| "unknown".into(), |id| id.to_string());
+                        failed(format!("cursor renderer did not respond to {name} while waiting for response (renderer pid {pid})"))
+                    })?
+                    .map_err(failed)?
+            }
+        };
+        if line.is_empty() || line.len() as u64 > MAX_MESSAGE {
+            return Err(failed("cursor renderer returned an invalid response"));
+        }
+        let response: Response = serde_json::from_str(&line).map_err(failed)?;
+        if let Response::Render { state } = &response
+            && let Some(error) = &state.error
+        {
+            return Err(failed(error));
+        }
+        match (&job.command, &response) {
+            (Request::Update { .. }, Response::Render { .. } | Response::UpdateFailed { .. })
+            | (Request::Remove { .. }, Response::Render { .. }) => Ok(response),
+            #[cfg(target_os = "macos")]
+            (Request::ShowConfirm { .. }, Response::Confirm { .. }) => Ok(response),
+            _ => Err(failed("display host returned an unexpected reply")),
         }
     }
 }
@@ -364,7 +468,14 @@ impl Transport {
         });
         Ok(())
     }
-    async fn request(&mut self, request: Request) -> Result<Response, ToolError> {
+    async fn request(&mut self, job: &mut Job) -> Result<Response, ToolError> {
+        let request = &job.command;
+        #[cfg(target_os = "macos")]
+        if matches!(request, Request::ShowConfirm { .. }) && job.reply.is_closed() {
+            return Ok(Response::Confirm {
+                outcome: crate::ConfirmOutcome::Dismissed,
+            });
+        }
         if matches!(request, Request::Remove { .. }) && self.process.is_none() {
             return Ok(Response::Render {
                 state: RenderState::default(),
@@ -385,61 +496,8 @@ impl Transport {
             .process
             .as_mut()
             .expect("successful renderer start retains its child");
-        let request_name = match &request {
-            Request::Update { .. } => "cursor update",
-            Request::Remove { .. } => "cursor removal",
-        };
-        let renderer_pid = process.child.id();
-        let mut phase = "sending request";
-        let result =
-            tokio::time::timeout(Duration::from_secs(if starting { 10 } else { 3 }), async {
-                let mut bytes = serde_json::to_vec(&request).map_err(failed)?;
-                bytes.push(b'\n');
-                process
-                    .input
-                    .as_mut()
-                    .ok_or_else(|| {
-                        cleanup_unconfirmed(
-                            "cursor renderer input is closed before cleanup was confirmed",
-                        )
-                    })?
-                    .write_all(&bytes)
-                    .await
-                    .map_err(failed)?;
-                phase = "waiting for response";
-                let mut line = String::new();
-                (&mut process.output)
-                    .take(MAX_MESSAGE + 1)
-                    .read_line(&mut line)
-                    .await
-                    .map_err(failed)?;
-                if line.is_empty() || line.len() as u64 > MAX_MESSAGE {
-                    return Err(failed("cursor renderer returned an invalid response"));
-                }
-                let value: Response = serde_json::from_str(&line).map_err(failed)?;
-                match &value {
-                    Response::Render { state } => {
-                        if let Some(error) = &state.error {
-                            return Err(failed(error));
-                        }
-                    }
-                    Response::UpdateFailed { .. } => {
-                        if !matches!(&request, Request::Update { .. }) {
-                            return Err(failed("display host returned an unexpected reply"));
-                        }
-                    }
-                }
-                Ok(value)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                let renderer_pid = renderer_pid
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| "unknown".into());
-                Err(failed(format!(
-                    "cursor renderer did not respond to {request_name} while {phase} (renderer pid {renderer_pid})"
-                )))
-            });
+        let timeout = Duration::from_secs(if starting { 10 } else { 3 });
+        let result = process.exchange(job, timeout).await;
         match result {
             Ok(value) => Ok(value),
             Err(error) => {
