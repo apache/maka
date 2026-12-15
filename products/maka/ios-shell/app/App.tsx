@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { CodeBlockModal } from './CodeBlockModal';
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
   cleanup,
@@ -1234,6 +1235,7 @@ export function App() {
           >
             <View style={{ flex: 1 }}>
               <MainTabShell />
+              <CodeBlockModal />
             </View>
             <Dialog
               open={isPairingModalOpen()}

@@ -889,5 +889,14 @@
   "Reason reply tool unavailable": "目標會話未啟用 SessionSend，無法回房發言",
   "Reason room has no backend": "不能 @ 另一個房間",
   "Reason session unavailable": "目標會話已封存或不存在",
-  "Reason turn stopped": "目標回合已停止"
+  "Reason turn stopped": "目標回合已停止",
+  "Expand code block": "展開程式碼區塊",
+  "Copy code block": "複製程式碼區塊",
+  "Code block": "程式碼區塊",
+  "Plain text": "純文字",
+  "Wrap lines": "自動換行",
+  "Scroll horizontally": "水平捲動",
+  "Line numbers": "行號",
+  "Copy failed": "複製失敗",
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, other {# 行}}"
 }

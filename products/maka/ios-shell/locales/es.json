@@ -889,5 +889,14 @@
   "Reason reply tool unavailable": "La sesión de destino no puede responder (SessionSend desactivado)",
   "Reason room has no backend": "No se puede mencionar otra sala",
   "Reason session unavailable": "La sesión de destino fue archivada o eliminada",
-  "Reason turn stopped": "Se detuvo la ejecución de destino"
+  "Reason turn stopped": "Se detuvo la ejecución de destino",
+  "Expand code block": "Ampliar bloque de código",
+  "Copy code block": "Copiar bloque de código",
+  "Code block": "Bloque de código",
+  "Plain text": "Texto sin formato",
+  "Wrap lines": "Ajustar líneas",
+  "Scroll horizontally": "Desplazarse horizontalmente",
+  "Line numbers": "Números de línea",
+  "Copy failed": "Error al copiar",
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, one {# línea} other {# líneas}}"
 }

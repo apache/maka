@@ -889,5 +889,14 @@
   "Reason reply tool unavailable": "Zielsitzung kann nicht antworten (SessionSend deaktiviert)",
   "Reason room has no backend": "Ein anderer Raum kann nicht erwähnt werden",
   "Reason session unavailable": "Zielsitzung wurde archiviert oder entfernt",
-  "Reason turn stopped": "Ziellauf wurde gestoppt"
+  "Reason turn stopped": "Ziellauf wurde gestoppt",
+  "Expand code block": "Codeblock vergrößern",
+  "Copy code block": "Codeblock kopieren",
+  "Code block": "Codeblock",
+  "Plain text": "Nur Text",
+  "Wrap lines": "Zeilen umbrechen",
+  "Scroll horizontally": "Horizontal scrollen",
+  "Line numbers": "Zeilennummern",
+  "Copy failed": "Kopieren fehlgeschlagen",
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, one {# Zeile} other {# Zeilen}}"
 }

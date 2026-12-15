@@ -40,7 +40,8 @@ import {
   type JSX,
   type ListRef,
 } from 'nsh';
-import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
+import { Input, MenuButton, NavPage, Sheet, type MenuButtonItem } from 'nsh/base';
+import { Markdown } from '../../CodeBlockModal';
 import { InputAccessoryView } from 'nsh/mobile';
 import {
   approvalControls,
@@ -2996,10 +2997,8 @@ export function ChatScreen(
                     }}
                   />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <TextView
+                    <Markdown
                       markdown={ctrl.livePreview().body}
-                      classes={{ codeBlockHeader: 'px-3 text-foreground' }}
-                      codeBlockActions={[{ id: 'copy', label: tr('Copy') }]}
                       selectable
                       styles={{
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },

@@ -20,6 +20,7 @@
 import { trimHostWhitespace } from '../../hostText';
 import { Clipboard, computed, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
 import { ContextMenu, TextView, type TextViewImage, type TextViewImageContext } from 'nsh/base';
+import { Markdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { tr } from '../../locale';
@@ -219,7 +220,7 @@ export function MessageBody(props: {
         <If
           when={props.row.first.role === 'user'}
           else={
-            <TextView
+            <Markdown
               markdown={props.row.text}
               renderImage={
                 props.inlineImage &&
@@ -230,8 +231,6 @@ export function MessageBody(props: {
               }
               sourceId={sourceId()}
               sourceOffset={props.row.first.offset}
-              classes={{ codeBlockHeader: 'px-3 text-foreground' }}
-              codeBlockActions={[{ id: 'copy', label: tr('Copy') }]}
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}

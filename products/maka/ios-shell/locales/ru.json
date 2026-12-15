@@ -889,5 +889,14 @@
   "Reason reply tool unavailable": "Целевая сессия не может отвечать в комнату (SessionSend отключён)",
   "Reason room has no backend": "Нельзя упомянуть другую комнату",
   "Reason session unavailable": "Целевая сессия была архивирована или удалена",
-  "Reason turn stopped": "Целевой запуск был остановлен"
+  "Reason turn stopped": "Целевой запуск был остановлен",
+  "Expand code block": "Развернуть блок кода",
+  "Copy code block": "Скопировать блок кода",
+  "Code block": "Блок кода",
+  "Plain text": "Обычный текст",
+  "Wrap lines": "Переносить строки",
+  "Scroll horizontally": "Прокручивать по горизонтали",
+  "Line numbers": "Номера строк",
+  "Copy failed": "Не удалось скопировать",
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, one {# строка} few {# строки} many {# строк} other {# строки}}"
 }
