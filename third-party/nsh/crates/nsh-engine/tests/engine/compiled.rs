@@ -1457,6 +1457,44 @@ fn log_of(batch: &MountBatch) -> Option<String> {
     texts(batch).into_iter().find(|t| t.starts_with("log "))
 }
 
+const DIALOG_ZOOM_OWNERSHIP: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Dialog } from "nsh/base";
+const nativeZoom = signal<boolean | undefined>();
+const failed = signal(false);
+mount(() => (
+  <Dialog onOpen={(event) => nativeZoom.set(event?.iosZoomTransition === true)}>
+    <Text>{nativeZoom() === undefined ? "pending" : nativeZoom() ? "native" : "fallback"}</Text>
+    <Text onPress={() => failed.set(true)}>{failed() ? "failed" : "ready"}</Text>
+  </Dialog>
+));
+"#;
+
+#[test]
+fn dialog_show_reports_the_installed_zoom_for_the_presentation() {
+    let (engine, rx) = start_app(DIALOG_ZOOM_OWNERSHIP);
+    let control = engine.control();
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let modal = modal_of(&first).expect("a dialog");
+    let ready = text_id(&first, "ready").unwrap();
+    let shown = |zoom| {
+        EventPayload::Map(vec![(
+            "iosZoomTransition",
+            nsh_core::PayloadValue::Bool(zoom),
+        )])
+    };
+    control.dispatch_event(modal, EventKind::Show, EventPayload::None);
+    next(&rx, |b| texts(b).iter().any(|t| t == "fallback"));
+    control.dispatch_event(modal, EventKind::Show, shown(true));
+    next(&rx, |b| texts(b).iter().any(|t| t == "native"));
+    control.dispatch_event(ready, EventKind::Press, EventPayload::None);
+    let failed = next(&rx, |b| texts(b).iter().any(|t| t == "failed"));
+    assert!(!texts(&failed).iter().any(|t| t == "fallback"));
+    control.dispatch_event(modal, EventKind::Show, shown(false));
+    next(&rx, |b| texts(b).iter().any(|t| t == "fallback"));
+}
+
 /// A dialog reports the user's attempts (`onCancel`) and, when its
 /// `closeOn*` flag let it close natively, `onOpenChange(false, reason)`.
 #[test]

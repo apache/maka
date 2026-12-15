@@ -296,6 +296,7 @@ mod tests {
             ),
             ("DialogHostProps", "  presentation?: ModalPresentation;"),
             ("DialogHostProps", "  closeOnEscape?: boolean;"),
+            ("IOSDialogHostProps", "  zoomTransition?: string;"),
             ("NavPageHostProps", "  headerBackTitle?: string;"),
             ("NavPageHostProps", "  popOnBack?: boolean;"),
             (
