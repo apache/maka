@@ -73,6 +73,38 @@ export function AttachmentPreviewModal(props: PreviewProps) {
   );
 }
 
+export function createPreviewActions(
+  url: () => string | null,
+  openDocument: () => ReturnType<typeof iosAttachments.documentPreview>,
+) {
+  const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
+  const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
+  const sharing = () => action() === 'share' || action() === 'preview';
+  const quickLook = async (source: string) => {
+    const handle = document();
+    if (!handle || source !== url() || sharing()) return;
+    action.set('preview');
+    try {
+      await handle.present(source);
+      if (document() === handle) action.set(null);
+    } catch (cause) {
+      if (document() !== handle) return;
+      console.warn('Could not preview document', cause);
+      action.set('previewFailed');
+    }
+  };
+  effect(() => {
+    const handle = openDocument();
+    document.set(handle);
+    action.update((current) => (current === 'share' ? current : null));
+    cleanup(() => {
+      document.set(null);
+      handle?.dispose();
+    });
+  });
+  return { document, action, sharing, quickLook };
+}
+
 function PreviewBody(props: PreviewProps) {
   const info = () => props.preview.state()?.request.info;
   const replyImage = () => {
@@ -84,15 +116,17 @@ function PreviewBody(props: PreviewProps) {
   const zoomed = signal(false);
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
-  const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
-  const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
-  const sharing = () => action() === 'share' || action() === 'preview';
-  const shareFailed = () => action() === 'shareFailed';
   const drag = createAnimatedValue(0);
   const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
   };
+  const { document, action, sharing, quickLook } = createPreviewActions(url, () => {
+    const state = props.preview.state();
+    if (state?.kind !== 'ready' || image() || video()) return null;
+    return iosAttachments.documentPreview(state.request.info.mimeType, state.request.info.name);
+  });
+  const shareFailed = () => action() === 'shareFailed';
   const addToDraft = (source: string | null) => {
     if (source && source === url() && !sharing()) props.draftAction?.add();
   };
@@ -108,35 +142,12 @@ function PreviewBody(props: PreviewProps) {
       action.set(props.preview.state() === state ? 'shareFailed' : null);
     }
   };
-  const quickLook = async (source: string) => {
-    const handle = document();
-    if (!handle || source !== url() || sharing()) return;
-    action.set('preview');
-    try {
-      await handle.present(source);
-      if (document() === handle) action.set(null);
-    } catch (cause) {
-      if (document() !== handle) return;
-      console.warn('Could not preview document', cause);
-      action.set('previewFailed');
-    }
-  };
   const size = signal({ width: 0, height: 0 });
   const pageWidth = computed(() => size().width);
   effect(() => {
     pageWidth();
     url();
     zoomed.set(false);
-  });
-  effect(() => {
-    const state = props.preview.state();
-    const handle =
-      state?.kind === 'ready' && !image() && !video()
-        ? iosAttachments.documentPreview(state.request.info.mimeType, state.request.info.name)
-        : null;
-    document.set(handle);
-    action.update((current) => (current === 'share' ? current : null));
-    cleanup(() => handle?.dispose());
   });
   const content = () => (
     <If

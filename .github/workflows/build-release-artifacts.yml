@@ -189,6 +189,8 @@ jobs:
           save_v8_cache: "false"
 
   compat-gate:
+    env:
+      MAKA_BUILD_VERSION: ${{ inputs.version }}
     needs: [build-linux-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 60
