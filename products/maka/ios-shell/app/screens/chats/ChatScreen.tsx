@@ -1608,6 +1608,7 @@ export function ChatScreen(
     const initial = turn && selection.candidate(turn);
     if (turn && !initial) return;
     inputRef?.blur();
+    suggestions.focused.set(false);
     unbindComposerSend();
     closeThinking();
     composerSheet.set(null);

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, signal } from 'nsh';
+import { cleanup, Clipboard, effect, signal } from 'nsh';
 import { userMessagePreview } from '../../../../../../plugins/shared/userMessagePreview';
 import { selectOrderedExportables } from '../../../../workbench/app/messageExportSelectionCore';
 import { tr } from '../../locale';
@@ -69,6 +69,27 @@ function project({ rows }: Message, format: BodyFormat) {
   return rows[0].first.role === 'user'
     ? literalText(rows[0].text, format)
     : projectReply(rows, format);
+}
+
+async function copySelection(
+  valid: () => boolean,
+  content: (format: BodyFormat) => string | undefined,
+) {
+  if (!valid()) return false;
+  try {
+    const text = content('txt');
+    if (text === undefined) return false;
+    if (!text.trim()) {
+      showToast(tr('No text to copy.'));
+      return false;
+    }
+    await Clipboard.writeText(text);
+  } catch {
+    if (valid()) showToast(tr('Could not copy to the clipboard.'));
+    return false;
+  }
+  if (valid()) showToast(tr('Copied'));
+  return true;
 }
 
 interface Selection {
@@ -159,7 +180,7 @@ export function createMessageSelection(source: {
     if (current && !current.busy) state.set({ ...current, picked: new Map() });
   }
 
-  async function share() {
+  async function perform(action: 'copy' | 'share') {
     const current = state();
     if (!current || current.busy || !current.picked.size) return;
     const pending = { ...current, busy: true };
@@ -183,20 +204,25 @@ export function createMessageSelection(source: {
       }
       return ordered.map((turn) => picked.get(idOf(turn))!);
     };
-    const completed = await shareBodyMenu(
-      tr('Share or export selection…'),
-      () => state() === pending && pending.generation === source.generation(),
-      (format) =>
-        resolve()
-          ?.map((message) => project(message, format))
-          .filter((text) => text.trim())
-          .join('\n\n'),
-      single?.rows[0].first.role === 'assistant'
-        ? () => {
-            if (resolve()) source.previewImage(single.rows);
-          }
-        : undefined,
-    );
+    const valid = () => state() === pending && pending.generation === source.generation();
+    const content = (format: BodyFormat) =>
+      resolve()
+        ?.map((message) => project(message, format))
+        .filter((text) => text.trim())
+        .join('\n\n');
+    const completed =
+      action === 'copy'
+        ? await copySelection(valid, content)
+        : await shareBodyMenu(
+            tr('Share or export selection…'),
+            valid,
+            content,
+            single?.rows[0].first.role === 'assistant'
+              ? () => {
+                  if (resolve()) source.previewImage(single.rows);
+                }
+              : undefined,
+          );
     if (state() === pending) state.set(completed ? null : current);
   }
 
@@ -205,7 +231,8 @@ export function createMessageSelection(source: {
     enter,
     toggle,
     clear,
-    share,
+    share: () => perform('share'),
+    copy: () => perform('copy'),
     cancel: () => {
       if (!state()?.busy) reset();
     },

@@ -890,6 +890,7 @@
   "Back to preview": "プレビューに戻す",
   "Show {count} more": "さらに {count} 件を表示",
   "Could not load skills.": "スキルを読み込めませんでした。",
+  "No text to copy.": "コピーするテキストがありません。",
   "No text to share.": "共有できるテキストがありません。",
   "No skills match this search.": "この検索に一致するスキルはありません。",
   "Selected": "選択済み",

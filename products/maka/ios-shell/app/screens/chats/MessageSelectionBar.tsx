@@ -74,12 +74,15 @@ export function MessageCheckbox(props: {
 }
 
 export function MessageSelectionBar(props: { selection: Selection }) {
-  const { count, busy, clear, cancel, share } = props.selection;
+  const { count, busy, clear, cancel, copy, share } = props.selection;
   const stacked = () => windowSize().width / fontScale() < 390;
+  const label = () => tr('{count} selected', { count: count() });
   return (
     <View
       style={{
         ...glassSurfaceStyle(stacked() ? spacing.panelRadius : spacing.pillRadius),
+        paddingHorizontal: 6,
+        paddingVertical: 4,
       }}
     >
       <If when={stacked()}>
@@ -91,17 +94,10 @@ export function MessageSelectionBar(props: { selection: Selection }) {
             paddingHorizontal: 12,
           }}
         >
-          {tr('{count} selected', { count: count() })}
+          {label()}
         </Text>
       </If>
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          paddingHorizontal: 6,
-          paddingVertical: 4,
-        }}
-      >
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
         <Button accessibilityLabel={tr('Cancel')} style={target} onPress={cancel} disabled={busy()}>
           <Icon name="close" color={token('glass-foreground')} size={20} />
         </Button>
@@ -117,7 +113,7 @@ export function MessageSelectionBar(props: { selection: Selection }) {
               textOverflow: 'ellipsis',
             }}
           >
-            {tr('{count} selected', { count: count() })}
+            {label()}
           </Text>
         </If>
         <Button
@@ -125,6 +121,7 @@ export function MessageSelectionBar(props: { selection: Selection }) {
           onPress={clear}
           disabled={busy() || !count()}
           style={{
+            flexShrink: 1,
             minHeight: 44,
             minWidth: 44,
             justifyContent: 'center',
@@ -132,9 +129,24 @@ export function MessageSelectionBar(props: { selection: Selection }) {
             paddingHorizontal: 6,
           }}
         >
-          <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
+          <Text
+            style={{
+              ...type.subheadlineMedium,
+              color: token('glass-accent'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
             {tr('Clear')}
           </Text>
+        </Button>
+        <Button
+          accessibilityLabel={tr('Copy')}
+          style={target}
+          disabled={busy() || !count()}
+          onPress={() => void copy()}
+        >
+          <Icon name="copy" color={token('glass-accent')} size={21} />
         </Button>
         <Button
           accessibilityLabel={tr('Share or export selection…')}
