@@ -76,7 +76,7 @@ export function createWhatsNewController(options?: {
   const bannerVisible = (): boolean => {
     if (isTerminal() || !updater.supported) return false;
     if (!settled() || panelOpen() || dismissedLocally() || updater.isInstalling()) return false;
-    return snapshot()?.shouldPresent === true;
+    return snapshot()?.shouldPresent === true && Boolean(notes());
   };
 
   const ensureNotesLoaded = () => {

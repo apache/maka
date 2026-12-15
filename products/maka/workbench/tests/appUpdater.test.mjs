@@ -529,6 +529,46 @@ test('sameSnapshot tracks available highlights and releaseUrl changes without re
   );
   assert.equal(sameSnapshot(normalizedLocalized, changedWhatsNewLocalized), false);
 
+  // Empty highlightsLocalized is consistently omitted on both available and whatsNew.
+  const emptyLocalized = normalizeSnapshot(
+    makeSnapshot({
+      status: 'available',
+      available: {
+        version: '0.4.0',
+        url: 'https://example.invalid/maka-0.4.0.tar.gz',
+        highlightsLocalized: { 'zh-CN': '   ' },
+      },
+      whatsNew: {
+        currentVersion: '0.4.0',
+        shouldPresent: true,
+        notes: '- English only',
+        highlightsLocalized: {},
+        releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+      },
+    }),
+  );
+  assert.equal('highlightsLocalized' in emptyLocalized.available, false);
+  assert.equal('highlightsLocalized' in emptyLocalized.whatsNew, false);
+
+  // sameLocalizedMap uses Object.hasOwn so prototype property names cannot match falsely.
+  const protoKeySnap = makeSnapshot({
+    status: 'available',
+    available: {
+      version: '0.4.0',
+      url: 'https://example.invalid/maka-0.4.0.tar.gz',
+      highlightsLocalized: { toString: '- custom' },
+    },
+  });
+  const normalKeySnap = makeSnapshot({
+    status: 'available',
+    available: {
+      version: '0.4.0',
+      url: 'https://example.invalid/maka-0.4.0.tar.gz',
+      highlightsLocalized: { 'zh-CN': '- 中文' },
+    },
+  });
+  assert.equal(sameSnapshot(protoKeySnap, normalKeySnap), false);
+
   // Legacy payload omitting highlights, highlightsLocalized, and releaseUrl remains equal to itself.
   const legacy = makeSnapshot({ status: 'available' });
   assert.equal(sameSnapshot(legacy, makeSnapshot({ status: 'available' })), true);

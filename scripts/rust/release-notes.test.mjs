@@ -569,6 +569,8 @@ test('formatLocalizedHighlights and sanitizeLocalizedHighlights enforce byte cap
   assert.deepEqual(
     sanitizeLocalizedHighlights({
       zh_cn: '- 简体亮点\u0000',
+      'zh_CN.UTF-8': '- rejected posix',
+      'de_DE@euro': '- rejected modifier',
       __proto__: '- polluted',
       constructor: '- polluted',
       'zh-TW': '- 繁體亮點',
@@ -577,6 +579,15 @@ test('formatLocalizedHighlights and sanitizeLocalizedHighlights enforce byte cap
       'zh-CN': '- 简体亮点',
       'zh-TW': '- 繁體亮點',
     },
+  );
+
+  // Fence pairing respects fence character and length so ~~~ inside ``` never closes early.
+  const nestedFence = ['### 更新亮点', '```md', '~~~', '## Downloads', '```', '## Downloads'].join(
+    '\n',
+  );
+  assert.equal(
+    formatLocalizedHighlights(nestedFence, 'zh-CN'),
+    ['### 更新亮点', '```md', '~~~', '## Downloads', '```', '### Downloads'].join('\n'),
   );
 });
 

@@ -114,6 +114,13 @@ pub(crate) struct Snapshot {
     pub whats_new: Option<WhatsNewSnapshot>,
 }
 
+struct CacheableReleaseNotes {
+    version: String,
+    highlights: Option<String>,
+    highlights_localized: Option<BTreeMap<String, String>>,
+    release_url: String,
+}
+
 struct ActiveCountdown {
     generation: u64,
     version: String,
@@ -626,10 +633,10 @@ impl Controller {
         Ok(snapshot)
     }
 
-    fn spawn_cache_available_notes(self: &Arc<Self>, available: &AvailableUpdate) {
-        if self.info.channel == Channel::Dev {
-            return;
-        }
+    fn extract_cacheable_available_notes(
+        &self,
+        available: &AvailableUpdate,
+    ) -> Option<CacheableReleaseNotes> {
         let highlights = available
             .highlights
             .as_deref()
@@ -639,21 +646,34 @@ impl Controller {
             .as_ref()
             .and_then(maka_updater::sanitize_highlights_localized);
         if highlights.is_none() && highlights_localized.is_none() {
+            return None;
+        }
+        let release_url = available.release_url.clone().unwrap_or_else(|| {
+            maka_updater::release_page_url(&self.info, Some(&available.version))
+        });
+        Some(CacheableReleaseNotes {
+            version: available.version.clone(),
+            highlights,
+            highlights_localized,
+            release_url,
+        })
+    }
+
+    fn spawn_cache_available_notes(self: &Arc<Self>, available: &AvailableUpdate) {
+        if self.info.channel == Channel::Dev {
             return;
         }
-        let version = available.version.clone();
-        let release_url = available
-            .release_url
-            .clone()
-            .unwrap_or_else(|| maka_updater::release_page_url(&self.info, Some(&version)));
+        let Some(notes) = self.extract_cacheable_available_notes(available) else {
+            return;
+        };
         let controller = Arc::clone(self);
         self.runtime.spawn(async move {
             let _ = controller
                 .cache_release_notes(
-                    &version,
-                    highlights.as_deref().unwrap_or(""),
-                    highlights_localized.as_ref(),
-                    Some(&release_url),
+                    &notes.version,
+                    notes.highlights.as_deref().unwrap_or(""),
+                    notes.highlights_localized.as_ref(),
+                    Some(&notes.release_url),
                 )
                 .await;
         });
@@ -665,36 +685,19 @@ impl Controller {
         }
         let pending = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.snapshot.available.as_ref().and_then(|available| {
-                let highlights = available
-                    .highlights
-                    .as_deref()
-                    .and_then(maka_updater::truncate_release_notes);
-                let highlights_localized = available
-                    .highlights_localized
-                    .as_ref()
-                    .and_then(maka_updater::sanitize_highlights_localized);
-                if highlights.is_none() && highlights_localized.is_none() {
-                    return None;
-                }
-                let release_url = available.release_url.clone().unwrap_or_else(|| {
-                    maka_updater::release_page_url(&self.info, Some(&available.version))
-                });
-                Some((
-                    available.version.clone(),
-                    highlights,
-                    highlights_localized,
-                    release_url,
-                ))
-            })
+            guard
+                .snapshot
+                .available
+                .as_ref()
+                .and_then(|available| self.extract_cacheable_available_notes(available))
         };
-        if let Some((version, highlights, highlights_localized, release_url)) = pending {
+        if let Some(notes) = pending {
             let _ = self
                 .cache_release_notes(
-                    &version,
-                    highlights.as_deref().unwrap_or(""),
-                    highlights_localized.as_ref(),
-                    Some(&release_url),
+                    &notes.version,
+                    notes.highlights.as_deref().unwrap_or(""),
+                    notes.highlights_localized.as_ref(),
+                    Some(&notes.release_url),
                 )
                 .await;
         }

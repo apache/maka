@@ -193,13 +193,17 @@ function normalizeAvailableUpdate(
 ): AvailableUpdate | null | undefined {
   if (!value || typeof value !== 'object') return value;
   const highlightsLocalized = normalizeHighlightsLocalized(value.highlightsLocalized);
-  if (highlightsLocalized === null && value.highlightsLocalized === undefined) {
+  if (highlightsLocalized) {
+    return {
+      ...value,
+      highlightsLocalized,
+    };
+  }
+  if (!Object.hasOwn(value, 'highlightsLocalized')) {
     return value;
   }
-  return {
-    ...value,
-    highlightsLocalized,
-  };
+  const { highlightsLocalized: _omitted, ...rest } = value;
+  return rest;
 }
 
 export function normalizeWhatsNew(value: unknown, currentVersion: string): WhatsNewSnapshot | null {
@@ -247,7 +251,7 @@ function sameLocalizedMap(
   const keysB = Object.keys(nb);
   if (keysA.length !== keysB.length) return false;
   for (const key of keysA) {
-    if (na[key] !== nb[key]) return false;
+    if (!Object.hasOwn(nb, key) || na[key] !== nb[key]) return false;
   }
   return true;
 }

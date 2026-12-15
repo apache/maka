@@ -17,7 +17,11 @@
  * under the License.
  */
 
-import { negotiateLocale, normalizeLocaleTag } from '../../../../packages/plugin-sdk/src/i18n.ts';
+import {
+  negotiateLocale,
+  normalizeLocaleTag,
+  SUPPORTED_LOCALES,
+} from '../../../../packages/plugin-sdk/src/i18n.ts';
 
 const INLINE_CODE_RE = /\x60([^\x60]+)\x60/g;
 const CODE_FENCE = '\x60\x60\x60';
@@ -103,10 +107,14 @@ function lookupLocalizedEntry(
   return null;
 }
 
+const SECONDARY_FALLBACKS_BY_LOCALE = new Map(
+  SUPPORTED_LOCALES.map((entry) => [entry.tag, entry.fallbacks.filter((tag) => tag !== 'en')]),
+);
+
 /**
  * Selects the localized release highlights matching `locale` (negotiated via
- * `@maka-agent/plugin-sdk`'s `negotiateLocale`), falling back to `fallback`
- * (English `highlights`) whenever no matching translation is present.
+ * `@maka-agent/plugin-sdk`'s `negotiateLocale`), falling back through the
+ * locale's non-English fallback chain before defaulting to `fallback` (English `highlights`).
  */
 export function resolveLocalizedHighlights(
   fallback: string | null | undefined,
@@ -118,9 +126,9 @@ export function resolveLocalizedHighlights(
     const negotiated = negotiateLocale(locale);
     const matched = lookupLocalizedEntry(highlightsLocalized, negotiated);
     if (matched) return matched;
-    if (negotiated === 'zh-HK') {
-      const traditional = lookupLocalizedEntry(highlightsLocalized, 'zh-TW');
-      if (traditional) return traditional;
+    for (const fallbackTag of SECONDARY_FALLBACKS_BY_LOCALE.get(negotiated) ?? []) {
+      const fallbackMatch = lookupLocalizedEntry(highlightsLocalized, fallbackTag);
+      if (fallbackMatch) return fallbackMatch;
     }
   }
   return trimmedFallback;

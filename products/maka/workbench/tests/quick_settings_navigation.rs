@@ -1076,6 +1076,36 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
 }
 
 #[test]
+fn whats_new_banner_requires_resolved_notes_for_active_locale_while_manual_open_falls_back() {
+    let mut app = fixture_app("tests/fixtures/whats-new.tsx");
+    app.wait_for("text:bannerVisible:true").unwrap();
+
+    // Switch snapshot to zh-CN-only highlights (no English notes): English UI suppresses auto banner.
+    app.press("role:button[Use Zh-Only Notes]").unwrap();
+    app.wait_for("text:bannerVisible:false").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    // Switching UI locale to zh-CN resolves the localized highlights and presents the banner.
+    app.press("role:button[Locale zh-CN]").unwrap();
+    app.wait_for("text:bannerVisible:true").unwrap();
+    app.wait_for("text:仅中文更新亮点").unwrap();
+
+    // Switching back to English hides the auto banner again, while manual What's New still opens with GitHub fallback copy.
+    app.press("role:button[Locale en]").unwrap();
+    app.wait_for("text:bannerVisible:false").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:What's New in 0.4.0").unwrap();
+    app.wait_for(
+        "text:Updated to 0.4.0. Open the full release notes on GitHub to view every change.",
+    )
+    .unwrap();
+    app.wait_for("role:button[Full release notes]").unwrap();
+    app.press("role:button[Done]").unwrap();
+}
+
+#[test]
 fn whats_new_dismiss_and_terminal_stay_quiet() {
     // Direct dismissal on desktop persists immediately.
     let mut desktop = fixture_app("tests/fixtures/whats-new.tsx");

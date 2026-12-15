@@ -164,7 +164,9 @@ impl BuildInfo {
 pub const MAX_RELEASE_NOTES_BYTES: usize = 32 * 1024;
 /// Upper bound on localized highlight entries accepted from an update manifest or local cache.
 pub const MAX_LOCALIZED_HIGHLIGHTS_ENTRIES: usize = 16;
-const MAX_LOCALE_TAG_LEN: usize = 35;
+// Bounded total manifest / GitHub Release API read cap; localized manifests must stay within
+// this envelope (note: 16 entries x 32 KiB worst-case exceeds 256 KiB, so oversized manifests
+// fail closed at the bounded stream cap rather than allocating unbounded memory).
 const MAX_RELEASE_API_BYTES: usize = 256 * 1024;
 
 /// Update offered for this machine and channel.
@@ -322,57 +324,20 @@ pub fn truncate_release_notes(raw: &str) -> Option<String> {
     (!sliced.is_empty()).then(|| sliced.to_owned())
 }
 
-/// Normalizes a BCP 47 locale tag into canonical casing (matching `@maka-agent/plugin-sdk`).
+/// Normalizes a BCP 47 locale tag via `maka-i18n`, rejecting POSIX `.charset`/`@modifier` suffixes.
 pub fn normalize_locale_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_LOCALE_TAG_LEN || !trimmed.is_ascii() {
+    if trimmed.contains(['.', '@']) {
         return None;
     }
-    let replaced = trimmed.replace('_', "-");
-    let mut parts = replaced.split('-');
-    let first = parts.next()?;
-    if !(2..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    let mut out = vec![first.to_ascii_lowercase()];
-    let mut in_extension = false;
-    for (idx, part) in parts.enumerate() {
-        if part.is_empty() || part.len() > 8 || !part.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return None;
-        }
-        if part.len() == 1 {
-            in_extension = true;
-            out.push(part.to_ascii_lowercase());
-        } else if in_extension {
-            out.push(part.to_ascii_lowercase());
-        } else if idx == 0 && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
-            let mut chars = part.chars();
-            let mut title = String::with_capacity(4);
-            if let Some(ch) = chars.next() {
-                title.push(ch.to_ascii_uppercase());
-            }
-            for ch in chars {
-                title.push(ch.to_ascii_lowercase());
-            }
-            out.push(title);
-        } else if (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
-            || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
-        {
-            out.push(part.to_ascii_uppercase());
-        } else {
-            out.push(part.to_ascii_lowercase());
-        }
-    }
-    Some(out.join("-"))
+    maka_i18n::normalize_bcp47(trimmed)
 }
 
-/// Sanitizes an optional localized highlights map: validates/normalizes BCP 47 keys,
-/// bounds each entry to `MAX_RELEASE_NOTES_BYTES`, and caps entry count.
-pub fn sanitize_highlights_localized(
-    raw: &BTreeMap<String, String>,
+fn sanitize_localized_pairs<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> Option<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    for (key, value) in raw {
+    for (key, value) in pairs {
         let Some(locale) = normalize_locale_tag(key) else {
             continue;
         };
@@ -387,25 +352,20 @@ pub fn sanitize_highlights_localized(
     (!out.is_empty()).then_some(out)
 }
 
+/// Sanitizes an optional localized highlights map: validates/normalizes BCP 47 keys,
+/// bounds each entry to `MAX_RELEASE_NOTES_BYTES`, and caps entry count.
+pub fn sanitize_highlights_localized(
+    raw: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    sanitize_localized_pairs(raw.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
 fn parse_highlights_localized_value(value: &serde_json::Value) -> Option<BTreeMap<String, String>> {
     let map = value.as_object()?;
-    let mut out = BTreeMap::new();
-    for (key, entry) in map {
-        let Some(text) = entry.as_str() else {
-            continue;
-        };
-        let Some(locale) = normalize_locale_tag(key) else {
-            continue;
-        };
-        let Some(cleaned) = truncate_release_notes(text) else {
-            continue;
-        };
-        if out.len() >= MAX_LOCALIZED_HIGHLIGHTS_ENTRIES && !out.contains_key(&locale) {
-            continue;
-        }
-        out.insert(locale, cleaned);
-    }
-    (!out.is_empty()).then_some(out)
+    sanitize_localized_pairs(
+        map.iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.as_str(), s))),
+    )
 }
 
 fn is_valid_github_repo(repo: &str) -> bool {
@@ -2233,6 +2193,45 @@ mod tests {
             parsed.url.as_deref(),
             Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating")
         );
+    }
+
+    #[test]
+    fn sanitize_highlights_localized_caps_entry_count_and_truncates_oversized_utf8() {
+        let mut many = BTreeMap::new();
+        for i in 0..(MAX_LOCALIZED_HIGHLIGHTS_ENTRIES + 5) {
+            let tag = format!("en-{}", 100 + i);
+            many.insert(tag, format!("- Item {i}"));
+        }
+        // POSIX charset/modifier suffixes are rejected as manifest locale keys.
+        many.insert("zh_CN.UTF-8".into(), "- rejected posix".into());
+        many.insert("de_DE@euro".into(), "- rejected modifier".into());
+
+        let sanitized = sanitize_highlights_localized(&many).expect("sanitized");
+        assert_eq!(sanitized.len(), MAX_LOCALIZED_HIGHLIGHTS_ENTRIES);
+        assert!(!sanitized.contains_key("zh-CN"));
+        assert!(!sanitized.contains_key("de-DE"));
+
+        // >32 KiB multi-byte Chinese highlights truncate cleanly on a UTF-8 char boundary without panic.
+        let oversized_zh = "你".repeat(MAX_RELEASE_NOTES_BYTES);
+        let payload = serde_json::json!({
+            "version": "0.4.0",
+            "highlightsLocalized": {
+                "zh-CN": oversized_zh,
+            },
+        });
+        let bytes = serde_json::to_vec(&payload).expect("serialize payload");
+        match parse_manifest_highlights(&bytes, "0.4.0", Some("apache/maka")) {
+            ManifestHighlightsLookup::Matched {
+                highlights_localized: Some(map),
+                ..
+            } => {
+                let truncated = map.get("zh-CN").expect("zh-CN entry");
+                assert!(truncated.len() <= MAX_RELEASE_NOTES_BYTES);
+                assert!(!truncated.is_empty());
+                assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+            }
+            other => panic!("expected matched localized highlights, got {other:?}"),
+        }
     }
 
     #[test]

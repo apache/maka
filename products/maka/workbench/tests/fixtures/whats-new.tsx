@@ -155,14 +155,40 @@ function Fixture() {
         <Text>{`dismissed:${dismissedCount()}`}</Text>
         <Text>{`stateCalls:${stateCalls()}`}</Text>
         <Text>{`mode:${mode()}`}</Text>
+        <Text>{`bannerVisible:${controller.bannerVisible()}`}</Text>
         <Button accessibilityLabel="Manual What's New" onPress={controller.openManual}>
           <Text>Manual What&apos;s New</Text>
+        </Button>
+        <Button accessibilityLabel="Locale en" onPress={() => uiLocale.set('en')}>
+          <Text>Locale en</Text>
         </Button>
         <Button accessibilityLabel="Locale zh-CN" onPress={() => uiLocale.set('zh-CN')}>
           <Text>Locale zh-CN</Text>
         </Button>
         <Button accessibilityLabel="Locale ja" onPress={() => uiLocale.set('ja')}>
           <Text>Locale ja</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Use Zh-Only Notes"
+          onPress={() => {
+            const snap = currentSnapshot();
+            if (!snap.whatsNew) return;
+            const next: UpdaterSnapshot = {
+              ...snap,
+              whatsNew: {
+                ...snap.whatsNew,
+                shouldPresent: true,
+                notes: null,
+                highlightsLocalized: {
+                  'zh-CN': '### 更新亮点\n\n- 仅中文更新亮点',
+                },
+              },
+            };
+            currentSnapshot.set(next);
+            void updater.loadReleaseNotes();
+          }}
+        >
+          <Text>Use Zh-Only Notes</Text>
         </Button>
         <Button
           accessibilityLabel="Toggle Sidebar"
