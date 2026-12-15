@@ -2153,13 +2153,15 @@ mod hit_regressions {
     use super::*;
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn font_features_change_measured_width_and_cache_key() {
         let engine = CoreTextEngine::default();
-        engine
-            .register_font(include_bytes!(
-                "../../../examples/gallery/fonts/Pacifico-Regular.ttf"
-            ))
-            .unwrap();
+        let font = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+        )
+        .expect("OFL font fixture");
+        engine.register_font(&font).unwrap();
         let width = |features| {
             let mut text = AttributedText::default();
             text.push(

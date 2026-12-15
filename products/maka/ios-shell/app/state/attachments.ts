@@ -18,7 +18,9 @@
  */
 
 import {
+  batch,
   cleanup,
+  computed,
   effect,
   host,
   LayoutAnimation,
@@ -56,7 +58,7 @@ export const isVideo = (mimeType: string) => mimeType.startsWith('video/');
 export type AttachmentInfo = Pick<AgentAttachment, 'name' | 'mimeType' | 'bytes'>;
 export type ReadyAttachment = AttachmentInfo & { id: string };
 export type PickerKind = 'photos' | 'camera' | 'files' | 'scan';
-type Local = { url: string; picker?: PickerKind };
+type Local = { url: string; picker?: PickerKind | 'drop' };
 type ReplyImage = {
   rootId: string;
   sessionId: string;
@@ -72,6 +74,14 @@ type Entry = {
   replyImageId?: string;
   video?: { duration: number; thumbnail: string };
 };
+type LocalEntry = Entry & { local: Local };
+export type DropReview = {
+  entries: readonly LocalEntry[];
+  confirm: () => void;
+  cancel: () => void;
+};
+type DroppedFile = { file: File | null; name: string; status: 'read' | 'tooLarge' };
+
 export type DraftAttachment = Entry &
   (
     | { kind: 'preparing' | 'encodeFailed'; media: MediaPick; picker: PickerKind }
@@ -200,7 +210,8 @@ host.on('ios.attachmentProgress', (data) => {
   patchAttempt(attemptId, (item) => ({ ...item, phase }));
 });
 
-function replacement(picker?: PickerKind) {
+function replacement(picker: Local['picker']) {
+  if (picker === 'drop') return { action: 'pick' as const, picker: 'files' as const };
   return picker && picker !== 'camera'
     ? { action: 'pick' as const, picker }
     : { action: 'remove' as const };
@@ -323,39 +334,42 @@ export function createAttachmentComposer(
     );
   });
   let lease: object | undefined;
+  function detach() {
+    untracked(() =>
+      update(owner, (items) =>
+        items.map((item) => {
+          if ('media' in item) {
+            // A camera capture has no other copy in Photos. Its owner is the
+            // conversation draft, not this screen's connection lease.
+            if (item.picker === 'camera') return item;
+            item.media.dispose();
+            return {
+              key: item.key,
+              info: item.info,
+              kind: 'failed',
+              reason: 'not_submitted',
+              action: 'pick',
+              picker: item.picker,
+            };
+          }
+          if (item.kind === 'uploading') iosAttachments.cancelBeforeConfirm(item.attempt);
+          if (item.kind !== 'ready' && item.local?.picker === 'camera') return item;
+          if (item.local) URL.revokeObjectURL(item.local.url);
+          if (item.kind === 'failed' && item.action === 'retry') {
+            return { ...item, ...replacement(item.local?.picker), local: undefined };
+          }
+          return item.local ? { ...item, local: undefined } : item;
+        }),
+      ),
+    );
+  }
   effect(() => {
     if (!active() || generation() === undefined) return;
     lease = {};
     cleanup(() => {
       lease = undefined;
       if (untracked(picking) === 'scan') iosAttachments.cancelScan();
-      untracked(() =>
-        update(owner, (items) =>
-          items.map((item) => {
-            if ('media' in item) {
-              // A camera capture has no other copy in Photos. Its owner is the
-              // conversation draft, not this screen's connection lease.
-              if (item.picker === 'camera') return item;
-              item.media.dispose();
-              return {
-                key: item.key,
-                info: item.info,
-                kind: 'failed',
-                reason: 'not_submitted',
-                action: 'pick',
-                picker: item.picker,
-              };
-            }
-            if (item.kind === 'uploading') iosAttachments.cancelBeforeConfirm(item.attempt);
-            if (item.kind !== 'ready' && item.local?.picker === 'camera') return item;
-            if (item.local) URL.revokeObjectURL(item.local.url);
-            if (item.kind === 'failed' && item.action === 'retry') {
-              return { ...item, ...replacement(item.local?.picker), local: undefined };
-            }
-            return item.local ? { ...item, local: undefined } : item;
-          }),
-        ),
-      );
+      detach();
     });
   });
   const items = () => draftAttachments(owner);
@@ -379,7 +393,7 @@ export function createAttachmentComposer(
       );
     }
   });
-  const begin = (entry: Entry & { local: Local }, bound: number, replace?: number) => {
+  const begin = (entry: LocalEntry, bound: number, replace?: number) => {
     const item = {
       ...entry,
       kind: 'uploading' as const,
@@ -392,6 +406,95 @@ export function createAttachmentComposer(
     });
     void upload(owner, rootId, sessionId, bound, item);
   };
+  function dropTarget(editable: Accessor<boolean>) {
+    const offered = signal(0);
+    const review = signal<DropReview | null>(null);
+    // A late camera capture stays in its draft even if another edit filled it.
+    const slots = () => Math.max(0, attachmentLimit - items().length);
+    const bound = computed(() =>
+      active() && lifecycle() === 'active' && !picking() && editable() ? generation() : undefined,
+    );
+    const listening = () => bound() !== undefined && !review();
+    const hovering = () => offered() > 0 && offered() <= slots();
+    const leave = () => offered.set(0);
+    const limitNotice = () =>
+      showToast(tr('Remaining attachment slots: {count}', { count: slots() }));
+    effect(() => {
+      bound();
+      return () => {
+        leave();
+        untracked(review)?.cancel();
+      };
+    });
+
+    effect(() => {
+      if (offered() && listening() && offered() > slots()) limitNotice();
+    });
+    const enter = ({ mimeTypes }: { mimeTypes: string[] }) => {
+      if (!listening()) return;
+      offered.set(mimeTypes.length);
+    };
+    const receive = ({ files }: { files: DroppedFile[] }) => {
+      leave();
+      const connection = bound();
+      const dropLease = lease;
+      if (connection === undefined || review() || !dropLease) return;
+      if (!files.length) return showToast(tr('Could not read the dropped files.'));
+      if (files.length > slots()) return limitNotice();
+      const accepted: File[] = [];
+      for (const { file, name, status } of files) {
+        if (status === 'tooLarge' || !file || file.size > maxBytes) {
+          showToast(tr('{name} exceeds 16 MiB', { name }));
+          return;
+        }
+        accepted.push(file);
+      }
+      const entries: LocalEntry[] = [];
+      const release = () => {
+        for (const entry of entries) URL.revokeObjectURL(entry.local.url);
+      };
+      try {
+        for (const file of accepted) {
+          entries.push({
+            key: ++nextKey,
+            info: { name: file.name, mimeType: file.type, bytes: file.size },
+            local: { picker: 'drop', url: URL.createObjectURL(file) },
+          });
+        }
+      } catch (cause) {
+        release();
+        console.warn('Could not stage dropped attachments', cause);
+        return showToast(tr('Could not read the dropped files.'));
+      }
+
+      // Until confirm takes this exact batch, no draft or Host call owns its URLs.
+      const take = () => {
+        if (review() !== pending) return false;
+        review.set(null);
+        return true;
+      };
+      const pending: DropReview = {
+        entries,
+        cancel: () => {
+          if (take()) release();
+        },
+        confirm: () =>
+          batch(() => {
+            if (!take()) return;
+            if (bound() !== connection || lease !== dropLease) return release();
+            if (entries.length > slots()) {
+              release();
+              return limitNotice();
+            }
+            animateAttachmentChange();
+            for (const entry of entries) begin(entry, connection);
+          }),
+      };
+      review.set(pending);
+    };
+    return { listening, slots, hovering, enter, leave, receive, review };
+  }
+
   const prepare = async (
     entry: Extract<DraftAttachment, { kind: 'preparing' | 'encodeFailed' }>,
     bound: number,
@@ -555,6 +658,7 @@ export function createAttachmentComposer(
   };
   return {
     items,
+    dropTarget,
     scanAvailable,
     picking: () => picking() !== null,
     replyImageIssue,

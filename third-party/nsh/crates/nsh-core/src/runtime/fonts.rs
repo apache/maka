@@ -118,8 +118,13 @@ mod tests {
         text::{ApproxTextEngine, woff},
     };
 
-    const PACIFICO_WOFF2: &[u8] =
-        include_bytes!("../../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2");
+    fn pacifico_woff2() -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2"),
+        )
+        .expect("Pacifico-Regular.woff2 fixture")
+    }
 
     thread_local! {
         /// How often the core asked this thread's platform for the WOFF
@@ -201,11 +206,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_woff2_url_asks_for_the_decoder_before_its_bytes_arrive() {
+        let pacifico_woff2 = pacifico_woff2();
         let (mut c, fetches) = register_font_url("https://fonts.example/Pacifico.woff2?v=2#x");
         // Asked as the download starts, ahead of the font's bytes.
         assert_eq!(asked(), 1);
-        answer(&mut c, fetches[0], 200, PACIFICO_WOFF2);
+        answer(&mut c, fetches[0], 200, &pacifico_woff2);
         // The font arrived before the decoder: it waits for the request
         // made ahead, and asks for nothing more.
         assert_eq!(asked(), 1);
@@ -226,13 +233,15 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_woff2_url_whose_decoder_came_first_registers_at_once() {
+        let pacifico_woff2 = pacifico_woff2();
         let (mut c, fetches) = register_font_url("asset:/fonts/Pacifico.WOFF2");
         assert_eq!(asked(), 1);
         // The decoder came before the font: no font waited for it.
         woff::set_decoder(woff::decode);
         assert!(!woff::take_request());
-        answer(&mut c, fetches[0], 200, PACIFICO_WOFF2);
+        answer(&mut c, fetches[0], 200, &pacifico_woff2);
         assert_eq!(
             settled(&mut c),
             Some(Ok(Some(serde_json::json!({ "family": "Pacifico" }))))
@@ -285,12 +294,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_decoder_asked_for_ahead_that_does_not_load_is_asked_for_again_by_the_font() {
+        let pacifico_woff2 = pacifico_woff2();
         let (mut c, fetches) = register_font_url("https://fonts.example/Pacifico.woff2");
         assert_eq!(asked(), 1);
         // The page answered without running the gate, before the font came.
         assert!(!woff::take_request());
-        answer(&mut c, fetches[0], 200, PACIFICO_WOFF2);
+        answer(&mut c, fetches[0], 200, &pacifico_woff2);
         // The font needs the decoder and asks for it, as without the hint.
         assert_eq!(asked(), 2);
         assert_eq!(settled(&mut c), None);
@@ -306,13 +317,15 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn woff2_urls_downloading_at_once_share_one_request() {
+        let pacifico_woff2 = pacifico_woff2();
         // The request is the runtime's (one per thread), whichever core asks.
         let (mut c, first) = register_font_url("https://fonts.example/Pacifico.woff2");
         let (mut d, second) = register_font_url_in("https://fonts.example/Other.woff2");
         assert_eq!(asked(), 1);
-        answer(&mut c, first[0], 200, PACIFICO_WOFF2);
-        answer(&mut d, second[0], 200, PACIFICO_WOFF2);
+        answer(&mut c, first[0], 200, &pacifico_woff2);
+        answer(&mut d, second[0], 200, &pacifico_woff2);
         assert_eq!(asked(), 1);
         woff::set_decoder(woff::decode);
         assert!(woff::take_request());
@@ -328,10 +341,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_font_waiting_for_a_decoder_asked_for_ahead_that_does_not_load_is_refused() {
+        let pacifico_woff2 = pacifico_woff2();
         let (mut c, fetches) = register_font_url("https://fonts.example/Pacifico.woff2");
         assert_eq!(asked(), 1);
-        answer(&mut c, fetches[0], 200, PACIFICO_WOFF2);
+        answer(&mut c, fetches[0], 200, &pacifico_woff2);
         assert_eq!(settled(&mut c), None);
         // The page answered without running the gate.
         assert!(woff::take_request());

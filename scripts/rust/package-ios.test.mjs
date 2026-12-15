@@ -264,6 +264,12 @@ test('ditto stages a standard Payload archive and a portable SHA-256 file', {
     await rm(ipa);
     await writeFile(join(app, 'LICENSE'), 'license fixture');
     await writeFile(join(app, 'NOTICE'), 'notice fixture');
+    await assert.rejects(
+      archiveIpa(payload, ipa),
+      /IPA missing Payload\/Maka\.app\/katex\.LICENSE\.txt/,
+    );
+    await rm(ipa);
+    await writeFile(join(app, 'katex.LICENSE.txt'), 'katex license fixture');
     await archiveIpa(payload, ipa);
     validateIpa(ipa);
     const entries = execFileSync('unzip', ['-Z1', ipa], { encoding: 'utf8' }).trim().split('\n');
@@ -273,6 +279,7 @@ test('ditto stages a standard Payload archive and a portable SHA-256 file', {
       'Payload/Maka.app/Info.plist',
       'Payload/Maka.app/LICENSE',
       'Payload/Maka.app/NOTICE',
+      'Payload/Maka.app/katex.LICENSE.txt',
       'Payload/Maka.app/maka-ios-shell',
     ]);
     const digest = createHash('sha256')
