@@ -448,3 +448,36 @@ test('whatsNew snapshot tracks dismissWhatsNew and loadReleaseNotes via updater 
   assert.equal(devUpdater.whatsNew(), null);
   offDev();
 });
+
+test('sameSnapshot tracks available highlights and releaseUrl changes without regressing legacy payloads', () => {
+  const base = makeSnapshot({
+    status: 'available',
+    available: {
+      version: '0.4.0',
+      url: 'https://example.invalid/maka-0.4.0.tar.gz',
+      size: 1024,
+      highlights: '- Faster startup',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+    },
+  });
+  assert.equal(sameSnapshot(base, makeSnapshot({ ...base })), true);
+
+  const changedHighlights = makeSnapshot({
+    ...base,
+    available: { ...base.available, highlights: '- Faster startup\n- PDF preview' },
+  });
+  assert.equal(sameSnapshot(base, changedHighlights), false);
+
+  const changedReleaseUrl = makeSnapshot({
+    ...base,
+    available: {
+      ...base.available,
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.1-incubating',
+    },
+  });
+  assert.equal(sameSnapshot(base, changedReleaseUrl), false);
+
+  // Legacy payload omitting highlights and releaseUrl remains equal to itself.
+  const legacy = makeSnapshot({ status: 'available' });
+  assert.equal(sameSnapshot(legacy, makeSnapshot({ status: 'available' })), true);
+});

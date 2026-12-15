@@ -71,7 +71,6 @@ import { QuickLauncher } from './QuickLauncher';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
-import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
   createHostQuickToolsDeployment,
@@ -81,8 +80,8 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { registerTrayActions } from './trayMenuPreferences';
-import logo from './assets/maka.png';
+import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
+import brandMark from './assets/tray-bold.svg';
 import {
   controlsLeft,
   controlsRight,
@@ -2319,7 +2318,10 @@ function App(
       shell.openSettings(undefined, 'system-permissions');
     }),
   );
-  let trayLauncherControls: { toggle(): void; launch(key: string): void } | null = null;
+  let trayLauncherControls: {
+    toggle(options?: TrayLauncherToggleOptions): void;
+    launch(key: string): void;
+  } | null = null;
   const runTrayActionLeavingSettings = (action: () => void) => {
     if (!alive || blocked()) return;
     if (!settingsOpened()) {
@@ -2344,8 +2346,8 @@ function App(
       newConversation: () => {
         runTrayActionLeavingSettings(() => newConversationOn(localRootId));
       },
-      toggleLauncher: () => {
-        trayLauncherControls?.toggle();
+      toggleLauncher: (options) => {
+        trayLauncherControls?.toggle(options);
       },
       openMakaBot: () => {
         runTrayActionLeavingSettings(() => openBotOn(localRootId));
@@ -2793,27 +2795,25 @@ function App(
             flexShrink: 0,
             flexDirection: 'row',
             alignItems: 'center',
-            paddingLeft: topChromeEdgePadding(controlsLeft(true)),
+            // Align the 18 px brand mark center (19 + 9) with sidebar row icon centers (12 + 8 + 8).
+            paddingLeft: topChromeEdgePadding(controlsLeft(true), 19),
             paddingRight: topChromeEdgePadding(controlsRight(true)),
             gap: 8,
             backgroundColor: C.chrome,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <Image
-              src={appIcons.preview() ?? logo}
-              style={[{ width: 18, height: 18 }, { objectFit: 'contain' }]}
-            />
-            <Text
-              style={{
-                fontSize: fontSizes.caption,
-                fontWeight: fontWeights.semibold,
-                color: C.text,
-              }}
-            >
-              Maka
-            </Text>
-          </View>
+          <Image
+            accessibilityElementsHidden
+            src={brandMark}
+            style={{
+              width: 18,
+              height: 18,
+              objectFit: 'contain',
+              flexShrink: 0,
+              pointerEvents: 'none',
+              tintColor: C.text,
+            }}
+          />
           <If when={!settingsOpened()}>
             <SidebarToggle
               expanded={topChromeSidebar.shown()}
