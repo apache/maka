@@ -18,12 +18,25 @@
  */
 
 import { trimHostWhitespace } from '../../hostText';
-import { computed, fontScale, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
+import {
+  computed,
+  effect,
+  fontScale,
+  Image,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+  type ViewRef,
+} from 'nsh';
 import {
   ContextMenu,
   MenuButton,
   type MenuButtonItem,
   TextView,
+  type TextViewHeading,
+  type TextViewRef,
   type TextViewImage,
   type TextViewImageContext,
 } from 'nsh/base';
@@ -169,7 +182,14 @@ function replyImage(
   );
 }
 
+export type ReplyOutline = {
+  key: string;
+  view: TextViewRef;
+  headings: readonly TextViewHeading[];
+};
+
 export function MessageBody(props: {
+  publishOutline?: (outline: ReplyOutline) => () => void;
   rootId: string;
   row: HistoryRow;
   inlineImage?: ReplyImages['inlineImage'];
@@ -193,6 +213,14 @@ export function MessageBody(props: {
   let area: ViewRef | undefined;
   const sourceId = () =>
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
+  const document = signal<TextViewRef>();
+  const outline = signal<TextViewHeading[]>();
+  effect(() => {
+    const parsed = outline();
+    const view = document();
+    if (!parsed || !view || sourceId()) return;
+    return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
+  });
   const quoteSelection = () => {
     const text = trimHostWhitespace(selectedExcerpt());
     if (text && !props.limitReached && props.onQuote(props.row, text)) {
@@ -267,6 +295,10 @@ export function MessageBody(props: {
           when={props.row.first.role === 'user'}
           else={
             <TextView
+              ref={(view) => document.set(view)}
+              onHeadingsChange={({ headings }) =>
+                outline.set(headings.length >= 2 ? headings : undefined)
+              }
               markdown={props.row.text}
               renderImage={
                 props.inlineImage &&
