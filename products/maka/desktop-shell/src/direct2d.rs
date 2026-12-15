@@ -220,12 +220,27 @@ fn native_root_bytes(root: &std::path::Path) -> Vec<u8> {
         .collect()
 }
 
+const DEV_APP_ID: &str = "org.apache.maka.desktop.dev";
+
+fn windows_app_id_for_channel(channel: maka_updater::Channel) -> &'static str {
+    // Isolate dev builds from installed release/nightly Start Menu shortcuts so
+    // Windows 11 Taskbar uses the dev binary's own icon and live WM_SETICON updates.
+    match channel {
+        maka_updater::Channel::Dev => DEV_APP_ID,
+        maka_updater::Channel::Nightly | maka_updater::Channel::Release => APP_ID,
+    }
+}
+
+fn windows_app_id() -> &'static str {
+    windows_app_id_for_channel(maka_updater::BuildInfo::current().channel)
+}
+
 pub(crate) fn claim(
     namespace: &str,
     root: &[u8],
 ) -> Result<Option<nsh_platform_windows::InstanceGuard>, String> {
     use nsh_platform_windows::{Claim, claim_single_instance};
-    match claim_single_instance(APP_ID, Some(&desktop_key(namespace, root))) {
+    match claim_single_instance(windows_app_id(), Some(&desktop_key(namespace, root))) {
         Claim::Owned(guard) => Ok(Some(guard)),
         Claim::Forwarded => Ok(None),
         Claim::Failed => Err("desktop instance activation failed".into()),
@@ -331,7 +346,7 @@ fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInsta
             }),
         }),
         components,
-        app_id: APP_ID.into(),
+        app_id: windows_app_id().into(),
         preclaimed_instance: Some(property),
         single_instance: true,
         title: TITLE.into(),
@@ -501,5 +516,30 @@ fn handle_reload(request: Request, config: &nsh_engine::EngineConfig) {
                 view.load_with_config(config);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolates_dev_windows_app_id_from_release_and_nightly() {
+        assert_ne!(
+            windows_app_id_for_channel(maka_updater::Channel::Dev),
+            windows_app_id_for_channel(maka_updater::Channel::Release)
+        );
+        assert_eq!(
+            windows_app_id_for_channel(maka_updater::Channel::Dev),
+            DEV_APP_ID
+        );
+        assert_eq!(
+            windows_app_id_for_channel(maka_updater::Channel::Nightly),
+            APP_ID
+        );
+        assert_eq!(
+            windows_app_id_for_channel(maka_updater::Channel::Release),
+            APP_ID
+        );
     }
 }

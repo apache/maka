@@ -37,6 +37,10 @@ on:
         description: "Optional short release highlights"
         type: string
         required: false
+      notes_zh_cn:
+        description: "Optional Simplified Chinese (zh-CN) release highlights"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -303,6 +307,7 @@ jobs:
           COMMIT: ${{ needs.prepare.outputs.commit }}
           BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
           RELEASE_NOTES: ${{ inputs.notes }}
+          RELEASE_NOTES_ZH_CN: ${{ inputs.notes_zh_cn }}
           NPM_PUBLISHED: ${{ steps.publish-npm.outcome == 'success' }}
         run: |
           args=(
@@ -319,6 +324,9 @@ jobs:
           )
           if [[ -n "$RELEASE_NOTES" ]]; then
             args+=(--notes-env RELEASE_NOTES)
+          fi
+          if [[ -n "$RELEASE_NOTES_ZH_CN" ]]; then
+            args+=(--notes-zh-cn-env RELEASE_NOTES_ZH_CN)
           fi
           if [[ -s auto-notes.md ]]; then
             args+=(--notes-file auto-notes.md)
