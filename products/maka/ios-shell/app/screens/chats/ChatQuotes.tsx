@@ -53,7 +53,7 @@ import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
-import { isFinalBody, shareSelection, type ReplyShare } from './replyShare';
+import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
@@ -262,7 +262,7 @@ export function MessageBody(props: {
                           const text = selectedExcerpt();
                           selection.set(null);
                           area?.clearSelection();
-                          void shareSelection(text);
+                          void props.share?.onSelection(text);
                         },
                       },
                     ]
@@ -351,7 +351,7 @@ const replyActionStyle = {
 
 export function ReplyActions(props: {
   bodies: readonly HistoryRow[];
-  share: ReplyShare;
+  share?: ReplyShare;
   onSelectMessages?: () => void;
   loadBodies?: () => Promise<HistoryRow[] | undefined>;
   limitReached: boolean;
