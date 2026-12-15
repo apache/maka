@@ -756,6 +756,7 @@ Once the newest message is in, stop loading: new messages then arrive at the sta
 
 | `viewabilityConfig` | Rust | Description |
 |---|---|---|
+| `viewportInset` | `Viewability { viewport_inset, .. }` | Points obscured by overlays along the scroll axis (default zero). Only the uncovered viewport counts for visibility and coverage; layout and scrolling are unchanged. |
 | `itemVisibleThreshold` | `Viewability { item_visible_threshold, .. }` | How much of an item must be visible, from 0 to 1. |
 | `viewAreaCoverageThreshold` | `Viewability { view_area_coverage_threshold, .. }` | How much of the viewport an item must cover, from 0 to 1. |
 | `minimumViewTime` | `.minimum_view_time(Duration)` | Milliseconds an item must stay viewable before it is reported. |

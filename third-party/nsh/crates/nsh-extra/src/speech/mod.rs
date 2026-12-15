@@ -82,6 +82,8 @@
 mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
+#[cfg(target_os = "ios")]
+pub use apple::ios::{AudioSession, Observers};
 pub(crate) mod fake;
 // Their error mapping and transcript assembly are tested on every target.
 #[cfg(any(target_arch = "wasm32", test))]

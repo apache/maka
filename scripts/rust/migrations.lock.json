@@ -513,6 +513,10 @@
       "platform/remote-transport/migrations/0006_repair_default_host_display_name.sql": {
         "version": 6,
         "sha384": "110ae352726007ae28f42060c53296814dc7eb300fdcd2bb7209ba4cb54bb5a333acb25a95f291dc43534460e2d08c54"
+      },
+      "platform/remote-transport/migrations/0007_host_authorization.sql": {
+        "version": 7,
+        "sha384": "bd851a014aad09e4762fc131293571d4c6ad725b326825d85c9cef1d97cba84712e6f9c1b10db9e5fbc00322834e5170"
       }
     }
   }

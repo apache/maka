@@ -39,7 +39,7 @@ function App() {
       </List>
       <List
         each={range(10)}
-        viewabilityConfig={{ itemVisibleThreshold: 1 }}
+        viewabilityConfig={{ itemVisibleThreshold: 1, viewportInset: { top: replies().length > 10 ? 40 : 0 } }}
         onViewableItemsChange={(info) => viewable.set(info.viewableItems.map((t) => t.index).join(","))}
         style={{ height: 100 }}
       >

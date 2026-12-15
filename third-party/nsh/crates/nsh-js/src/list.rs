@@ -2356,6 +2356,8 @@ export interface ViewToken<T> {
 }
 
 export interface ViewabilityConfig {
+  /** Points covered at each viewport edge along the scroll axis. Defaults to zero. */
+  viewportInset?: Partial<Edges>;
   /** How much of the viewport an item must cover to count as viewable, from 0 to 1. */
   viewAreaCoverageThreshold?: number;
   /** How much of an item must be visible, from 0 to 1. Without either threshold, any visible pixel counts. */
