@@ -241,7 +241,8 @@ fn inventory(apps: bool) -> Value {
             .map(|w| {
                 json!({
                     "windowId":w.window_id,"app":w.app_name,"title":w.title,
-                    "target":format!("w{}",w.window_id),"visible":w.is_on_screen
+                    "target":format!("w{}",w.window_id),"visible":w.is_on_screen,
+                    "bounds":[w.bounds.x.round() as i32,w.bounds.y.round() as i32,w.bounds.width.round() as i32,w.bounds.height.round() as i32]
                 })
             })
             .collect(),
@@ -296,7 +297,15 @@ fn locate<'a>(
 ) -> Result<Hit<'a>> {
     match target {
         Target::Point(p) => {
-            g.screen_point(*p)?;
+            g.screen_point(*p).with_context(|| {
+                format!(
+                    "Point [{}, {}] outside frame {}x{}",
+                    p[0],
+                    p[1],
+                    g.bounds.width.round() as u32,
+                    g.bounds.height.round() as u32
+                )
+            })?;
             Ok(Hit {
                 point: *p,
                 element: None,
@@ -501,10 +510,12 @@ impl Desktop {
         let mut unknown = None;
         let mut include = request.observe;
         let mut rect = None;
+        let mut pure_inventory = true;
         while let Some(step) = request.steps.front() {
             match step {
                 Step::Apps | Step::Windows => results.push(inventory(matches!(step, Step::Apps))),
                 Step::Open { app } => {
+                    pure_inventory = false;
                     let info = platform_macos::apps::resolve_app_info(app).map_err(failed)?;
                     let launch = Evidence {
                         action: "open",
@@ -573,11 +584,14 @@ impl Desktop {
                     }
                     break;
                 }
-                _ => break,
+                _ => {
+                    pure_inventory = false;
+                    break;
+                }
             }
             request.steps.pop_front();
         }
-        if !results.is_empty() && request.steps.is_empty() && stop.is_none() {
+        if pure_inventory && !results.is_empty() && request.steps.is_empty() && stop.is_none() {
             return Ok(json!({"executed":results.len(),"results":results,"elements":[]}));
         }
         let mut id = match Identity::resolve(request.target, self.source.as_ref().map(|s| &s.id)) {
@@ -735,9 +749,13 @@ impl Desktop {
                             let hit = |t: Option<&Target>| {
                                 t.map(|t| locate(&self.refs, t, &now, &id)).transpose()
                             };
-                            let (Ok(first), Ok(second)) = (hit(a), hit(b)) else {
-                                stop = Some("element_unavailable");
-                                break;
+                            let (first, second) = match (hit(a), hit(b)) {
+                                (Ok(first), Ok(second)) => (first, second),
+                                (Err(e), _) | (_, Err(e)) => {
+                                    error = Some(e.to_string());
+                                    stop = Some("element_unavailable");
+                                    break;
+                                }
                             };
                             let center = [now.bounds.width / 2., now.bounds.height / 2.];
                             let point=first.as_ref().map(|h|h.point).or_else(||matches!(step,Step::Hold{target} if target.starts_with("mouse_")).then_some(center));

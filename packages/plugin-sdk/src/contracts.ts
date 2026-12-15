@@ -107278,20 +107278,27 @@ export const contracts: {
             properties: {
               tab: {
                 type: ['string', 'null'],
+                description:
+                  'Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.',
               },
               observation: {
                 type: ['string', 'null'],
+                description:
+                  'Latest observation ID from a prior reply; aborts with stale_observation if the document changed.',
               },
               steps: {
                 type: 'array',
                 items: {
                   $ref: '#/$defs/BrowserStep',
                 },
+                description: 'Up to 6 sequential steps. Omit to observe the active tab.',
                 maxItems: 6,
                 default: [],
               },
               observe: {
                 $ref: '#/$defs/BrowserInclude',
+                description:
+                  'Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).',
                 default: 'auto',
               },
             },
@@ -107527,6 +107534,8 @@ export const contracts: {
                         },
                         minItems: 4,
                         maxItems: 4,
+                        description:
+                          'Logical pixel crop rectangle [x, y, width, height] within the current frame.',
                       },
                     },
                     required: ['op', 'rect'],
@@ -107557,6 +107566,8 @@ export const contracts: {
                       },
                       script: {
                         type: 'string',
+                        description:
+                          'JavaScript expression or async function body evaluated in the page; return value is placed in results[i].',
                       },
                     },
                     required: ['op', 'script'],
@@ -107625,6 +107636,8 @@ export const contracts: {
                     maxItems: 2,
                   },
                 ],
+                description:
+                  'Element handle "@<id>" from the latest observation, or [x, y] logical screenshot coordinates (top-left origin).',
               },
               ComputerButton: {
                 type: 'string',
@@ -107886,20 +107899,27 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+                description:
+                  'Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.',
               },
               observation: {
                 type: ['string', 'null'],
+                description:
+                  'Latest observation ID from a prior reply; aborts with stale_observation if the target changed.',
               },
               steps: {
                 type: 'array',
                 items: {
                   $ref: '#/$defs/DesktopStep',
                 },
+                description: 'Up to 6 sequential steps. Omit to observe the target.',
                 maxItems: 6,
                 default: [],
               },
               observe: {
                 $ref: '#/$defs/DesktopObserve',
+                description:
+                  'Post-batch capture mode ("auto" returns screenshot + AX elements; "none" skips capture and frame emission).',
                 default: 'auto',
               },
             },
@@ -108046,11 +108066,14 @@ export const contracts: {
                       },
                       keys: {
                         type: 'string',
+                        description:
+                          'Key or chord, e.g. "Enter", "Escape", "cmd+l", "ctrl+shift+p".',
                       },
                       durationMs: {
                         type: ['integer', 'null'],
                         format: 'uint64',
                         minimum: 0,
+                        description: 'Optional hold duration in milliseconds before release.',
                       },
                     },
                     required: ['op', 'keys'],
@@ -108065,6 +108088,8 @@ export const contracts: {
                       },
                       target: {
                         type: 'string',
+                        description:
+                          'Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.',
                       },
                     },
                     required: ['op', 'target'],
@@ -108079,6 +108104,7 @@ export const contracts: {
                       },
                       target: {
                         type: 'string',
+                        description: 'Previously held key or mouse button to release.',
                       },
                     },
                     required: ['op', 'target'],
@@ -108094,11 +108120,14 @@ export const contracts: {
                       dx: {
                         type: 'integer',
                         format: 'int32',
+                        description: 'Horizontal scroll delta in logical pixels.',
                         default: 0,
                       },
                       dy: {
                         type: 'integer',
                         format: 'int32',
+                        description:
+                          'Vertical scroll delta in logical pixels (positive scrolls down).',
                       },
                       target: {
                         anyOf: [
@@ -108147,6 +108176,8 @@ export const contracts: {
                         },
                         minItems: 4,
                         maxItems: 4,
+                        description:
+                          'Logical pixel crop rectangle [x, y, width, height] within the current frame.',
                       },
                     },
                     required: ['op', 'rect'],
@@ -108188,6 +108219,8 @@ export const contracts: {
                     maxItems: 2,
                   },
                 ],
+                description:
+                  'Element handle "@<id>" from the latest observation, or [x, y] logical screenshot coordinates (top-left origin).',
               },
               ComputerButton: {
                 type: 'string',

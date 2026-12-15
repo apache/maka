@@ -252,7 +252,8 @@ fn inventory(apps: bool) -> Result<Value> {
         .map(|w| {
             json!({
                 "app":w.owner.app, "title":w.title, "windowId":w.owner.id,
-                "target":w.owner.key(), "visible":w.visible
+                "target":w.owner.key(), "visible":w.visible,
+                "bounds":[w.geometry.origin[0], w.geometry.origin[1], w.geometry.width as i32, w.geometry.height as i32]
             })
         })
         .collect();

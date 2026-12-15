@@ -1141,20 +1141,38 @@ export type DesktopStep =
     }
   | {
       op: 'press';
+      /**
+       * Key or chord, e.g. "Enter", "Escape", "cmd+l", "ctrl+shift+p".
+       */
       keys: string;
+      /**
+       * Optional hold duration in milliseconds before release.
+       */
       durationMs?: number | null;
     }
   | {
       op: 'hold';
+      /**
+       * Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.
+       */
       target: string;
     }
   | {
       op: 'release';
+      /**
+       * Previously held key or mouse button to release.
+       */
       target: string;
     }
   | {
       op: 'scroll';
+      /**
+       * Horizontal scroll delta in logical pixels.
+       */
       dx?: number;
+      /**
+       * Vertical scroll delta in logical pixels (positive scrolls down).
+       */
       dy: number;
       target?: ComputerTarget | null;
     }
@@ -1166,6 +1184,8 @@ export type DesktopStep =
   | {
       op: 'inspect';
       /**
+       * Logical pixel crop rectangle [x, y, width, height] within the current frame.
+       *
        * @minItems 4
        * @maxItems 4
        */
@@ -1176,6 +1196,9 @@ export type DesktopStep =
       ms: number;
     };
 export type DesktopObserve = 'auto' | 'screenshot' | 'ax' | 'both' | 'none';
+/**
+ * Element handle "@<id>" from the latest observation, or [x, y] logical screenshot coordinates (top-left origin).
+ */
 export type ComputerTarget = string | [number, number];
 export type ComputerButton = 'left' | 'middle' | 'right';
 export type BrowserStep =
@@ -1236,6 +1259,8 @@ export type BrowserStep =
   | {
       op: 'inspect';
       /**
+       * Logical pixel crop rectangle [x, y, width, height] within the current frame.
+       *
        * @minItems 4
        * @maxItems 4
        */
@@ -1247,6 +1272,9 @@ export type BrowserStep =
     }
   | {
       op: 'eval_js';
+      /**
+       * JavaScript expression or async function body evaluated in the page; return value is placed in results[i].
+       */
       script: string;
     }
   | {
@@ -6920,9 +6948,17 @@ export interface ComputerBrowserPreparationHeader {
   value: string;
 }
 export interface DesktopRequest {
+  /**
+   * Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.
+   */
   target?: DesktopTarget | null;
+  /**
+   * Latest observation ID from a prior reply; aborts with stale_observation if the target changed.
+   */
   observation?: string | null;
   /**
+   * Up to 6 sequential steps. Omit to observe the target.
+   *
    * @maxItems 6
    */
   steps?:
@@ -6933,12 +6969,23 @@ export interface DesktopRequest {
     | [DesktopStep, DesktopStep, DesktopStep, DesktopStep]
     | [DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep]
     | [DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep];
+  /**
+   * Post-batch capture mode ("auto" returns screenshot + AX elements; "none" skips capture and frame emission).
+   */
   observe?: DesktopObserve;
 }
 export interface BrowserRequest {
+  /**
+   * Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.
+   */
   tab?: string | null;
+  /**
+   * Latest observation ID from a prior reply; aborts with stale_observation if the document changed.
+   */
   observation?: string | null;
   /**
+   * Up to 6 sequential steps. Omit to observe the active tab.
+   *
    * @maxItems 6
    */
   steps?:
@@ -6949,6 +6996,9 @@ export interface BrowserRequest {
     | [BrowserStep, BrowserStep, BrowserStep, BrowserStep]
     | [BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep]
     | [BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep];
+  /**
+   * Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).
+   */
   observe?: BrowserInclude;
 }
 export interface ComputerReply {

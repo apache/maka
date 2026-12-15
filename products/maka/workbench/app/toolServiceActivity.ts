@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { tr, type MessageKey } from './locale';
+import { displayText, tr, type MessageKey } from './locale';
 import { record, type ToolProjection, type ToolSection } from './toolCards';
 import type { ActivityPresentation } from './toolActivityPresentation';
 
@@ -247,10 +247,14 @@ export const serviceToolPresentations: Record<string, ActivityPresentation> = {
   'maka.workspace.Computer@1/desktop': {
     title: () => 'Desktop',
     icon: 'app',
+    arguments: (value) => computerArguments('desktop', value),
+    result: computerResult,
   },
   'maka.workspace.Computer@1/browser': {
     title: () => 'Browser',
     icon: 'globe',
+    arguments: (value) => computerArguments('browser', value),
+    result: computerResult,
   },
   'maka.notes.Notes@1/list': {
     title: () => tr('List notes'),
@@ -396,4 +400,152 @@ function noteWriteResult(value: unknown): ToolSection[] | null {
   if (result?.kind === 'patched') return noteDocResult(result.note, 'Note updated', false);
   if (result?.kind === 'moved') return noteDocResult(result.note, 'Note moved', false);
   return noteEditResult(value, false);
+}
+
+function formatComputerTarget(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && value.length === 2) {
+    return `[${Math.round(Number(value[0]))}, ${Math.round(Number(value[1]))}]`;
+  }
+  const obj = record(value);
+  if (!obj) return '';
+  if (typeof obj.app === 'string' && obj.app) {
+    return typeof obj.windowId === 'number' ? `${obj.app} (w${obj.windowId})` : obj.app;
+  }
+  return typeof obj.windowId === 'number' ? `w${obj.windowId}` : '';
+}
+
+function formatComputerStep(raw: unknown): string {
+  const step = record(raw);
+  if (!step || typeof step.op !== 'string') return '';
+  switch (step.op) {
+    case 'open':
+      return typeof step.app === 'string'
+        ? `open ${step.app}`
+        : typeof step.url === 'string'
+          ? `open ${step.url}`
+          : 'open';
+    case 'navigate':
+      return typeof step.url === 'string' ? `navigate ${step.url}` : 'navigate';
+    case 'tabs':
+      return [step.action ?? 'list', typeof step.tab === 'string' ? step.tab : '']
+        .filter(Boolean)
+        .join(' ');
+    case 'click':
+      return `click ${formatComputerTarget(step.target)}`.trim();
+    case 'type': {
+      const text = typeof step.text === 'string' ? step.text : '';
+      const preview = text.length > 40 ? `${text.slice(0, 40)}…` : text;
+      const target = formatComputerTarget(step.target);
+      return `type ${JSON.stringify(preview)}${target ? ` → ${target}` : ''}`;
+    }
+    case 'press':
+      return typeof step.keys === 'string' ? `press ${step.keys}` : 'press';
+    case 'hold':
+    case 'release':
+      return typeof step.target === 'string' ? `${step.op} ${step.target}` : step.op;
+    case 'scroll':
+      return `scroll (${Number(step.dx ?? 0)}, ${Number(step.dy ?? 0)})`;
+    case 'drag':
+      return `drag ${formatComputerTarget(step.from)} → ${formatComputerTarget(step.to)}`;
+    case 'inspect':
+      return Array.isArray(step.rect) ? `inspect [${step.rect.join(', ')}]` : 'inspect';
+    case 'wait':
+      return `wait ${Number(step.ms ?? 0)}ms`;
+    case 'eval_js': {
+      const script = typeof step.script === 'string' ? step.script.trim().replace(/\s+/g, ' ') : '';
+      return `eval_js ${script.length > 60 ? `${script.slice(0, 60)}…` : script}`;
+    }
+    case 'observe':
+      return typeof step.include === 'string' && step.include !== 'auto'
+        ? `observe (${step.include})`
+        : 'observe';
+    default:
+      return step.op;
+  }
+}
+
+function computerArguments(kind: 'desktop' | 'browser', value: unknown): ToolSection[] | null {
+  const input = record(value);
+  if (!input) return null;
+  const sections: ToolSection[] = [];
+  const target = formatComputerTarget(kind === 'browser' ? input.tab : input.target);
+  if (target) {
+    sections.push({
+      label: displayText({
+        fallback: kind === 'browser' ? 'Tab' : 'Target',
+        translations: {
+          'zh-CN': kind === 'browser' ? '标签页' : '目标',
+          'zh-TW': kind === 'browser' ? '分頁' : '目標',
+        },
+      }),
+      text: target,
+    });
+  }
+  const steps = Array.isArray(input.steps)
+    ? input.steps.map(formatComputerStep).filter(Boolean)
+    : [];
+  if (steps.length > 0) {
+    sections.push({
+      label: displayText({
+        fallback: 'Steps',
+        translations: { 'zh-CN': '步骤', 'zh-TW': '步驟' },
+      }),
+      text: steps.map((line, i) => (steps.length > 1 ? `${i + 1}. ${line}` : line)).join('\n'),
+      style: 'code',
+    });
+  }
+  return sections.length > 0 ? sections : null;
+}
+
+function computerResult(value: unknown): ToolSection[] | null {
+  const result = record(value);
+  if (!result) return null;
+  const parts: string[] = [];
+  if (typeof result.target === 'string' && result.target) parts.push(result.target);
+  if (typeof result.executed === 'number') {
+    parts.push(
+      displayText({
+        fallback: `${result.executed} executed`,
+        translations: {
+          'zh-CN': `已执行 ${result.executed} 步`,
+          'zh-TW': `已執行 ${result.executed} 步`,
+        },
+      }),
+    );
+  }
+  if (Array.isArray(result.elements) && result.elements.length > 0) {
+    parts.push(
+      displayText({
+        fallback: `${result.elements.length} elements`,
+        translations: {
+          'zh-CN': `${result.elements.length} 个元素`,
+          'zh-TW': `${result.elements.length} 個元素`,
+        },
+      }),
+    );
+  }
+  const frame = record(result.frame);
+  if (frame && typeof frame.width === 'number' && typeof frame.height === 'number') {
+    parts.push(`${frame.width}×${frame.height}`);
+  }
+  const sections: ToolSection[] = [];
+  if (parts.length > 0) {
+    sections.push({ label: tr('Results'), text: parts.join(' · ') });
+  }
+  const stop = record(result.stop);
+  if (stop && typeof stop.reason === 'string') {
+    sections.push({
+      label: displayText({
+        fallback: 'Stopped',
+        translations: { 'zh-CN': '中断原因', 'zh-TW': '中斷原因' },
+      }),
+      text: stop.reason,
+      tone: 'warning',
+    });
+  }
+  if (typeof result.error === 'string' && result.error.trim()) {
+    sections.push({ label: tr('Error'), text: result.error, tone: 'error' });
+  }
+  return sections.length > 0 ? sections : null;
 }

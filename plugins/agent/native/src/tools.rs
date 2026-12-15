@@ -996,8 +996,10 @@ impl ToolPreparer for Service {
                         shell::title(&input)
                     } else if selection.input == ToolInput::Skill {
                         maka_skills_api::model_title(&selection.method, &input)
+                    } else if selection.result == ToolResult::Computer {
+                        Some(computer::title(&selection.method, &input))
                     } else {
-                        (selection.result == ToolResult::Computer).then(computer::title)
+                        None
                     }
                 })
                 .or_else(|| default_title.and_then(|kind| kind.render(&input)));

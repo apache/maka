@@ -149,7 +149,7 @@ maka-notes-native = { path = "plugins/application/notes/native" }
 maka-web-api = { path = "plugins/workspace/workspace-web/api" }
 maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }
-cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8" }
+cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "810e339b076bc61a6e7efc8f576866a455d38cc5" }
 agent-client-protocol = { version = "5.7.0", default-features = false, features = ["unstable_protocol_v2", "unstable_quota", "unstable_session_options", "unstable_end_turn_token_usage"] }
 apply-patch = { path = "plugins/workspace/workspace-files/patch" }
 cap-fs-ext = "4.0.3"
@@ -348,8 +348,8 @@ nsh-core = { path = "third-party/nsh/crates/nsh-core" }
 nsh-platform-ios = { path = "third-party/nsh/crates/nsh-platform-ios" }
 nsh-platform-android = { path = "third-party/nsh/crates/nsh-platform-android" }
 nsh-system-controls = { path = "third-party/nsh-system-controls" }
-zbus = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8" }
-nom = { git = "https://github.com/maka-agent/cua", rev = "c0b2c27815707b86d1ae31f98403fa3c62336ac8" }
+zbus = { git = "https://github.com/maka-agent/cua", rev = "810e339b076bc61a6e7efc8f576866a455d38cc5" }
+nom = { git = "https://github.com/maka-agent/cua", rev = "810e339b076bc61a6e7efc8f576866a455d38cc5" }
 reqwest = { path = "third-party/reqwest" }
 gix-index = { path = "third-party/gix-index" }
 gix-discover = { path = "third-party/gix-discover" }

@@ -33,11 +33,15 @@ pub enum DesktopTarget {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopRequest {
+    /// Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.
     pub target: Option<DesktopTarget>,
+    /// Latest observation ID from a prior reply; aborts with stale_observation if the target changed.
     pub observation: Option<String>,
+    /// Up to 6 sequential steps. Omit to observe the target.
     #[serde(default)]
     #[schemars(length(max = 6))]
     pub steps: VecDeque<DesktopStep>,
+    /// Post-batch capture mode ("auto" returns screenshot + AX elements; "none" skips capture and frame emission).
     #[serde(default)]
     pub observe: DesktopObserve,
 }
@@ -85,18 +89,24 @@ pub enum DesktopStep {
         submit: bool,
     },
     Press {
+        /// Key or chord, e.g. "Enter", "Escape", "cmd+l", "ctrl+shift+p".
         keys: String,
+        /// Optional hold duration in milliseconds before release.
         duration_ms: Option<u64>,
     },
     Hold {
+        /// Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.
         target: String,
     },
     Release {
+        /// Previously held key or mouse button to release.
         target: String,
     },
     Scroll {
+        /// Horizontal scroll delta in logical pixels.
         #[serde(default)]
         dx: i32,
+        /// Vertical scroll delta in logical pixels (positive scrolls down).
         dy: i32,
         target: Option<Target>,
     },
@@ -105,6 +115,7 @@ pub enum DesktopStep {
         to: Target,
     },
     Inspect {
+        /// Logical pixel crop rectangle [x, y, width, height] within the current frame.
         rect: [u32; 4],
     },
     Wait {
@@ -114,11 +125,15 @@ pub enum DesktopStep {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserRequest {
+    /// Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.
     pub tab: Option<String>,
+    /// Latest observation ID from a prior reply; aborts with stale_observation if the document changed.
     pub observation: Option<String>,
+    /// Up to 6 sequential steps. Omit to observe the active tab.
     #[serde(default)]
     #[schemars(length(max = 6))]
     pub steps: VecDeque<BrowserStep>,
+    /// Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).
     #[serde(default)]
     pub observe: BrowserInclude,
 }
@@ -143,6 +158,7 @@ pub enum Tabs {
     Release,
 }
 
+/// Element handle "@<id>" from the latest observation, or [x, y] logical screenshot coordinates (top-left origin).
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "ComputerTarget")]
@@ -213,6 +229,7 @@ pub enum BrowserStep {
         to: Target,
     },
     Inspect {
+        /// Logical pixel crop rectangle [x, y, width, height] within the current frame.
         #[serde(deserialize_with = "deserialize_numbers")]
         rect: [f64; 4],
     },
@@ -220,6 +237,7 @@ pub enum BrowserStep {
         ms: u64,
     },
     EvalJs {
+        /// JavaScript expression or async function body evaluated in the page; return value is placed in results[i].
         script: String,
     },
     Upload {

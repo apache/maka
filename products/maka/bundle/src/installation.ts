@@ -106,14 +106,14 @@ export function installation(
     'computer',
     'desktop',
     'Desktop',
-    'Observe and control a host window or screen. List apps or windows, then use @ids or logical screenshot coordinates with the latest observation. Batch up to six steps. End the batch on navigation or a window change. Frames appear automatically in exec unless observe is none.',
+    'Observe and control a host window or screen. Pass target as "w<id>", app name, or "screen"; address controls via @id or [x, y] logical pixels (inspect rect is [x, y, w, h]). Batch up to six steps, stop on window changes, and pass observation to guard clicks. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add(
     'computer',
     'browser',
     'Browser',
-    'List or attach tabs and interact with pages using @ids, logical screenshot coordinates or eval_js. Batch up to six steps and end on navigation. Inspect stop and unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
+    'List or attach browser tabs and interact via @id, [x, y] logical pixels (inspect rect is [x, y, w, h]), or eval_js (result in results[i]). Pass tab from reply.target. Batch up to six steps, end on navigation, and inspect stop/unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add('questions', 'ask', 'AskUserQuestion', 'Ask the user for decisions needed to continue.');

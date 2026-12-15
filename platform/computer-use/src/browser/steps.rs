@@ -195,8 +195,15 @@ impl Browsers {
                     tab.provider.clone()
                 } else {
                     let mut providers = self.providers(None)?;
-                    if providers.len() != 1 {
-                        return Err(failed("Select a browser with tabs.attach before open"));
+                    if providers.is_empty() {
+                        return Err(failed(
+                            "No browser is connected. Open a browser with the Maka extension or enable remote debugging first.",
+                        ));
+                    }
+                    if providers.len() > 1 {
+                        return Err(failed(
+                            "Multiple browsers connected; select one with tabs.attach before open",
+                        ));
                     }
                     providers.pop().unwrap()
                 };

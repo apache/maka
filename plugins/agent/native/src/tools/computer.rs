@@ -22,9 +22,182 @@ use maka_agent_facts::tool_output::{
     DurableToolProjection, ImageOutput, OperationProjection, ProjectionPart, ToolContent,
 };
 
-pub(super) fn title() -> maka_agent_facts::display::Text {
+fn summarize_target(method: &str, input: &Value) -> Option<String> {
+    if method == "browser" {
+        return input["tab"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    match &input["target"] {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Object(map) => {
+            if let Some(app) = map
+                .get("app")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(app.to_owned())
+            } else {
+                map.get("windowId")
+                    .and_then(Value::as_u64)
+                    .map(|id| format!("w{id}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn summarize_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if !host.is_empty() && host.len() <= 48 {
+        host.to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn format_step_target(target: &Value) -> Option<String> {
+    match target {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(pts) if pts.len() == 2 => Some(format!(
+            "[{}, {}]",
+            pts[0].as_f64().map(|n| n.round() as i64).unwrap_or(0),
+            pts[1].as_f64().map(|n| n.round() as i64).unwrap_or(0)
+        )),
+        _ => None,
+    }
+}
+
+pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::Text {
+    use maka_agent_facts::i18n::tool_title as t;
+    let is_browser = method == "browser";
+    let steps = input["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let target = summarize_target(method, input);
+
+    // Treat [open, observe] as a single "open" intent in the collapsed card title.
+    let single_step = match steps {
+        [only] => Some(only),
+        [first, second] if first["op"] == "open" && second["op"] == "observe" => Some(first),
+        _ => None,
+    };
+
+    if let Some(step) = single_step {
+        let op = step["op"].as_str().unwrap_or("");
+        let (verb, detail): (
+            fn(maka_agent_facts::language::BuiltinLocale) -> &'static str,
+            Option<String>,
+        ) = match (is_browser, op) {
+            (false, "windows") => (t::list_windows, None),
+            (false, "apps") => (t::list_apps, None),
+            (false, "open") => (
+                t::open_app,
+                step["app"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
+            (false, "observe") => (t::observe_desktop, target),
+            (true, "observe") => (t::observe_page, target),
+            (_, "inspect") => (t::inspect_region, target),
+            (_, "click") => (
+                t::click,
+                target.or_else(|| format_step_target(&step["target"])),
+            ),
+            (_, "type") => (
+                t::type_text,
+                target.or_else(|| format_step_target(&step["target"])),
+            ),
+            (_, "press" | "hold" | "release") => (
+                t::press_key,
+                step["keys"]
+                    .as_str()
+                    .or_else(|| step["target"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or(target),
+            ),
+            (_, "scroll") => (t::scroll, target),
+            (_, "drag") => (t::drag, target),
+            (true, "tabs") => match step["action"].as_str() {
+                Some("attach") => (
+                    t::attach_tab,
+                    step["tab"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ),
+                Some("release") => (
+                    t::release_tab,
+                    step["tab"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or(target),
+                ),
+                _ => (t::list_tabs, None),
+            },
+            (true, "open") => (
+                t::open_page,
+                step["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(summarize_url),
+            ),
+            (true, "navigate") => (
+                t::navigate_page,
+                step["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(summarize_url),
+            ),
+            (true, "eval_js") => (t::run_page_script, target),
+            (true, "upload") => (t::upload_file, target),
+            (true, "download") => (t::download_file, target),
+            (true, _) => (t::browser, target),
+            (false, _) => (t::desktop, target),
+        };
+        return maka_agent_facts::display::Text::for_locales(|locale| {
+            let action = verb(locale);
+            match &detail {
+                Some(d) => t::with_target(locale, action, d),
+                None => action.to_owned(),
+            }
+        });
+    }
+
+    if steps.is_empty() {
+        return maka_agent_facts::display::Text::for_locales(|locale| {
+            let action = if is_browser {
+                t::observe_page(locale)
+            } else {
+                t::observe_desktop(locale)
+            };
+            match &target {
+                Some(d) => t::with_target(locale, action, d),
+                None => action.to_owned(),
+            }
+        });
+    }
+
+    let count = steps.len().to_string();
     maka_agent_facts::display::Text::for_locales(|locale| {
-        maka_agent_facts::i18n::tool_title::use_computer(locale).to_owned()
+        let action = if is_browser {
+            t::browser(locale)
+        } else {
+            t::desktop(locale)
+        };
+        let step_label = t::computer_steps(locale, &count);
+        let detail = match &target {
+            Some(d) => format!("{d} · {step_label}"),
+            None => step_label,
+        };
+        t::with_target(locale, action, &detail)
     })
 }
 
