@@ -25,9 +25,11 @@ import {
   Image,
   inputAction,
   List,
+  platform,
   reduceMotion,
   Scroll,
   signal,
+  type Signal,
   Text,
   Video,
   View,
@@ -56,19 +58,34 @@ type PreviewProps = {
   draftAction?: { issue?: string; add(): void };
 };
 
+function zoomSource(preview: AttachmentPreview) {
+  const state = preview.state();
+  return state?.kind === 'ready' && !reduceMotion() && Number.parseInt(platform.version, 10) >= 18
+    ? state.request.zoomSource
+    : undefined;
+}
+
 export function AttachmentPreviewModal(props: PreviewProps) {
+  const zoomed = signal(false);
+  const nativeZoom = signal<boolean | undefined>(undefined);
+  // `onOpen` is empty on other platforms; iOS reports what it installed.
+  const opened = (event?: { iosZoomTransition?: boolean }) =>
+    nativeZoom.set(event?.iosZoomTransition === true);
   return (
     <Dialog
       presentation="fullScreen"
+      ios={{ zoomTransition: zoomSource(props.preview) }}
+      closeOnSwipe={!zoomed()}
       animation={reduceMotion() ? 'none' : 'fade'}
       accessibilityLabel={tr('Attachment preview')}
       statusBar={{ foreground: 'light' }}
+      onOpen={opened}
       onOpenChange={({ open }) => {
         if (!open) props.preview.close();
       }}
       style={{ flex: 1, backgroundColor: token('image-viewer-bg') }}
     >
-      <PreviewBody {...props} />
+      <PreviewBody {...props} zoomed={zoomed} nativeZoom={nativeZoom} />
     </Dialog>
   );
 }
@@ -105,7 +122,9 @@ export function createPreviewActions(
   return { document, action, sharing, quickLook };
 }
 
-function PreviewBody(props: PreviewProps) {
+function PreviewBody(
+  props: PreviewProps & { zoomed: Signal<boolean>; nativeZoom: Signal<boolean | undefined> },
+) {
   const info = () => props.preview.state()?.request.info;
   const replyImage = () => {
     const location = props.preview.state()?.request.location;
@@ -113,10 +132,11 @@ function PreviewBody(props: PreviewProps) {
   };
   const shareLabel = () => (replyImage() ? tr('Save to Photos or share…') : tr('Share or save'));
   const gallery = () => props.preview.state()?.request.gallery;
-  const zoomed = signal(false);
+  const zoomed = props.zoomed;
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
   const drag = createAnimatedValue(0);
+  const titlePanEnabled = () => props.nativeZoom() === false || reduceMotion();
   const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
@@ -289,6 +309,7 @@ function PreviewBody(props: PreviewProps) {
               >
                 <Image
                   testID="chat-image-preview"
+                  sharedElement={zoomSource(props.preview)}
                   src={file()}
                   accessibilityLabel={info()?.name}
                   style={{ width: size().width, height: size().height, objectFit: 'contain' }}
@@ -316,14 +337,18 @@ function PreviewBody(props: PreviewProps) {
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, gap: 8 }}>
         <View
-          pan={{ y: drag }}
+          pan={titlePanEnabled() ? { y: drag } : undefined}
           panActivation={{ direction: 'down' }}
-          onPanEnd={(event) => {
-            if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
-              props.preview.close();
-            else if (reduceMotion()) drag.set(0);
-            else drag.spring(0, { velocity: event.velocity.y });
-          }}
+          onPanEnd={
+            titlePanEnabled()
+              ? (event) => {
+                  if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
+                    props.preview.close();
+                  else if (reduceMotion()) drag.set(0);
+                  else drag.spring(0, { velocity: event.velocity.y });
+                }
+              : undefined
+          }
           style={{
             ...previewGlass(),
             flex: 1,

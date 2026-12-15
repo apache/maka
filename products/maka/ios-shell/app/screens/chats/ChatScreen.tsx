@@ -1085,10 +1085,10 @@ export function ChatScreen(
     },
     duration: attachmentPreview.duration,
   };
-  const openDraftPreview = (item: DraftAttachment) => {
+  const openDraftPreview = (item: DraftAttachment, zoomSource?: string) => {
     const draft = { info: item.info, draftKey: item.key };
     if (item.local) {
-      openPreview({ ...draft, location: { kind: 'local', url: item.local.url } });
+      openPreview({ ...draft, zoomSource, location: { kind: 'local', url: item.local.url } });
     } else if (item.kind === 'ready') {
       openPreview({
         ...draft,
