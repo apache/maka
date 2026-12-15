@@ -83,6 +83,7 @@ pub struct RootInfo {
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
+    pub update_supported: bool,
     pub admission: Option<String>,
     pub endpoints: Vec<String>,
 }
@@ -247,6 +248,7 @@ fn apply_directory_if_current(
             name: host.display_name.clone(),
             server_peer: Some(host.peer_id.clone()),
             server_online: host.online,
+            update_supported: false,
             last_relay_urls: host.relay_urls.clone(),
             dial_failures: 0,
             next_dial_at: None,
@@ -275,6 +277,7 @@ fn apply_directory_if_current(
         root.name.clone_from(&host.display_name);
         root.server_peer = Some(host.peer_id.clone());
         root.server_online = host.online;
+        root.update_supported = host.capabilities.iter().any(|cap| cap == "host-update");
         root.last_relay_urls.clone_from(&host.relay_urls);
         if route_changed {
             root.dial_failures = 0;
@@ -308,6 +311,7 @@ enum DisconnectedState {
 struct Registration {
     server_peer: Option<ServerPeerId>,
     server_online: bool,
+    update_supported: bool,
     last_relay_urls: Vec<maka_remote_client::RelayEndpoint>,
     dial_failures: u32,
     next_dial_at: Option<Instant>,
@@ -362,6 +366,10 @@ impl Registration {
                 RootConnectionState::Connecting | RootConnectionState::Reconnecting
             ),
             mirrored: self.server_peer.is_some(),
+            update_supported: self.connection.as_ref().is_some_and(|root| {
+                root.calls.is_authenticated_peer()
+                    && (root.server_scope.is_none() || self.update_supported)
+            }),
             admission: self
                 .connection
                 .as_ref()
@@ -508,6 +516,16 @@ struct RemoteRoot {
 }
 
 impl RemoteRoot {
+    async fn update(&self, request: update::Request) -> Result<update::Status> {
+        self.stop
+            .run_until_cancelled(async {
+                let channel = self.calls.open_channel().await.map_err(error)?;
+                HostClient::update_channel(channel, self.calls.epoch(), request).await
+            })
+            .await
+            .ok_or("Selected Host disconnected")?
+    }
+
     async fn read<T>(
         &self,
         call: impl Future<Output = std::result::Result<T, RemoteClientError>>,
@@ -657,6 +675,7 @@ impl FleetClient {
             connected: true,
             connecting: false,
             mirrored: false,
+            update_supported: false,
             admission: None,
             endpoints: endpoints.into_keys().collect(),
         })
@@ -1057,13 +1076,25 @@ impl FleetClient {
                 .cloned()
                 .ok_or("Selected Host is disconnected or changed")?
         };
-        root.stop
-            .run_until_cancelled(async {
-                let channel = root.calls.open_channel().await.map_err(error)?;
-                HostClient::update_channel(channel, root.calls.epoch(), request).await
-            })
-            .await
-            .ok_or("Selected Host disconnected")?
+        root.update(request).await
+    }
+
+    pub async fn peer_host_update(
+        &self,
+        root_id: &RootId,
+        admission: Uuid,
+        request: update::Request,
+    ) -> Result<update::Status> {
+        let root = self
+            .remotes
+            .lock()
+            .unwrap()
+            .get(root_id)
+            .and_then(|entry| entry.connection.as_ref())
+            .filter(|root| root.session == admission && root.calls.is_authenticated_peer())
+            .cloned()
+            .ok_or("Selected peer disconnected or changed")?;
+        root.update(request).await
     }
 
     pub async fn revoke_server_host(
@@ -1344,6 +1375,7 @@ impl FleetClient {
         let prev = remotes.get(&root_id);
         let registration = Registration {
             server_peer: prev.and_then(|old| old.server_peer.clone()),
+            update_supported: prev.is_some_and(|old| old.update_supported),
             server_online: prev.is_some_and(|old| old.server_online),
             last_relay_urls: prev
                 .map(|old| old.last_relay_urls.clone())

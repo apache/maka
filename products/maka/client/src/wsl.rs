@@ -209,6 +209,7 @@ impl WslSlot {
             connected,
             connecting,
             mirrored: false,
+            update_supported: false,
             admission,
             endpoints,
         })

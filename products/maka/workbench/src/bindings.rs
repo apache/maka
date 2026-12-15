@@ -949,6 +949,27 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn peer_host_update(
+        this: Instance<Self>,
+        root_id: String,
+        admission: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let id = root_id.parse::<RootId>().map_err(|err| err.to_string())?;
+        let admission = Uuid::parse_str(&admission).map_err(|err| err.to_string())?;
+        let request = serde_json::from_value(request).map_err(|err| err.to_string())?;
+        execute(owner.clone(), async move {
+            let status = owner
+                .fleet
+                .peer_host_update(&id, admission, request)
+                .await?;
+            serde_json::to_value(status).map_err(|err| err.to_string())
+        })
+        .await
+    }
+
     pub async fn host_update(
         this: Instance<Self>,
         scope: String,

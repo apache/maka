@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { host } from 'maka/host';
+import { HostUpdates, type HostUpdateStatus } from './HostUpdates';
 import { Text, View, platform, signal } from 'nsh';
 import { wslStateCaption } from './ComputerModals';
 import { Popover } from './Workbench';
@@ -150,6 +152,31 @@ function WslComputerRow(props: {
 }
 
 export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
+  const update = signal<RootInfo | null>(null);
+  return (
+    <>
+      <ComputerMenu fleet={props.fleet} onUpdate={(root) => update.set(root)} />
+      <If when={update()}>
+        {(target) => (
+          <HostUpdates
+            name={target().name}
+            rootId={target().rootId}
+            send={async (request) =>
+              (await host.peerHostUpdate(
+                target().rootId,
+                target().admission!,
+                request,
+              )) as HostUpdateStatus
+            }
+            close={() => update.set(null)}
+          />
+        )}
+      </If>
+    </>
+  );
+}
+
+function ComputerMenu(props: { fleet: WorkspaceBrowserFleet; onUpdate(root: RootInfo): void }) {
   const open = signal(false);
 
   const items = (): ComputerRow[] => {
@@ -353,6 +380,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
             root().connected &&
             root().endpoints.includes('agent') &&
             Boolean(props.fleet.openRoomsOn);
+          const canUpdate = () => root().updateSupported && Boolean(root().admission);
           const canSettings = () => root().connected && Boolean(props.fleet.openSettingsOn);
           const statusLabel = () => {
             const r = root();
@@ -465,7 +493,7 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
               </Button>
               <If
                 when={
-                  (canRooms() || canSettings()) &&
+                  (canRooms() || canSettings() || canUpdate()) &&
                   (hovered() || isTouchIdiom() || platform.idiom === 'terminal')
                 }
               >
@@ -489,6 +517,17 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
                       onPress={() => {
                         open.set(false);
                         props.fleet.openRoomsOn?.(root());
+                      }}
+                    />
+                  </If>
+                  <If when={canUpdate()}>
+                    <IconButton
+                      compact
+                      icon="download"
+                      label={tr('Update {name}', { name: displayName() })}
+                      onPress={() => {
+                        open.set(false);
+                        props.onUpdate(root());
                       }}
                     />
                   </If>
