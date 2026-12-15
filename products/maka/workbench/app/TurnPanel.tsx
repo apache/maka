@@ -19,6 +19,7 @@
 
 import { formatDuration } from './duration';
 import { executorUsageSummary } from './TurnUsage';
+import { LOADER_TOKENS } from './agentLoader';
 import { AgentLoader, FadingText, ThinkingPeek, type AgentLoaderState } from './Loading';
 import { createText, errorText } from './text';
 import { displayText, tr } from './locale';
@@ -292,6 +293,14 @@ export function TurnSummary(props: {
       clearTerminalTimer = null;
     }
   };
+  const onMarkSettled = () => {
+    if (untracked(running)) return;
+    clearTerminal();
+    clearTerminalTimer = setTimeout(() => {
+      clearTerminalTimer = null;
+      if (!untracked(running)) marked.set(false);
+    }, LOADER_TOKENS.terminalHoldMs);
+  };
   cleanup(clearTerminal);
   let prevRunning = untracked(running);
   effect(() => {
@@ -312,21 +321,13 @@ export function TurnSummary(props: {
       if (outcome === 'aborted') {
         marked.set(false);
       } else {
-        const nextMark: AgentLoaderState = outcome === 'failed' ? 'error' : 'done';
-        loaderState.set(nextMark);
+        loaderState.set(outcome === 'failed' ? 'error' : 'done');
         marked.set(true);
-        clearTerminalTimer = setTimeout(
-          () => {
-            clearTerminalTimer = null;
-            marked.set(false);
-          },
-          nextMark === 'error' ? 1600 : 1200,
-        );
       }
     }
     prevRunning = nowRunning;
   });
-  const renderTurnMark = () => <AgentLoader state={loaderState} />;
+  const renderTurnMark = () => <AgentLoader state={loaderState} onSettled={onMarkSettled} />;
   const activeTitle = computed(() =>
     props.waiting?.()
       ? tr('Waiting for your response')

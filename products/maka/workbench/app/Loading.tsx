@@ -36,11 +36,9 @@ import { appearance } from './appearance';
 import { delayed } from './delayed';
 import { tr } from './locale';
 import {
-  createAgentLoaderEngine,
+  createAgentLoaderDriver,
   drawAgentLoader,
   LOADER_TOKENS,
-  setAgentLoaderState,
-  stepAgentLoader,
   type AgentLoaderState,
 } from './agentLoader';
 import { STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
@@ -534,6 +532,40 @@ export function FadingText(props: {
 
 export type { AgentLoaderState };
 
+export function createRiseMotion(options: {
+  distance: number;
+  durationMs?: number;
+  initialVisible?: boolean;
+}) {
+  const still = () => platform.idiom === 'terminal' || reduceMotion();
+  const showNow = options.initialVisible || still();
+  const opacity = createAnimatedValue(showNow ? 1 : 0);
+  const translateY = createAnimatedValue(showNow ? 0 : options.distance);
+  const duration = options.durationMs ?? STREAM_TOKENS.rise.durationMs;
+
+  const play = () => {
+    opacity.stop();
+    translateY.stop();
+    if (still()) {
+      opacity.set(1);
+      translateY.set(0);
+      return;
+    }
+    opacity.set(0);
+    translateY.set(options.distance);
+    const timing = { duration, easing: Easing.bezier(...easeOut) };
+    void opacity.timing(1, timing);
+    void translateY.timing(0, timing);
+  };
+
+  cleanup(() => {
+    opacity.stop();
+    translateY.stop();
+  });
+
+  return { opacity, translateY, play };
+}
+
 export function AgentLoader(props: {
   state?: () => AgentLoaderState;
   size?: number;
@@ -541,44 +573,26 @@ export function AgentLoader(props: {
   surface?: () => string;
   color?: () => string;
   nudgeY?: number;
+  onSettled?: (state: 'done' | 'error') => void;
 }) {
   const state = () => props.state?.() ?? 'thinking';
   const size = () => props.size ?? Math.round((props.labelSize ?? 13) * LOADER_TOKENS.sizeRatio);
   const still = () => platform.idiom === 'terminal' || reduceMotion();
-  const engine = createAgentLoaderEngine(untracked(state));
   const tick = signal(0);
-  let unsub: (() => void) | null = null;
-
-  const stop = () => {
-    if (unsub) {
-      unsub();
-      unsub = null;
-    }
-  };
-
-  const ensureRunning = () => {
-    if (still() || unsub) return;
-    unsub = subscribeStreamFrame((nowMs) => {
-      const alive = stepAgentLoader(engine, nowMs, still());
-      tick.set(nowMs);
-      if (!alive) unsub = null;
-      return alive;
-    });
-  };
-
-  effect(() => {
-    const next = state();
-    const isStill = still();
-    setAgentLoaderState(engine, next, isStill);
-    tick.set(untracked(tick) + 1);
-    if (isStill) {
-      stop();
-    } else {
-      ensureRunning();
-    }
+  const driver = createAgentLoaderDriver({
+    initialState: untracked(state),
+    isStill: still,
+    subscribeFrame: subscribeStreamFrame,
+    onFrame: (nowMs) => tick.set(nowMs),
+    onSettled: props.onSettled,
   });
 
-  cleanup(stop);
+  effect(() => {
+    driver.sync(state(), still());
+    tick.set(untracked(tick) + 1);
+  });
+
+  cleanup(driver.stop);
 
   if (platform.idiom === 'terminal') {
     const icon = () => (state() === 'error' ? 'statusError' : 'thinking');
@@ -604,7 +618,7 @@ export function AgentLoader(props: {
         drawAgentLoader(
           cx,
           size(),
-          engine,
+          driver.engine,
           props.color?.() ?? C.text,
           props.surface?.() ?? C.panel,
           still(),

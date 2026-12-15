@@ -44,18 +44,7 @@ import {
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import {
-  cleanup,
-  createAnimatedValue,
-  Easing,
-  effect,
-  Image,
-  inputAction,
-  reduceMotion,
-  signal,
-  Text,
-  View,
-} from 'nsh';
+import { cleanup, effect, Image, inputAction, signal, Text, View } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
 import { platform, windowSize } from 'nsh';
@@ -82,7 +71,6 @@ import type {
 import {
   C,
   bodyTextStyle,
-  easeOut,
   inputTextStyle,
   isTouchIdiom,
   captionTextStyle,
@@ -101,6 +89,7 @@ import {
 import { delayed } from '../../../../products/maka/workbench/app/delayed';
 import {
   LOADING_DELAY_MS,
+  createRiseMotion,
   LoadingIndicator,
 } from '../../../../products/maka/workbench/app/Loading';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
@@ -1650,43 +1639,26 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   );
 }
 
-/** Native 500ms Rise transition for Composer suggested prompts (no inline-attachment reflow). */
 function SuggestedMessageRise(props: {
   text: () => string;
   onFocus: () => void;
   onAccept: () => void;
 }) {
-  const still = () => platform.idiom === 'terminal' || reduceMotion();
-  const opacity = createAnimatedValue(still() ? 1 : 0);
-  const dy = createAnimatedValue(still() ? 0 : 2);
+  const rise = createRiseMotion({
+    distance: bodyTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+    initialVisible: false,
+  });
   let lastText = '';
 
   effect(() => {
     const next = props.text();
     if (!next || next === lastText) return;
     lastText = next;
-    if (still()) {
-      opacity.set(1);
-      dy.set(0);
-      return;
-    }
-    opacity.set(0);
-    dy.set(2);
-    const timing = {
-      duration: STREAM_TOKENS.rise.durationMs,
-      easing: Easing.bezier(...easeOut),
-    };
-    void opacity.timing(1, timing);
-    void dy.timing(0, timing);
-  });
-
-  cleanup(() => {
-    opacity.stop();
-    dy.stop();
+    rise.play();
   });
 
   return (
-    <View style={{ opacity, transform: [{ translateY: dy }] }}>
+    <View style={{ opacity: rise.opacity, transform: [{ translateY: rise.translateY }] }}>
       <Text
         accessibilityLabel={tr('Suggested message: {message}', {
           message: props.text(),

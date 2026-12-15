@@ -249,7 +249,9 @@ export function StreamText(props: {
     const out: Segment[] = [];
 
     if (reduceMotion()) {
-      let idx = 0;
+      const plainEnd = alignCodePointFloor(visible, settledBefore);
+      if (plainEnd > 0) out.push({ kind: 'plain', text: visible.slice(0, plainEnd) });
+      let idx = plainEnd;
       let plainStart: number | null = null;
       while (idx < visible.length) {
         const unit = nextStreamLetterEnd(visible, idx);

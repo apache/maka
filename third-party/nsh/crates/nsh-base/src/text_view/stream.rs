@@ -594,36 +594,25 @@ impl StreamController {
                 st.initialized = true;
                 st.raw = raw.clone();
                 st.rate = cfg.speed.clamp(20.0, 600.0) as f64;
-                let pace_initial = cfg.active && !raw.is_empty() && raw.chars().count() <= 160;
-                st.shown_bytes = if pace_initial { 0 } else { raw.len() };
-                st.needs_initial_settle = !pace_initial;
-                st.settled_before = if pace_initial { 0 } else { usize::MAX };
+                st.shown_bytes = raw.len();
+                st.needs_initial_settle = !raw.is_empty();
+                st.settled_before = if raw.is_empty() { 0 } else { usize::MAX };
                 st.front_chars = 0.0;
                 st.was_active = cfg.active;
                 st.ended_at_ms = None;
-                let initial_md = if pace_initial {
-                    SharedString::default()
-                } else {
-                    raw
-                };
                 drop(st);
-                markdown.set(Some(initial_md));
+                markdown.set(Some(raw));
                 busy.set(cfg.active);
-                if pace_initial {
-                    eff_wake();
-                } else {
-                    eff_unsub();
-                }
+                eff_unsub();
                 return;
             }
 
             let is_append = raw.len() >= st.raw.len() && raw.starts_with(st.raw.as_str());
             if !is_append {
                 st.raw = raw.clone();
-                let pace_reset = cfg.active && !raw.is_empty() && raw.chars().count() <= 160;
-                st.shown_bytes = if pace_reset { 0 } else { raw.len() };
-                st.needs_initial_settle = !pace_reset;
-                st.settled_before = if pace_reset { 0 } else { usize::MAX };
+                st.shown_bytes = raw.len();
+                st.needs_initial_settle = !raw.is_empty();
+                st.settled_before = if raw.is_empty() { 0 } else { usize::MAX };
                 st.front_chars = 0.0;
                 st.births.clear();
                 st.carry = 0.0;
@@ -631,16 +620,11 @@ impl StreamController {
                 st.ended_at_ms = None;
                 st.was_active = cfg.active;
                 st.last_frame_ms = None;
-                let immediate = SharedString::from(st.raw[..st.shown_bytes].to_owned());
                 drop(st);
-                markdown.set(Some(immediate));
+                markdown.set(Some(raw));
                 busy.set(cfg.active);
-                if pace_reset {
-                    eff_wake();
-                } else {
-                    frame.set(None);
-                    eff_unsub();
-                }
+                frame.set(None);
+                eff_unsub();
                 return;
             }
 

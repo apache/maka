@@ -20,12 +20,11 @@
 import {
   cleanup,
   createAnimatedValue,
-  Easing,
   effect,
   keymap,
-  reduceMotion,
   signal,
   Text,
+  untracked,
   View,
   type InputRef,
   type JSX,
@@ -41,7 +40,7 @@ import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
 import { STREAM_TOKENS } from './streamPacing';
 import { sendBlockNotice } from '../../../../plugins/agent/composer/ui/sendBlockNotice';
-import { AgentLoader } from './Loading';
+import { AgentLoader, createRiseMotion } from './Loading';
 import { tr } from './locale';
 import { RoomReactionBurst } from './RoomReactions';
 import { sessionStatusCaption } from './sessionStatus';
@@ -243,32 +242,17 @@ export function SideAskCard(props: {
 
 /** A side question card's first row: what it is, and the ways out of it. */
 export function SideHeader(props: { title(): string; expand?(): void; close(): void }) {
-  const opacity = createAnimatedValue(reduceMotion() ? 1 : 0);
-  const translateY = createAnimatedValue(
-    reduceMotion() ? 0 : captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
-  );
   const label = () => props.title() || tr('Side question');
-  effect(() => {
-    label();
-    opacity.stop();
-    translateY.stop();
-    if (reduceMotion()) {
-      opacity.set(1);
-      translateY.set(0);
-      return;
-    }
-    opacity.set(0);
-    translateY.set(captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm);
-    const timing = {
-      duration: STREAM_TOKENS.rise.durationMs,
-      easing: Easing.bezier(0, 0, 0.2, 1),
-    };
-    void opacity.timing(1, timing);
-    void translateY.timing(0, timing);
+  const rise = createRiseMotion({
+    distance: captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+    initialVisible: true,
   });
-  cleanup(() => {
-    opacity.stop();
-    translateY.stop();
+  let lastLabel = untracked(label);
+  effect(() => {
+    const next = label();
+    if (next === lastLabel) return;
+    lastLabel = next;
+    rise.play();
   });
   return (
     <View
@@ -288,8 +272,8 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
         style={{
           flex: 1,
           minWidth: 0,
-          opacity,
-          transform: [{ translateY }],
+          opacity: rise.opacity,
+          transform: [{ translateY: rise.translateY }],
         }}
       >
         <Text

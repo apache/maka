@@ -30,11 +30,9 @@ import {
   View,
 } from 'nsh';
 import {
-  createAgentLoaderEngine,
+  createAgentLoaderDriver,
   drawAgentLoader,
   LOADER_TOKENS,
-  setAgentLoaderState,
-  stepAgentLoader,
   type AgentLoaderState,
 } from '../../../workbench/app/agentLoader';
 import { STREAM_TOKENS, subscribeStreamFrame } from '../../../workbench/app/streamPacing';
@@ -106,40 +104,20 @@ export function ThinkingMark(props: {
   const state = () => props.state?.() ?? 'thinking';
   const size = () => props.size ?? Math.round((props.labelSize ?? 13) * LOADER_TOKENS.sizeRatio);
   const still = () => reduceMotion();
-  const engine = createAgentLoaderEngine(untracked(state));
   const tick = signal(0);
-  let unsub: (() => void) | null = null;
-
-  const stop = () => {
-    if (unsub) {
-      unsub();
-      unsub = null;
-    }
-  };
-
-  const ensureRunning = () => {
-    if (still() || unsub) return;
-    unsub = subscribeStreamFrame((nowMs) => {
-      const alive = stepAgentLoader(engine, nowMs, still());
-      tick.set(nowMs);
-      if (!alive) unsub = null;
-      return alive;
-    });
-  };
-
-  effect(() => {
-    const next = state();
-    const isStill = still();
-    setAgentLoaderState(engine, next, isStill);
-    tick.set(untracked(tick) + 1);
-    if (isStill) {
-      stop();
-    } else {
-      ensureRunning();
-    }
+  const driver = createAgentLoaderDriver({
+    initialState: untracked(state),
+    isStill: still,
+    subscribeFrame: subscribeStreamFrame,
+    onFrame: (nowMs) => tick.set(nowMs),
   });
 
-  cleanup(stop);
+  effect(() => {
+    driver.sync(state(), still());
+    tick.set(untracked(tick) + 1);
+  });
+
+  cleanup(driver.stop);
 
   return (
     <Canvas
@@ -153,7 +131,7 @@ export function ThinkingMark(props: {
         drawAgentLoader(
           cx,
           size(),
-          engine,
+          driver.engine,
           token('foreground'),
           token(props.surface ?? 'grouped-bg'),
           still(),

@@ -42,6 +42,7 @@ export const LOADER_TOKENS = {
   shakeSettleSec: 0.75,
   leaveMarkMs: 160,
   returnLoaderMs: 240,
+  terminalHoldMs: 500,
   sizeRatio: 1.5,
   states: {
     thinking: { speed: 60, spin: 0, trail: 0.28, guide: 1.0 },
@@ -51,11 +52,13 @@ export const LOADER_TOKENS = {
 } as const;
 
 type Point = readonly [number, number];
+type Rgb = readonly [number, number, number];
 
+const TRAIL_SEGMENTS = 28;
 const TERMINAL_SETTLED_MS =
   LOADER_TOKENS.writeDelayMs + LOADER_TOKENS.writeMs + LOADER_TOKENS.shakeSettleSec * 1000;
 
-function parseHexRgb(color: string): [number, number, number] {
+function parseHexRgb(color: string): Rgb {
   const m = /^#([0-9a-f]{6})/i.exec(color.trim());
   if (!m) return [0.08, 0.08, 0.08];
   const hex = m[1]!;
@@ -66,11 +69,23 @@ function parseHexRgb(color: string): [number, number, number] {
   ];
 }
 
-export function mixHexOpaque(surfaceHex: string, inkHex: string, weight: number): string {
-  const [sr, sg, sb] = parseHexRgb(surfaceHex);
-  const [ir, ig, ib] = parseHexRgb(inkHex);
+function mixRgbOpaque(surface: Rgb, ink: Rgb, weight: number): string {
   const w = Math.max(0, Math.min(1, weight));
-  return `rgb(${Math.round((sr + (ir - sr) * w) * 255)}, ${Math.round((sg + (ig - sg) * w) * 255)}, ${Math.round((sb + (ib - sb) * w) * 255)})`;
+  return `rgb(${Math.round((surface[0] + (ink[0] - surface[0]) * w) * 255)}, ${Math.round((surface[1] + (ink[1] - surface[1]) * w) * 255)}, ${Math.round((surface[2] + (ink[2] - surface[2]) * w) * 255)})`;
+}
+
+export function mixHexOpaque(surfaceHex: string, inkHex: string, weight: number): string {
+  return mixRgbOpaque(parseHexRgb(surfaceHex), parseHexRgb(inkHex), weight);
+}
+
+function measureClosedCurve(pts: Float32Array): number {
+  const count = LOADER_TOKENS.samples;
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    const j = (i + 1) % count;
+    total += Math.hypot(pts[j * 2]! - pts[i * 2]!, pts[j * 2 + 1]! - pts[i * 2 + 1]!);
+  }
+  return Math.max(1, total);
 }
 
 const easeOutCubic = (t: number) => 1 - (1 - Math.max(0, Math.min(1, t))) ** 3;
@@ -147,12 +162,19 @@ const CURVES: Record<ActiveLoaderState, Float32Array> = {
   ),
 };
 
+const CURVE_LENGTHS: Record<ActiveLoaderState, number> = {
+  thinking: measureClosedCurve(CURVES.thinking),
+  working: measureClosedCurve(CURVES.working),
+  waiting: measureClosedCurve(CURVES.waiting),
+};
+
 export interface AgentLoaderEngine {
   state: AgentLoaderState;
   activeShape: ActiveLoaderState;
   fromCurve: Float32Array;
   toCurve: Float32Array;
   currentCurve: Float32Array;
+  curveLength: number;
   morphMs: number;
   headU: number;
   angle: number;
@@ -178,6 +200,7 @@ export function createAgentLoaderEngine(initial: AgentLoaderState): AgentLoaderE
     fromCurve: new Float32Array(base),
     toCurve: new Float32Array(base),
     currentCurve: new Float32Array(base),
+    curveLength: CURVE_LENGTHS[activeShape],
     morphMs: LOADER_TOKENS.morphMs,
     headU: 0,
     angle: 0,
@@ -214,6 +237,7 @@ export function setAgentLoaderState(
       engine.fromCurve.set(curve);
       engine.toCurve.set(curve);
       engine.currentCurve.set(curve);
+      engine.curveLength = CURVE_LENGTHS[next];
       engine.morphMs = LOADER_TOKENS.morphMs;
       engine.headU = 0;
       engine.angle = 0;
@@ -243,6 +267,7 @@ export function setAgentLoaderState(
     engine.fromCurve.set(curve);
     engine.toCurve.set(curve);
     engine.currentCurve.set(curve);
+    engine.curveLength = CURVE_LENGTHS[next];
     engine.morphMs = LOADER_TOKENS.morphMs;
     const cfg = LOADER_TOKENS.states[next];
     engine.trail = cfg.trail;
@@ -305,17 +330,14 @@ export function stepAgentLoader(
     const e = easeOutCubic(engine.morphMs / LOADER_TOKENS.morphMs);
     const { fromCurve: from, toCurve: to, currentCurve: cur } = engine;
     for (let i = 0; i < cur.length; i++) cur[i] = from[i]! + (to[i]! - from[i]!) * e;
+    engine.curveLength =
+      engine.morphMs >= LOADER_TOKENS.morphMs
+        ? CURVE_LENGTHS[engine.activeShape]
+        : measureClosedCurve(cur);
   }
 
   if (engine.loaderAlpha > 0.001) {
-    const pts = engine.currentCurve;
-    const count = LOADER_TOKENS.samples;
-    let curveLen = 0;
-    for (let i = 0; i < count; i++) {
-      const j = (i + 1) % count;
-      curveLen += Math.hypot(pts[j * 2]! - pts[i * 2]!, pts[j * 2 + 1]! - pts[i * 2 + 1]!);
-    }
-    engine.headU = (engine.headU + (engine.speed * dt) / Math.max(1, curveLen)) % 1;
+    engine.headU = (engine.headU + (engine.speed * dt) / engine.curveLength) % 1;
     if (Math.abs(engine.spin) > 1e-4) {
       engine.angle = (engine.angle + engine.spin * dt) % (Math.PI * 2);
     } else if (Math.abs(engine.angle) > 1e-4) {
@@ -395,6 +417,8 @@ export function drawAgentLoader(
   const scale = size / LOADER_TOKENS.grid;
   const cx = LOADER_TOKENS.center;
   const cy = LOADER_TOKENS.center;
+  const surfaceRgb = parseHexRgb(surfaceHex);
+  const inkRgb = parseHexRgb(inkHex);
 
   ctx.save();
   ctx.scale(scale, scale);
@@ -414,9 +438,18 @@ export function drawAgentLoader(
       const idx = ((i % count) + count) % count;
       return cy + pts[idx * 2]! * sinA + pts[idx * 2 + 1]! * cosA;
     };
+    const sampleAt = (pos: number): [number, number] => {
+      const i0 = Math.floor(pos);
+      const frac = pos - i0;
+      const a = ((i0 % count) + count) % count;
+      const b = (a + 1) % count;
+      const lx = pts[a * 2]! + (pts[b * 2]! - pts[a * 2]!) * frac;
+      const ly = pts[a * 2 + 1]! + (pts[b * 2 + 1]! - pts[a * 2 + 1]!) * frac;
+      return [cx + lx * cosA - ly * sinA, cy + lx * sinA + ly * cosA];
+    };
 
     const guideTone = LOADER_TOKENS.guideTone * engine.guide * engine.loaderAlpha;
-    ctx.strokeStyle = mixHexOpaque(surfaceHex, inkHex, guideTone);
+    ctx.strokeStyle = mixRgbOpaque(surfaceRgb, inkRgb, guideTone);
     ctx.lineWidth = LOADER_TOKENS.guideWidth;
     ctx.beginPath();
     ctx.moveTo(px(0), py(0));
@@ -425,33 +458,37 @@ export function drawAgentLoader(
     ctx.stroke();
 
     if (reducedMotion) {
-      ctx.strokeStyle = mixHexOpaque(surfaceHex, inkHex, engine.loaderAlpha);
+      ctx.strokeStyle = mixRgbOpaque(surfaceRgb, inkRgb, engine.loaderAlpha);
       ctx.lineWidth = LOADER_TOKENS.headWidth;
       ctx.beginPath();
       ctx.moveTo(px(0), py(0));
       ctx.lineTo(px(1), py(1));
       ctx.stroke();
     } else {
-      const trailSamples = Math.max(8, Math.round(count * engine.trail));
-      const tailStart = engine.headU * count - trailSamples;
-      for (let step = 0; step < trailSamples; step++) {
-        const s = (step + 1) / trailSamples;
-        const i0 = Math.floor(tailStart + step);
+      const trailSpan = count * engine.trail;
+      const tailStart = engine.headU * count - trailSpan;
+      const stepSpan = trailSpan / TRAIL_SEGMENTS;
+      let [prevX, prevY] = sampleAt(tailStart);
+      for (let step = 0; step < TRAIL_SEGMENTS; step++) {
+        const s = (step + 1) / TRAIL_SEGMENTS;
+        const [nextX, nextY] = sampleAt(tailStart + stepSpan * (step + 1));
         const rawTone =
           (LOADER_TOKENS.guideTone + (1 - LOADER_TOKENS.guideTone) * s ** LOADER_TOKENS.fadeCurve) *
           (0.6 + 0.4 * engine.guide);
-        ctx.strokeStyle = mixHexOpaque(
-          surfaceHex,
-          inkHex,
+        ctx.strokeStyle = mixRgbOpaque(
+          surfaceRgb,
+          inkRgb,
           Math.max(guideTone, Math.min(1, rawTone * engine.loaderAlpha)),
         );
         ctx.lineWidth =
           LOADER_TOKENS.guideWidth +
           (LOADER_TOKENS.headWidth - LOADER_TOKENS.guideWidth) * s ** LOADER_TOKENS.widthCurve;
         ctx.beginPath();
-        ctx.moveTo(px(i0), py(i0));
-        ctx.lineTo(px(i0 + 1), py(i0 + 1));
+        ctx.moveTo(prevX, prevY);
+        ctx.lineTo(nextX, nextY);
         ctx.stroke();
+        prevX = nextX;
+        prevY = nextY;
       }
     }
   }
@@ -472,14 +509,66 @@ export function drawAgentLoader(
             Math.sin(2 * Math.PI * LOADER_TOKENS.shakeFreqHz * shakeSec) *
             Math.exp(-LOADER_TOKENS.shakeDecay * shakeSec)
           : 0;
-      drawMark(ctx, engine.state, writeProgress, shakeDx, mixHexOpaque(surfaceHex, inkHex, 1));
+      drawMark(ctx, engine.state, writeProgress, shakeDx, mixRgbOpaque(surfaceRgb, inkRgb, 1));
     }
   } else if (engine.leavingMark) {
     const fade = Math.max(0, 1 - engine.leavingMark.elapsedMs / LOADER_TOKENS.leaveMarkMs);
     if (fade > 0.01) {
-      drawMark(ctx, engine.leavingMark.kind, 1, 0, mixHexOpaque(surfaceHex, inkHex, fade));
+      drawMark(ctx, engine.leavingMark.kind, 1, 0, mixRgbOpaque(surfaceRgb, inkRgb, fade));
     }
   }
 
   ctx.restore();
+}
+
+export function createAgentLoaderDriver(options: {
+  initialState: AgentLoaderState;
+  isStill: () => boolean;
+  subscribeFrame: (cb: (nowMs: number) => boolean) => () => void;
+  onFrame: (nowMs: number) => void;
+  onSettled?: (state: 'done' | 'error') => void;
+}) {
+  const engine = createAgentLoaderEngine(options.initialState);
+  let unsub: (() => void) | null = null;
+  let settledReported: 'done' | 'error' | null = null;
+
+  const stop = () => {
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  const notifySettled = (state: AgentLoaderState) => {
+    if ((state === 'done' || state === 'error') && settledReported !== state) {
+      settledReported = state;
+      options.onSettled?.(state);
+    }
+  };
+
+  const ensureRunning = () => {
+    if (options.isStill() || unsub) return;
+    unsub = options.subscribeFrame((nowMs) => {
+      const alive = stepAgentLoader(engine, nowMs, options.isStill());
+      options.onFrame(nowMs);
+      if (!alive) {
+        unsub = null;
+        notifySettled(engine.state);
+      }
+      return alive;
+    });
+  };
+
+  const sync = (next: AgentLoaderState, isStill: boolean) => {
+    if (next !== 'done' && next !== 'error') settledReported = null;
+    setAgentLoaderState(engine, next, isStill);
+    if (isStill) {
+      stop();
+      notifySettled(next);
+    } else {
+      ensureRunning();
+    }
+  };
+
+  return { engine, sync, stop };
 }

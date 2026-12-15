@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  createAgentLoaderDriver,
   createAgentLoaderEngine,
   drawAgentLoader,
   LOADER_TOKENS,
@@ -127,18 +128,34 @@ test('AgentLoader curves stay within radius 26, morph continuously, mix opaquely
     },
   };
   drawAgentLoader(ctx, 20, engine, '#ffffff', '#12161c', false);
-  assert.ok(strokes.length > 10);
+  assert.ok(strokes.length > 10 && strokes.length <= 32);
   assert.ok(strokes.every((c) => /^rgb\(\d+, \d+, \d+\)$/.test(c)));
   assert.equal(mixHexOpaque('#000000', '#ffffff', 0.5), 'rgb(128, 128, 128)');
 
-  setAgentLoaderState(engine, 'error', false);
-  let alive = true;
-  for (let i = 0; i < 120 && alive; i++) {
+  const settled = [];
+  let frameCb = null;
+  const driver = createAgentLoaderDriver({
+    initialState: 'thinking',
+    isStill: () => false,
+    subscribeFrame: (cb) => {
+      frameCb = cb;
+      return () => {
+        if (frameCb === cb) frameCb = null;
+      };
+    },
+    onFrame: () => {},
+    onSettled: (s) => settled.push(s),
+  });
+  driver.sync('error', false);
+  for (let i = 0; i < 120 && frameCb; i++) {
     now += 16;
-    alive = stepAgentLoader(engine, now, false);
+    if (!frameCb(now)) frameCb = null;
   }
-  assert.equal(alive, false);
+  assert.deepEqual(settled, ['error']);
+  assert.equal(frameCb, null);
 
-  setAgentLoaderState(engine, 'done', true);
-  assert.equal(stepAgentLoader(engine, now + 16, true), false);
+  driver.sync('working', false);
+  driver.sync('done', true);
+  assert.deepEqual(settled, ['error', 'done']);
+  driver.stop();
 });
