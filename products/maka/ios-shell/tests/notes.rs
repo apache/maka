@@ -70,6 +70,7 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
         call.reply(Ok(json!({"value":value})));
     });
     let mut config = engine_config(channel, runtime.handle().clone());
+    config.environment.tab_bar = false;
     config.pinned.languages = nsh_core::platform::Languages::parse(["en"]);
     let mut app = Headless::start(config).unwrap();
     app.wait_for("role:button[Settings]").unwrap();
