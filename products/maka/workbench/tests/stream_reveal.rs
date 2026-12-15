@@ -212,13 +212,19 @@ fn side_header_equal_length_replace_updates_under_reduced_motion_and_wait_reentr
 fn soft_edge_async_thinking_and_five_state_loader_transition_cleanly() {
     let mut app = start_demo(false);
     app.wait_for("role:button[SoftEdge async]").unwrap();
-    assert!(
-        app.screen()
-            .layout_nodes()
-            .iter()
-            .any(|n| { n.kind == ViewKind::Canvas && !n.hidden && n.bounds.size.width.0 > 0.0 }),
-        "expected visible AgentLoader Canvas node"
-    );
+    let loader_row = app.screen().id("id:loader-row").unwrap();
+    let initial_loader_canvas = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.parent == loader_row
+                && n.kind == ViewKind::Canvas
+                && !n.hidden
+                && n.bounds.size.width.0 > 0.0
+        })
+        .expect("expected visible AgentLoader Canvas inside loader-row")
+        .id;
 
     app.press("role:button[SoftEdge async]").unwrap();
     // Mid-stream check: async SoftEdge must reveal visible non-transparent characters while still pacing.
@@ -257,11 +263,20 @@ fn soft_edge_async_thinking_and_five_state_loader_transition_cleanly() {
         app.run_for(Duration::from_millis(120)).unwrap();
     }
     app.wait_for("text:Loader: done").unwrap();
-    assert!(
-        app.screen()
-            .layout_nodes()
-            .iter()
-            .any(|n| { n.kind == ViewKind::Canvas && !n.hidden && n.bounds.size.width.0 > 0.0 }),
-        "expected AgentLoader Canvas node to remain mounted through done state"
+    let final_loader_canvas = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.parent == loader_row
+                && n.kind == ViewKind::Canvas
+                && !n.hidden
+                && n.bounds.size.width.0 > 0.0
+        })
+        .expect("expected AgentLoader Canvas inside loader-row after cycling to done")
+        .id;
+    assert_eq!(
+        final_loader_canvas, initial_loader_canvas,
+        "AgentLoader should preserve the same Canvas mount across state transitions"
     );
 }

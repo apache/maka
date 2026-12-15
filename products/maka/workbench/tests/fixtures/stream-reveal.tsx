@@ -233,7 +233,11 @@ function StreamRevealHarness() {
         <WaitIndicator active={waiting} />
         <WaitIndicator active={waitInstant} skipDelayMs={0} label={() => 'Reentry thinking'} />
         <SideHeader title={sideTitle} close={() => {}} />
-        <View role="status" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <View
+          testID="loader-row"
+          role="status"
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
+        >
           <AgentLoader state={loaderState} size={20} />
           <Text style={captionTextStyle}>{`Loader: ${loaderState()}`}</Text>
         </View>

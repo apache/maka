@@ -566,7 +566,7 @@ export function createAgentLoaderDriver(options: {
         threw = false;
         return alive;
       } finally {
-        if (!alive) {
+        if (threw || !alive) {
           unsub = null;
           if (!threw) notifySettled(engine.state);
         }
