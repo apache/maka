@@ -125,3 +125,33 @@ test('empty queries, skeletons and misses do not select a row; history can suppl
   assert.equal(search.update(rows), null);
   assert.equal(search.update([turn('early', '历史'), ...rows])?.key, 'early');
 });
+
+test('a truncated message can become a match and disappear without leaving a stale jump', () => {
+  const search = createChatSearch('needle');
+  const tail = turn('tail', 'dle');
+  assert.equal(search.update([tail]), null);
+  const restored = turn('tail', 'needle');
+  assert.equal(search.update([turn('earlier', 'prefix'), restored])?.index, 1);
+  assert.equal(search.update([tail]), null);
+  assert.equal(search.move(-1), null);
+  assert.equal(search.move(1), null);
+  assert.equal(search.update([restored])?.index, 0);
+});
+
+test('a deleted Room hit cannot be revisited after loading earlier messages', () => {
+  const search = createChatSearch('match');
+  const first = room('first', 'match');
+  const last = room('last', 'match');
+  search.update([first, last]);
+  assert.equal(search.move(-1)?.key, 'first');
+  const rows = [room('older', 'match'), room('first', 'match', 1), last];
+  assert.deepEqual(search.update(rows), {
+    key: 'last',
+    rowKey: 'last',
+    index: 2,
+    position: 2,
+    total: 2,
+  });
+  assert.equal(search.move(-1)?.key, 'older');
+  assert.equal(search.move(1)?.key, 'last');
+});

@@ -777,10 +777,12 @@ export function ChatScreen(
   };
   const followLatest = signal(!ctrl.isRoom());
   const searching = signal(false);
+  const searchHeight = signal(0);
   const searchHit = signal<SearchHit | null>(null);
   const closeSearch = () => {
     if (searching() && awaySince() === null && !ctrl.roomWindow()) followLatest.set(true);
     searching.set(false);
+    searchHeight.set(0);
   };
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
@@ -1492,6 +1494,7 @@ export function ChatScreen(
     lifecycle() === 'active' &&
     !isPairingModalOpen() &&
     network().online &&
+    !searching() &&
     composerAvailable() &&
     !attachmentPreview.state() &&
     !replyImage() &&
@@ -1530,8 +1533,8 @@ export function ChatScreen(
     if (!ctrl.isRoom()) void ctrl.refreshDetails();
   };
   effect(() => {
+    if (!props.active() || isPairingModalOpen() || dictation.active()) closeSearch();
     if (!props.active()) {
-      closeSearch();
       detailsOpen.set(false);
       tocOpen.set(false);
     }
@@ -1619,6 +1622,7 @@ export function ChatScreen(
   const replyImage = signal<readonly HistoryRow[] | null>(null);
   const previewImage = (rows: readonly HistoryRow[]) => {
     if (replyImage()) return;
+    closeSearch();
     if (!withinPreviewBudget(rows)) {
       showToast(tr('This reply is too large for one image.'));
       return;
@@ -2205,7 +2209,12 @@ export function ChatScreen(
       const actions = runActions();
       const previewAction = computerAction();
       return [
-        { id: 'search', label: tr('Search in Chat'), icon: 'magnifyingglass' },
+        {
+          id: 'search',
+          label: tr('Search in Chat'),
+          icon: 'magnifyingglass',
+          disabled: dictation.active(),
+        },
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
         ...(previewAction ? [previewAction] : []),
         ...(canSelect()
@@ -2276,6 +2285,7 @@ export function ChatScreen(
   const selectNavigationAction = (id: string) => {
     if (!props.active() || selection.active()) return;
     if (id === 'search') {
+      if (dictation.active()) return;
       openedTranscript = true;
       inputRef?.blur();
       cancelJump();
@@ -2529,7 +2539,6 @@ export function ChatScreen(
     });
     const folded = signal(false);
     const pillHeight = signal(26);
-    const searchHeight = signal(0);
     const contextHeight = () =>
       contextPins().length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
     const transcriptGap = 16;
@@ -2675,6 +2684,7 @@ export function ChatScreen(
     const locateQuote = async (anchor: SideAnchor) => {
       const list = transcriptRef();
       if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
+      closeSearch();
       const pending = { kind: 'seeking', anchor, generation: generation() } as const;
       const current = () =>
         quoteJump() === pending &&
@@ -2810,6 +2820,9 @@ export function ChatScreen(
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
     };
+    const hideComposer = () =>
+      searching() &&
+      pageHeight() - bottomInset() - transcriptTop() - composerHeight() < spacing.rowMinHeight;
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
       compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
@@ -3135,10 +3148,13 @@ export function ChatScreen(
               ? { scrollView: transcriptRef()!, edge: 'bottom' }
               : undefined,
           }}
-          onLayout={({ bounds }) =>
-            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
-          }
+          onLayout={({ bounds }) => {
+            // A hidden dock reports zero, not the height it needs to come back.
+            if (bounds.size.height > 0)
+              composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) });
+          }}
           style={{
+            display: hideComposer() ? 'none' : 'flex',
             position: 'absolute',
             left: 0,
             right: 0,
@@ -3337,7 +3353,7 @@ export function ChatScreen(
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
             paddingTop: transcriptTop(),
-            paddingBottom: composerHeight() + bottomInset() + tailGap(),
+            paddingBottom: (hideComposer() ? 0 : composerHeight()) + bottomInset() + tailGap(),
             gap: transcriptGap,
           }}
           empty={
@@ -3728,6 +3744,7 @@ export function ChatScreen(
 
         <If
           when={
+            !searching() &&
             !selection.active() &&
             (quoteJump() || (!compact() && showLatest())) &&
             !suggestions.visible()

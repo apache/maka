@@ -46,13 +46,21 @@ export function ChatSearchBar(props: {
   onJump: (index: number) => void;
   onClose: () => void;
 }) {
-  const pages = new AbortController();
+  let pages: AbortController | undefined;
   cleanup(() => {
-    pages.abort();
+    pages?.abort();
     props.onMatch(null);
   });
 
   const input = signal('');
+  const hasQuery = computed(() => !!input().trim());
+  const changeQuery = (value: string) => {
+    if (!value.trim()) {
+      pages?.abort();
+      pages = undefined;
+    }
+    input.set(value);
+  };
   const search = computed(() => createChatSearch(input()));
   let previous: ReturnType<typeof createChatSearch> | undefined;
   effect(() => {
@@ -106,11 +114,25 @@ export function ChatSearchBar(props: {
             flexBasis: 112,
             flexDirection: 'row',
             alignItems: 'center',
-            paddingLeft: 8,
-            gap: 6,
+            minWidth: 0,
           }}
         >
-          <Icon name="search" size={16} color={token('glass-foreground')} />
+          <If
+            when={input().length > 0}
+            else={
+              <View style={button}>
+                <Icon name="search" size={16} color={token('glass-foreground')} />
+              </View>
+            }
+          >
+            <Button
+              accessibilityLabel={tr('Clear search')}
+              onPress={() => changeQuery('')}
+              style={button}
+            >
+              <Icon name="close" size={16} color={token('glass-foreground')} />
+            </Button>
+          </If>
           <Input
             autoFocus
             autoCapitalize="none"
@@ -119,7 +141,7 @@ export function ChatSearchBar(props: {
             accessibilityLabel={tr('Search in Chat')}
             placeholder={tr('Search…')}
             value={input()}
-            onChange={({ value }) => input.set(value)}
+            onChange={({ value }) => changeQuery(value)}
             style={{
               ...type.body,
               minHeight: spacing.rowMinHeight,
@@ -140,18 +162,20 @@ export function ChatSearchBar(props: {
             maxWidth: '100%',
           }}
         >
-          <Text
-            accessible
-            accessibilityLabel={matchLabel(props.hit)}
-            style={{
-              ...type.footnote,
-              fontVariant: ['tabular-nums'],
-              color: token('glass-foreground'),
-              paddingHorizontal: 4,
-            }}
-          >
-            {count()}
-          </Text>
+          <If when={hasQuery()}>
+            <Text
+              accessible
+              accessibilityLabel={matchLabel(props.hit)}
+              style={{
+                ...type.footnote,
+                fontVariant: ['tabular-nums'],
+                color: token('glass-foreground'),
+                paddingHorizontal: 4,
+              }}
+            >
+              {count()}
+            </Text>
+          </If>
           <Button
             accessibilityLabel={tr('Previous match')}
             disabled={!canMove()}
@@ -175,11 +199,14 @@ export function ChatSearchBar(props: {
           </Button>
         </View>
       </View>
-      <If when={props.hasEarlier}>
+      <If when={hasQuery() && props.hasEarlier}>
         <Button
           accessibilityLabel={earlierTitle()}
           disabled={props.busy || props.offline}
-          onPress={() => props.onEarlier(pages.signal)}
+          onPress={() => {
+            pages ??= new AbortController();
+            props.onEarlier(pages.signal);
+          }}
           style={{
             minHeight: spacing.rowMinHeight,
             alignItems: 'center',
