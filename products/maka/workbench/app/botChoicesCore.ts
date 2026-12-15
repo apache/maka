@@ -272,7 +272,10 @@ export interface ParsedBotChoiceDecisionText {
 }
 
 const COLD_DECISION_HEADER_RE = /^\[Decision D([1-9]\d*)(?: \/ [A-Za-z0-9_-]{1,24})?\] (.+)/;
-const COLD_SELECTED_ITEM_RE = /(.+?) \(([^()\r\n]+)\)(?:, |$)/gy;
+const COLD_TRAILING_OPTION_ID_RE = /^(.+) \(([^()\r\n]{1,48})\)$/;
+const COLD_STRICT_MID_OPTION_ID_RE = / \(([A-Za-z0-9][A-Za-z0-9_.:/-]{0,47})\), /g;
+const PLAIN_ASCII_WORD_RE = /^[A-Za-z]+$/;
+const STRUCTURED_MACHINE_ID_RE = /[_.:/-]|\d/;
 
 /**
  * Human-readable body for a settled Bot choice reply bubble:
@@ -296,19 +299,45 @@ export function formatChoiceResolutionDisplayText(
 
 function parseColdSelectedLine(body: string): string[] | null {
   if (!body) return null;
-  COLD_SELECTED_ITEM_RE.lastIndex = 0;
+  const trailing = COLD_TRAILING_OPTION_ID_RE.exec(body);
+  if (!trailing) return null;
+  const prefix = trailing[1] ?? '';
+  const lastId = (trailing[2] ?? '').trim();
+  if (!lastId || !collapseSingleLine(prefix)) return null;
+
+  const lastIsStructuredId = STRUCTURED_MACHINE_ID_RE.test(lastId);
   const labels: string[] = [];
-  let cursor = 0;
-  while (cursor < body.length) {
-    const match = COLD_SELECTED_ITEM_RE.exec(body);
-    if (!match || match.index !== cursor) return null;
-    const label = collapseSingleLine(match[1] ?? '');
-    const optionId = (match[2] ?? '').trim();
-    if (!label || !optionId) return null;
-    labels.push(label);
-    cursor = COLD_SELECTED_ITEM_RE.lastIndex;
+  let segmentStart = 0;
+
+  COLD_STRICT_MID_OPTION_ID_RE.lastIndex = 0;
+  for (;;) {
+    const match = COLD_STRICT_MID_OPTION_ID_RE.exec(prefix);
+    if (!match) break;
+    const midId = match[1] ?? '';
+    const candidateLabel = collapseSingleLine(prefix.slice(segmentStart, match.index));
+    const afterSeparator = prefix.slice(match.index + match[0].length).trimStart();
+    if (!candidateLabel || !afterSeparator) continue;
+
+    // Conservative ambiguity guard: when an interior `(<word>), ` looks like a natural-language
+    // parenthetical inside a single option label (e.g. `Deploy (fast), then verify (opt_fast)`
+    // or `Deploy (fast), then verify (verify)`), preserve the full wording rather than silently
+    // stripping the parenthetical and splitting one option in two.
+    if (PLAIN_ASCII_WORD_RE.test(midId)) {
+      const continuesLowercaseClause =
+        /^[A-Z]/.test(candidateLabel) && /^[a-z]/.test(afterSeparator);
+      if (lastIsStructuredId || continuesLowercaseClause) {
+        continue;
+      }
+    }
+
+    labels.push(candidateLabel);
+    segmentStart = match.index + match[0].length;
   }
-  return labels.length > 0 ? labels : null;
+
+  const finalLabel = collapseSingleLine(prefix.slice(segmentStart));
+  if (!finalLabel) return null;
+  labels.push(finalLabel);
+  return labels;
 }
 
 /**

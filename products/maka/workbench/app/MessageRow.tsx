@@ -1131,7 +1131,7 @@ export function MessageRow({
                                 }
                               >
                                 <Text style={{ ...readingTextStyle(), color: C.text }}>
-                                  {displayUserText()!}
+                                  {displayUserText() ?? ''}
                                 </Text>
                               </View>
                             );
@@ -1220,6 +1220,7 @@ export function MessageRow({
                                 selection={selection}
                                 quote={quoteMessage!}
                                 comment={commentMessage}
+                                textOverride={displayUserText}
                               />
                             </If>
                           </>

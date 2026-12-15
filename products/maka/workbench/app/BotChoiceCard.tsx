@@ -88,7 +88,7 @@ export function BotChoiceCard(props: {
 
   let optionListRef: ViewRef | null = null;
   let pointerClickState: BotChoicePointerClickState = createChoicePointerClickState();
-  let noteEnterComposing = false;
+  let noteComposing = false;
 
   const isTerminal = () => platform.idiom === 'terminal';
   const resolution = () => props.choices().resolution ?? null;
@@ -215,11 +215,12 @@ export function BotChoiceCard(props: {
     cleanup(keymap.bind('space', () => dispatchOptionKey(' '), actionOpts));
   });
 
-  // Reset focus/click state when the card resolves or becomes disabled.
+  // Reset focus/click/composition state when the card resolves or becomes disabled.
   effect(() => {
     if (resolution() || controlsDisabled()) {
       optionListFocused.set(false);
       pointerClickState = createChoicePointerClickState();
+      noteComposing = false;
     }
   });
 
@@ -348,56 +349,47 @@ export function BotChoiceCard(props: {
           </View>
 
           <If when={Boolean(props.choices().allowOther) && !readOnly()}>
-            <View
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  noteEnterComposing = Boolean(event.isComposing);
+            <Input
+              value={draft().note}
+              placeholder={tr('Add a note (optional)')}
+              disabled={controlsDisabled()}
+              readonly={controlsDisabled()}
+              onChange={({ value }) => {
+                if (controlsDisabled()) return;
+                errorKey.set(null);
+                draft.set(setChoiceNote(draft(), value));
+              }}
+              onCompositionChange={({ composing }) => {
+                noteComposing = composing;
+              }}
+              onBlur={() => {
+                noteComposing = false;
+              }}
+              onSubmit={() => {
+                if (
+                  canSubmitChoiceFromNoteEnter(
+                    props.choices(),
+                    draft(),
+                    { key: 'Enter', isComposing: noteComposing },
+                    interactionGuard(),
+                  )
+                ) {
+                  void onConfirm();
                 }
               }}
-              style={{ alignSelf: 'stretch' }}
-            >
-              <Input
-                value={draft().note}
-                placeholder={tr('Add a note (optional)')}
-                disabled={controlsDisabled()}
-                readonly={controlsDisabled()}
-                onChange={({ value }) => {
-                  noteEnterComposing = false;
-                  if (controlsDisabled()) return;
-                  errorKey.set(null);
-                  draft.set(setChoiceNote(draft(), value));
-                }}
-                onBlur={() => {
-                  noteEnterComposing = false;
-                }}
-                onSubmit={() => {
-                  const composing = noteEnterComposing;
-                  noteEnterComposing = false;
-                  if (
-                    canSubmitChoiceFromNoteEnter(
-                      props.choices(),
-                      draft(),
-                      { key: 'Enter', isComposing: composing },
-                      interactionGuard(),
-                    )
-                  ) {
-                    void onConfirm();
-                  }
-                }}
-                style={{
-                  ...inputTextStyle,
-                  alignSelf: 'stretch',
-                  minHeight: isTerminal() ? 24 : 32,
-                  paddingHorizontal: 10,
-                  paddingVertical: isTerminal() ? 2 : 6,
-                  borderRadius: inputBorderRadius(),
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
-                  backgroundColor: C.background,
-                  color: C.text,
-                }}
-              />
-            </View>
+              style={{
+                ...inputTextStyle,
+                alignSelf: 'stretch',
+                minHeight: isTerminal() ? 24 : 32,
+                paddingHorizontal: 10,
+                paddingVertical: isTerminal() ? 2 : 6,
+                borderRadius: inputBorderRadius(),
+                borderWidth: lineWidth(),
+                borderColor: C.line,
+                backgroundColor: C.background,
+                color: C.text,
+              }}
+            />
           </If>
 
           <If when={!readOnly()}>
@@ -417,6 +409,7 @@ export function BotChoiceCard(props: {
                   alignItems: 'center',
                   minHeight: isTerminal() ? 24 : 34,
                   paddingHorizontal: 12,
+                  paddingVertical: isTerminal() ? 4 : 8,
                   backgroundColor: canConfirm() ? C.action : C.card,
                   borderWidth: lineWidth(),
                   borderColor: canConfirm() ? C.action : C.line,

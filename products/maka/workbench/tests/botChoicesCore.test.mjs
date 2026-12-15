@@ -720,6 +720,65 @@ test('cold-history fallback cleanly strips protocol framing and preserves tricky
     'Canary 10%',
   );
 
+  // Parenthetical + comma inside a single option label must NEVER be split or silently stripped
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-zh-paren-comma',
+      quotes: [{ sourceMessageId: 'bot/21' }],
+      text: '[Decision D21] 请选择发布方案\nSelected: 选项 A (推荐), 含回滚 (opt_a)',
+    }),
+    '选项 A (推荐), 含回滚',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-space-paren-comma',
+      quotes: [{ sourceMessageId: 'bot/22' }],
+      text: '[Decision D22] 请选择发布方案\nSelected: 选项 A (dry run), 含回滚 (opt_a)',
+    }),
+    '选项 A (dry run), 含回滚',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-ascii-paren-comma-structured-id',
+      quotes: [{ sourceMessageId: 'bot/23' }],
+      text: '[Decision D23] How should we deploy?\nSelected: Deploy (fast), then verify (opt_fast)',
+    }),
+    'Deploy (fast), then verify',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-ascii-paren-comma-plain-id',
+      quotes: [{ sourceMessageId: 'bot/24' }],
+      text: '[Decision D24] How should we deploy?\nSelected: Deploy (fast), then verify (verify)',
+    }),
+    'Deploy (fast), then verify',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-upper-paren-comma',
+      quotes: [{ sourceMessageId: 'bot/25' }],
+      text: '[Decision D25] How should we deploy?\nSelected: Deploy (Recommended), then verify (opt_1)',
+    }),
+    'Deploy (Recommended), then verify',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-percent-paren-comma',
+      quotes: [{ sourceMessageId: 'bot/26' }],
+      text: '[Decision D26] Rollout?\nSelected: Canary (10%), then full (canary)',
+    }),
+    'Canary (10%), then full',
+  );
+  // Genuine multi-choice with plain word IDs and capitalized option labels still splits cleanly
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-multi-plain-ids',
+      quotes: [{ sourceMessageId: 'bot/27' }],
+      text: '[Decision D27 / qa_targets] Which test suites should run?\nSelected: Unit tests (unit), Lint & format (lint)',
+    }),
+    'Unit tests · Lint & format',
+  );
+
   // Cold HistoryQuote with mismatched prompt or user comment note must NOT match
   assert.equal(
     formatBotChoiceUserDisplayText({
