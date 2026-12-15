@@ -523,6 +523,7 @@
   "Rooms": "房间",
   "Root ID": "根 ID",
   "Root ID must contain only ASCII letters, digits, underscores, or hyphens.": "根 ID 只能包含英文字母、数字、下划线或连字符。",
+  "Running in loaded chats": "已加载会话中进行的任务",
   "Running": "进行中",
   "Running now": "正在执行",
   "Running {count, plural, one {# tool} other {# tools}}…": "正在执行 {count, plural, other {# 项工具}}…",

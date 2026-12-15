@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, safeAreaInsets, Scroll, signal, View, token } from 'nsh';
+import { cleanup, computed, effect, Scroll, signal, View, token } from 'nsh';
 import { MenuButton, NavPage, type MenuButtonItem } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { languagePreferenceBusy, languagePreferenceError, tr } from '../../locale';
@@ -44,7 +44,6 @@ import {
   resolveDefaultModel,
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
-import { spacing } from '../../theme/tokens';
 import { SettingSwitchControl } from './SettingsForm';
 import {
   BannerNotice,
@@ -86,14 +85,13 @@ const DOMAIN_ORDER = [
 ] as const;
 
 export function SettingsRootScreen(props: {
+  bottomPadding: number;
   modelSettingsRevision: number;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
   onOpenDevice: (rootId: string) => void;
   onOpenHostSetting: (domain: HostSettingDomain, rootId: string) => void;
 }) {
-  const insets = safeAreaInsets();
-
   const defaultModels = signal<Record<string, string>>({});
   const connectionKey = computed(() =>
     JSON.stringify(
@@ -165,7 +163,7 @@ export function SettingsRootScreen(props: {
           style={{ flex: 1 }}
           contentStyle={{
             paddingTop: 12,
-            paddingBottom: insets().bottom + spacing.tabBarClearance,
+            paddingBottom: props.bottomPadding,
           }}
         >
           <If when={languagePreferenceError()}>
