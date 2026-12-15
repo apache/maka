@@ -161,12 +161,11 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
           <HostUpdates
             name={target().name}
             rootId={target().rootId}
-            send={async (request) =>
-              (await host.peerHostUpdate(
-                target().rootId,
-                target().admission!,
+            send={async (request, deploymentId) =>
+              (await host.peerHostUpdate(target().rootId, target().admission!, {
                 request,
-              )) as HostUpdateStatus
+                deploymentId,
+              })) as HostUpdateStatus
             }
             close={() => update.set(null)}
           />

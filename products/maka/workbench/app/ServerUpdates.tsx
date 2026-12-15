@@ -43,7 +43,7 @@ export function ServerUpdates({
   send,
   disconnected,
 }: {
-  disconnected(cause: unknown): boolean;
+  disconnected(cause: unknown, request: ServerUpdateRequest): boolean;
   send(request: ServerUpdateRequest): Promise<ServerUpdateStatus>;
 }) {
   const status = signal<ServerUpdateStatus | null>(null);
@@ -98,9 +98,9 @@ export function ServerUpdates({
       expected = null;
     } catch (cause) {
       if (!alive) return;
-      const restarting = request.kind === 'apply' || (waiting() && !error());
+      const restarting = request.kind === 'apply' || waiting();
       error.set(String(cause));
-      if (restarting && disconnected(cause)) {
+      if (restarting && disconnected(cause, request)) {
         if (request.kind === 'apply') expected = request.version;
         poll();
         return;
@@ -195,11 +195,8 @@ export function ServerUpdates({
         <If when={!status() && !!operation()}>
           <SettingsRow label={tr('Loading…')} />
         </If>
-        <If when={error()}>
-          <SettingsProblem
-            message={error()}
-            retry={waiting() ? undefined : () => void run({ kind: 'status' })}
-          />
+        <If when={error() && !waiting()}>
+          <SettingsProblem message={error()} retry={() => void run({ kind: 'status' })} />
         </If>
       </SettingsSection>
       <If when={confirming()}>

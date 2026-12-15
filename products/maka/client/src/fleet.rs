@@ -324,6 +324,18 @@ struct Registration {
 }
 
 impl Registration {
+    fn update_connection(&self) -> Result<&Arc<RemoteRoot>> {
+        use maka_remote_client::ServerConnectFailure::*;
+        match (&self.connection, self.server_connect_failure) {
+            (Some(root), _) => Ok(root),
+            (
+                None,
+                Some(LocalAccessBlocked | AccessDenied | ServerRevoked | ServerNotAuthorized),
+            ) => Err("Host update access denied".into()),
+            (None, _) => Err("Selected Host disconnected".into()),
+        }
+    }
+
     fn info(&self, root_id: &RootId, now: Instant) -> RootInfo {
         let (state, rtt_ms) = if let Some(conn) = &self.connection {
             match conn.calls.path_summary() {
@@ -519,7 +531,12 @@ impl RemoteRoot {
     async fn update(&self, request: update::Request) -> Result<update::Status> {
         self.stop
             .run_until_cancelled(async {
-                let channel = self.calls.open_channel().await.map_err(error)?;
+                let channel = self.calls.open_channel().await.map_err(|err| match err {
+                    RemoteClientError::Transport(_) | RemoteClientError::Io(_) => {
+                        "Selected Host disconnected".to_owned()
+                    }
+                    other => error(other),
+                })?;
                 HostClient::update_channel(channel, self.calls.epoch(), request).await
             })
             .await
@@ -1045,7 +1062,16 @@ impl FleetClient {
         let (server, _, _) = self
             .server_for_instance(ServerScope::External, expected_instance_id)
             .await?;
-        server.server_update(request).await.map_err(error)
+        let polling = request["kind"] == "status";
+        server
+            .server_update(request)
+            .await
+            .map_err(|err| match err {
+                ServerReadError::Status(code) if polling && matches!(code.as_u16(), 502..=504) => {
+                    "Maka Server temporarily unavailable".to_owned()
+                }
+                other => error(other),
+            })
     }
 
     pub async fn server_host_update(
@@ -1070,18 +1096,19 @@ impl FleetClient {
         }
         let root = {
             let remotes = self.remotes.lock().unwrap();
-            remotes
+            let root = remotes
                 .get(&root_id)
                 .filter(|entry| {
                     entry.server_peer.as_ref().map(ServerPeerId::as_str) == Some(peer_id)
                 })
-                .and_then(|entry| entry.connection.as_ref())
-                .filter(|root| {
-                    root.server_scope == Some(scope)
-                        && self.server_epoch.load(Ordering::Acquire) == epoch
-                })
-                .cloned()
-                .ok_or("Selected Host is disconnected or changed")?
+                .ok_or("Selected Host changed")?
+                .update_connection()?;
+            if root.server_scope != Some(scope)
+                || self.server_epoch.load(Ordering::Acquire) != epoch
+            {
+                return Err("Selected Host changed".into());
+            }
+            root.clone()
         };
         root.update(request).await
     }
@@ -1090,18 +1117,26 @@ impl FleetClient {
         &self,
         root_id: &RootId,
         admission: Uuid,
+        deployment_id: Option<Uuid>,
         request: update::Request,
     ) -> Result<update::Status> {
+        let follow = deployment_id.is_some() && matches!(request, update::Request::Status);
         let root = self
             .remotes
             .lock()
             .unwrap()
             .get(root_id)
-            .and_then(|entry| entry.connection.as_ref())
-            .filter(|root| root.session == admission && root.calls.is_authenticated_peer())
-            .cloned()
-            .ok_or("Selected peer disconnected or changed")?;
-        root.update(request).await
+            .ok_or("Selected peer changed")?
+            .update_connection()?
+            .clone();
+        if !root.calls.is_authenticated_peer() || (root.session != admission && !follow) {
+            return Err("Selected peer changed; reopen Host updates".into());
+        }
+        let status = root.update(request).await?;
+        if deployment_id.is_some_and(|id| id != status.target.deployment_id) {
+            return Err("Selected Host deployment changed".into());
+        }
+        Ok(status)
     }
 
     pub async fn revoke_server_host(
@@ -1430,10 +1465,8 @@ impl FleetClient {
                     );
                     if let Some(Err(err)) = &disconnected {
                         root.last_error = Some(err.to_string());
-                        root.server_connect_failure = root
-                            .server_peer
-                            .as_ref()
-                            .map(|_| err.server_connect_failure());
+                        root.server_connect_failure = (root.server_peer.is_some() || is_revoked)
+                            .then(|| err.server_connect_failure());
                     }
                     if disconnected.is_some() && !is_revoked && root.server_peer.is_some() {
                         root.disconnected = DisconnectedState::Reconnecting {

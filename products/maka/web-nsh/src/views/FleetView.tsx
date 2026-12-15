@@ -32,8 +32,14 @@ import {
   SettingsSegmented,
 } from '../../../workbench/app/SettingsPage';
 import { C, fontSizes, fontWeights } from '../../../workbench/app/ui';
-import type { IssuedInvite, ServerDeviceEntry, ServerHostEntry } from '../lib/api';
+import {
+  ApiError,
+  type IssuedInvite,
+  type ServerDeviceEntry,
+  type ServerHostEntry,
+} from '../lib/api';
 import { buildServerInviteLink } from '../lib/crypto';
+import { HostOfflineError } from '../lib/webRpc';
 import { copyBrowserText } from '../webBridge';
 import { webHostRuntime } from '../webHost';
 
@@ -180,7 +186,12 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
           return (
             <ServerUpdates
               send={(request) => api.serverUpdate(request)}
-              disconnected={(cause) => cause instanceof TypeError}
+              disconnected={(cause, request) =>
+                cause instanceof TypeError ||
+                (request.kind === 'status' &&
+                  cause instanceof ApiError &&
+                  [502, 503, 504].includes(cause.status))
+              }
             />
           );
         }}
@@ -387,6 +398,10 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
             name={target().name}
             rootId={target().rootId}
             send={(request) => webHostRuntime.hostUpdate(target(), request)}
+            disconnected={(cause) =>
+              cause instanceof TypeError ||
+              (cause instanceof HostOfflineError && cause.code !== 'host_revoked')
+            }
             close={() => updateTarget.set(null)}
           />
         )}

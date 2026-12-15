@@ -42,15 +42,25 @@ export type HostUpdateRequest =
   | { kind: 'cancel'; target: UpdateTarget }
   | { kind: 'setPolicy'; target: UpdateTarget; policy: UpdatePolicy };
 
+function desktopDisconnected(cause: unknown) {
+  const message = cause instanceof Error ? cause.message : cause;
+  return (
+    message === 'Selected Host disconnected' ||
+    message === 'Application channel ended before a complete frame'
+  );
+}
+
 export function HostUpdates({
   name,
   rootId,
   send,
+  disconnected = desktopDisconnected,
   close,
 }: {
   name: string;
   rootId: string;
-  send(request: HostUpdateRequest): Promise<HostUpdateStatus>;
+  send(request: HostUpdateRequest, deploymentId: string | null): Promise<HostUpdateStatus>;
+  disconnected?(cause: unknown): boolean;
   close(): void;
 }) {
   const status = signal<HostUpdateStatus | null>(null);
@@ -58,18 +68,50 @@ export function HostUpdates({
   const busy = () => operation() !== null;
   const error = signal('');
   const confirming = signal<Extract<HostUpdateRequest, { kind: 'apply' }> | null>(null);
-  const upToDate = signal(false);
+  const message = signal('');
+  const reconnecting = signal(false);
+  let deploymentId: string | null = null;
+  let expected: string | null = null;
+  const pending = () =>
+    reconnecting() || status()?.phase === 'updating' || status()?.phase === 'waiting';
   const run = async (request: HostUpdateRequest) => {
     if (busy()) return;
     operation.set(request.kind);
     error.set('');
-    upToDate.set(false);
+    message.set('');
     confirming.set(null);
+    if (request.kind === 'apply') expected = request.version;
     try {
-      const result = await send(request);
+      const result = await send(request, deploymentId);
+      if (deploymentId !== null && deploymentId !== result.target.deploymentId) {
+        throw new Error('Selected Host deployment changed');
+      }
+      deploymentId = result.target.deploymentId;
+      reconnecting.set(false);
       status.set(result);
-      upToDate.set(request.kind === 'check' && !result.availableVersion);
+      if (request.kind === 'cancel' || result.phase === 'failed') expected = null;
+      if (result.phase === 'idle' && expected) {
+        if (result.currentVersion === expected) {
+          message.set(tr('Updated to {version}', { version: expected }));
+        } else {
+          error.set(
+            tr('Failed') + ' · ' + tr('Version {version}', { version: result.currentVersion }),
+          );
+        }
+        expected = null;
+      } else if (request.kind === 'check' && !result.availableVersion) {
+        message.set(tr('Already up to date.'));
+      }
     } catch (cause) {
+      if (
+        (request.kind === 'apply' || (request.kind === 'status' && pending())) &&
+        disconnected(cause)
+      ) {
+        reconnecting.set(true);
+        return;
+      }
+      expected = null;
+      reconnecting.set(false);
       status.set(null);
       error.set(String(cause));
     } finally {
@@ -78,13 +120,13 @@ export function HostUpdates({
   };
   const refresh = () => void run({ kind: 'status' });
   const cancel = () => (confirming() ? confirming.set(null) : close());
-  const pending = () => status()?.phase === 'updating' || status()?.phase === 'waiting';
   effect(() => {
     if (busy() || !pending()) return;
     const timer = setTimeout(refresh, 3000);
     return () => clearTimeout(timer);
   });
   const phase = () => {
+    if (reconnecting()) return tr('Reconnecting…');
     if (operation() === 'check') return tr('Checking for updates…');
     if (operation() === 'apply') return tr('Updating…');
     switch (status()?.phase) {
@@ -95,7 +137,7 @@ export function HostUpdates({
       case 'failed':
         return tr('Failed');
       case 'idle':
-        return upToDate() ? tr('Already up to date.') : undefined;
+        return message() || undefined;
     }
   };
   return (
@@ -198,7 +240,7 @@ export function HostUpdates({
           <If when={status()}>
             {(current) => (
               <If
-                when={current().canCancel}
+                when={current().canCancel && !reconnecting()}
                 else={
                   <SettingsButton
                     label={tr('Check for updates')}

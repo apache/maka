@@ -1348,9 +1348,13 @@ function ExternalServerUpdates({ owner }: Props) {
       {(id) => (
         <ServerUpdates
           send={(request) => owner.serverUpdate(id(), request)}
-          disconnected={(cause) =>
-            (cause instanceof Error ? cause.message : cause) === 'Maka Server HTTP request failed'
-          }
+          disconnected={(cause) => {
+            const message = cause instanceof Error ? cause.message : cause;
+            return (
+              message === 'Maka Server HTTP request failed' ||
+              message === 'Maka Server temporarily unavailable'
+            );
+          }}
         />
       )}
     </Each>
