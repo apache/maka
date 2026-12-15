@@ -37,6 +37,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createConversationUi, type ConversationWindow } from './SessionSurface';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
+import { StageComposerOutlet } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
 import type { WorkspaceViewHandle } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { RoomView } from './RoomView';
@@ -83,10 +84,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       (rooms().some((room) => room.id === sessionId) ? 'roomDraft' : 'unavailable'),
     prompt: (sessionId, action) => {
       if (sessionId) {
-        const exactPane = [views, ...sides()].find((pane) => pane.sessionId() === sessionId);
+        const exactPane = owner(sessionId);
         if (exactPane) return exactPane.deliverPrompt(action);
         const exactRoom = rooms().find((room) => room.id === sessionId);
-        if (exactRoom) return exactRoom.deliverPrompt(action);
+        if (exactRoom) {
+          const inserted = exactRoom.deliverPrompt(action);
+          if (inserted && action.mode === 'insert') window.workspace()?.setFullscreen?.(false);
+          return inserted;
+        }
         return false;
       }
       const fallbackPane = [views, ...sides()].find((pane) => pane.sessionId() !== null);
@@ -142,7 +147,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       title,
       async leave() {
         await pane.flush();
-        return true;
+        return window.workspace()?.confirmLeaveSession?.(id) ?? true;
       },
     });
     return (
@@ -227,7 +232,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   };
   const Session = (props: { input: ConversationSessionInput }) => {
     const { shell } = props.input;
-    if (!shell.closePane) return views.session(props.input);
+    if (!shell.closePane) {
+      return views.session({
+        ...props.input,
+        attach(handle) {
+          props.input.attach({
+            ...handle,
+            floatingComposer: () => (
+              <StageComposerOutlet
+                sessionId={() => window.workspace()?.stageSessionId?.() ?? null}
+                primary={handle}
+                resolve={(id) => owner(id)?.sessionHandle}
+              />
+            ),
+          });
+        },
+      });
+    }
     if (props.input.compact) return <AgentSide input={props.input} />;
     return <Split input={props.input} />;
   };

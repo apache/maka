@@ -86,9 +86,17 @@ export interface WorkspaceActions {
   attachOpener(sessionId: string, node: WorkspaceFocusTarget): void;
 }
 
+export interface SelectionConversation {
+  readonly sessionId: string;
+  dismiss(): void;
+}
+
 export interface WorkspaceViewHandle extends WorkspaceActions {
   shown(): boolean;
   fullscreen?(): boolean;
+  stageSessionId?(): string | null;
+  selectionConversation?(): SelectionConversation | null;
+  confirmLeaveSession?(sessionId: string): Promise<boolean>;
   editingSelection?(): boolean;
   setFullscreen?(value: boolean): void;
   hide(): void;

@@ -21,7 +21,10 @@ import { cleanup, effect, signal, Text, View, windowSize, type JSX } from 'nsh';
 import { Input } from 'nsh/base';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
-import type { ComposerSession } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type {
+  ComposerSession,
+  ConversationSessionHandle,
+} from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
@@ -43,6 +46,25 @@ import {
 } from './ui';
 
 const MAX_INPUT_HEIGHT = 88;
+
+type ComposerOwner = Pick<ConversationSessionHandle, 'floatingComposer'>;
+
+export function StageComposerOutlet(props: {
+  sessionId(): string | null;
+  primary: ComposerOwner;
+  resolve(id: string): ComposerOwner | undefined;
+}) {
+  const owners = () => {
+    const id = props.sessionId();
+    const owner = id === null ? props.primary : props.resolve(id);
+    return owner ? [owner] : [];
+  };
+  return (
+    <Each of={owners()} key={(owner) => owner}>
+      {(owner) => owner().floatingComposer?.() as JSX.Element | null}
+    </Each>
+  );
+}
 
 /**
  * Floating mini-conversation and follow-up composer shown at the bottom center

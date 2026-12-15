@@ -126,14 +126,15 @@ export function SpreadsheetView(props: {
   ask: WorkbookAsk;
 }) {
   const terminal = platform.idiom === 'terminal';
-  const active = signal<SpreadsheetPreviewReady>(untracked(props.initial));
+  let lastInitial = untracked(props.initial);
+  const frozen = untracked(props.ask.question.snapshot)?.page;
+  const active = signal(frozen?.version === lastInitial.version ? frozen : lastInitial);
   const loadingKind = signal<'none' | 'sheet' | 'rows'>('none');
   const pendingSheet = signal<string | null>(null);
-  const pageError = signal('');
+  const pageError = signal<{ message: string; retry(): void } | null>(null);
 
   let mounted = true;
   let requestSeq = 0;
-  let lastVersion = untracked(props.initial).version;
   let inFlightKey: string | null = null;
   const pageCache = new Map<string, SpreadsheetPreviewReady>();
   const columnCache = new Map<string, DataTableColumn[]>();
@@ -168,7 +169,8 @@ export function SpreadsheetView(props: {
       if (oldest !== undefined) pageCache.delete(oldest);
     }
   };
-  rememberPage(untracked(props.initial));
+  rememberPage(lastInitial);
+  if (untracked(active) !== lastInitial) rememberPage(untracked(active));
   const ask = createWorkbookAsk({
     ask: props.ask,
     active,
@@ -202,7 +204,7 @@ export function SpreadsheetView(props: {
       // Invalidate any slower in-flight RPC so it cannot overwrite this cached sheet/page.
       requestSeq += 1;
       inFlightKey = null;
-      pageError.set('');
+      pageError.set(null);
       pendingSheet.set(null);
       loadingKind.set('none');
       active.set(cached);
@@ -217,7 +219,8 @@ export function SpreadsheetView(props: {
       lastVisibleRange = null;
       pendingSheet.set(sheet);
     }
-    pageError.set('');
+    pageError.set(null);
+    const retry = () => fetchPage(sheet, rowOffset, kind, expectedVersion);
 
     void props
       .loadPage({
@@ -267,22 +270,30 @@ export function SpreadsheetView(props: {
           props.onRefresh();
           return;
         }
-        pageError.set(tr('Could not load this sheet. Refresh to try again.'));
+        pageError.set({ message: tr('Could not load this sheet. Refresh to try again.'), retry });
       })
       .catch((reason) => {
         if (!mounted || seq !== requestSeq) return;
         inFlightKey = null;
         loadingKind.set('none');
         pendingSheet.set(null);
-        pageError.set(renderText(errorText(reason, 'Could not load this sheet.')));
+        pageError.set({
+          message: renderText(errorText(reason, 'Could not load this sheet.')),
+          retry,
+        });
       });
   };
 
   effect(() => {
     const next = props.initial();
-    if (next.version === lastVersion) return;
+    if (next === lastInitial) return;
+    const previous = lastInitial;
+    lastInitial = next;
+    if (next.version === previous.version) {
+      untracked(() => pageError()?.retry());
+      return;
+    }
     const previousSheet = untracked(active).activeSheet;
-    lastVersion = next.version;
     lastVisibleRange = null;
     requestSeq += 1;
     inFlightKey = null;
@@ -290,7 +301,7 @@ export function SpreadsheetView(props: {
     columnCache.clear();
     effectivePageSizeBySheet.clear();
     rememberPage(next);
-    pageError.set('');
+    pageError.set(null);
     pendingSheet.set(null);
     loadingKind.set('none');
     active.set(next);
@@ -315,7 +326,7 @@ export function SpreadsheetView(props: {
 
   const handleVisibleRowsChange = (range: DataTableRange) => {
     // Ignore scroll pagination from the outgoing sheet while a sheet switch is in flight.
-    if (pendingSheet() !== null) return;
+    if (pendingSheet() !== null || pageError()) return;
     lastVisibleRange = range;
     const current = active();
     if (current.totalRows <= 0) return;
@@ -545,7 +556,7 @@ export function SpreadsheetView(props: {
       <If when={Boolean(pageError())}>
         <InlineCallout
           tone="danger"
-          message={pageError()}
+          message={pageError()?.message ?? ''}
           action={{ label: tr('Refresh'), onPress: inputAction(props.onRefresh, null) }}
         />
       </If>
@@ -617,6 +628,9 @@ export function SpreadsheetView(props: {
           <View
             style={{ flex: 1, minHeight: 0 }}
             onWheel={ask.dock}
+            onTouchStartCapture={ask.beginPointer}
+            onTouchCancelCapture={ask.cancelPointer}
+            onTouchEndCapture={ask.endPointer}
             onMouseUp={(event) => {
               if (event.button === 'left') ask.release(event.position);
             }}
@@ -627,7 +641,11 @@ export function SpreadsheetView(props: {
                   ref={ask.bind}
                   cellClasses={ask.classes()}
                   onColumnMove={({ order }) => ask.move(order)}
-                  onColumnResize={ask.dock}
+                  onColumnResize={() => {
+                    ask.cancelPointer();
+                    ask.dock();
+                  }}
+                  onRowPress={ask.cellPress}
                   onSelectionChange={({ selection }) => ask.select(selection)}
                   onRowActivate={ask.open}
                   columns={columns()}

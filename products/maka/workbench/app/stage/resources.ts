@@ -60,6 +60,7 @@ import type { Host } from '../host';
 import type { ImagePreview } from '../ImageThumbnail';
 import type { ViewerImage } from '../ImageViewer';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
+import { workbookLeaveDialog } from '../viewers/WorkbookAsk';
 import { tr } from '../locale';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
@@ -267,7 +268,7 @@ export function createResources(
       const drafts = tabs().filter(
         (tab) =>
           tab.kind === 'file' &&
-          (tab.model.dirty() || tab.model.saving() || !!tab.model.workbookQuestion?.text()),
+          (tab.model.dirty() || tab.model.saving() || tab.model.workbookQuestion?.hasText()),
       );
       for (const tab of tabs()) {
         if (tab.kind === 'file' && drafts.includes(tab)) {
@@ -398,6 +399,23 @@ export function createResources(
     shown.set(true);
   };
 
+  const activeTab = () => tabs().find((tab) => tab.instance === active());
+  const activeWorkbookQuestion = () => {
+    const tab = activeTab();
+    return tab?.kind === 'file' ? tab.model.workbookQuestion : undefined;
+  };
+  const deferWorkbookLeave = (proceed: () => void): boolean => {
+    if (!shown()) return false;
+    const tab = activeTab();
+    if (tab?.kind !== 'file') return false;
+    const question = tab.model.workbookQuestion;
+    if (!question?.hasText()) return false;
+    question.leave(() => {
+      if (alive && activeTab() === tab) proceed();
+    });
+    return true;
+  };
+
   const select = (target: { sessionId: string | null; instance: number }) => {
     const targetScope = scopeForSession(target.sessionId);
     if (
@@ -406,6 +424,7 @@ export function createResources(
       !tabs().some((tab) => tab.instance === target.instance && tab.sessionId === target.sessionId)
     )
       return;
+    if (active() !== target.instance && deferWorkbookLeave(() => select(target))) return;
     pendingPreview = null;
     imageViewer.set(null);
     active.set(target.instance);
@@ -430,6 +449,7 @@ export function createResources(
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
     if (!admits(target.sessionId)) return;
+    if (deferWorkbookLeave(() => openPullRequest(target))) return;
     const repoKey = target.repo
       ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
       : 'default';
@@ -502,6 +522,8 @@ export function createResources(
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
     if (!admitsScope(targetScope)) return false;
+    if (deferWorkbookLeave(() => openPluginStageInScope(contribution, targetScope, stageOptions)))
+      return true;
     const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
     if (workspaceOwned) {
       if (targetScope.kind !== 'session') return false;
@@ -646,13 +668,18 @@ export function createResources(
     displaySession = target.sessionId,
   ) => {
     if (!admits(displaySession)) return;
+    const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
+    if (
+      (session() !== displaySession || activeTab()?.identity !== identity) &&
+      deferWorkbookLeave(() => openFileRaw(target, restoreFocus, displaySession))
+    )
+      return;
     const stampedAnchor: WorkspaceFileAnchor | undefined = target.anchor
       ? { ...target.anchor, nonce: ++anchorNonce }
       : undefined;
     const enriched: WorkspaceFileTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
       : target;
-    const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     const tab = open(displaySession, identity, (instance) => ({
       kind: 'file',
       instance,
@@ -703,6 +730,7 @@ export function createResources(
 
   const openDiff = (target: CurrentDiffTarget, restoreFocus?: () => boolean) => {
     if (!admits(target.sessionId)) return;
+    if (deferWorkbookLeave(() => openDiff(target, restoreFocus))) return;
     const stampedAnchor = target.anchor ? { ...target.anchor, nonce: ++anchorNonce } : undefined;
     const enriched: CurrentDiffTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
@@ -748,6 +776,7 @@ export function createResources(
     meta?: { title?: string; externalUrl?: string; hostname?: string },
   ) => {
     if (!admits(sessionId)) return;
+    if (deferWorkbookLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
     open(sessionId, uri, (instance) => ({
       kind: 'image',
       instance,
@@ -778,6 +807,7 @@ export function createResources(
   };
   const openMedia = (media: MediaPreview): boolean => {
     if (!admits(media.sessionId)) return false;
+    if (deferWorkbookLeave(() => openMedia(media))) return true;
     const identity = JSON.stringify(['media', media.sessionId, media.source]);
     open(media.sessionId, identity, (instance) => ({
       kind: 'media',
@@ -862,6 +892,7 @@ export function createResources(
     if (target.sessionId === null && target.kind !== 'launchpad') return;
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
+    if (deferWorkbookLeave(() => inventory(target))) return;
     adoptScope(targetScope);
     imageViewer.set(null);
     const stageSection: StageSectionTab =
@@ -904,6 +935,7 @@ export function createResources(
   const goBack = () => {
     const current = scope();
     if (!current || !canGoBack()) return;
+    if (deferWorkbookLeave(goBack)) return;
     const nextIdx = navIndex() - 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -914,6 +946,7 @@ export function createResources(
   const goForward = () => {
     const current = scope();
     if (!current || !canGoForward()) return;
+    if (deferWorkbookLeave(goForward)) return;
     const nextIdx = navIndex() + 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -937,6 +970,35 @@ export function createResources(
     };
     overlays.set([...overlays(), { id, render }]);
     return dismiss;
+  };
+
+  const confirmLeaveSession = async (id: string) => {
+    const files = () => (session() === id ? tabs() : (parked.get(id) ?? []));
+    for (const tab of files()) {
+      if (tab.kind !== 'file') continue;
+      const question = tab.model.workbookQuestion;
+      if (!question?.hasText()) continue;
+      question.verification.set(null);
+      const text = question.text();
+      const discard = await new Promise<boolean>((resolve) => {
+        openOverlay((close) => {
+          cleanup(() => resolve(false));
+          return workbookLeaveDialog(tab.title, text, (ok) => {
+            resolve(ok);
+            close();
+          });
+        });
+      });
+      if (!alive || !discard || question.text() !== text) return false;
+      question.text.set('');
+    }
+    const remaining = files();
+    if (remaining.some((tab) => tab.kind === 'file' && tab.model.workbookQuestion?.hasText()))
+      return false;
+    for (const tab of remaining) {
+      if (tab.kind === 'file') tab.model.workbookQuestion?.clearSelection();
+    }
+    return true;
   };
 
   const activeStageContext = (sessionId?: string): StageActiveContext | null => {
@@ -968,7 +1030,8 @@ export function createResources(
     if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const tab = tabs().find((tab) => tab.instance === target.instance);
     if (!tab) return;
-    if (tab.kind === 'file' && tab.model.workbookQuestion?.text()) {
+    if (tab.kind === 'file' && tab.model.workbookQuestion?.hasText()) {
+      if (active() !== tab.instance && deferWorkbookLeave(() => void closeTab(target))) return;
       active.set(tab.instance);
       tab.model.workbookQuestion.leave(() => void closeTab(target));
       return;
@@ -1064,6 +1127,7 @@ export function createResources(
       target.instance !== instance()
     )
       return;
+    if (deferWorkbookLeave(() => close(target))) return;
     hide();
     opener?.();
   };
@@ -1079,6 +1143,7 @@ export function createResources(
 
   const toggleStage = (target: { sessionId: string }) => {
     if (!admits(target.sessionId)) return;
+    if (deferWorkbookLeave(() => toggleStage(target))) return;
     if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
       opener?.();
@@ -1381,7 +1446,6 @@ export function createResources(
     imageViewer.set(state);
   };
 
-  const activeTab = () => tabs().find((tab) => tab.instance === active());
   const activeTerminal = () => {
     const tab = activeTab();
     return tab?.kind === 'terminal' ? tab.model : null;
@@ -1396,6 +1460,7 @@ export function createResources(
     sessionId: session,
     active: () => shown() && terminalSection() !== null,
     open(entry: ResourceUpdate, model: TerminalModel) {
+      if (deferWorkbookLeave(() => showTerminal(entry))) return;
       const agent = entry.initiator === 'agent';
       const identity = `terminal:${entry.result.ref}`;
       if (agent) {
@@ -1469,6 +1534,7 @@ export function createResources(
         entry.result.ref !== target.ref
       )
         throw new UiError('Agent terminal is unavailable.');
+      if (deferWorkbookLeave(() => void openAgentTerminal(target, restoreFocus))) return;
       adopt(target.sessionId);
       showTerminal(entry);
       const fallback = headerOpener(target.sessionId);
@@ -1585,10 +1651,26 @@ export function createResources(
     closeSection,
     hide,
     close,
+    closePreview() {
+      const question = activeWorkbookQuestion();
+      if (question?.editing() && question.cancelEditor) {
+        question.cancelEditor();
+        return;
+      }
+      if (scope()) close({ sessionId: session(), instance: instance() });
+    },
     instance,
     scope,
     sessionId: session,
     activeTab,
+    selectionConversation: () => {
+      const question = activeWorkbookQuestion();
+      const sessionId = session();
+      return shown() && sessionId && question?.accepted()
+        ? { sessionId, dismiss: () => question.accepted.set(false) }
+        : null;
+    },
+    confirmLeaveSession,
     canGoBack,
     canGoForward,
     goBack,
@@ -1623,7 +1705,10 @@ export function createResources(
       root = node;
     },
     root: () => root,
-    focused,
+    focused: () => {
+      const question = activeWorkbookQuestion();
+      return focused() || !!question?.editing() || !!question?.hasText();
+    },
     setFocused: (value: boolean) => focused.set(value),
     focusRequest,
     focusHandled: () => focusRequest.set(false),

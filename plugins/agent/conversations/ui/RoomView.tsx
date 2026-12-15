@@ -96,6 +96,7 @@ export function RoomView(props: {
       }
     }
     if (expectedCurrent !== undefined && sideAgentId() !== expectedCurrent) return true;
+    if (current && !(await resources.confirmLeaveSession(current))) return false;
     if (sideAgentId() !== current) return false;
     if (next === null) sideHandle = null;
     sideAgentId.set(next);
@@ -116,13 +117,12 @@ export function RoomView(props: {
           : 'unavailable',
     prompt: (sessionId, action) => {
       const side = sideAgentId();
-      if (sessionId && side && sessionId === side) {
-        return props.deliverSidePrompt?.(sessionId, action) ?? false;
-      }
-      if (!sessionId || sessionId === selected()) {
-        return rooms.deliverPrompt(action);
-      }
-      return false;
+      const accepted =
+        sessionId && side && sessionId === side
+          ? (props.deliverSidePrompt?.(sessionId, action) ?? false)
+          : (!sessionId || sessionId === selected()) && rooms.deliverPrompt(action);
+      if (accepted && action.mode === 'insert') resources.setFullscreen(false);
+      return accepted;
     },
     blocked: () => input.blocked() || !input.visible(),
     directory: () => rooms.directory(),
@@ -154,6 +154,12 @@ export function RoomView(props: {
     }
   };
   const previewDocked = () => resources.shown() && canDockPreview();
+  const preferredSide = () =>
+    previewDocked() &&
+    sideAgentId() &&
+    resources.selectionConversation()?.sessionId === sideAgentId()
+      ? 0
+      : -1;
   const canOpenSideAgent = () =>
     Boolean(props.renderAgentSide) &&
     platform.idiom !== 'terminal' &&
@@ -190,10 +196,15 @@ export function RoomView(props: {
     host: props.host,
     directory: input.directory,
     selected,
-    selectRoom: input.selectRoom,
+    selectRoom: (id) => {
+      if (!input.selectRoom(id)) return false;
+      if (preferredSide() >= 0) resources.selectionConversation()?.dismiss();
+      return true;
+    },
+    confirmLeaveSession: resources.confirmLeaveSession,
     agentSession: input.agentSessionId,
     active: input.active,
-    visible: input.visible,
+    visible: () => input.visible() && (preferredSide() < 0 || canOpenSideAgent()),
     foreground,
     activeStageContext: (roomId: string) =>
       resources.shown() ? resources.activeStageContext(roomId) : null,
@@ -236,7 +247,10 @@ export function RoomView(props: {
         if (!(await sideHandle.leave())) return false;
       }
       await rooms.flush();
-      return true;
+      const side = sideAgentId();
+      const room = selected();
+      if (side && !(await resources.confirmLeaveSession(side))) return false;
+      return room === null || resources.confirmLeaveSession(room);
     },
     agentPane: () => ({
       sessionId: sideAgentId,
@@ -275,10 +289,7 @@ export function RoomView(props: {
     ];
   };
 
-  const closePreview = () => {
-    const sessionId = resources.sessionId();
-    if (sessionId) resources.close({ sessionId, instance: resources.instance() });
-  };
+  const closePreview = resources.closePreview;
   bindStageShortcuts(props.runtime ?? undefined, resources, {
     active: () => input.visible(),
     sessionId: () => selected() ?? null,
@@ -310,6 +321,7 @@ export function RoomView(props: {
         previewDialog={previewDialog}
         closePreview={closePreview}
         sides={sidePanes}
+        preferredSide={preferredSide}
         navigation={(peek) =>
           rooms.navigation(
             input.modeSwitch(),

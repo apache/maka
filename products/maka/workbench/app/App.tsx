@@ -107,6 +107,7 @@ import {
   isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
+  sidePaneVisible,
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
@@ -1171,6 +1172,12 @@ function App(
       previewShown() && canDockPreview(sideCardBudget()),
       sideCardBudget(),
     );
+  const preferredSide = () => {
+    if (!previewShown() || !canDockPreview(sideCardBudget())) return -1;
+    const id = preview()?.selectionConversation?.()?.sessionId;
+    return id ? sides().findIndex((pane) => pane.id() === id) : -1;
+  };
+  const sideVisible = (index: number) => sidePaneVisible(index, sideRoom(), preferredSide());
   const launcherClosed = () =>
     batch(() => {
       assistant.set(null);
@@ -1414,12 +1421,23 @@ function App(
         pane.id() !== original ||
         (id !== null &&
           id !== original &&
-          (index >= sideRoom() || id === selected() || openElsewhere(id)))
+          (!sideVisible(index) || id === selected() || openElsewhere(id)))
       )
         return false;
       batch(() => {
-        if (id === null) sides.set(sides().filter((side) => side !== pane));
-        else pane.id.set(id);
+        if (id === null) {
+          sides.set(sides().filter((side) => side !== pane));
+        } else {
+          const room = sideRoom();
+          if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false, sideCardBudget()) === 0)
+            sidebarExpanded.set(false);
+          if (index >= room && index > 0) {
+            const reordered = sides().filter((side) => side !== pane);
+            reordered.splice(Math.max(0, room - 1), 0, pane);
+            sides.set(reordered);
+          }
+          pane.id.set(id);
+        }
       });
       return true;
     } catch (reason) {
@@ -1561,6 +1579,8 @@ function App(
         pendingAutomations.set(options?.automations ?? null);
         activatingAutomationsWsl.set(null);
         activatingBotWsl.set(null);
+        if (next.kind === 'agent' && preferredSide() >= 0)
+          preview()?.selectionConversation?.()?.dismiss();
         setSelection(next);
         if (changesRoot) {
           if (nextRoot?.kind === 'wsl') {
@@ -2277,7 +2297,7 @@ function App(
     },
     sessionId: selected,
     visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
-    paneVisible: conversationPaneVisible,
+    paneVisible: () => conversationPaneVisible() && (sideRoom() > 0 || preferredSide() < 0),
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&
@@ -2500,14 +2520,14 @@ function App(
     if (room === 0) return;
     const open = sides();
     if (open.length < room) sides.set([...open, createSide(id)]);
-    else void openSide(open[room - 1]!, id);
+    else void openSide(open[Math.max(room - 1, preferredSide())]!, id);
   }
   function sideShell(pane: SidePane): ConversationShell {
     return {
       sessionId: pane.id,
       roomDirectory,
-      visible: () => shell.visible() && sides().indexOf(pane) < sideRoom(),
-      paneVisible: () => conversationPaneVisible() && sides().indexOf(pane) < sideRoom(),
+      visible: () => shell.visible() && sideVisible(sides().indexOf(pane)),
+      paneVisible: () => conversationPaneVisible() && sideVisible(sides().indexOf(pane)),
       blocked,
       connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
       openSession: (id) => openSide(pane, id),
@@ -3036,6 +3056,7 @@ function App(
           previewDialog={previewDialog}
           closePreview={closePreview}
           sides={sides}
+          preferredSide={preferredSide}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
           navigation={(peek) => (
             <View style={{ flex: 1, minHeight: 0 }}>

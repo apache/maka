@@ -1164,6 +1164,34 @@ export function createConversationUi(
     if (current.focusOnClose === 'composer') owner.focus();
     return true;
   };
+  const browseSessions = async (sessionId: string | null) => {
+    const stage = workspace();
+    const owner = stage?.stageSessionId?.();
+    const previous = overlay();
+    if (owner && stage?.shown() && stage.confirmLeaveSession) {
+      if (!(await stage.confirmLeaveSession(owner))) return;
+      if (
+        !alive ||
+        reloading() ||
+        selected() !== sessionId ||
+        workspace() !== stage ||
+        stage.stageSessionId?.() !== owner ||
+        overlay() !== previous ||
+        !shell()?.visible()
+      )
+        return;
+    }
+    resources.hide();
+    status.set('');
+    browserFocus.set(true);
+    if (previous?.kind === 'sessions') return;
+    if (shell()?.sidebarDocked() || isCompactViewport()) {
+      overlay.set(null);
+      sidebarExpanded.set(true);
+      return;
+    }
+    overlay.set({ kind: 'sessions', sessionId, instance: ++overlayInstance });
+  };
   const open = (request: OverlayTarget) => {
     const { sessionId } = request;
     if (!alive || selected() !== sessionId) return;
@@ -1177,22 +1205,9 @@ export function createConversationUi(
       return;
     }
     if (!(shell()?.visible() ?? false) && !shell()?.dismissRoute()) return;
-    if (target.kind === 'sessions') {
-      resources.hide();
-      status.set('');
-      if (overlay()?.kind === 'sessions') {
-        browserFocus.set(true);
-        return;
-      }
-      if (shell()?.sidebarDocked() || isCompactViewport()) {
-        overlay.set(null);
-        sidebarExpanded.set(true);
-        browserFocus.set(true);
-        return;
-      }
-    }
+    if (target.kind === 'sessions') return void browseSessions(sessionId).catch(report);
     status.set('');
-    browserFocus.set(target.kind === 'sessions');
+    browserFocus.set(false);
     overlay.set({ ...target, instance: ++overlayInstance });
   };
   const toggleModels = ({
@@ -3739,6 +3754,8 @@ export function createConversationUi(
         await owner.captureScrollPosition();
         if (!(await owner.flushDraft())) return false;
       }
+      const confirmLeave = workspace()?.confirmLeaveSession;
+      if (origin && confirmLeave && !(await confirmLeave(origin))) return false;
       const ok =
         alive &&
         handle() === owner &&
@@ -3789,15 +3806,7 @@ export function createConversationUi(
   });
   const selectionAskMode = (): SelectionAskMode => {
     const owner = handle();
-    if (!owner || owner.sessionId !== selected() || !owner.editable()) return 'unavailable';
-    if (owner.modelDetails().kind !== 'ready') return 'needsModel';
-    return owner.connected() &&
-      !owner.sendBlock() &&
-      !owner.draft() &&
-      !owner.quotes().length &&
-      !owner.attachments.files().length
-      ? 'send'
-      : 'draft';
+    return owner && owner.sessionId === selected() ? owner.selectionAskMode() : 'unavailable';
   };
   const deliverPrompt = (input: {
     text?: string;
@@ -3839,6 +3848,7 @@ export function createConversationUi(
   };
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
+    selectionConversation: () => workspace()?.selectionConversation?.() ?? null,
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,
     async leaveAutomations(beforeConfirm?: () => void) {

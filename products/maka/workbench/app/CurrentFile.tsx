@@ -112,7 +112,7 @@ import {
   type DocxFileView,
 } from './viewers/DocxDocumentView';
 import { isCsvFileName } from './viewers/csvParser';
-import { buildStageFileQuote, extractEditorSelection } from './stageFileQuote';
+import { buildStageFileQuote, extractEditorSelection, workbookQuoteSource } from './stageFileQuote';
 import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
 import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
 import {
@@ -194,6 +194,7 @@ export type CurrentFileModel = {
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
   loadSpreadsheetPage?: (request: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>;
+  verifySpreadsheet(version: string): Promise<boolean>;
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
@@ -223,6 +224,7 @@ type Watching = {
   stream: WatchSubscription | null;
   ready: boolean;
   changes: number;
+  checking?: boolean;
 };
 type Reading = { stream: FileSubscription | null };
 
@@ -305,6 +307,52 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       previous: captured(state()),
     });
   };
+  const verifySpreadsheet = async (version: string, retry = true): Promise<boolean> => {
+    const file = state();
+    if (
+      !alive ||
+      !active ||
+      stale() ||
+      file.kind !== 'spreadsheet' ||
+      file.preview.version !== version
+    )
+      return false;
+    const changes = watching?.changes;
+    const result = await host.query('agent', 'readFileRange', {
+      sessionId: target.sessionId,
+      path: target.path,
+      offset: 0,
+      limit: 1,
+      expectedVersion: version,
+    });
+    if (!alive || !active || file !== state() || stale()) return false;
+    if (result.kind === 'ready' && result.version === version) {
+      if (changes === watching?.changes) return true;
+      return retry && verifySpreadsheet(version, false);
+    }
+    stale.set(true);
+    return false;
+  };
+  const checkWorkbookChange = async (watch: Watching) => {
+    if (watch.checking) return;
+    watch.checking = true;
+    try {
+      while (ownsWatch(watch) && !stale()) {
+        const file = state();
+        if (file.kind !== 'spreadsheet') break;
+        const changes = watch.changes;
+        try {
+          await verifySpreadsheet(file.preview.version, false);
+        } catch (reason) {
+          if (ownsWatch(watch) && state() === file)
+            console.warn('Could not verify workbook version', reason);
+        }
+        if (changes === watch.changes) break;
+      }
+    } finally {
+      watch.checking = false;
+    }
+  };
   const read = (watch: Watching | null) => {
     if (watch ? !ownsWatch(watch) || !watch.ready : !alive || !active) return;
     const previous = reading;
@@ -384,8 +432,9 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
           revision.set(revision() + 1);
         }
         buffer.set(null);
-        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        stale.set(result.kind === 'changed');
         state.set(result);
+        if (watch && watch.changes !== changes) void checkWorkbookChange(watch);
         return;
       }
       if (isMedia) {
@@ -548,7 +597,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
               read(watch);
             } else {
               watch.changes += 1;
-              stale.set(true);
+              if (isSpreadsheet) void checkWorkbookChange(watch);
+              else stale.set(true);
             }
           }
         } catch (reason) {
@@ -592,6 +642,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const suspend = () => {
     if (!active) return;
     active = false;
+    model.workbookQuestion?.detach();
     if (alive) void model.save();
     stop();
     const previous = captured(state());
@@ -604,6 +655,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     readOnly,
     externalPath,
     workbookQuestion: isSpreadsheet ? createWorkbookQuestion() : undefined,
+    verifySpreadsheet,
     anchor,
     reveal: localDesktop
       ? () => host.revealWorkspaceFile(target.sessionId, target.path as DiskFileReadPath)
@@ -1073,9 +1125,10 @@ export function CurrentFile(props: {
                   ask={{
                     question: question ?? createWorkbookQuestion(),
                     delivery: props.selectionAsk,
-                    source:
-                      (model.target.title.split(/[\\/]/).pop() || tr('File')) +
-                      (isAttachmentFilePath(model.target.path) ? ' · ' + tr('Attachment') : ''),
+                    get source() {
+                      return workbookQuoteSource(model.target, tr('Attachment'));
+                    },
+                    verify: model.verifySpreadsheet,
                     current: () => model.state().kind === 'spreadsheet' && !model.stale(),
                   }}
                   initial={() => (value() as SpreadsheetReadyFile).preview}

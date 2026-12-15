@@ -76,7 +76,7 @@ fn stage_isolation_app() -> nsh_testing::Headless {
     })
     .unwrap();
     nsh_testing::Headless::start(nsh_engine::EngineConfig {
-        viewport: Size::new(px(720.0), px(720.0)),
+        viewport: Size::new(px(720.0), px(1080.0)),
         environment: Environment {
             os: Os::MacOs,
             idiom: Idiom::Desktop,
@@ -86,6 +86,175 @@ fn stage_isolation_app() -> nsh_testing::Headless {
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()
+}
+
+#[test]
+fn a_pending_workbook_submission_cannot_cross_the_leave_confirmation() {
+    for action in ["Send", "Add to draft"] {
+        let mut app = stage_isolation_app();
+        app.wait_for("role:button[Open Workbook]").unwrap();
+        app.press("role:button[Open Workbook]").unwrap();
+        app.wait_for("text:APAC").unwrap();
+        app.press("role:button[Delay verification]").unwrap();
+        app.press("text:APAC").unwrap();
+        app.press_key("enter").unwrap();
+        app.type_text("label:Ask about these cells…", "Pending")
+            .unwrap();
+        app.press(&format!("role:button[{action}]")).unwrap();
+        app.press("role:button[Leave and retain pane]").unwrap();
+        app.wait_for("role:button[Keep editing]").unwrap();
+        app.press("role:button[Keep editing]").unwrap();
+        app.wait_for("text:Pending").unwrap();
+        app.wait_for(
+            "text:handoff:scope=session-a:active=file:report.xlsx:ro=true:ext=none:delivered=none",
+        )
+        .unwrap();
+        app.press(&format!("role:button[{action}]")).unwrap();
+        app.wait_for("text:handoff:scope=session-a:active=file:report.xlsx:ro=true:ext=none:delivered=session-a:A1 · Sales · report.xlsx").unwrap();
+    }
+}
+
+#[test]
+fn viewing_a_workbook_reply_keeps_the_receiving_side_and_file_visible() {
+    let mut app = stage_isolation_app();
+    app.set_viewport(Size::new(px(1000.), px(900.))).unwrap();
+    app.wait_for("role:button[Open in Workbench]").unwrap();
+    app.press("role:button[Open in Workbench]").unwrap();
+    app.wait_for("text:Docked workbook").unwrap();
+    app.press("role:button[Fullscreen workbook]").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.type_text("label:Ask about these cells…", "Ask")
+        .unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("role:button[View conversation]").unwrap();
+    app.press("role:button[View conversation]").unwrap();
+    app.wait_for("text:Receiving session").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    for selector in ["text:Receiving session", "text:APAC"] {
+        let item = app.screen().layout(selector).unwrap().unwrap();
+        assert!(!item.hidden && !item.clipped, "{item:?}");
+    }
+    app.set_viewport(Size::new(px(1200.), px(900.))).unwrap();
+    app.wait_for("role:button[Conversation]").unwrap();
+    app.wait_for("text:Receiving session").unwrap();
+    app.set_viewport(Size::new(px(1000.), px(900.))).unwrap();
+    app.press("role:button[Prepare to leave]").unwrap();
+    app.wait_for("text:Ready to leave").unwrap();
+    app.wait_for("text:Receiving session").unwrap();
+}
+
+#[test]
+fn escape_in_a_workbook_dialog_returns_to_the_grid_after_confirming() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Open in Workbench]").unwrap();
+    app.press("role:button[Open in Workbench]").unwrap();
+    app.wait_for("text:Workbook dialog").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.type_text("label:Ask about these cells…", "Keep this")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("role:button[Keep editing]").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.wait_for("text:Keep this").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("role:button[Discard]").unwrap();
+    app.press("role:button[Discard]").unwrap();
+    app.wait_for_gone(
+        "role:button[Show excerpt]",
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    app.wait_for("text:APAC").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Show excerpt]").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(
+        "role:button[Show excerpt]",
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    app.wait_for("text:Workbook dialog").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("text:Workbook dialog").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:Workbook dialog", std::time::Duration::from_secs(2))
+        .unwrap();
+}
+
+#[test]
+fn narrowing_an_unfocused_workbook_keeps_its_question_in_the_dialog() {
+    let mut app = stage_isolation_app();
+    app.set_viewport(Size::new(px(1200.), px(900.))).unwrap();
+    app.wait_for("role:button[Open in Workbench]").unwrap();
+    app.press("role:button[Open in Workbench]").unwrap();
+    app.wait_for("text:Docked workbook").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.type_text("label:Ask about these cells…", "Keep this")
+        .unwrap();
+    app.press("role:button[Conversation]").unwrap();
+    app.set_viewport(Size::new(px(720.), px(900.))).unwrap();
+    app.wait_for("text:Workbook dialog").unwrap();
+    app.wait_for("text:Keep this").unwrap();
+    app.wait_for("role:button[Show excerpt]").unwrap();
+}
+
+#[test]
+fn leaving_a_retained_pane_clears_only_confirmed_workbook_questions() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Open Workbook]").unwrap();
+    app.press("role:button[Open Workbook]").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    for text in ["", "Explain"] {
+        app.press("text:APAC").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("role:button[Show excerpt]").unwrap();
+        if !text.is_empty() {
+            app.type_text("label:Ask about these cells…", text).unwrap();
+            app.press("role:button[Leave and retain pane]").unwrap();
+            app.wait_for("role:button[Keep editing]").unwrap();
+            app.press("role:button[Keep editing]").unwrap();
+            app.wait_for("text:Explain").unwrap();
+            app.wait_for("role:button[Show excerpt]").unwrap();
+        }
+        app.press("role:button[Leave and retain pane]").unwrap();
+        if !text.is_empty() {
+            app.wait_for("role:button[Discard]").unwrap();
+            app.press("role:button[Discard]").unwrap();
+        }
+        app.wait_for_gone(
+            "role:button[Show excerpt]",
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        app.wait_for("text:APAC").unwrap();
+    }
+}
+
+#[test]
+fn leaving_the_only_workbook_owner_requires_explicit_discard() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Open Workbook]").unwrap();
+    app.press("role:button[Open Workbook]").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Add to draft]").unwrap();
+    app.type_text("label:Ask about these cells…", "Explain")
+        .unwrap();
+    app.press("role:button[Switch to B]").unwrap();
+    app.wait_for("text:Discard the unsent question?").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.wait_for("text:Explain").unwrap();
+    app.press("role:button[Switch to B]").unwrap();
+    app.press("role:button[Discard]").unwrap();
+    app.wait_for("text:state:opened=switched:shown=false:full=false:tabs=0:owner=none:ctxA=null:ctxB=null:ctxAny=null").unwrap();
 }
 
 #[test]
@@ -279,4 +448,27 @@ fn stage_handoff_isolates_prompt_delivery_and_opens_attachments_and_remote_image
         app.press("role:button[Ask about this file]").is_err(),
         "Ask button must be hidden in docx_error state"
     );
+}
+
+#[test]
+fn opening_another_stage_respects_the_current_workbook_question() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Open Workbook]").unwrap();
+    app.press("role:button[Open Workbook]").unwrap();
+    app.wait_for("text:APAC").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.type_text("label:Ask about these cells…", "Explain")
+        .unwrap();
+    app.press("role:button[Open Default Stage]").unwrap();
+    app.wait_for("text:Discard the unsent question?").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.wait_for("text:Explain").unwrap();
+    app.wait_for("role:button[Show excerpt]").unwrap();
+    app.press("role:button[Open Default Stage]").unwrap();
+    app.press("role:button[Discard]").unwrap();
+    app.wait_for(
+        "text:handoff:scope=session-a:active=stage:Artideck:ro=none:ext=none:delivered=none",
+    )
+    .unwrap();
 }

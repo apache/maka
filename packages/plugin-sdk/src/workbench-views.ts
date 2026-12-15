@@ -26,6 +26,7 @@ import type {
 } from './generated/runtime.js';
 import { defineUiViewContract } from './workbench.js';
 import type { ComposerViewInput } from './composer-view.js';
+import type { SelectionConversation } from './workspace-view.js';
 
 export type * from './composer-view.js';
 export * from './workspace-view.js';
@@ -357,6 +358,7 @@ export interface QuickToolInput {
 
 export interface ConversationPreviewHandle {
   shown(): boolean;
+  selectionConversation?(): SelectionConversation | null;
   fullscreen?(): boolean;
   setFullscreen?(value: boolean): void;
   leaveAutomations?(beforeConfirm?: () => void): Promise<boolean>;

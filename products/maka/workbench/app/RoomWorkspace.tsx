@@ -309,6 +309,7 @@ export function createRoomWorkspace(options: {
   host: Host;
   selected(): string | null;
   selectRoom(id: string | null): boolean;
+  confirmLeaveSession?(id: string): Promise<boolean>;
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
@@ -373,12 +374,19 @@ export function createRoomWorkspace(options: {
 
   const title = () => (selected() ? known().get(selected()!)?.title : undefined) ?? tr('Rooms');
 
+  const canLeave = async (id: string) => {
+    if (options.confirmLeaveSession && !(await options.confirmLeaveSession(id))) return false;
+    return alive && selected() === id;
+  };
   const open = async (id: string | null) => {
     const generation = ++navigation;
     try {
       await composer?.flush();
       if (id !== null && !known().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
+      const origin = selected();
+      if (origin && origin !== id && (!(await canLeave(origin)) || generation !== navigation))
+        return false;
       if (!options.selectRoom(id)) return false;
       error.set('');
       options.closeNavigation();
@@ -451,11 +459,11 @@ export function createRoomWorkspace(options: {
         }
       }
       remember([result.session]);
-      if (await open(result.session.id))
-        batch(() => {
-          creating.set(false);
-          choosingWorkspace.set(false);
-        });
+      batch(() => {
+        creating.set(false);
+        choosingWorkspace.set(false);
+      });
+      await open(result.session.id);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -527,6 +535,8 @@ export function createRoomWorkspace(options: {
     createBusy.set(true);
     error.set('');
     try {
+      if (action === 'archive' && selected() === session.id && !(await canLeave(session.id)))
+        return;
       const result = roomResult<AgentSessionChanged>(
         (
           await host.control('changeSession', {
@@ -538,7 +548,13 @@ export function createRoomWorkspace(options: {
       );
       if (result.kind !== 'changed') throw new Error(result.kind);
       remember([result.session]);
-      if (alive && action === 'archive' && selected() === session.id) options.selectRoom(null);
+      if (
+        alive &&
+        action === 'archive' &&
+        selected() === session.id &&
+        (await canLeave(session.id))
+      )
+        options.selectRoom(null);
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
     } finally {
@@ -552,6 +568,7 @@ export function createRoomWorkspace(options: {
     createBusy.set(true);
     error.set('');
     try {
+      if (selected() === session.id && !(await canLeave(session.id))) return;
       const result = roomResult<AgentSessionChanged>(
         (
           await host.control('changeSession', {

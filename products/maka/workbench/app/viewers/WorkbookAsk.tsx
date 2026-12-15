@@ -34,8 +34,11 @@ import { Input, type DataTableRef, type DataTableSelection } from 'nsh/base';
 import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import type { SelectionAskMode } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import { tr } from '../locale';
+import { reportClipboardError, writeClipboardText } from '../MessageCopy';
 import { hasOpenModalSurface } from '../ModalDialog';
+import { SettingsConfirm } from '../SettingsPage';
 import { buildWorkbookQuote, workbookRange, type WorkbookRange } from '../stageFileQuote';
+import { errorText, renderText } from '../text';
 import {
   ActionButton,
   bodyTextStyle,
@@ -57,18 +60,62 @@ export type WorkbookDelivery = {
 export function createWorkbookQuestion() {
   const text = signal('');
   const pending = signal<{ discard(): void } | null>(null);
-  const editing = signal(false);
+  const snapshot = signal<Snapshot | null>(null);
+  const generation = signal(0);
+  const accepted = signal(false);
+  const verification = signal<symbol | null>(null);
+  const hasText = () => text().trim().length > 0;
+  const clearSelection = () => {
+    verification.set(null);
+    pending.set(null);
+    snapshot.set(null);
+    generation.set(generation() + 1);
+  };
   return {
     text,
+    hasText,
     pending,
-    editing,
+    snapshot,
+    generation,
+    accepted,
+    verification,
+    cancelEditor: undefined as (() => void) | undefined,
+    input: null as InputRef | null,
+    editing: () => snapshot() !== null,
+    clearSelection,
+    detach() {
+      accepted.set(false);
+      clearSelection();
+    },
     leave(discard: () => void) {
-      if (!text()) discard();
-      else pending.set({ discard });
+      verification.set(null);
+      if (!hasText()) {
+        text.set('');
+        discard();
+      } else pending.set({ discard });
     },
   };
 }
 type WorkbookQuestion = ReturnType<typeof createWorkbookQuestion>;
+
+export function workbookLeaveDialog(
+  title: string,
+  text: string,
+  finish: (discard: boolean) => void,
+) {
+  return (
+    <SettingsConfirm
+      title={tr('Discard the unsent question?')}
+      body={title}
+      note={text}
+      confirm={tr('Discard')}
+      cancel={tr('Keep editing')}
+      destructive
+      onConfirm={() => finish(true)}
+      onCancel={() => finish(false)}
+    />
+  );
+}
 
 export function WorkbookQuestionGuard(props: { question: WorkbookQuestion }) {
   const q = props.question;
@@ -79,7 +126,7 @@ export function WorkbookQuestionGuard(props: { question: WorkbookQuestion }) {
     next?.discard();
   };
   return (
-    <If when={q.pending() !== null || (!q.editing() && !!q.text())}>
+    <If when={q.pending() !== null || (!q.editing() && q.hasText())}>
       <View style={{ gap: 4, padding: 6, backgroundColor: C.surface }}>
         <Text style={{ ...captionTextStyle, color: C.text }}>
           {q.pending()
@@ -88,12 +135,24 @@ export function WorkbookQuestionGuard(props: { question: WorkbookQuestion }) {
         </Text>
         <If when={!q.editing()}>
           <Scroll style={{ maxHeight: 64 }}>
-            <Text style={{ ...bodyTextStyle, color: C.text }}>{q.text()}</Text>
+            <Text style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}>{q.text()}</Text>
           </Scroll>
         </If>
         <View style={{ flexDirection: 'row', gap: 4 }}>
+          <If when={!q.editing()}>
+            <ActionButton
+              label={tr('Copy')}
+              onPress={() => void writeClipboardText(q.text()).catch(reportClipboardError)}
+            />
+          </If>
           <If when={q.pending() !== null}>
-            <ActionButton label={tr('Keep editing')} onPress={() => q.pending.set(null)} />
+            <ActionButton
+              label={tr('Keep editing')}
+              onPress={() => {
+                q.pending.set(null);
+                q.input?.focus();
+              }}
+            />
           </If>
           <ActionButton tone="danger" label={tr('Discard')} onPress={discard} />
         </View>
@@ -105,6 +164,7 @@ export function WorkbookQuestionGuard(props: { question: WorkbookQuestion }) {
 export type WorkbookAsk = {
   delivery?: WorkbookDelivery;
   source: string;
+  verify(version: string): Promise<boolean>;
   question: WorkbookQuestion;
   current(): boolean;
 };
@@ -114,8 +174,7 @@ type Snapshot = {
   range: WorkbookRange;
   quote: QuoteRef;
   truncated: boolean;
-  version: string;
-  sheet: string;
+  page: SpreadsheetPreviewReady;
 };
 
 export function createWorkbookAsk(options: {
@@ -129,17 +188,23 @@ export function createWorkbookAsk(options: {
   const q = ask.question;
   const tableSelection = signal<DataTableSelection | null>(null);
   const order = signal<number[] | null>(null);
-  const snapshot = signal<Snapshot | null>(null);
+  const snapshot = q.snapshot;
   const point = signal<Point | null>(null);
   const width = signal(0);
   const height = signal(0);
   const panelHeight = signal(170);
   const error = signal('');
-  const accepted = signal(false);
+  const accepted = q.accepted;
+  const checking = () => q.verification() !== null;
   const mode = () => ask.delivery?.mode() ?? 'unavailable';
-  const valid = () => ask.current() && !options.failed();
-  const canOpen = () => valid() && !options.loading() && !snapshot() && mode() !== 'unavailable';
+  const canOpen = () =>
+    ask.current() &&
+    !options.failed() &&
+    !options.loading() &&
+    !snapshot() &&
+    mode() !== 'unavailable';
   let table: DataTableRef | undefined;
+  let pointer: { selected: boolean; release?: Point } | undefined;
   let mounted = true;
   const normalize = (s: DataTableSelection | null) =>
     s ? workbookRange(s, active().headers, order()) : null;
@@ -151,24 +216,27 @@ export function createWorkbookAsk(options: {
     error.set('');
   };
   const close = () => {
-    q.editing.set(false);
     snapshot.set(null);
     error.set('');
     point.set(null);
   };
   cleanup(() => {
     mounted = false;
-    q.editing.set(false);
     q.pending.set(null);
+    q.verification.set(null);
+  });
+  effect(() => {
+    q.generation();
+    resetSelection();
   });
   const matches = (s: Snapshot) =>
-    s.sheet === active().activeSheet && s.version === active().version;
+    s.page.activeSheet === active().activeSheet && s.page.version === active().version;
   effect(() => {
     const s = snapshot();
-    if (!valid() || (s && !matches(s))) {
+    if (!ask.current() || (s && !matches(s))) {
       close();
       resetSelection();
-    }
+    } else if (!s && options.failed()) resetSelection();
   });
   const classes = computed(() => {
     const cells: { row: number; column: number; class: string }[] = [];
@@ -210,13 +278,12 @@ export function createWorkbookAsk(options: {
       point.set(null);
       return;
     }
-    q.editing.set(true);
+    accepted.set(false);
     snapshot.set({
       range: cells,
       quote: result.quote,
       truncated: result.truncated,
-      sheet: page.activeSheet,
-      version: page.version,
+      page,
     });
     error.set('');
     table.select(null);
@@ -227,14 +294,33 @@ export function createWorkbookAsk(options: {
       close();
       table?.focus();
     });
-  const submit = (s: Snapshot, action: 'insert' | 'send') => {
-    if (!mounted || snapshot() !== s || !matches(s) || !valid() || q.pending()) return;
+  q.cancelEditor = cancel;
+  cleanup(() => {
+    if (q.cancelEditor === cancel) q.cancelEditor = undefined;
+  });
+  const submit = async (s: Snapshot, action: 'insert' | 'send') => {
+    const current = () =>
+      mounted && snapshot() === s && matches(s) && ask.current() && !q.pending();
+    if (!current() || checking()) return;
     const text = q.text().trim();
-    if (
-      mode() === 'unavailable' ||
-      (action === 'send' && (!text || mode() !== 'send')) ||
-      !ask.delivery?.deliver(s.quote, text, action)
-    ) {
+    const allowed = () =>
+      mode() !== 'unavailable' && (action === 'insert' || (!!text && mode() === 'send'));
+    if (!allowed()) return;
+    const verification = Symbol();
+    q.verification.set(verification);
+    let verified;
+    try {
+      verified = await ask.verify(s.page.version);
+      if (q.verification() !== verification) return;
+    } catch (reason) {
+      if (current() && q.verification() === verification)
+        error.set(renderText(errorText(reason, 'Could not read the file.')));
+      return;
+    } finally {
+      if (q.verification() === verification) q.verification.set(null);
+    }
+    if (!current() || q.text().trim() !== text) return;
+    if (!verified || !allowed() || !ask.delivery?.deliver(s.quote, text, action)) {
       error.set(tr('Could not submit this question. Check the conversation and try again.'));
       return;
     }
@@ -263,11 +349,13 @@ export function createWorkbookAsk(options: {
   return {
     bind(node: DataTableRef) {
       table = node;
+      pointer = undefined;
       order.set(null);
       tableSelection.set(null);
       point.set(null);
     },
     select(s: DataTableSelection | null) {
+      if (pointer && s?.row != null && s.column != null) pointer.selected = true;
       tableSelection.set(s);
       if (!snapshot()) {
         point.set(null);
@@ -275,12 +363,28 @@ export function createWorkbookAsk(options: {
         error.set('');
       }
     },
-    release(p: Point) {
-      if (!canOpen()) return;
-      const grid = table;
-      queueMicrotask(() => {
-        if (mounted && grid === table && range() && canOpen()) point.set(p);
+    beginPointer() {
+      pointer = { selected: false };
+    },
+    cellPress(event: { column?: number | null }) {
+      if (pointer && event.column != null) pointer.selected = true;
+    },
+    cancelPointer() {
+      pointer = undefined;
+    },
+    endPointer() {
+      const ended = pointer;
+      if (!ended) return;
+      // On macOS MouseUp precedes touch end and the table's press callback.
+      requestAnimationFrame(() => {
+        if (ended !== pointer) return;
+        pointer = undefined;
+        if (ended.selected && ended.release && mounted && range() && canOpen())
+          point.set(ended.release);
       });
+    },
+    release(p: Point) {
+      if (pointer) pointer.release = p;
     },
     move(keys: readonly string[]) {
       order.set(keys.map((k) => Number(k.slice(1))));
@@ -361,6 +465,7 @@ export function createWorkbookAsk(options: {
                 question={q}
                 source={ask.source}
                 mode={mode}
+                checking={checking}
                 error={error}
                 submit={submit}
                 cancel={cancel}
@@ -378,6 +483,7 @@ function WorkbookEditor(props: {
   source: string;
   question: WorkbookQuestion;
   mode: () => SelectionAskMode;
+  checking(): boolean;
   error: () => string;
   submit(s: Snapshot, action: 'insert' | 'send'): void;
   cancel(): void;
@@ -386,7 +492,7 @@ function WorkbookEditor(props: {
   const q = props.question;
   const expanded = signal(false);
   const focused = signal(false);
-  const disabled = () => props.mode() === 'unavailable' || !!q.pending();
+  const disabled = () => props.checking() || props.mode() === 'unavailable' || !!q.pending();
   const notice = () => {
     if (props.error()) return props.error();
     switch (props.mode()) {
@@ -421,7 +527,7 @@ function WorkbookEditor(props: {
             textOverflow: 'ellipsis',
           }}
         >
-          {[tr('Quoted'), s.range.address, s.sheet, props.source].join(' · ')}
+          {[tr('Quoted'), s.range.address, s.page.activeSheet, props.source].join(' · ')}
         </Text>
         <ActionButton
           tone="quiet"
@@ -441,6 +547,7 @@ function WorkbookEditor(props: {
       </If>
       <Input
         ref={(node: InputRef | null) => {
+          q.input = node;
           if (node && !focusedOnce) {
             focusedOnce = true;
             focused.set(true);
@@ -479,7 +586,7 @@ function WorkbookEditor(props: {
           <ActionButton
             tone="primary"
             label={tr('Send')}
-            disabled={disabled() || !q.text().trim()}
+            disabled={disabled() || !q.hasText()}
             onPress={() => props.submit(s, 'send')}
           />
         </If>

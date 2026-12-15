@@ -20,6 +20,7 @@
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { DataTableSelection } from 'nsh/base';
 import type { SpreadsheetPreviewReady } from './viewers/SpreadsheetView';
+import type { WorkspaceFileTarget } from './workspaceFileState';
 
 export type StageTextPosition = {
   readonly line: number;
@@ -146,6 +147,15 @@ export type WorkbookRange = {
   columns: number[];
   address: string;
 };
+
+export function workbookQuoteSource(
+  { title, path }: Pick<WorkspaceFileTarget, 'title' | 'path'>,
+  attachmentLabel: string,
+): string {
+  if ('bytesBase64' in path) return title;
+  const name = title.split(/[\\/]/).pop() || title;
+  return 'absolute' in path ? name : `${name} · ${attachmentLabel}`;
+}
 
 export function workbookRange(
   selection: DataTableSelection | null,

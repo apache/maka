@@ -19,10 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { appendDistinctDraftQuotes } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import {
   buildStageFileQuote,
   extractEditorSelection,
   buildWorkbookQuote,
+  workbookQuoteSource,
   workbookRange,
 } from '../app/stageFileQuote.ts';
 
@@ -159,6 +161,40 @@ const page = (rowOffset, rows) => ({
 });
 const quote = (range, current, others = [], source = '销售.xlsx') =>
   buildWorkbookQuote(range, current, others, source, '预览值', '已截短');
+
+test('workbook quotes use only visible sources and deduplicate identical excerpts', () => {
+  const cells = select(cell(0, 0), cell(0, 0));
+  const make = (title, path) => {
+    const source = workbookQuoteSource({ title, path }, 'Attachment');
+    return quote(cells, page(0, [['same']]), [], source).quote;
+  };
+  const east = make('east/report.xlsx', { bytesBase64: 'ZWFzdA==' });
+  const west = make('west/report.xlsx', { bytesBase64: 'd2VzdA==' });
+  assert.match(east.text, /^east\/report\.xlsx · /);
+  assert.match(west.text, /^west\/report\.xlsx · /);
+  const external = (id) => {
+    const absolute = '/private/' + id + '/report.xlsx';
+    return make(absolute, { absolute });
+  };
+  const a = external('a');
+  const b = external('b');
+  assert.doesNotMatch(a.text, /private/);
+  const first = make('report.xlsx', { attachment: { kind: 'uploaded', id: 'one' } });
+  const second = make('report.xlsx', { attachment: { kind: 'uploaded', id: 'two' } });
+  const room = make('report.xlsx', {
+    attachment: { kind: 'room', messageId: 'internal', attachmentIndex: 0 },
+  });
+  const history = make('report.xlsx', {
+    attachment: { kind: 'history', position: { kind: 'imported', snapshot: 'opaque' } },
+  });
+  assert.equal(a.label, 'A1 · 明细 · report.xlsx');
+  assert.equal(a.text, 'report.xlsx · 明细 · A1 · 预览值\n1 ["same"]');
+  assert.deepEqual(b, a);
+  assert.equal(first.label, 'A1 · 明细 · report.xlsx · Attachment');
+  assert.equal(first.text, 'report.xlsx · Attachment · 明细 · A1 · 预览值\n1 ["same"]');
+  const all = [east, west, a, b, first, second, room, history];
+  assert.deepEqual(appendDistinctDraftQuotes([east], all, []), [east, west, a, first]);
+});
 
 test('workbook selections use absolute rows and preserve the displayed order of original columns', () => {
   assert.equal(workbookRange(null, headers, [0, 1, 2]), null);

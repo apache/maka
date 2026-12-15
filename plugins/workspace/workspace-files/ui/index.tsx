@@ -57,20 +57,16 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,
+    stageSessionId: resources.sessionId,
+    selectionConversation: resources.selectionConversation,
+    confirmLeaveSession: resources.confirmLeaveSession,
     editingSelection() {
       const tab = resources.activeTab();
       return tab?.kind === 'file' && !!tab.model.workbookQuestion?.editing();
     },
     setFullscreen: resources.setFullscreen,
     hide: resources.hide,
-    close() {
-      const current = resources.scope();
-      if (current)
-        resources.close({
-          sessionId: current.kind === 'session' ? current.sessionId : null,
-          instance: resources.instance(),
-        });
-    },
+    close: resources.closePreview,
     focused: resources.focused,
     modalSuppressed: () => resources.imageViewer() !== null || resources.overlays().length > 0,
     activeContext: resources.activeStageContext,
