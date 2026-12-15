@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { signal, Text, token, View } from 'nsh';
+import { cleanup, signal, Text, token, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { InteractionAnswer } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentQuestionItem } from '../bridge';
@@ -38,6 +38,7 @@ export function questionDraft() {
   return {
     answers,
     canSubmit: () => composing().size === 0,
+    endComposition: () => composing.set(new Set()),
     setComposing(index: number, active: boolean) {
       composing.update((previous) => {
         const next = new Set(previous);
@@ -166,11 +167,13 @@ export function QuestionFields(props: {
 }
 
 export function QuestionForm(props: {
+  draft: ReturnType<typeof questionDraft>;
   questions: AgentQuestionItem[];
   busy: boolean;
   submit: (answer: QuestionAnswer) => void;
 }) {
-  const draft = questionDraft();
+  const draft = props.draft;
+  cleanup(draft.endComposition);
   return (
     <View style={{ gap: 12 }}>
       <QuestionFields questions={props.questions} busy={props.busy} draft={draft} />

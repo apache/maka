@@ -112,21 +112,25 @@ export function ApprovalButton(props: {
   );
 }
 
-export function approvalFeedback<T = boolean>() {
-  const outcome = signal<T | null>(null);
-  let timer: ReturnType<typeof setTimeout> | undefined;
+export function approvalFeedback<T>() {
+  const outcomes = signal<T[]>([]);
+  const timers = new Set<ReturnType<typeof setTimeout>>();
   let alive = true;
   cleanup(() => {
     alive = false;
-    clearTimeout(timer);
+    for (const timer of timers) clearTimeout(timer);
   });
   return {
-    outcome,
-    show(accepted: T) {
+    outcomes,
+    outcome: () => outcomes().at(-1) ?? null,
+    show(receipt: T) {
       if (!alive) return;
-      clearTimeout(timer);
-      outcome.set(accepted);
-      timer = setTimeout(() => outcome.set(null), 3000);
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        outcomes.update((items) => items.filter((item) => item !== receipt));
+      }, 3000);
+      timers.add(timer);
+      outcomes.update((items) => [...items, receipt]);
     },
   };
 }
