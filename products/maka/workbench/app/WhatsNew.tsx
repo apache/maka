@@ -58,7 +58,6 @@ import {
   canDockWhatsNewInSidebar,
   computeWhatsNewTopRightLayout,
   sanitizeWhatsNewExternalUrl,
-  summarizeReleaseNotes,
   type WhatsNewBannerPlacement,
 } from './whatsNewCore';
 import { type createWhatsNewController, whatsNew } from './whatsNewState';
@@ -88,9 +87,8 @@ function WhatsNewReminderCard(props: {
 
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
-  const notes = () => snap()?.notes?.trim() ?? '';
   const highlights = () =>
-    summarizeReleaseNotes(notes(), 2).map((text, index) => ({
+    controller.highlights(2).map((text, index) => ({
       id: `${index}:${text}`,
       text,
     }));
@@ -330,7 +328,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
   const previousVersion = () => snap()?.previousVersion ?? null;
-  const notes = () => snap()?.notes?.trim() ?? '';
+  const notes = () => controller.notes();
   const safeReleaseUrl = () => sanitizeWhatsNewExternalUrl(snap()?.releaseUrl);
 
   const openExternal = (url: string) => {

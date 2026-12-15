@@ -30,7 +30,9 @@ import { generateKeypair, generateNightlyMetadata, verifyManifest } from './nigh
 import {
   DEFAULT_MAX_HIGHLIGHTS_BYTES,
   DEFAULT_TRUNCATION_NOTICE,
+  formatLocalizedHighlights,
   generateReleaseNotes,
+  sanitizeLocalizedHighlights,
   truncateMarkdownBytes,
 } from './release-notes.mjs';
 
@@ -484,7 +486,109 @@ test('end-to-end nightly-manifest integration: signed highlights, WhatsNew summa
     requireSignature: true,
   });
   assert.equal('highlights' in silentResult.manifest, false);
+  assert.equal('highlightsLocalized' in silentResult.manifest, false);
   assert.doesNotMatch(await readFile(join(distDir, 'RELEASE_NOTES.md'), 'utf8'), /^## Notes$/m);
+  assert.doesNotMatch(
+    await readFile(join(distDir, 'RELEASE_NOTES.md'), 'utf8'),
+    /^## Notes \(简体中文\)$/m,
+  );
+
+  // 4. Bilingual CLI flow: --notes-zh-cn-env writes formatted zh-CN highlights into signed latest.json
+  //    and ## Notes (简体中文) into release-notes.md, and falls back cleanly if --notes-zh-cn-file is missing.
+  const bilingualCliRun = await execFile(
+    process.execPath,
+    [
+      nightlyManifestCli,
+      'generate',
+      '--channel',
+      'nightly',
+      '--dir',
+      distDir,
+      '--version',
+      '0.3.0-nightly.20261214.14',
+      '--commit',
+      '1234567890abcdef1234567890abcdef12345678',
+      '--build-date',
+      '2026-12-14T05:00:00Z',
+      '--repo',
+      'apache/maka',
+      '--notes-file',
+      autoNotesPath,
+      '--notes-zh-cn-env',
+      'NIGHTLY_NOTES_ZH_CN',
+      '--notes-zh-cn-file',
+      join(workDir, 'missing-zh-notes.md'),
+      '--notes-out',
+      releaseNotesOut,
+      '--require-signature',
+      '--expected-public-key',
+      keys.publicKey,
+    ],
+    {
+      env: {
+        ...process.env,
+        MAKA_UPDATE_SIGNING_KEY: keys.secretKey,
+        NIGHTLY_NOTES_ZH_CN: '## 重点更新\n支持侧边栏双语更新卡片\n## Downloads\n保留在中文段内',
+      },
+    },
+  );
+  assert.match(bilingualCliRun.stderr, /failed to read --notes-zh-cn-file/i);
+  const biBytes = await readFile(join(distDir, 'latest.json'));
+  const biSig = await readFile(join(distDir, 'latest.json.sig'), 'utf8');
+  assert.equal(verifyManifest(keys.publicKey, biBytes, biSig), true);
+  const biManifest = JSON.parse(biBytes.toString('utf8'));
+  assert.deepEqual(biManifest.highlightsLocalized, {
+    'zh-CN': '### 重点更新\n- 支持侧边栏双语更新卡片\n### Downloads\n- 保留在中文段内',
+  });
+  assert.deepEqual(summarizeReleaseNotes(biManifest.highlightsLocalized['zh-CN'], 2), [
+    '支持侧边栏双语更新卡片',
+    '保留在中文段内',
+  ]);
+  const biReleaseBody = await readFile(releaseNotesOut, 'utf8');
+  assert.match(
+    biReleaseBody,
+    /## Notes \(简体中文\)\n\n### 重点更新\n- 支持侧边栏双语更新卡片\n### Downloads\n- 保留在中文段内/,
+  );
+});
+
+test('formatLocalizedHighlights and sanitizeLocalizedHighlights enforce byte caps, key normalization, and empty omission', () => {
+  assert.equal(formatLocalizedHighlights('   \n  ', 'zh-CN'), '');
+  assert.equal(
+    formatLocalizedHighlights('更快冷启动\n新增更新预览', 'zh-CN'),
+    '### 更新亮点\n\n- 更快冷启动\n- 新增更新预览',
+  );
+  const oversized = Array.from(
+    { length: 400 },
+    (_, i) => '- 中文更新条目 #' + i + ' 详情内容',
+  ).join('\n');
+  const bounded = formatLocalizedHighlights(oversized, 'zh-CN', 512);
+  assert.ok(Buffer.byteLength(bounded, 'utf8') <= 512);
+
+  assert.equal(sanitizeLocalizedHighlights({ 'zh-CN': '   ', bad_key: 123 }), null);
+  assert.equal(sanitizeLocalizedHighlights(null), null);
+  assert.deepEqual(
+    sanitizeLocalizedHighlights({
+      zh_cn: '- 简体亮点\u0000',
+      'zh_CN.UTF-8': '- rejected posix',
+      'de_DE@euro': '- rejected modifier',
+      __proto__: '- polluted',
+      constructor: '- polluted',
+      'zh-TW': '- 繁體亮點',
+    }),
+    {
+      'zh-CN': '- 简体亮点',
+      'zh-TW': '- 繁體亮點',
+    },
+  );
+
+  // Fence pairing respects fence character and length so ~~~ inside ``` never closes early.
+  const nestedFence = ['### 更新亮点', '```md', '~~~', '## Downloads', '```', '## Downloads'].join(
+    '\n',
+  );
+  assert.equal(
+    formatLocalizedHighlights(nestedFence, 'zh-CN'),
+    ['### 更新亮点', '```md', '~~~', '## Downloads', '```', '### Downloads'].join('\n'),
+  );
 });
 
 test('high-density >24 KiB release selects newest entries before grouping so recent Performance and Bug Fixes are preserved', async () => {

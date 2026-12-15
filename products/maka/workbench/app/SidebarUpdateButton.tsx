@@ -22,7 +22,7 @@ import { Popover } from './Workbench';
 import { appUpdater } from './appUpdater';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
 import {
   Button,
   actionFocusStyle,
@@ -61,10 +61,12 @@ export function SidebarUpdateButton() {
   const version = () => appUpdater.snapshot()?.available?.version ?? '';
   const installing = () => appUpdater.snapshot()?.status === 'installing';
   const highlights = () =>
-    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2).map((text, index) => ({
-      id: `${index}:${text}`,
-      text,
-    }));
+    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2, currentLocale()).map(
+      (text, index) => ({
+        id: `${index}:${text}`,
+        text,
+      }),
+    );
   const releaseUrl = () => extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available);
   const openReleaseNotes = () => {
     const url = releaseUrl();
