@@ -17,49 +17,39 @@
  * under the License.
  */
 
-import { TextView, type TextViewBlock, type TextViewInline } from 'nsh/base';
+import { iosAttachments } from 'maka/host';
+import { AlertDialog, TextView } from 'nsh/base';
 import { Share } from 'nsh-extra';
 import { tr } from '../../locale';
 import { historyTurnKey, isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
+import { literalText, projectBody, type BodyFormat } from './bodyExport';
 
-// plainText includes image alt text and even the contents of closed disclosures.
-function omitImages(content: TextViewInline[]) {
-  for (const inline of content) {
-    if (inline.type === 'image') inline.alt = '';
-    else if ('content' in inline && inline.content) omitImages(inline.content);
+export async function shareBodyMenu(title: string, content: (format: BodyFormat) => string) {
+  try {
+    const { action } = await AlertDialog.show({
+      presentation: 'actionSheet',
+      title,
+      actions: [
+        { id: 'share', label: tr('Share text') },
+        { id: 'md', label: tr('Export Markdown (.md)') },
+        { id: 'txt', label: tr('Export plain text (.txt)') },
+        { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+      ],
+    });
+    if (action !== 'share' && action !== 'md' && action !== 'txt') return;
+    const text = content(action === 'share' ? 'txt' : action);
+    if (!text.trim()) showToast(tr('No text to share.'));
+    else if (action === 'share') await Share.show({ text });
+    else await iosAttachments.exportText(action, text);
+  } catch {
+    showToast(tr('Could not share text.'));
   }
 }
 
-function visibleBlocks(blocks: TextViewBlock[]) {
-  for (const block of blocks) {
-    switch (block.type) {
-      case 'paragraph':
-      case 'heading':
-        omitImages(block.content);
-        break;
-      case 'details':
-        omitImages(block.summary);
-        block.children = [];
-        break;
-      case 'blockquote':
-        visibleBlocks(block.children);
-        break;
-      case 'list':
-        for (const item of block.items) visibleBlocks(item.children);
-        break;
-      case 'table':
-        for (const cell of block.head) omitImages(cell.content);
-        for (const row of block.rows ?? []) for (const cell of row) omitImages(cell.content);
-        break;
-    }
-  }
-}
-
-function plainBody(row: HistoryRow) {
-  const { blocks } = TextView.parse(row.text);
-  visibleBlocks(blocks);
-  return TextView.plainText({ blocks });
+export function shareSelection(text: string) {
+  if (!text.trim()) return;
+  return shareBodyMenu(tr('Share or export selection…'), (format) => literalText(text, format));
 }
 
 export function isFinalBody({ first }: HistoryRow) {
@@ -85,18 +75,13 @@ export function replyShare(bodies: readonly HistoryRow[]) {
   if (!rows.some((row) => row.text.trim())) return;
   return {
     id: 'share:' + turn,
-    async onSelect() {
-      try {
-        const text = rows
-          .map(plainBody)
-          .filter((body) => body.trim())
-          .join('\n\n');
-        if (text) await Share.show({ text });
-        else showToast(tr('No text to share.'));
-      } catch {
-        showToast(tr('Could not share the reply.'));
-      }
-    },
+    onSelect: () =>
+      shareBodyMenu(tr('Share or export full reply…'), (format) =>
+        rows
+          .map((row) => projectBody(TextView.parse(row.text).blocks, format))
+          .filter(Boolean)
+          .join('\n\n'),
+      ),
   };
 }
 
