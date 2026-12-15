@@ -18,8 +18,13 @@
 //! UIKit owns navigation, scroll minimization and the accessory's presentation.
 //! The layout wrappers stay in NSH's tree; only their content moves into UIKit.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::NonNull,
+    rc::Rc,
+};
 
+use block2::RcBlock;
 use nsh_core::{JsonValue, NodeId};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -32,13 +37,15 @@ use objc2_foundation::{NSArray, NSString};
 use objc2_ui_kit::{
     UIColor, UINavigationController, UIResponder, UITabBarController, UITabBarControllerDelegate,
     UITraitCollection, UITraitEnvironment, UIView, UIViewAutoresizing, UIViewController,
+    UIViewControllerTransitionCoordinator, UIViewControllerTransitionCoordinatorContext,
 };
 use serde_json::json;
 
 use crate::{
+    bottom_bar::Update as BottomBarUpdate,
     component::ComponentContext,
     mount::SharedMounter,
-    navigation::controller_of,
+    navigation::{bottom_bar_hidden, controller_of},
     system_tab_bar::{TabItems, set_tint},
 };
 
@@ -47,6 +54,9 @@ struct TabIvars {
     mounter: SharedMounter,
     context: ComponentContext,
     applying: Cell<bool>,
+    // UIKit keeps the accessory onscreen when a push hides just the tab bar.
+    // Keep the mounted item alive while it is detached from the controller.
+    accessory: RefCell<Option<Retained<AnyObject>>>,
 }
 
 define_class!(
@@ -79,6 +89,7 @@ define_class!(
         #[unsafe(method(tabBarController:didSelectViewController:))]
         fn did_select(&self, tabs: &UITabBarController, _target: &UIViewController) {
             if !self.ivars().applying.get() {
+                self.sync_accessory(false);
                 self.ivars().context.emit("change", json!(tabs.selectedIndex()));
             }
         }
@@ -99,6 +110,71 @@ define_class!(
         }
     }
 );
+
+impl TabController {
+    fn sync_accessory(&self, animated: bool) {
+        let Some(item) = self.ivars().accessory.borrow().clone() else {
+            return;
+        };
+        // SAFETY: main-thread read of the selected child.
+        let selected = unsafe { self.selectedViewController() };
+        let hidden = selected
+            .as_deref()
+            .and_then(|vc| vc.downcast_ref::<UINavigationController>())
+            .is_some_and(bottom_bar_hidden);
+        self.set_bottom_accessory((!hidden).then_some(&*item), animated);
+    }
+
+    fn set_bottom_accessory(&self, accessory: Option<&AnyObject>, animated: bool) {
+        // SAFETY: only a mounted iOS 26 UITabAccessory uses this getter/setter pair.
+        let current: Option<Retained<AnyObject>> = unsafe { msg_send![self, bottomAccessory] };
+        if current.as_deref().map(std::ptr::from_ref) == accessory.map(std::ptr::from_ref) {
+            return;
+        }
+        let animated = animated && self.viewIfLoaded().and_then(|view| view.window()).is_some();
+        // SAFETY: the retained item is a UITabAccessory, or nil to detach it.
+        let _: () = unsafe { msg_send![self, setBottomAccessory: accessory, animated: animated] };
+    }
+}
+
+pub(crate) fn update_navigation(
+    tabs: Retained<UITabBarController>,
+    nav: &UINavigationController,
+    update: BottomBarUpdate,
+) {
+    let Ok(tabs) = tabs.downcast::<TabController>() else {
+        return;
+    };
+    let target: &UIViewController = nav;
+    // SAFETY: main-thread read; background stacks must not move the accessory.
+    let selected = unsafe { tabs.selectedViewController() };
+    if tabs.ivars().accessory.borrow().is_none()
+        || !selected.is_some_and(|vc| std::ptr::eq(&*vc, target))
+    {
+        return;
+    }
+    update.apply(
+        || {
+            let Some(coordinator) = nav.transitionCoordinator() else {
+                return false;
+            };
+            type Context =
+                NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>;
+            let moving = tabs.clone();
+            let animation = RcBlock::new(move |_: Context| moving.sync_accessory(true));
+            // An interactive cancellation can restore the old stack without didShow.
+            let settled = tabs.clone();
+            let completion = RcBlock::new(move |_: Context| settled.sync_accessory(false));
+            // The accessory lives outside the navigation transition's container.
+            coordinator.animateAlongsideTransitionInView_animation_completion(
+                tabs.viewIfLoaded().as_deref(),
+                Some(&animation),
+                Some(&completion),
+            )
+        },
+        || tabs.sync_accessory(false),
+    );
+}
 
 struct AccessoryIvars {
     context: ComponentContext,
@@ -227,6 +303,7 @@ impl TabHost {
             mounter,
             context,
             applying: Cell::new(false),
+            accessory: RefCell::new(None),
         });
         // SAFETY: UIViewController's designated initializer, without a nib.
         let controller: Retained<TabController> = unsafe {
@@ -300,6 +377,7 @@ impl TabHost {
         tabs.ivars().applying.set(true);
         tabs.setViewControllers(Some(&controllers));
         tabs.ivars().applying.set(false);
+        tabs.sync_accessory(false);
     }
 
     fn apply_items(&mut self, controllers: &NSArray<UIViewController>) {
@@ -325,6 +403,7 @@ impl TabHost {
                 self.controller.ivars().applying.set(true);
                 self.controller.setSelectedIndex(index);
                 self.controller.ivars().applying.set(false);
+                self.controller.sync_accessory(false);
             }
         }
     }
@@ -334,19 +413,6 @@ impl TabHost {
             self.controller
                 .respondsToSelector(sel!(setBottomAccessory:animated:))
         })
-    }
-
-    fn set_bottom_accessory(&self, accessory: Option<&AnyObject>, animated: bool) {
-        let animated = animated
-            && self
-                .controller
-                .viewIfLoaded()
-                .and_then(|view| view.window())
-                .is_some();
-        // SAFETY: callers checked the setter and supply a UITabAccessory or nil.
-        let _: () = unsafe {
-            msg_send![&*self.controller, setBottomAccessory: accessory, animated: animated]
-        };
     }
 
     pub(crate) fn needs_accessory(&self) -> bool {
@@ -383,7 +449,8 @@ impl TabHost {
                 let alloc: Allocated<AnyObject> = msg_send![class, alloc];
                 msg_send![alloc, initWithContentView: &*view]
             };
-            self.set_bottom_accessory(Some(&accessory), true);
+            *self.controller.ivars().accessory.borrow_mut() = Some(accessory);
+            self.controller.sync_accessory(true);
         } else if let Some(root) = self.controller.view() {
             root.addSubview(&view);
             view.report_placement("regular");
@@ -395,8 +462,8 @@ impl TabHost {
         let Some(view) = self.accessory.take() else {
             return;
         };
-        if self.native_accessory().is_some() {
-            self.set_bottom_accessory(None, animated);
+        if self.controller.ivars().accessory.take().is_some() {
+            self.controller.set_bottom_accessory(None, animated);
         } else {
             view.removeFromSuperview();
             self.set_classic_inset(0.0);

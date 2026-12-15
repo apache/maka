@@ -1594,10 +1594,13 @@ define_class!(
             // the transition starts, with a live `transitionCoordinator` — the
             // place a `UITabBarController` moves its bar from.
             update_bottom_bar(nav, BottomBarUpdate::AlongsideTransition);
+            // Native tab accessories reconcile in the coordinator's completion.
             // A swipe back that the user cancels ends without `didShow`, so the
             // bar has to be put back where the stack now says it belongs once
             // the interaction ends (a completed one lands on the same value).
-            if let Some(coordinator) = nav.transitionCoordinator() {
+            if nav.tabBarController().is_none()
+                && let Some(coordinator) = nav.transitionCoordinator()
+            {
                 let nav = unsafe {
                     Retained::retain(
                         nav as *const UINavigationController as *mut UINavigationController,
@@ -2895,7 +2898,8 @@ fn hides_bar(nav: &UINavigationController) -> bool {
 /// `sync_bottom_bar` for a stack that did not move. The app owns its
 /// independent `hidden` prop throughout both paths.
 fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
-    if nav.tabBarController().is_some() {
+    if let Some(tabs) = nav.tabBarController() {
+        crate::tab_view::update_navigation(tabs, nav, update);
         return;
     }
     let Some(view) = nav.view() else {
