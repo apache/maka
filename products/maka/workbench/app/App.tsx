@@ -104,6 +104,7 @@ import {
   Workbench,
   canDockBrowser,
   canDockPreview,
+  isBrowserDocked,
   isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
@@ -1107,6 +1108,10 @@ function App(
     () => hasMultiComputer() && workspaceMode() === 'conversations' && !settingsOpened(),
     roots,
     checkConnections,
+    {
+      excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
+      selectedRef: scopedSelection,
+    },
   );
   checkConnections();
   const mainWindow = desktopAvailable ? currentWindow() : null;
@@ -2063,7 +2068,14 @@ function App(
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
   const conversationSidebarDocked = () =>
-    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+    isBrowserDocked({
+      expanded: sidebarExpanded(),
+      previewShown: previewShown(),
+      previewFullscreen: previewFullscreen(),
+      cardWidth: sideCardBudget(),
+    });
+  const whatsNewMobileDrawerOpen = () =>
+    !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
       !sidebarExpanded() &&
@@ -2098,8 +2110,14 @@ function App(
       let kind: AgentSessionKind = 'agent';
       if (found.connected && found.endpoints.includes('agent')) {
         try {
-          kind = (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session
-            .kind;
+          const meta = (
+            await rootClient(targetRootId).query('agent', 'sessionMetadata', {
+              sessionIds: [sessionId],
+            })
+          ).sessions[0];
+          kind =
+            meta?.kind ??
+            (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session.kind;
         } catch {
           kind = 'agent';
         }
@@ -2253,7 +2271,11 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
+    sidebarDocked: () =>
+      canDockBrowser(
+        previewShown() && !previewFullscreen(),
+        previewFullscreen() ? 0 : sideCardBudget(),
+      ),
     previewDocked: () =>
       sideCardBudget() > 0 ||
       (previewShown() && canDockPreview(sideCardBudget())) ||
@@ -2703,7 +2725,6 @@ function App(
     sessionGroupsError: () => '',
     hasMore: () => false,
     loading: () => rootCatalog.merged().loading,
-    waitingForRevision: () => false,
     error: () => '',
     projectError: () => '',
     setScope: () => {},
@@ -2715,7 +2736,8 @@ function App(
   const renderWebFallbackSidebar = () => (
     <HostProvider value={appHost}>
       <WorkspaceBrowser
-        docked={shell.sidebarDocked}
+        docked={conversationSidebarDocked}
+        visible={shell.visible}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -3497,7 +3519,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay />
+      <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
   );
 }

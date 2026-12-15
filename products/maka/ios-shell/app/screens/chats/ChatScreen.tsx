@@ -2127,36 +2127,42 @@ export function ChatScreen(
 
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
-    headerRightItems: sideDraft || selection.active()
-      ? []
-      : [
-          ctrl.isRoom()
-            ? { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openDetails }
-            : { key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles },
-          ...(canBringBack()
-            ? [
-                {
-                  key: 'bring-main',
-                  symbol: 'link',
-                  label: bringBackLabel(),
-                  onPress: () => void bringBack(),
+    headerRightItems:
+      sideDraft || selection.active()
+        ? []
+        : [
+            ctrl.isRoom()
+              ? { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openDetails }
+              : {
+                  key: 'files',
+                  symbol: 'folder',
+                  label: tr('Files & Changes'),
+                  onPress: openFiles,
                 },
-              ]
-            : []),
-          {
-            key: 'more',
-            transitionId: 'chats-overflow',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
-              label,
-              symbol: icon ?? undefined,
-              disabled: Boolean(disabled),
-              destructive,
-              onSelect: () => selectNavigationAction(id),
-            })),
-          },
-        ],
+            ...(canBringBack()
+              ? [
+                  {
+                    key: 'bring-main',
+                    symbol: 'link',
+                    label: bringBackLabel(),
+                    onPress: () => void bringBack(),
+                  },
+                ]
+              : []),
+            {
+              key: 'more',
+              transitionId: 'chats-overflow',
+              symbol: 'ellipsis.circle',
+              label: tr('More'),
+              menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
+                label,
+                symbol: icon ?? undefined,
+                disabled: Boolean(disabled),
+                destructive,
+                onSelect: () => selectNavigationAction(id),
+              })),
+            },
+          ],
   }));
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>

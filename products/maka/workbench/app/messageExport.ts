@@ -18,6 +18,7 @@
  */
 
 import { escHtml, renderMarkdownToHtml } from '../../../../plugins/shared/markdownHtml.ts';
+import { type BotChoicePromptLike, formatBotMessagePlainText } from './botChoicesCore.ts';
 import { exportImagePalette } from './exportImageTheme.ts';
 
 export type ExportMessageRole = 'user' | 'assistant' | 'bot' | 'system';
@@ -77,6 +78,7 @@ export interface BotMessageLike {
   sequence: number;
   messageId: string;
   text: string;
+  choices?: BotChoicePromptLike | null;
   at: number;
 }
 
@@ -141,7 +143,7 @@ export function exportMessageFromBotMessage(
     role: 'bot',
     author: options.botLabel?.trim() || 'Maka',
     timestamp: message.at,
-    markdown: message.text,
+    markdown: formatBotMessagePlainText(message),
     modelName: options.modelName?.trim() || undefined,
     conversationTitle: options.conversationTitle?.trim() || undefined,
   };

@@ -28,8 +28,14 @@ The original import came from `M4n5ter/nsh`, branch
 `files` holds SHA-256 hashes of the original source bytes; `file_sources`
 identifies each file's upstream repository and revision. Local modifications
 never replace those provenance hashes. The inventory includes upstream files
-excluded from the maintained tree. Original licenses, source, resources, tests
-and independent workspaces retain their attribution.
+excluded from the maintained tree. Category B SIL OFL-1.1 font binaries
+(including `katex.pack.zst`, example/test fonts, and `VariableWeightTest.java`
+with an embedded base64 font) are excluded from the ASF source tree; when the
+`math` feature is enabled on non-wasm targets, `crates/nsh-base/build.rs` packs
+the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
+`katex` npm package (`node_modules/katex/dist/fonts`, or `KATEX_FONTS`).
+Original licenses, source, resources, tests and independent workspaces retain
+their attribution.
 
 ## Upstream integration
 

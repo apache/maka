@@ -154,7 +154,9 @@ impl CatalogBuilder {
             manifest: self.manifest.clone(),
             summary: self.summary.clone(),
         };
-        c.execute("INSERT INTO agent_history_snapshot_catalog(snapshot,summary_json) VALUES(?,?) ON CONFLICT(snapshot) DO UPDATE SET summary_json=excluded.summary_json", params![self.snapshot.to_string(), serde_json::to_string(&value)?])?;
+        let snapshot_key = self.snapshot.to_string();
+        c.execute("INSERT INTO agent_history_snapshot_catalog(snapshot,summary_json) VALUES(?,?) ON CONFLICT(snapshot) DO UPDATE SET summary_json=excluded.summary_json", params![&snapshot_key, serde_json::to_string(&value)?])?;
+        crate::session_catalog::refresh_snapshot_activity(c, &snapshot_key)?;
         Ok(())
     }
 }

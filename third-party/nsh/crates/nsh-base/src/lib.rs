@@ -94,7 +94,7 @@ pub use crate::emoji_picker::EMOJI_DATA;
 /// them next to a web runtime, which fetches them for its first formula.
 #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
 #[doc(hidden)]
-pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
+pub const MATH_FONTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/katex.pack.zst"));
 mod menu_bar;
 mod theme;
 mod time_field;
