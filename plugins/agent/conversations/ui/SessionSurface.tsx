@@ -281,7 +281,6 @@ import {
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
   collectUnread,
-  filterNotificationSessions,
   isBotFamilySession,
   runWithConcurrency,
   watchNotifications,
@@ -2130,11 +2129,9 @@ export function createConversationUi(
   });
   let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
   const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
-  const notificationRawSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationRootSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationBotHeadRef = signal<(() => BotHead | null) | null>(null);
   const notificationSessionsSource = () => notificationSessionsRef()?.() ?? null;
-  const notificationRawSessionsSource = () => notificationRawSessionsRef()?.() ?? null;
   const notificationRootSessionsSource = () => notificationRootSessionsRef()?.() ?? null;
   const notificationBotHead = () => notificationBotHeadRef()?.() ?? null;
   const resolvedBotHead = () =>
@@ -2721,15 +2718,9 @@ export function createConversationUi(
       });
       notificationCatalogs = [activeOrUnread];
       notificationBotHeadRef.set(() => botHead());
-      const rawNotificationSessions = () => (activeOrUnread.ready() ? activeOrUnread() : null);
-      notificationRawSessionsRef.set(rawNotificationSessions);
-      const notificationSessions = computed(() => {
-        if (!activeOrUnread.ready()) return null;
-        return filterNotificationSessions(
-          activeOrUnread(),
-          botHead()?.sessionId ?? botSession() ?? null,
-        );
-      });
+      const notificationSessions = computed(() =>
+        activeOrUnread.ready() ? activeOrUnread() : null,
+      );
       notificationSessionsRef.set(notificationSessions);
       notificationRootSessionsRef.set(() => {
         if (!activeOrUnread.ready()) return null;
@@ -3316,7 +3307,7 @@ export function createConversationUi(
     if (!unreadReady()) return;
     const summary = unreadSummary();
     const botRow = summary.bot
-      ? (notificationRawSessionsSource() ?? browsing.sessions()).find(
+      ? (notificationSessionsSource() ?? browsing.sessions()).find(
           (session) =>
             session.id === summary.bot!.sessionId && session.hasUnread && session.tailMessageId,
         )

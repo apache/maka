@@ -21,8 +21,8 @@ import { descendsFrom } from './sessionNesting.ts';
 
 export type UnreadSessionLike = {
   id: string;
-  archived: boolean;
-  hasUnread: boolean;
+  archived?: boolean;
+  hasUnread?: boolean;
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
   pinned?: boolean;

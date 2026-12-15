@@ -2703,12 +2703,19 @@ function App(
           )
           .map((t) => `${t.rootId}\0${t.sessionId}`),
       );
+      let expandError: unknown = null;
+      const botReadMarkedRoots = new Set(
+        merged.filter((t) => t.kind === 'bot' && t.markSessionRead).map((t) => t.rootId),
+      );
       for (const targetRootId of expandRoots) {
         if (!alive) break;
-        const botId = rootCatalog.botStates().get(targetRootId)?.sessionId ?? null;
+        const botState = rootCatalog.botStates().get(targetRootId);
+        const botId = botState?.sessionId ?? null;
         try {
           let after: string | null = null;
+          let revision: string | undefined;
           const seenCursors = new Set<string>();
+          const rootExtra: FleetMarkReadTarget[] = [];
           for (;;) {
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
@@ -2719,10 +2726,11 @@ function App(
               includeArchived: false,
               scope: { kind: 'all' as const },
               position: after
-                ? { kind: 'after' as const, cursor: after }
+                ? { kind: 'after' as const, cursor: after, revision }
                 : { kind: 'start' as const },
             });
             if (!alive) break;
+            if (revision === undefined) revision = page.revision;
             const eligible = collectUnread(page.sessions, {
               isBot: false,
               sessionId: botId,
@@ -2734,14 +2742,27 @@ function App(
               const key = `${targetRootId}\0${session.id}`;
               if (seenSessions.has(key)) continue;
               seenSessions.add(key);
-              merged.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
+              rootExtra.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
+            }
+            if (botId && botState?.unread && !botReadMarkedRoots.has(targetRootId)) {
+              const botRow = page.sessions.find(
+                (s) => s.id === botId && !s.archived && s.hasUnread && s.tailMessageId,
+              );
+              if (botRow) {
+                botReadMarkedRoots.add(targetRootId);
+                rootExtra.push({ kind: 'session', rootId: targetRootId, sessionId: botId });
+              }
             }
             if (!page.after || seenCursors.has(page.after)) break;
             seenCursors.add(page.after);
             after = page.after;
           }
-        } catch {
-          // Older Hosts without active_or_unread still clear the already-loaded targets.
+          merged.push(...rootExtra);
+        } catch (reason) {
+          const text = reason instanceof Error ? reason.message : String(reason);
+          if (!text.includes('active_or_unread') && expandError === null) {
+            expandError = reason;
+          }
         }
       }
       const markSession = async (targetRootId: string, sessionId: string) => {
@@ -2772,7 +2793,8 @@ function App(
           }
         }
       }
-      const firstError = await runWithConcurrency(tasks, 4, () => alive);
+      const runError = await runWithConcurrency(tasks, 4, () => alive);
+      const firstError = expandError ?? runError;
       if (!alive) return;
       fleetMarkingRead.set(false);
       if (firstError !== null) {

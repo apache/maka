@@ -341,7 +341,7 @@ export function watchNotifications(props: {
     const through = Math.max(prior?.through ?? 0, head.through);
     const readThrough = Math.max(prior?.readThrough ?? 0, head.readThrough);
     const botState = { ...head, through, readThrough };
-    const { count: unread } = collectUnread(sessions, botState);
+    const { count: unread } = collectUnread(rawSessions, botState);
     if (head.isBot && head.sessionId && through > readThrough) {
       if (head.enabled && !props.viewing(head.sessionId)) {
         if (connected && head.through > (prior?.through ?? 0)) {

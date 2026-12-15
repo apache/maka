@@ -48,7 +48,7 @@ import {
   type ScopedCatalogRow,
 } from './scopedRoots';
 import { isObservationCancelled, UiError } from './text';
-import { filterNotificationSessions } from './unread';
+import { collectUnread } from './unread';
 
 const PAGE_SIZE = 32;
 
@@ -75,6 +75,7 @@ type RootRead = {
   botStream?: RootSubscription<Output<'agent', 'watchBotOutbox'>>;
   botTimer?: ReturnType<typeof setTimeout>;
   botReady?: boolean;
+  botError?: boolean;
   botSessionId?: string | null;
   botUnread?: boolean;
   botUnreadThrough?: number | null;
@@ -471,11 +472,12 @@ export function createRootCatalog(
           const nextBotId = frame.isBot ? (frame.sessionId ?? null) : null;
           const nextUnread = Boolean(frame.isBot && nextBotId && frame.through > frame.readThrough);
           const nextUnreadThrough = nextUnread ? frame.through : null;
-          const readyChanged = !read.botReady;
+          const readyChanged = !read.botReady || Boolean(read.botError);
           const idChanged = read.botSessionId !== nextBotId;
           const unreadChanged = read.botUnread !== nextUnread;
           const throughChanged = read.botUnreadThrough !== nextUnreadThrough;
           read.botReady = true;
+          read.botError = false;
           read.botSessionId = nextBotId;
           read.botUnread = nextUnread;
           read.botUnreadThrough = nextUnreadThrough;
@@ -490,7 +492,10 @@ export function createRootCatalog(
           if (readyChanged || idChanged || unreadChanged || throughChanged) publish();
         }
       } catch {
-        // Reconnect with bounded backoff while this Root remains active.
+        if (owns(read) && !read.botError) {
+          read.botError = true;
+          publish();
+        }
       } finally {
         if (stream && read.botStream === stream) {
           read.botStream = undefined;
@@ -855,7 +860,7 @@ export function createRootCatalog(
       if (read.mirrored || rootId === excluded) continue;
       if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      if ((!read.window && !read.catalogError) || !read.botReady) return false;
+      if ((!read.window && !read.catalogError) || (!read.botReady && !read.botError)) return false;
     }
     return true;
   });
@@ -866,15 +871,17 @@ export function createRootCatalog(
     const excluded = excludedCatalogRootId();
     const rows: ScopedCatalogRow[] = [];
     for (const [rootId, read] of sources) {
-      if (read.mirrored || rootId === excluded || !read.window || !read.botReady) continue;
+      if (read.mirrored || rootId === excluded || !read.window) continue;
+      if (!read.botReady && !read.botError) continue;
       if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
-      const eligible = filterNotificationSessions(
-        [...read.window.sessions.values()],
-        read.botSessionId ?? null,
-      );
+      const eligible = collectUnread([...read.window.sessions.values()], {
+        isBot: false,
+        sessionId: read.botSessionId ?? null,
+        through: 0,
+        readThrough: 0,
+      }).sessions;
       for (const session of eligible) {
-        if (!session.hasUnread) continue;
         rows.push({
           ref: { rootId, sessionId: session.id, kind: session.kind },
           session,
