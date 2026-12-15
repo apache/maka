@@ -53,53 +53,60 @@ function code(text: string, block: boolean, language?: string) {
   return fence + info + padding + text + padding + fence;
 }
 
+export function projectInlines(nodes: TextViewInline[], format: BodyFormat, image = false): string {
+  const md = format === 'md';
+  return nodes
+    .map((node): string => {
+      switch (node.type) {
+        case 'text':
+          return md ? escapeInline(node.text) : node.text;
+        case 'code':
+          return md ? code(node.code, false) : node.code;
+        case 'keyboard':
+          return md ? code(node.text, false) : node.text;
+        case 'break':
+          return md ? '  \n' : '\n';
+        case 'math':
+          return md ? '$' + node.tex + '$' : node.tex;
+        case 'image':
+        case 'custom':
+        case 'footnoteReference':
+          return '';
+        default: {
+          const content = projectInlines(node.content, format, image);
+          if (image && node.type === 'strikethrough' && content) return '~~' + content + '~~';
+          if (!md || !content) return content;
+          const mark =
+            node.type === 'strong'
+              ? '**'
+              : node.type === 'emphasis'
+                ? '*'
+                : node.type === 'strikethrough'
+                  ? '~~'
+                  : '';
+          return mark + content + mark;
+        }
+      }
+    })
+    .join('');
+}
+
 // Rebuild both formats from visible nodes only. Raw Markdown can carry private link
 // targets, attachment URLs, comments, disclosure bodies and reference definitions.
 export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string {
   const md = format === 'md';
-  const inlines = (nodes: TextViewInline[]): string =>
-    nodes
-      .map((node): string => {
-        switch (node.type) {
-          case 'text':
-            return md ? escapeInline(node.text) : node.text;
-          case 'code':
-            return md ? code(node.code, false) : node.code;
-          case 'keyboard':
-            return md ? code(node.text, false) : node.text;
-          case 'break':
-            return md ? '  \n' : '\n';
-          case 'math':
-            return md ? '$' + node.tex + '$' : node.tex;
-          case 'image':
-          case 'custom':
-          case 'footnoteReference':
-            return '';
-          default: {
-            const content = inlines(node.content);
-            if (!md || !content) return content;
-            const mark =
-              node.type === 'strong'
-                ? '**'
-                : node.type === 'emphasis'
-                  ? '*'
-                  : node.type === 'strikethrough'
-                    ? '~~'
-                    : '';
-            return mark + content + mark;
-          }
-        }
-      })
-      .join('');
   const blockText = (block: TextViewBlock): string => {
     switch (block.type) {
       case 'paragraph':
       case 'details': {
-        const body = inlines(block.type === 'paragraph' ? block.content : block.summary);
+        const body = projectInlines(
+          block.type === 'paragraph' ? block.content : block.summary,
+          format,
+        );
         return md ? escapeBlockStarts(body) : body;
       }
       case 'heading': {
-        const title = inlines(block.content);
+        const title = projectInlines(block.content, format);
         return md && title ? '#'.repeat(block.level) + ' ' + title : title;
       }
       case 'codeBlock':
@@ -130,7 +137,7 @@ export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string
           .filter((row) => row.length)
           .map((row) =>
             row.map((cell) => {
-              const text = inlines(cell.content).replace(/\s*\n\s*/g, ' ');
+              const text = projectInlines(cell.content, format).replace(/\s*\n\s*/g, ' ');
               return md
                 ? text.replace(/\\*\|/g, (part) => (part.length % 2 ? '\\' + part : part))
                 : text;

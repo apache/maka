@@ -134,6 +134,7 @@ import {
   isPreviewableImage,
   type DraftAttachment,
 } from '../../state/attachments';
+import { ReplyImagePreview } from './ReplyImagePreview';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
   AttachmentStrip,
@@ -191,9 +192,9 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
-import { createMessageSelection } from './messageSelection';
+import { createMessageSelection, unchanged } from './messageSelection';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
-import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
+import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -1543,7 +1544,25 @@ export function ChatScreen(
   };
   const selectionGeneration = () =>
     !pending && !ctrl.isRoom() && hostOnline() ? liveFence()?.generation : undefined;
+  const replyImage = signal<readonly HistoryRow[] | null>(null);
+  const previewImage = (rows: readonly HistoryRow[]) => {
+    if (replyImage()) return;
+    if (!withinPreviewBudget(rows)) {
+      showToast(tr('This reply is too large for one image.'));
+      return;
+    }
+    inputRef?.blur();
+    replyImage.set(rows);
+  };
+  const shareScope = computed(() =>
+    props.active() && !ctrl.isRoom() ? { generation: generation() } : undefined,
+  );
+  effect(() => {
+    shareScope();
+    cleanup(() => replyImage.set(null));
+  });
   const selection = createMessageSelection({
+    previewImage,
     generation: selectionGeneration,
     turns,
     hasMoreBefore,
@@ -1560,6 +1579,7 @@ export function ChatScreen(
       moving() === null &&
       !composerSheet() &&
       !attachmentPreview.state() &&
+      !replyImage() &&
       !picker() &&
       !goalOpen() &&
       !familyOpen() &&
@@ -1865,13 +1885,34 @@ export function ChatScreen(
     </View>
   );
 
-  const active = props.active;
   let headSize: { key: string; height: number } | undefined;
   const selectionPositions = computed(
     () => new Map(turns().map((turn, index) => [turn.key, index + 1])),
   );
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
     const candidate = computed(() => selection.candidate(props.turn));
+    let mounted = true;
+    cleanup(() => {
+      mounted = false;
+    });
+    const share = computed(() => {
+      if (ctrl.isRoom() || selection.active() || props.turn.role !== 'assistant') return;
+      const reply = candidate();
+      if (!reply) return;
+      return replyShare(
+        reply,
+        () => {
+          const scope = shareScope();
+          return () =>
+            mounted &&
+            !!scope &&
+            scope === shareScope() &&
+            !selection.active() &&
+            unchanged(reply, candidate());
+        },
+        previewImage,
+      );
+    });
     const select = () => startSelecting(props.turn);
     return (
       <View style={{ flexDirection: 'row' }}>
@@ -1889,29 +1930,23 @@ export function ChatScreen(
         <View style={{ flex: 1, minWidth: 0 }}>
           <AgentMessage
             turn={props.turn}
+            share={share()}
             onSelectMessages={canSelect() && candidate() ? select : undefined}
           />
         </View>
       </View>
     );
   };
-  const AgentMessage = (props: { turn: DisplayTurn; onSelectMessages?: () => void }) => {
+  const AgentMessage = (props: {
+    turn: DisplayTurn;
+    share?: ReplyShare;
+    onSelectMessages?: () => void;
+  }) => {
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
     const hasReply = () =>
       props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
-    const share = computed(() => {
-      if (props.turn.role !== 'assistant' || !hasReply()) return;
-      const action = replyShare(props.turn.bodies);
-      if (!action) return;
-      return {
-        id: action.id,
-        async onSelect() {
-          if (active()) await action.onSelect();
-        },
-      };
-    });
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1949,7 +1984,7 @@ export function ChatScreen(
                 <AssistantBody
                   row={row()}
                   projected
-                  share={share()}
+                  share={props.share}
                   onSelectMessages={props.onSelectMessages}
                 />
               )}
@@ -1957,7 +1992,7 @@ export function ChatScreen(
             <If when={!selection.active() && hasReply()}>
               <ReplyActions
                 onSelectMessages={props.onSelectMessages}
-                share={share()}
+                share={props.share}
                 bodies={props.turn.bodies}
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
                 limitReached={quoteLimitReached()}
@@ -4030,6 +4065,9 @@ export function ChatScreen(
           >
             {pendingDock(true)}
           </ChatSheet>
+        </If>
+        <If when={replyImage()}>
+          {(rows) => <ReplyImagePreview rows={rows()} close={() => replyImage.set(null)} />}
         </If>
         <If when={attachmentPreview.state() !== null}>
           <AttachmentPreviewModal
