@@ -2317,6 +2317,9 @@ pub struct Viewability {
     /// How much of an item must be visible (TS: `itemVisibleThreshold`, 0
     /// to 1).
     pub item_visible_threshold: Option<Percentage>,
+    /// Covered viewport edges in points (TS: `viewportInset`). Only the
+    /// scroll axis counts. Does not affect layout or scrolling.
+    pub viewport_inset: EdgeInsets,
 }
 
 /// Where a header item goes (`<headeritem slot>`).

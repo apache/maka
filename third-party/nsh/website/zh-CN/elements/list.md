@@ -129,10 +129,11 @@ list(move || messages.with(|m| m.len()), move |at| {
 
 所有元素通用的属性（[通用属性](./index.md#通用属性)）原样传给列表的滚动视图：`testID`、`accessibilityLabel` 等无障碍属性、样式、`onLayout`、触摸和响应者属性。UI 测试按 `testID` 找到列表，和找其他视图一样。
 
-`ViewabilityConfig`（Rust：`Viewability { item_visible_threshold, view_area_coverage_threshold }` 与 `.minimum_view_time(..)`）：
+`ViewabilityConfig`（Rust：`Viewability { item_visible_threshold, view_area_coverage_threshold, viewport_inset }` 与 `.minimum_view_time(..)`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
+| `viewportInset` | `Partial<Edges>` | 沿滚动轴被浮层遮挡的点数（默认 0）。可见性和覆盖比例只按未遮挡的视口计算，不影响布局或滚动。 |
 | `itemVisibleThreshold` | `number` | 条目可见部分须达到的比例，0 到 1。 |
 | `viewAreaCoverageThreshold` | `number` | 条目须覆盖视口的比例，0 到 1。两个阈值都不设时，露出任何一个像素都算可见。 |
 | `minimumViewTime` | `number` | 条目须保持可见多少毫秒才会上报。 |
