@@ -186,6 +186,7 @@ fn open_sets_the_environment_and_routes_answer_requests() {
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn fonts_registered_while_the_app_runs_name_their_family() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/fonts");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();

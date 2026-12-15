@@ -393,11 +393,7 @@ impl Owner {
         }
         let revision = record.revision.clone();
         if let Some(text) = text {
-            message.display_text = Some(message.text.clone());
-            let references =
-                maka_skills::inline_references(&record.invocation.receipts, &message.text);
-            message.inline_references = (!references.is_empty()).then_some(references);
-            message.text = text;
+            apply_prepared_skill_text(&mut message, text, &record.invocation.receipts);
         }
         let mut source = library.source.clone();
         source.revision = maka_agent_facts::artifact::content_digest(
@@ -562,6 +558,19 @@ fn candidates(value: serde_json::Value) -> Result<SkillCandidates, String> {
     })
 }
 
+fn apply_prepared_skill_text(
+    message: &mut MessageInput,
+    prepared_text: String,
+    receipts: &[maka_skills::SkillInvocationReceipt],
+) {
+    let display_text = message
+        .display_text
+        .get_or_insert_with(|| message.text.clone());
+    let references = maka_skills::inline_references(receipts, display_text);
+    message.inline_references = (!references.is_empty()).then_some(references);
+    message.text = prepared_text;
+}
+
 #[cfg(test)]
 mod candidate_tests {
     use super::candidates;
@@ -625,5 +634,52 @@ mod candidate_tests {
             parsed.skills[4].invocation,
             "/skill:user:agents:local-guide"
         );
+    }
+
+    #[test]
+    fn skill_preparation_preserves_existing_display_text_and_aligns_inline_references() {
+        let mut message = maka_agent_facts::input::MessageInput::from(
+            "[Decision D12] Deploy?\nSelected: Canary 10% (canary)\nNote: run /skill:deploy first"
+                .to_owned(),
+        );
+        message.display_text = Some("Canary 10%\n— run /skill:deploy first".to_owned());
+        let receipt =
+            maka_skills::SkillInvocationReceipt::Loaded(maka_skills::SkillLoadedReceipt {
+                invocation: maka_skills::SkillInvocationMode::Explicit,
+                request: "deploy".into(),
+                skill_ref: "user:agents:deploy".into(),
+                id: "deploy".into(),
+                name: "Deploy Guide".into(),
+                scope: maka_skills::SkillScope::User,
+                source: maka_skills::SkillSource::Agents,
+            });
+
+        super::apply_prepared_skill_text(
+            &mut message,
+            "EXPANDED_SKILL_PAYLOAD".to_owned(),
+            &[receipt],
+        );
+
+        assert_eq!(message.text, "EXPANDED_SKILL_PAYLOAD");
+        assert_eq!(
+            message.display_text.as_deref(),
+            Some("Canary 10%\n— run /skill:deploy first"),
+            "existing display_text must not be overwritten with raw LLM text"
+        );
+        let refs = message
+            .inline_references
+            .as_ref()
+            .expect("inline references");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].value, "/skill:deploy");
+        let expected_start = "Canary 10%\n— run ".encode_utf16().count() as u64;
+        assert_eq!(refs[0].start, expected_start);
+
+        // Without pre-existing display_text, falls back to cloning original message.text.
+        let mut ordinary =
+            maka_agent_facts::input::MessageInput::from("Use /skill:deploy".to_owned());
+        super::apply_prepared_skill_text(&mut ordinary, "EXPANDED".to_owned(), &[]);
+        assert_eq!(ordinary.display_text.as_deref(), Some("Use /skill:deploy"));
+        assert_eq!(ordinary.text, "EXPANDED");
     }
 }

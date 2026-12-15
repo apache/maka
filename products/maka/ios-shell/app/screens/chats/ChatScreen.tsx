@@ -141,6 +141,7 @@ import {
   attachmentPickerItems,
   attachmentStripReserve,
 } from './AttachmentStrip';
+import { DropHighlight, DropSheet } from './ChatDrop';
 import {
   formatInlineMention,
   roomMemberId,
@@ -189,6 +190,7 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
+import { replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -802,7 +804,9 @@ export function ChatScreen(
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
-  const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
+  const composerAvailable = () =>
+    props.active() && picker() === null && !attachments?.picking() && !drop?.review();
+
   const members = computed(
     () => new Map(ctrl.roomState()?.members.map((member) => [roomMemberId(member), member])),
   );
@@ -1400,6 +1404,31 @@ export function ChatScreen(
 
   const detailsOpen = signal(false);
   const tocOpen = signal(false);
+  const drop = attachments?.dropTarget(
+    () =>
+      ctrl.observation()?.session.archived === false &&
+      !ctrl.sending() &&
+      !dictation.active() &&
+      !queueEditor() &&
+      moving() === null &&
+      !composerSheet() &&
+      !attachmentPreview.state() &&
+      !picker() &&
+      !goalOpen() &&
+      !familyOpen() &&
+      !sideList() &&
+      !thinkingOpen() &&
+      !detailsOpen() &&
+      !tocOpen(),
+  );
+  effect(() => {
+    if (drop?.review()) inputRef?.blur();
+  });
+  const dropHint = () =>
+    drop?.listening() && drop.hovering() ? tr('Release to preview') : undefined;
+  // Short pages hide the context pill. Reuse the title there instead of covering messages.
+  const headerTitle = () =>
+    (compact() || keyboardFrame().height ? dropHint() : undefined) ?? sessionTitle();
   const entries = computed(() =>
     tocOpen()
       ? turns().flatMap((turn) => {
@@ -1733,13 +1762,14 @@ export function ChatScreen(
     inputRef?.setSelection(range.start, range.end);
     inputRef?.insertText(formatInlineMention(roomMemberId(member), member.title));
   };
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
+  const AssistantBody = (props: { row: HistoryRow; projected: boolean; share?: ReplyShare }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         rootId={rootId}
         row={props.row}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
+        share={props.share}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1803,11 +1833,25 @@ export function ChatScreen(
     </View>
   );
 
+  const active = props.active;
   let headSize: { key: string; height: number } | undefined;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
+    const hasReply = () =>
+      props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
+    const share = computed(() => {
+      if (props.turn.role !== 'assistant' || !hasReply()) return;
+      const action = replyShare(props.turn.bodies);
+      if (!action) return;
+      return {
+        id: action.id,
+        async onSelect() {
+          if (active()) await action.onSelect();
+        },
+      };
+    });
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1841,14 +1885,11 @@ export function ChatScreen(
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => <AssistantBody row={row()} projected />}
+              {(row) => <AssistantBody row={row()} projected share={share()} />}
             </Each>
-            <If
-              when={
-                props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-              }
-            >
+            <If when={hasReply()}>
               <ReplyActions
+                share={share()}
                 bodies={props.turn.bodies}
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
                 limitReached={quoteLimitReached()}
@@ -2120,9 +2161,9 @@ export function ChatScreen(
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={sessionTitle()}
+      title={headerTitle()}
       headerTitle={
-        fitsTitleStatus() && titleStatus() ? (
+        !dropHint() && fitsTitleStatus() && titleStatus() ? (
           <View
             accessible
             role="header"
@@ -2162,7 +2203,7 @@ export function ChatScreen(
       header={
         <ScreenHeader
           compact
-          title={sessionTitle()}
+          title={headerTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
           trailing={sideDraft ? undefined : headerActions()}
@@ -2821,6 +2862,10 @@ export function ChatScreen(
 
     return (
       <View
+        nativeID={drop?.listening() ? 'maka-chat-drop' : undefined}
+        onFileDragEnter={drop?.listening() ? drop.enter : undefined}
+        onFileDragLeave={drop?.listening() ? drop.leave : undefined}
+        onFileDrop={drop?.listening() ? drop.receive : undefined}
         onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
@@ -3134,20 +3179,26 @@ export function ChatScreen(
               testID="chat-context"
               style={{
                 maxWidth: '100%',
-                width: contextPins().length ? '100%' : 'auto',
+                width: !dropHint() && contextPins().length ? '100%' : 'auto',
                 alignItems: 'center',
                 pointerEvents: 'box-none',
               }}
             >
               <If
-                when={contextPins().length}
+                when={!dropHint() && contextPins().length}
                 else={
                   <View
                     class="transition-opacity duration-150 motion-reduce:transition-none"
                     onLayout={({ bounds }) => pillHeight.set(Math.ceil(bounds.size.height))}
                     style={{
                       opacity:
-                        folded() && !foldedStatus() && hostOnline() && !ctrl.forking() ? 0 : 1,
+                        !dropHint() &&
+                        folded() &&
+                        !foldedStatus() &&
+                        hostOnline() &&
+                        !ctrl.forking()
+                          ? 0
+                          : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
                       maxWidth: '100%',
                       paddingHorizontal: 10,
@@ -3172,7 +3223,7 @@ export function ChatScreen(
                         textOverflow: 'ellipsis',
                       }}
                     >
-                      {foldedStatus() ?? subtitleLine()}
+                      {dropHint() ?? foldedStatus() ?? subtitleLine()}
                     </Text>
                   </View>
                 }
@@ -3636,6 +3687,13 @@ export function ChatScreen(
             </View>
           </InputAccessoryView>
         </If>
+
+        <If when={dropHint()}>
+          <DropHighlight top={insets().top} bottom={bottomInset()} />
+        </If>
+        <Each of={drop?.review() ? [drop.review()!] : []} key={(review) => review.entries[0].key}>
+          {(review) => <DropSheet review={review()} computer={hostName()} title={sessionTitle()} />}
+        </Each>
 
         <If when={moving() !== null}>
           <MoveToGroupSheet

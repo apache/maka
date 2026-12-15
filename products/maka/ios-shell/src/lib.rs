@@ -34,6 +34,7 @@ pub fn ios_bundle() -> Bundle {
     let mut caps = Capabilities::default();
     caps.clipboard = true;
     caps.picker = true;
+    caps.share = true;
     caps.speech = true;
     caps.status_bar = true;
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
@@ -119,6 +120,7 @@ pub fn run() {
         launch::register(components);
         bridge::preview::register(components);
         scanner::register(components);
+        components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
         nsh_system_controls::__nsh_native_components_ios(components);
     });
     run_app(
@@ -130,4 +132,110 @@ pub fn run() {
             ..AppOptions::default()
         },
     );
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
+    use nsh_testing::DialogAnswer;
+    use serde_json::json;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    let out = tempfile::tempdir().unwrap();
+    let fixture = maka_ui_build::compile_cached_with_modules(
+        Path::new("tests/shareReply.tsx"),
+        out.path(),
+        Some(Path::new("../../..")),
+        "fixture",
+        vec![
+            nsh_extra::registry().into(),
+            nsh_system_controls::registry().into(),
+        ],
+    )
+    .unwrap();
+    let mut bundle = ios_bundle();
+    let caps = bundle.policy.declared.as_ref().unwrap();
+    assert!(caps.fs.read.is_empty());
+    assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
+    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
+    let mut app = nsh_testing::Headless::start(EngineConfig {
+        ui_sets: ui_sets(None),
+        ..EngineConfig::new(bundle)
+    })
+    .unwrap();
+    app.wait_for("text:ready").unwrap();
+    app.set_clipboard(Some("sentinel".into()));
+    let fake = "nsh-extra/share";
+    let reply = "role:button[Share or export full reply…]";
+    app.on_dialog(|_| DialogAnswer::Dismiss);
+    app.press(reply).unwrap();
+    app.wait_for("text:closed 1").unwrap();
+    assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), json!([]));
+
+    // Inspect each document while the system owns the sheet. Opening the
+    // next sheet dismisses the previous one in NSH's fake.
+    app.call_fake(fake, "hold", &[]).unwrap();
+    let plain = "Hello world\n\nlabel\n\nSummary\n\n完毕";
+    let mut paths = Vec::new();
+    for (button, action, name, expected) in [
+        (
+            reply,
+            "Export Markdown (.md)",
+            "message.md",
+            "**Hello** world\n\nlabel\n\nSummary\n\n完毕",
+        ),
+        (reply, "Export plain text (.txt)", "message.txt", plain),
+        (
+            "role:button[Selection]",
+            "Export plain text (.txt)",
+            "message.txt",
+            "world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===",
+        ),
+        (
+            "role:button[Selection]",
+            "Export Markdown (.md)",
+            "message.md",
+            "```\nworld\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===\n```",
+        ),
+    ] {
+        app.on_dialog(move |dialog| {
+            assert!(dialog.sheet);
+            DialogAnswer::Press(action.into())
+        });
+        app.press(button).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let path = loop {
+            let shares = app.call_fake(fake, "shares", &[]).unwrap();
+            let request = &shares[paths.len()];
+            if let Some(path) = request["files"][0].as_str() {
+                assert_eq!(
+                    request,
+                    &json!({"title":null,"text":null,"url":null,"files":[path],"anchored":false})
+                );
+                break Path::new(path).to_owned();
+            }
+            assert!(Instant::now() < deadline, "No file for {action}: {shares}");
+            app.wait(Duration::from_millis(10)).unwrap();
+        };
+        assert_eq!(path.file_name().unwrap(), name);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        paths.push(path);
+    }
+    app.call_fake(fake, "answer", &[json!({"action":"dismissed"})])
+        .unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
+    app.press(reply).unwrap();
+    app.wait_for("text:closed 6").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("sentinel"));
+    let shares = app.call_fake(fake, "shares", &[]).unwrap();
+    assert_eq!(
+        shares[4],
+        json!({"text":plain,"title":null,"url":null,"files":[],"anchored":false})
+    );
+    for path in paths {
+        assert!(!path.parent().unwrap().try_exists().unwrap());
+    }
 }

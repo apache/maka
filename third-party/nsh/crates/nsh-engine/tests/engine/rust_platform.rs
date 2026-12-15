@@ -543,9 +543,12 @@ fn components_follow_whether_the_app_is_in_use() {
 fn Downloaded() -> impl IntoElement {
     let family = signal(String::from("none"));
     spawn(async move {
-        let data =
-            include_bytes!("../../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2");
-        let shown = match register_font(data.to_vec()).await {
+        let data = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2"),
+        )
+        .expect("OFL font fixture");
+        let shown = match register_font(data).await {
             Ok(name) => name,
             Err(e) => format!("failed: {e}"),
         };
@@ -555,6 +558,7 @@ fn Downloaded() -> impl IntoElement {
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn a_component_registers_a_font_while_the_app_runs() {
     let (_engine, rx, _) = start::<Downloaded>(Environment::default());
     until(&rx, "Family: Pacifico");

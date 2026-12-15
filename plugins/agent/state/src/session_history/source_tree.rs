@@ -250,7 +250,7 @@ impl SourceTree {
     pub(in crate::session_history) async fn validate_address(
         &self,
         address: &HistoryRowAddress,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<(usize, QualifiedRow), StoreError> {
         address.validate().map_err(invalid)?;
         let (path, snapshot, coordinate) = location(address);
         let index = self.section(path, snapshot)?;
@@ -275,11 +275,15 @@ impl SourceTree {
                 "history address does not match the original source fact or part",
             ));
         }
-        Ok(index)
+        Ok((index, qualified))
     }
-    pub async fn item(&self, address: &HistoryRowAddress) -> Result<SourceItem, StoreError> {
-        let section = &self.segments[self.validate_address(address).await?];
-        match address {
+    pub async fn item_with_order(
+        &self,
+        address: &HistoryRowAddress,
+    ) -> Result<(SourceItem, HistoryOrder), StoreError> {
+        let (index, qualified) = self.validate_address(address).await?;
+        let section = &self.segments[index];
+        let item = match address {
             HistoryRowAddress::Live { sequence, fact, .. } => {
                 let HistoryDataSource::Live { history, cut } = &section.source else {
                     return Err(invalid("history source kind mismatch"));
@@ -293,7 +297,7 @@ impl SourceTree {
                         "position metadata disagrees with the original canonical fact",
                     ));
                 }
-                Ok(SourceItem::Canonical(item))
+                SourceItem::Canonical(item)
             }
             HistoryRowAddress::Snapshot { sequence, fact, .. } => {
                 let HistoryDataSource::Snapshot(source) = &section.source else {
@@ -308,7 +312,7 @@ impl SourceTree {
                         "position metadata disagrees with the original snapshot fact",
                     ));
                 }
-                Ok(SourceItem::Canonical(item))
+                SourceItem::Canonical(item)
             }
             HistoryRowAddress::Imported {
                 message_ordinal,
@@ -324,13 +328,17 @@ impl SourceTree {
                         "imported position is outside its actual original message parts",
                     ));
                 }
-                Ok(SourceItem::Imported {
+                SourceItem::Imported {
                     message,
                     message_ordinal: *message_ordinal,
                     part_ordinal: *part_ordinal,
-                })
+                }
             }
-        }
+        };
+        Ok((item, qualified.order))
+    }
+    pub async fn item(&self, address: &HistoryRowAddress) -> Result<SourceItem, StoreError> {
+        Ok(self.item_with_order(address).await?.0)
     }
     pub async fn tool_positions(
         &self,
@@ -342,9 +350,9 @@ impl SourceTree {
             return Ok(vec![]);
         }
         let (start, mut bound) = if let Some(address) = &after {
-            let (path, snapshot, position) = location(address);
-            self.validate_address(address).await?;
-            (self.section(path, snapshot)?, Some(position))
+            let (_, _, position) = location(address);
+            let (index, _) = self.validate_address(address).await?;
+            (index, Some(position))
         } else {
             (0, None)
         };
@@ -498,10 +506,8 @@ impl SourceTree {
             return Ok(vec![]);
         }
         let (mut section, mut bound) = if let Some(address) = &anchor {
-            address.validate().map_err(invalid)?;
-            let (path, snapshot, coordinate) = location(address);
-            let index = self.section(path, snapshot)?;
-            self.validate_address(address).await?;
+            let (_, _, coordinate) = location(address);
+            let (index, _) = self.validate_address(address).await?;
             (
                 index,
                 match filter.run() {

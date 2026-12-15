@@ -78,7 +78,7 @@ impl SourceTree {
             return Err(invalid("invalid history search"));
         }
         let start = match input.after.as_ref() {
-            Some(address) => self.validate_address(address).await?,
+            Some(address) => self.validate_address(address).await?.0,
             None => 0,
         };
         let mut matches = Vec::new();
