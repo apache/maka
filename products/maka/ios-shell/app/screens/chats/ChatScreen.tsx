@@ -180,8 +180,7 @@ import {
 import { ChatSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
-import { readingReply } from './readingReply';
-import { createReadingDrag } from './readingDrag';
+import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
@@ -1425,13 +1424,12 @@ export function ChatScreen(
     }
   });
 
-  const topReplyKey = signal<string>();
-  const outline = signal<ReplyOutline>();
-  const publishOutline = (value: ReplyOutline) => {
-    outline.set(value);
-    return () => outline.update((active) => (active === value ? undefined : active));
-  };
-  const sectionOrigin = signal<Pick<DisplayTurn, 'key'> & { offset: number; replyKey: string }>();
+  const visibleRange = signal<readonly [number, number]>();
+  const topReplyKey = computed(() =>
+    props.active() && !ctrl.isRoom() ? firstVisibleReplyKey(turns(), visibleRange()) : undefined,
+  );
+  const outline = signal<ReplyOutline & { row: ViewRef }>();
+  const sectionOrigin = signal<{ key: string; viewOffset: number }>();
   const readingWidth = signal(0);
   let sectionRequest = 0;
   const clearSections = () => {
@@ -1471,7 +1469,6 @@ export function ChatScreen(
     )
       return;
     pagingDrag = undefined;
-    if (sectionOrigin()?.key === turns()[0]?.key) clearSections();
     const restoreShortTail = !reading.canScroll() && followLatest();
     const connection = generation();
     followLatest.set(false);
@@ -1725,11 +1722,15 @@ export function ChatScreen(
     inputRef?.setSelection(range.start, range.end);
     inputRef?.insertText(formatInlineMention(roomMemberId(member), member.title));
   };
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean; single?: boolean }) => (
+  const AssistantBody = (props: {
+    row: HistoryRow;
+    projected: boolean;
+    publishOutline?: (value: ReplyOutline) => () => void;
+  }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         publishOutline={
-          props.single &&
+          props.publishOutline &&
           topReplyKey() === props.row.key &&
           isCompleteHistoryRow(props.row) &&
           !(
@@ -1737,7 +1738,7 @@ export function ChatScreen(
             props.row.last.timing &&
             !props.row.last.timing.finished
           )
-            ? publishOutline
+            ? props.publishOutline
             : undefined
         }
         rootId={rootId}
@@ -1808,12 +1809,13 @@ export function ChatScreen(
   );
 
   let headSize: { key: string; height: number } | undefined;
-  const AgentTranscriptItem = (props: {
-    turn: DisplayTurn;
-    register: (key: string, node: ViewRef) => () => void;
-  }) => {
-    let unregister: (() => void) | undefined;
-    cleanup(() => unregister?.());
+  const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    let row: ViewRef;
+    const publishOutline = (value: ReplyOutline) => {
+      const target = { ...value, row };
+      outline.set(target);
+      return () => outline.update((active) => (active === target ? undefined : active));
+    };
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
@@ -1832,10 +1834,7 @@ export function ChatScreen(
         when={props.turn.role === 'user'}
         else={
           <View
-            ref={(node) => {
-              unregister?.();
-              unregister = props.register(props.turn.key, node);
-            }}
+            ref={(node) => (row = node)}
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
             style={{ width: '100%', gap: 4 }}
           >
@@ -1858,10 +1857,12 @@ export function ChatScreen(
                 <AssistantBody
                   row={row()}
                   projected
-                  single={
+                  publishOutline={
                     props.turn.bodies.length === 1 &&
                     !expanded() &&
                     (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+                      ? publishOutline
+                      : undefined
                   }
                 />
               )}
@@ -2293,81 +2294,6 @@ export function ChatScreen(
     const roomHeader = () => ctrl.jumping() || ctrl.roomWindow() || showRoomPins();
     const transcriptTop = () => (roomHeader() ? 8 : contextBottom());
 
-    const readingCells = new Map<string, ViewRef>();
-    let visibleIndices: number[] = [];
-    let readingVersion = 0;
-    let measuring = false;
-    let disposed = false;
-    const refreshReading = () => {
-      if (disposed || ctrl.isRoom()) return;
-      readingVersion++;
-      if (measuring) return;
-      measuring = true;
-      requestAnimationFrame(() => void measureReading());
-    };
-    const registerReply = (key: string, node: ViewRef) => {
-      readingCells.set(key, node);
-      refreshReading();
-      return () => {
-        if (readingCells.get(key) !== node) return;
-        readingCells.delete(key);
-        refreshReading();
-      };
-    };
-    const measureReading = async () => {
-      const version = readingVersion;
-      try {
-        if (disposed || !props.active()) return;
-        const list = transcriptRef();
-        if (!list) return;
-        const baseline = transcriptTop();
-        // NSH can reuse a visible index for a new key without changing its range.
-        const items = transcript();
-        const cells = visibleIndices.flatMap((index) => {
-          const row = items[index];
-          if (row?.kind !== 'agent' || row.role !== 'assistant') return [];
-          const node = readingCells.get(row.key);
-          return node ? [{ index, key: row.key, node }] : [];
-        });
-        if (!cells.length) {
-          topReplyKey.set(undefined);
-          return;
-        }
-        const [viewport, ...frames] = await Promise.all([
-          list.measure(),
-          ...cells.map(({ node }) => node.measure()),
-        ]);
-        if (disposed || version !== readingVersion || !viewport || transcriptRef() !== list) return;
-        const rows = cells.map(({ index, key }, i) => {
-          const frame = frames[i];
-          if (!frame) return;
-          const top = frame.pagePosition.y;
-          return { index, key, top, bottom: top + frame.bounds.size.height };
-        });
-        topReplyKey.set(
-          readingReply(
-            transcript(),
-            rows,
-            viewport.pagePosition.y + baseline,
-            viewport.pagePosition.y + viewport.bounds.size.height,
-          ),
-        );
-      } catch (error) {
-        if (!disposed) console.error('Could not measure transcript rows', error);
-      } finally {
-        measuring = false;
-        if (!disposed && version !== readingVersion) refreshReading();
-      }
-    };
-    cleanup(() => {
-      disposed = true;
-    });
-    effect(() => {
-      transcriptTop();
-      props.active();
-      refreshReading();
-    });
-
     const jumpTo = async (key: string, page = false) => {
       detailsOpen.set(false);
       tocOpen.set(false);
@@ -2479,7 +2405,7 @@ export function ChatScreen(
       const index = turns().findIndex((turn) => turn.key === jump.key);
       const list = transcriptRef();
       if (index < 0 || !list) return showToast(tr('Source unavailable'));
-      followLatest.set(false);
+      followLatest.set(!ctrl.loadingEarlier());
       list.scrollToIndex({
         index,
         viewPosition: jump.fromEnd ? 1 : 0,
@@ -2503,36 +2429,25 @@ export function ChatScreen(
         request === sectionRequest && props.active() && transcriptRef() === list;
       const unavailable = () => showToast(tr('Source unavailable'));
       try {
-        const rows = turns();
-        const [position, viewport, body, y] = await Promise.all([
-          list.measureScrollPosition(),
+        const [viewport, row, body, y] = await Promise.all([
           list.measure(),
+          target.row.measure(),
           target.view.node.measure(),
           target.view.headingOffset(heading.blockIndex),
         ]);
         if (!current() || sections() !== target) return;
-        const turn = position && rows[position.index];
-        if (
-          !position ||
-          !viewport ||
-          !body ||
-          y === null ||
-          !turn ||
-          turns()[position.index]?.key !== turn.key
-        )
-          return unavailable();
-        // The viewport can still start in the preceding prompt. Measure relative to that row.
-        const depth = position.offset + body.pagePosition.y - viewport.pagePosition.y + y;
+        const index = turns().findIndex((turn) => turn.key === target.key);
+        if (index < 0 || !viewport || !row || !body || y === null) return unavailable();
         pagingDrag = undefined;
         followLatest.set(true);
-        if (sectionOrigin()?.replyKey !== target.key)
+        if (sectionOrigin()?.key !== target.key)
           sectionOrigin.set({
-            key: turn.key,
-            offset: position.offset,
-            replyKey: target.key,
+            key: target.key,
+            viewOffset: row.pagePosition.y - viewport.pagePosition.y,
           });
+        const depth = body.pagePosition.y - row.pagePosition.y + y;
         list.scrollToIndex({
-          index: position.index,
+          index,
           viewOffset: transcriptTop() - depth,
           animated: !reduceMotion(),
         });
@@ -2547,8 +2462,8 @@ export function ChatScreen(
       if (!origin || !list) return;
       const index = turns().findIndex((turn) => turn.key === origin.key);
       if (index < 0) return showToast(tr('Source unavailable'));
-      followLatest.set(true);
-      list.scrollToIndex({ index, viewOffset: -origin.offset, animated: !reduceMotion() });
+      followLatest.set(!ctrl.loadingEarlier());
+      list.scrollToIndex({ index, viewOffset: origin.viewOffset, animated: !reduceMotion() });
     };
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
@@ -2606,6 +2521,7 @@ export function ChatScreen(
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
     };
+    const transcriptBottom = () => composerHeight() + bottomInset();
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
       compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
@@ -3023,18 +2939,22 @@ export function ChatScreen(
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
+          viewabilityConfig={{
+            viewportInset: { top: transcriptTop(), bottom: transcriptBottom() },
+          }}
           onViewableItemsChange={({ viewableItems }) => {
-            visibleIndices = viewableItems.map(({ index }) => index);
-            refreshReading();
+            visibleRange.set(
+              viewableItems.length
+                ? [viewableItems[0].index, viewableItems.at(-1)!.index]
+                : undefined,
+            );
           }}
           onLayout={({ bounds }) => {
             readingWidth.set(bounds.size.width - left() - right());
-            refreshReading();
             folded.set(reading.viewportHeight(folded(), bounds.size.height));
           }}
           onContentSizeChange={({ size }) => {
             folded.set(reading.contentHeight(folded(), size.height));
-            refreshReading();
           }}
           onScrollDragStart={({ offset }) => {
             if (props.active() && showContext()) reading.start();
@@ -3049,7 +2969,6 @@ export function ChatScreen(
           }}
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
-            refreshReading();
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -3061,9 +2980,8 @@ export function ChatScreen(
                   : (ctrl.historyFence()?.through ?? 0),
               );
             }
-            if (!reading.canScroll() && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && !nearEnd) followLatest.set(false);
-            if (nearEnd) followLatest.set(true);
+            if (nearEnd && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
           }}
           onScrollEnd={() => {
@@ -3074,7 +2992,7 @@ export function ChatScreen(
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
             paddingTop: transcriptTop(),
-            paddingBottom: composerHeight() + bottomInset() + tailGap(),
+            paddingBottom: transcriptBottom() + tailGap(),
             gap: transcriptGap,
           }}
           empty={
@@ -3260,9 +3178,7 @@ export function ChatScreen(
                   else={
                     <If
                       when={(row() as DisplayTurn).goalObjective !== undefined}
-                      else={
-                        <AgentTranscriptItem turn={row() as DisplayTurn} register={registerReply} />
-                      }
+                      else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
                     >
                       <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
                     </If>

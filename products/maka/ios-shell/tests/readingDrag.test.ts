@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createReadingDrag } from '../app/screens/chats/readingDrag.ts';
+import { createReadingDrag, firstVisibleReplyKey } from '../app/screens/chats/readingDrag.ts';
 
 test('only direct dragging folds context, with a shorter reverse stroke to restore', () => {
   const drag = createReadingDrag();
@@ -84,19 +84,21 @@ test('only in-drag travel counts through the release sample in either direction'
   assert.equal(drag.move(true, -6, 40, 1000, 500), false);
 });
 
-test('reply follows the unobscured reading baseline, not the raw viewable range', async () => {
-  const { readingReply } = await import('../app/screens/chats/readingReply.ts');
-  const items = [{ key: 'A' }, { key: 'prompt' }, { key: 'C' }];
-  const frames = [
-    { index: 0, key: 'A', top: -200, bottom: 30 },
-    { index: 2, key: 'C', top: 100, bottom: 600 },
-  ];
-  assert.equal(readingReply(items, frames, 140, 700), 'C');
-  assert.equal(readingReply(items, frames, 80, 700), 'C');
-  assert.equal(readingReply(items, frames, 0, 700), 'A');
-  assert.equal(readingReply(items, frames, 700, 900), undefined);
-  items[2] = { key: 'new' };
-  assert.equal(readingReply(items, frames, 140, 700), undefined);
-  frames[1].key = 'new';
-  assert.equal(readingReply(items, frames, 140, 700), 'new');
+test('the first visible reply follows the current rows, even without a new range event', () => {
+  const turns = [
+    { key: 'A', role: 'assistant' },
+    { key: 'prompt', role: 'user' },
+    { key: 'C', role: 'assistant' },
+    { key: 'D', role: 'assistant' },
+  ] as const;
+  const range = [1, 3] as const;
+  assert.equal(firstVisibleReplyKey(turns, range), 'C');
+  assert.equal(
+    firstVisibleReplyKey([turns[0], turns[1], { key: 'new', role: 'assistant' }], range),
+    'new',
+  );
+  assert.equal(firstVisibleReplyKey(turns.slice(0, 2), range), undefined);
+  assert.equal(firstVisibleReplyKey(turns, [1, 1]), undefined);
+  assert.equal(firstVisibleReplyKey(turns, [0, 3]), 'A');
+  assert.equal(firstVisibleReplyKey(turns, undefined), undefined);
 });

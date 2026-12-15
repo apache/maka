@@ -147,10 +147,11 @@ The props every element takes ([common props](./index.md#common-props)) go to th
 `testID`, `accessibilityLabel` and the other accessibility props, the styles, `onLayout`, touch and responder props.
 UI tests find a list by its `testID` as they find any view.
 
-`ViewabilityConfig` (Rust: `Viewability { item_visible_threshold, view_area_coverage_threshold }` and `.minimum_view_time(..)`):
+`ViewabilityConfig` (Rust: `Viewability { item_visible_threshold, view_area_coverage_threshold, viewport_inset }` and `.minimum_view_time(..)`):
 
 | Field | Type | Description |
 |---|---|---|
+| `viewportInset` | `Partial<Edges>` | Points obscured by overlays along the scroll axis (default zero). Only the uncovered viewport counts for visibility and coverage; layout and scrolling are unchanged. |
 | `itemVisibleThreshold` | `number` | How much of an item must be visible, from 0 to 1. |
 | `viewAreaCoverageThreshold` | `number` | How much of the viewport an item must cover, from 0 to 1. Without either threshold, any visible pixel counts. |
 | `minimumViewTime` | `number` | Milliseconds items must stay viewable before they are reported. |

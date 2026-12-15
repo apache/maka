@@ -115,6 +115,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   index without switching the document to a virtual list.
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
+  List `viewabilityConfig.viewportInset` excludes floating chrome from the
+  reported range and coverage threshold without changing layout or scrolling.
   List geometry replays pending instant scrolls without projecting animated
   targets; end-follow tolerates platform rounding without quantizing reading
   anchors or native overscroll. End-follow applies a shrinking content clamp

@@ -391,8 +391,9 @@ impl HostValue for StatusBarSetting {
 }
 
 impl HostValue for Viewability {
-    fn decode<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Self> {
+    fn decode<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Self> {
         Some(Viewability {
+            viewport_inset: field(input, "viewportInset", cx).unwrap_or_default(),
             view_area_coverage_threshold: number(input, "viewAreaCoverageThreshold")
                 .map(Percentage),
             item_visible_threshold: number(input, "itemVisibleThreshold").map(Percentage),
