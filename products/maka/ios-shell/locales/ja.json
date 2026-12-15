@@ -778,6 +778,8 @@
   "Image preview": "画像プレビュー",
   "Attachment preview": "添付ファイルのプレビュー",
   "Could not load attachment": "添付ファイルを読み込めませんでした",
+  "Quick Look": "クイックルック",
+  "Could not preview document": "書類をプレビューできませんでした",
   "Could not play video": "ビデオを再生できませんでした",
   "Share or save": "共有または保存",
   "Add to draft for editing": "下書きに追加して編集",

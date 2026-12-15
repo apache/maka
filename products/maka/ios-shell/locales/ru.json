@@ -778,6 +778,8 @@
   "Image preview": "Просмотр изображения",
   "Attachment preview": "Просмотр вложения",
   "Could not load attachment": "Не удалось загрузить вложение",
+  "Quick Look": "Быстрый просмотр",
+  "Could not preview document": "Не удалось открыть предпросмотр документа",
   "Could not play video": "Не удалось воспроизвести видео",
   "Share or save": "Поделиться или сохранить",
   "Add to draft for editing": "Добавить в черновик для правки",

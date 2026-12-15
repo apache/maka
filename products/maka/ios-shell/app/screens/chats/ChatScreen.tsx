@@ -843,9 +843,17 @@ export function ChatScreen(
     !sideDraft && !ctrl.isRoom() && activeHostInfo(rootId)?.endpoints.includes('settings');
   const pickerBlocked = () => composing() || !hasChatSettings() || dictation.active();
   const picker = signal<{ source: string; range: Selection; generation: number } | null>(null);
+  const attachmentPreview = createAttachmentPreview(rootId, sessionId, props.active, generation);
   const attachments = sideDraft
     ? undefined
-    : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
+    : createAttachmentComposer(
+        rootId,
+        sessionId,
+        props.active,
+        generation,
+        dictation.active,
+        () => attachmentPreview.state()?.request.draftKey,
+      );
   const composerAvailable = () =>
     props.active() &&
     !selection.active() &&
@@ -1012,7 +1020,6 @@ export function ChatScreen(
     if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
-  const attachmentPreview = createAttachmentPreview(rootId, sessionId, props.active, generation);
   const openPreview = (request: Parameters<typeof attachmentPreview.open>[0]) => {
     inputRef?.blur();
     composerSheet.set(null);
