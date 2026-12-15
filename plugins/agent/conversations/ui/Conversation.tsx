@@ -6888,8 +6888,7 @@ export function Conversation(props: ConversationProps) {
                   );
                 }}
                 waiting={() =>
-                  initial.turnKey === runTurn() &&
-                  (activity().kind === 'waiting_for_user' || activity().kind === 'retrying')
+                  initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
                 }
                 loaderState={() => {
                   if (initial.turnKey !== runTurn()) return 'thinking';

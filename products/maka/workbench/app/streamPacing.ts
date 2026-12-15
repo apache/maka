@@ -57,7 +57,6 @@ export const STREAM_TOKENS = {
     enterScale: 0.9,
     exitMs: 200,
     shimmerCycleMs: 2200,
-    sizeRatio: 1.5,
   },
 } as const;
 

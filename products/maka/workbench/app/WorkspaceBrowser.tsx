@@ -3178,16 +3178,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
                       >
                         <Button
-                          accessibilityLabel={
-                            isRemote() && entry()?.root
-                              ? tr('{title} on {computer}', {
-                                  title: session()?.title || tr('Untitled conversation'),
-                                  computer: entry()!.root!.name,
-                                })
-                              : tr('Open conversation {title}', {
-                                  title: session()?.title || tr('Untitled conversation'),
-                                })
-                          }
+                          accessibilityLabel={(() => {
+                            const base =
+                              isRemote() && entry()?.root
+                                ? tr('{title} on {computer}', {
+                                    title: session()?.title || tr('Untitled conversation'),
+                                    computer: entry()!.root!.name,
+                                  })
+                                : tr('Open conversation {title}', {
+                                    title: session()?.title || tr('Untitled conversation'),
+                                  });
+                            const activeLane = lane();
+                            if (activeLane === 'waiting')
+                              return `${base} · ${sessionStatusCaption.waiting}`;
+                            if (activeLane === 'working')
+                              return `${base} · ${sessionStatusCaption.working}`;
+                            return base;
+                          })()}
                           disabled={!session()}
                           selected={highlightedId() === key()}
                           tooltip={

@@ -1247,13 +1247,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         placeholder={
                           suggestedMessage() !== null
                             ? ''
-                            : stopPrimary()
-                              ? tr('Add to queue')
-                              : owner || local
-                                ? (owner?.promptHistory?.().length ?? 0) > 0
-                                  ? tr('@ reference · $ skills · / commands · ↑ history')
-                                  : tr('@ reference · $ skills · / commands')
-                                : tr('Choose a workspace to begin…')
+                            : owner || local
+                              ? (owner?.promptHistory?.().length ?? 0) > 0
+                                ? tr('@ reference · $ skills · / commands · ↑ history')
+                                : tr('@ reference · $ skills · / commands')
+                              : tr('Choose a workspace to begin…')
                         }
                         style={[
                           {

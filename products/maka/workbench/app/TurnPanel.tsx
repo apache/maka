@@ -279,7 +279,12 @@ export function TurnSummary(props: {
     const turn = props.turn();
     return !running() && turn.finalOutputIds.length === 0 ? turn.timing?.executorUsage : null;
   };
-  const terminalMark = signal<'done' | 'error' | null>(null);
+  const liveLoaderState = computed<AgentLoaderState>(() => {
+    if (props.loaderState) return props.loaderState();
+    return props.waiting?.() ? 'waiting' : 'thinking';
+  });
+  const marked = signal(platform.idiom !== 'terminal' && untracked(running));
+  const loaderState = signal<AgentLoaderState>(untracked(liveLoaderState));
   let clearTerminalTimer: ReturnType<typeof setTimeout> | null = null;
   const clearTerminal = () => {
     if (clearTerminalTimer !== null) {
@@ -290,34 +295,37 @@ export function TurnSummary(props: {
   cleanup(clearTerminal);
   let prevRunning = untracked(running);
   effect(() => {
+    if (platform.idiom === 'terminal') {
+      clearTerminal();
+      marked.set(false);
+      prevRunning = running();
+      return;
+    }
     const nowRunning = running();
     if (nowRunning) {
       clearTerminal();
-      terminalMark.set(null);
+      loaderState.set(liveLoaderState());
+      marked.set(true);
     } else if (prevRunning) {
       const outcome = turnOutcome(props.turn());
-      const nextMark = outcome === 'failed' ? 'error' : 'done';
-      terminalMark.set(nextMark);
       clearTerminal();
-      clearTerminalTimer = setTimeout(
-        () => {
-          clearTerminalTimer = null;
-          terminalMark.set(null);
-        },
-        nextMark === 'error' ? 1600 : 1200,
-      );
+      if (outcome === 'aborted') {
+        marked.set(false);
+      } else {
+        const nextMark: AgentLoaderState = outcome === 'failed' ? 'error' : 'done';
+        loaderState.set(nextMark);
+        marked.set(true);
+        clearTerminalTimer = setTimeout(
+          () => {
+            clearTerminalTimer = null;
+            marked.set(false);
+          },
+          nextMark === 'error' ? 1600 : 1200,
+        );
+      }
     }
     prevRunning = nowRunning;
   });
-  const loaderState = computed<AgentLoaderState>(() => {
-    const finished = terminalMark();
-    if (finished) return finished;
-    if (props.loaderState) return props.loaderState();
-    return props.waiting?.() ? 'waiting' : 'thinking';
-  });
-  const marked = computed(
-    () => platform.idiom !== 'terminal' && (running() || terminalMark() !== null),
-  );
   const renderTurnMark = () => <AgentLoader state={loaderState} />;
   const activeTitle = computed(() =>
     props.waiting?.()
@@ -376,14 +384,14 @@ export function TurnSummary(props: {
   const choose = (action: { turnKey: string; open: boolean }) => {
     if (props.turn().turnKey === action.turnKey && props.canFold()) props.toggle(action.open);
   };
-  // The turn's rows fold into this one when it ends: what follows glides up.
-  let wasMarked = untracked(marked);
+  const liveDesktop = computed(() => platform.idiom !== 'terminal' && running());
+  let wasLive = untracked(liveDesktop);
   effect(() => {
-    if (wasMarked && !marked()) animateDisclosure();
-    wasMarked = marked();
+    if (wasLive && !liveDesktop()) animateDisclosure();
+    wasLive = liveDesktop();
   });
   const peek = computed(() =>
-    marked() && !props.expanded() ? turnThought(props.groups(), props.row) : null,
+    liveDesktop() && !props.expanded() ? turnThought(props.groups(), props.row) : null,
   );
   const peeked = computed(() => peek() !== null);
   return (

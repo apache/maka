@@ -1046,7 +1046,10 @@ export function ChatListScreen(props: {
                         }}
                       >
                         <If
-                          when={bot().session?.session.activity === 'working'}
+                          when={
+                            bot().session?.session.activity === 'working' ||
+                            bot().session?.session.activity === 'waiting'
+                          }
                           else={
                             (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
                             bot().session?.session.hasUnread ? (

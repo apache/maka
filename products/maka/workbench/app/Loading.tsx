@@ -614,16 +614,6 @@ export function AgentLoader(props: {
   );
 }
 
-export function ThinkingMark(props: {
-  state?: () => AgentLoaderState;
-  size?: number;
-  labelSize?: number;
-  surface?: () => string;
-  color?: () => string;
-}) {
-  return <AgentLoader {...props} />;
-}
-
 function WaitIndicatorBody(props: {
   exiting: () => boolean;
   state: () => AgentLoaderState;
