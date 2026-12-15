@@ -672,6 +672,7 @@ async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
                 id.into(),
                 old_caller,
                 late_subscription,
+                false,
             )
             .await;
         assert_eq!(late.unwrap_err(), "app closed during subscription setup");
@@ -980,6 +981,25 @@ async fn save_upload_test_host(bridge: &Arc<Bridge>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn document_preview_rejects_paths_and_revoked_blobs_before_presentation() {
+    let dir = tempfile::tempdir().unwrap();
+    let channel = HostChannel::new();
+    let attached = HostBridge::attach(channel.clone(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let (_app, mut events) = attachment_driver(&attached, &channel);
+    channel.send("test.document", Value::Null).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        event,
+        json!({"unsupported":true,"path":"TypeError","revoked":"TypeError"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn playback_requires_live_blob_and_dispose_removes_the_staged_movie() {
     let dir = tempfile::tempdir().unwrap();
     let channel = HostChannel::new();
@@ -1018,6 +1038,27 @@ fn attachment_driver(
         import { iosAttachments } from 'maka/host';
         host.on('ios.attachmentProgress', event => {
             if (event.phase === 'confirming') host.post('test.uploadEvent', event);
+        });
+        host.on('test.document', async () => {
+            const preview = iosAttachments.documentPreview('application/pdf', 'Report.pdf');
+            const present = preview.present.bind(preview);
+            const rejected = async value => {
+                try {
+                    await present(value);
+                    return null;
+                } catch (err) {
+                    return err.name;
+                }
+            };
+            const url = URL.createObjectURL(new Blob(['%PDF-1.7']));
+            URL.revokeObjectURL(url);
+            const path = await rejected('file:///synthetic.pdf');
+            const revoked = await rejected(url);
+            preview.dispose();
+            host.post('test.uploadEvent', {
+                unsupported: iosAttachments.documentPreview('text/html', 'Report.pdf') === null,
+                path, revoked,
+            });
         });
         host.on('test.playback', async () => {
             const url = URL.createObjectURL(new Blob([new Uint8Array([0, 255])]));

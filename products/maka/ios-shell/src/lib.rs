@@ -115,8 +115,10 @@ pub fn run() {
         bridge.queue_onboarding_uri(uri);
     }
     nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
+    bridge::preview::install(&bridge);
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
+        bridge::preview::register(components);
         scanner::register(components);
         components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
         nsh_system_controls::__nsh_native_components_ios(components);
@@ -283,4 +285,18 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     app.wait_for("text:picked: 1").unwrap();
     assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), before_preview);
     assert_eq!(app.screen().clipboard(), Some("sentinel"));
+
+    app.press("role:button[Clear]").unwrap();
+    app.wait_for("text:0 selected").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.on_dialog(|_| DialogAnswer::Dismiss);
+    app.press(batch).unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    app.press("role:button[Copy]").unwrap();
+    app.wait_for_gone("role:button[Copy]", Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some(format!("a*b\n- user\n  2) next\n\n{plain}").as_str())
+    );
 }

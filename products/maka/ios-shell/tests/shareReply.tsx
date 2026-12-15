@@ -22,6 +22,7 @@ import { mount, signal, Text, View } from 'nsh';
 import type { AgentHistoryChunk } from '../app/bridge';
 import { ReplyActions } from '../app/screens/chats/ChatQuotes';
 import { createMessageSelection } from '../app/screens/chats/messageSelection';
+import { MessageSelectionBar } from '../app/screens/chats/MessageSelectionBar';
 import { finalReply, projectReply, replyShare } from '../app/screens/chats/replyShare';
 import { currentToastMessage } from '../app/state/hostPool';
 import { Button } from '../app/ui';
@@ -98,6 +99,11 @@ mount(() => {
   const share = replyShare(complete, () => () => true, previewImage);
   const batch = createMessageSelection({
     previewImage,
+    canQuote: () => true,
+    quote: async (selected) => {
+      status.set('quoted: ' + selected.map((turn) => turn.key).join(','));
+      return true;
+    },
     generation: () => 1,
     turns: () => [question, skipped, reply],
     hasMoreBefore: () => false,
@@ -111,6 +117,9 @@ mount(() => {
     <View>
       <Text>{status()}</Text>
       <Text>{preview()}</Text>
+      <If when={batch.active()}>
+        <MessageSelectionBar selection={batch} />
+      </If>
       <Button
         accessibilityLabel="Single pick"
         onPress={async () => {

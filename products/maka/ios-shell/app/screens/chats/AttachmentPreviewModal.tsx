@@ -73,6 +73,38 @@ export function AttachmentPreviewModal(props: PreviewProps) {
   );
 }
 
+export function createPreviewActions(
+  url: () => string | null,
+  openDocument: () => ReturnType<typeof iosAttachments.documentPreview>,
+) {
+  const document = signal<ReturnType<typeof iosAttachments.documentPreview>>(null);
+  const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
+  const sharing = () => action() === 'share' || action() === 'preview';
+  const quickLook = async (source: string) => {
+    const handle = document();
+    if (!handle || source !== url() || sharing()) return;
+    action.set('preview');
+    try {
+      await handle.present(source);
+      if (document() === handle) action.set(null);
+    } catch (cause) {
+      if (document() !== handle) return;
+      console.warn('Could not preview document', cause);
+      action.set('previewFailed');
+    }
+  };
+  effect(() => {
+    const handle = openDocument();
+    document.set(handle);
+    action.update((current) => (current === 'share' ? current : null));
+    cleanup(() => {
+      document.set(null);
+      handle?.dispose();
+    });
+  });
+  return { document, action, sharing, quickLook };
+}
+
 function PreviewBody(props: PreviewProps) {
   const info = () => props.preview.state()?.request.info;
   const replyImage = () => {
@@ -84,28 +116,30 @@ function PreviewBody(props: PreviewProps) {
   const zoomed = signal(false);
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
-  const sharing = signal(false);
-  const shareFailed = signal(false);
   const drag = createAnimatedValue(0);
   const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
   };
+  const { document, action, sharing, quickLook } = createPreviewActions(url, () => {
+    const state = props.preview.state();
+    if (state?.kind !== 'ready' || image() || video()) return null;
+    return iosAttachments.documentPreview(state.request.info.mimeType, state.request.info.name);
+  });
+  const shareFailed = () => action() === 'shareFailed';
   const addToDraft = (source: string | null) => {
     if (source && source === url() && !sharing()) props.draftAction?.add();
   };
   const share = async (source: string | null) => {
     const state = props.preview.state();
     if (state?.kind !== 'ready' || state.url !== source || sharing()) return;
-    sharing.set(true);
-    shareFailed.set(false);
+    action.set('share');
     try {
       await iosAttachments.share(source, state.request.info.name);
+      action.set(null);
     } catch (cause) {
       console.warn('Could not share attachment', cause);
-      if (url() === source) shareFailed.set(true);
-    } finally {
-      sharing.set(false);
+      action.set(props.preview.state() === state ? 'shareFailed' : null);
     }
   };
   const size = signal({ width: 0, height: 0 });
@@ -114,10 +148,6 @@ function PreviewBody(props: PreviewProps) {
     pageWidth();
     url();
     zoomed.set(false);
-  });
-  effect(() => {
-    props.preview.state()?.request;
-    shareFailed.set(false);
   });
   const content = () => (
     <If
@@ -194,10 +224,52 @@ function PreviewBody(props: PreviewProps) {
                           ...type.body,
                           color: token('image-viewer-foreground'),
                           textAlign: 'center',
+                          numberOfLines: 3,
                         }}
                       >
                         {info()?.name}
                       </Text>
+                      <If when={document()}>
+                        <Button
+                          testID="chat-document-quick-look"
+                          disabled={sharing()}
+                          accessibilityLabel={
+                            action() === 'preview' ? tr('Loading…') : tr('Quick Look')
+                          }
+                          onPress={inputAction(quickLook, file())}
+                          activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+                          style={{
+                            ...previewGlass(true),
+                            minHeight: spacing.rowMinHeight,
+                            maxWidth: '100%',
+                            justifyContent: 'center',
+                            paddingHorizontal: 20,
+                            paddingVertical: 8,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              ...type.subheadlineMedium,
+                              color: token('image-viewer-foreground'),
+                              flexShrink: 1,
+                              textAlign: 'center',
+                            }}
+                          >
+                            {action() === 'preview' ? tr('Loading…') : tr('Quick Look')}
+                          </Text>
+                        </Button>
+                      </If>
+                      <If when={action() === 'previewFailed'}>
+                        <Text
+                          style={{
+                            ...type.footnote,
+                            color: token('image-viewer-destructive'),
+                            textAlign: 'center',
+                          }}
+                        >
+                          {tr('Could not preview document')}
+                        </Text>
+                      </If>
                     </View>
                   }
                 >

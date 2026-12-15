@@ -1181,7 +1181,14 @@ async fn sync_directory(
     let roster_id = uuid::Uuid::new_v4();
     let mut request = HeartbeatRequest {
         relay_urls: membership.relay_urls.clone(),
-        capabilities: vec!["native-peer".into()],
+        capabilities: vec![
+            "native-peer".into(),
+            format!(
+                "maka-version:{}",
+                maka_updater::BuildInfo::current().version
+            ),
+            format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+        ],
         since_revision: None,
     };
     let mut delay = HEARTBEAT;

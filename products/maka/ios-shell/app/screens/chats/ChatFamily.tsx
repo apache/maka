@@ -17,8 +17,18 @@
  * under the License.
  */
 
-import { computed, List, Text, token, View } from 'nsh';
-import { Sheet } from 'nsh/base';
+import {
+  computed,
+  fontScale,
+  keyboardFrame,
+  List,
+  reduceMotion,
+  Text,
+  token,
+  View,
+  windowSize,
+} from 'nsh';
+import { Dialog } from 'nsh/base';
 import type { AgentSession } from '../../bridge';
 import { formatCount, tr } from '../../locale';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -174,13 +184,47 @@ function FamilyDestination(props: {
   );
 }
 
-export function ChatFamily(props: {
+type FamilyProps = {
   rootId: string;
   session: AgentSession;
   childrenCatalog: Catalog;
   onOpen: (target: FamilyTarget) => void;
   onClose: () => void;
-}) {
+};
+
+export function ChatFamily(props: FamilyProps) {
+  // Budget half a screen for the heading, summary, three rows and safe area.
+  const canCollapse = () =>
+    keyboardFrame().height === 0 &&
+    fontScale() <= 1.2 &&
+    windowSize().height / 2 >= 8 * spacing.rowMinHeight * fontScale();
+  // Snapshot only the opening choice. Siblings load after presentation; UIKit owns later drags.
+  const children = props.childrenCatalog.sessions();
+  const startMedium =
+    canCollapse() &&
+    !props.session.parentSessionId &&
+    !props.childrenCatalog.error() &&
+    children &&
+    children.length <= 3;
+  return (
+    <Dialog
+      presentation="pageSheet"
+      animation={reduceMotion() ? 'none' : 'slide'}
+      accessibilityLabel={tr('Related conversations')}
+      detents={canCollapse() ? ['medium', 'large'] : ['large']}
+      defaultDetent={startMedium ? 'medium' : 'large'}
+      grabber={canCollapse()}
+      onOpenChange={({ open }) => {
+        if (!open) props.onClose();
+      }}
+      style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+    >
+      <FamilyContents {...props} />
+    </Dialog>
+  );
+}
+
+function FamilyContents(props: FamilyProps) {
   const layout = sheetInsets();
   const parent = props.session.parentSessionId;
   const siblings = parent
@@ -191,24 +235,9 @@ export function ChatFamily(props: {
     props.onClose();
     props.onOpen({ kind: 'session', session });
   };
-  return (
-    <Sheet
-      open
-      accessibilityLabel={tr('Related conversations')}
-      detents={['large']}
-      closeOnSwipe
-      onOpenChange={({ open }) => {
-        if (!open) props.onClose();
-      }}
-      backdropStyle={{ backgroundColor: token('scrim') }}
-      popupStyle={{
-        backgroundColor: token('grouped-bg'),
-        ...layout.extraGutters(),
-        borderTopLeftRadius: spacing.panelRadius,
-        borderTopRightRadius: spacing.panelRadius,
-        borderCurve: 'continuous',
-      }}
-    >
+  const constrained = () => (windowSize().height - keyboardFrame().height) / fontScale() < 430;
+  const heading = () => (
+    <View>
       <SheetHeader
         title={tr('Related conversations')}
         action={tr('Done')}
@@ -226,11 +255,23 @@ export function ChatFamily(props: {
       >
         {tr('Current conversation: {title}', { title: props.session.title })}
       </Text>
+    </View>
+  );
+  return (
+    <View
+      style={{
+        flex: 1,
+        ...layout.extraGutters(),
+        paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
+        paddingBottom: 'env(keyboard-inset-height)',
+      }}
+    >
+      <If when={!constrained()}>{heading()}</If>
       <List
         testID="family-picker"
         each={list().rows}
         keyExtractor={(row) => (row.kind === 'section' ? row.key : 'chat:' + row.session.id)}
-        stickyHeaderIndices={list().headers}
+        stickyHeaderIndices={constrained() ? [] : list().headers}
         estimatedItemSize={spacing.rowMinHeight}
         style={{ flex: 1, minHeight: 0 }}
         contentStyle={{ paddingBottom: layout.bottomPadding() }}
@@ -238,6 +279,7 @@ export function ChatFamily(props: {
         keyboardDismissMode="interactive"
         header={
           <View style={{ gap: 8 }}>
+            <If when={constrained()}>{heading()}</If>
             <If when={parent}>
               {(id) => (
                 <View style={{ backgroundColor: token('surface') }}>
@@ -299,6 +341,6 @@ export function ChatFamily(props: {
           );
         }}
       </List>
-    </Sheet>
+    </View>
   );
 }
