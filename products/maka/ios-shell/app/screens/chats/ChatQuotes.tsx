@@ -35,6 +35,7 @@ import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
@@ -158,6 +159,7 @@ export function MessageBody(props: {
   row: HistoryRow;
   inlineImage?: ReplyImages['inlineImage'];
   onPreviewImage?: ReplyImages['onPreviewImage'];
+  share?: ReplyShare;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
@@ -204,6 +206,19 @@ export function MessageBody(props: {
                   disabled: props.limitReached,
                   onSelect: quoteSelection,
                 },
+                ...(props.share && isFinalBody(props.row)
+                  ? [
+                      {
+                        label: tr('Share full reply…'),
+                        symbol: 'square.and.arrow.up',
+                        onSelect: () => {
+                          selection.set(null);
+                          area?.clearSelection();
+                          void props.share?.onSelect();
+                        },
+                      },
+                    ]
+                  : []),
                 ...(props.onAskSide
                   ? [
                       {
@@ -284,6 +299,7 @@ const replyActionStyle = {
 
 export function ReplyActions(props: {
   bodies: readonly HistoryRow[];
+  share: ReplyShare;
   loadBodies?: () => Promise<HistoryRow[] | undefined>;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
@@ -364,10 +380,22 @@ export function ReplyActions(props: {
           <Icon name="sideQuestion" color={token('muted-foreground')} size={16} />
         </Button>
       </If>
+      <If when={props.share}>
+        {(share) => (
+          <Button
+            accessibilityLabel={tr('Share full reply…')}
+            class="active:opacity-60"
+            style={replyActionStyle}
+            onPress={() => void share().onSelect()}
+          >
+            <Icon name="share" color={token('muted-foreground')} size={16} />
+          </Button>
+        )}
+      </If>
     </View>
   );
   return (
-    <If when={props.onAskSide} else={actions}>
+    <If when={props.onAskSide || props.share} else={actions}>
       {/* Keep UIKit's context recognizer off the selectable text. */}
       <ContextMenu
         trigger={actions}
@@ -383,10 +411,16 @@ export function ReplyActions(props: {
                 },
               ]
             : []),
-          { id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' },
+          ...(props.share
+            ? [{ id: props.share.id, label: tr('Share full reply…'), icon: 'square.and.arrow.up' }]
+            : []),
+          ...(props.onAskSide
+            ? [{ id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' }]
+            : []),
         ]}
         onSelect={({ id }) => {
-          if (id === 'ask-side') props.onAskSide?.();
+          if (id === props.share?.id) void props.share.onSelect();
+          else if (id === 'ask-side') props.onAskSide?.();
           else if (id === 'quote') quoteReply();
           else if (id === 'copy') copyReply();
         }}

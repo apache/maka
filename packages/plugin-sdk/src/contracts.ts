@@ -2994,6 +2994,26 @@ export const contracts: {
                   },
                 ],
               },
+              choiceResolution: {
+                description:
+                  "Updates an existing message's inline choice resolution without advancing the unread cursor.",
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              choiceResolutions: {
+                description:
+                  'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions so watch coalescing applies multiple cards losslessly without full page rescans.',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                },
+              },
               messages: {
                 type: 'array',
                 items: {
@@ -3063,6 +3083,72 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
+              AgentBotChoiceResolutionUpdate: {
+                description:
+                  'Most recent inline choice resolution written in place without advancing the unread cursor.',
+                type: 'object',
+                properties: {
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  choiceId: {
+                    type: 'string',
+                  },
+                  resolution: {
+                    $ref: '#/$defs/AgentBotChoiceResolution',
+                  },
+                },
+                additionalProperties: false,
+                required: ['revision', 'sequence', 'choiceId', 'resolution'],
+              },
+              AgentBotChoiceResolution: {
+                description:
+                  "Durable record of the user's submitted choice on a `BotChoicePrompt`.",
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
               AgentBotMessage: {
                 description: 'One message the Bot deliberately sent to its user.',
                 type: 'object',
@@ -3104,6 +3190,18 @@ export const contracts: {
                     items: {
                       $ref: '#/$defs/AgentBotAttachment',
                     },
+                  },
+                  choices: {
+                    description:
+                      'Optional non-blocking inline choice card attached to this message.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBotChoicePrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                   at: {
                     description: 'Milliseconds since the Unix epoch when the message was recorded.',
@@ -3149,6 +3247,66 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBotChoicePrompt: {
+                description:
+                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  prompt: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentBotChoiceMode',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBotChoiceOption',
+                    },
+                  },
+                  allowOther: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolution: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBotChoiceResolution',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'prompt', 'mode', 'options'],
+              },
+              AgentBotChoiceMode: {
+                description: 'Selection cardinality for an inline Bot decision prompt.',
+                type: 'string',
+                enum: ['single', 'multi'],
+              },
+              AgentBotChoiceOption: {
+                description: 'One selectable option inside a `BotChoicePrompt`.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'label'],
               },
             },
           },
@@ -3211,7 +3369,7 @@ export const contracts: {
               },
               AgentSessionFilter: {
                 type: 'string',
-                enum: ['all', 'archived', 'needs_you'],
+                enum: ['all', 'archived', 'needs_you', 'active', 'active_or_unread'],
               },
               AgentSessionPosition: {
                 oneOf: [
@@ -3249,7 +3407,8 @@ export const contracts: {
                         const: 'after',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -3257,7 +3416,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                   {
                     type: 'object',
@@ -3267,7 +3426,8 @@ export const contracts: {
                         const: 'before',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -3275,7 +3435,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                 ],
               },
@@ -3383,6 +3543,11 @@ export const contracts: {
               },
               needsYouCount: {
                 type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              totalCount: {
+                type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
               },
@@ -28844,7 +29009,7 @@ export const contracts: {
               },
               AgentSessionFilter: {
                 type: 'string',
-                enum: ['all', 'archived', 'needs_you'],
+                enum: ['all', 'archived', 'needs_you', 'active', 'active_or_unread'],
               },
               AgentSessionPosition: {
                 oneOf: [
@@ -28882,7 +29047,8 @@ export const contracts: {
                         const: 'after',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -28890,7 +29056,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                   {
                     type: 'object',
@@ -28900,7 +29066,8 @@ export const contracts: {
                         const: 'before',
                       },
                       revision: {
-                        type: 'string',
+                        type: ['string', 'null'],
+                        default: null,
                       },
                       cursor: {
                         type: 'string',
@@ -28908,7 +29075,7 @@ export const contracts: {
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'revision', 'cursor'],
+                    required: ['kind', 'cursor'],
                   },
                 ],
               },
@@ -29016,6 +29183,11 @@ export const contracts: {
               },
               needsYouCount: {
                 type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              totalCount: {
+                type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
               },
@@ -35049,6 +35221,26 @@ export const contracts: {
                   },
                 ],
               },
+              choiceResolution: {
+                description:
+                  "Updates an existing message's inline choice resolution without advancing the unread cursor.",
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              choiceResolutions: {
+                description:
+                  'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions so watch coalescing applies multiple cards losslessly without full page rescans.',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                },
+              },
               messages: {
                 type: 'array',
                 items: {
@@ -35118,6 +35310,72 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
+              AgentBotChoiceResolutionUpdate: {
+                description:
+                  'Most recent inline choice resolution written in place without advancing the unread cursor.',
+                type: 'object',
+                properties: {
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  choiceId: {
+                    type: 'string',
+                  },
+                  resolution: {
+                    $ref: '#/$defs/AgentBotChoiceResolution',
+                  },
+                },
+                additionalProperties: false,
+                required: ['revision', 'sequence', 'choiceId', 'resolution'],
+              },
+              AgentBotChoiceResolution: {
+                description:
+                  "Durable record of the user's submitted choice on a `BotChoicePrompt`.",
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
               AgentBotMessage: {
                 description: 'One message the Bot deliberately sent to its user.',
                 type: 'object',
@@ -35159,6 +35417,18 @@ export const contracts: {
                     items: {
                       $ref: '#/$defs/AgentBotAttachment',
                     },
+                  },
+                  choices: {
+                    description:
+                      'Optional non-blocking inline choice card attached to this message.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBotChoicePrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                   at: {
                     description: 'Milliseconds since the Unix epoch when the message was recorded.',
@@ -35205,6 +35475,66 @@ export const contracts: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
               },
+              AgentBotChoicePrompt: {
+                description:
+                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  prompt: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentBotChoiceMode',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBotChoiceOption',
+                    },
+                  },
+                  allowOther: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolution: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBotChoiceResolution',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'prompt', 'mode', 'options'],
+              },
+              AgentBotChoiceMode: {
+                description: 'Selection cardinality for an inline Bot decision prompt.',
+                type: 'string',
+                enum: ['single', 'multi'],
+              },
+              AgentBotChoiceOption: {
+                description: 'One selectable option inside a `BotChoicePrompt`.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'label'],
+              },
             },
           },
           resources: {},
@@ -35221,12 +35551,12 @@ export const contracts: {
                 minLength: 1,
               },
               messageId: {
-                type: 'string',
+                type: ['string', 'null'],
                 minLength: 1,
               },
             },
             additionalProperties: false,
-            required: ['sessionId', 'messageId'],
+            required: ['sessionId'],
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -48683,6 +49013,186 @@ export const contracts: {
           },
           resources: {},
         },
+        respondBotChoice: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBotChoiceRespond',
+            description: "Submit the user's decision for a Bot inline choice card.",
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              sequence: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              choiceId: {
+                type: 'string',
+                minLength: 1,
+              },
+              selectedOptionIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              note: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'sequence', 'choiceId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentBotChoiceRespondResult',
+            description: 'Atomic settlement outcome for `agent.respondBotChoice`.',
+            oneOf: [
+              {
+                description:
+                  'Choice resolution and user decision message were committed atomically.',
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'resolved',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  choiceId: {
+                    type: 'string',
+                  },
+                  resolution: {
+                    $ref: '#/$defs/AgentBotChoiceResolution',
+                  },
+                  messageId: {
+                    type: 'string',
+                  },
+                  choiceResolutionRevision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'kind',
+                  'sequence',
+                  'choiceId',
+                  'resolution',
+                  'messageId',
+                  'choiceResolutionRevision',
+                ],
+              },
+              {
+                description:
+                  'Choice was already resolved earlier; no duplicate user message was sent.',
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'already_resolved',
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  choiceId: {
+                    type: 'string',
+                  },
+                  resolution: {
+                    $ref: '#/$defs/AgentBotChoiceResolution',
+                  },
+                  choiceResolutionRevision: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sequence', 'choiceId', 'resolution'],
+              },
+              {
+                description:
+                  'Underlying message dispatch could not be accepted; card stays unresolved for retry.',
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'rejected',
+                  },
+                  reason: {
+                    $ref: '#/$defs/AgentSendRejection',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'reason'],
+              },
+            ],
+            $defs: {
+              AgentBotChoiceResolution: {
+                description:
+                  "Durable record of the user's submitted choice on a `BotChoicePrompt`.",
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
+              AgentSendRejection: {
+                type: 'string',
+                enum: [
+                  'model_unavailable',
+                  'workspace_unavailable',
+                  'skills_unavailable',
+                  'turn_stopped',
+                  'original_operation_unsettled',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         restoreSessionCheckpoint: {
           mode: 'mutation',
           input: {
@@ -61922,6 +62432,75 @@ export const contracts: {
           },
           resources: {},
         },
+        sessionMetadata: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataRead',
+            type: 'object',
+            properties: {
+              sessionIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionIds'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataPage',
+            type: 'object',
+            properties: {
+              sessions: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSessionMetadataItem',
+                },
+              },
+            },
+            required: ['sessions'],
+            $defs: {
+              AgentSessionMetadataItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentSessionKind',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  workspacePath: {
+                    type: ['string', 'null'],
+                  },
+                  parentSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  ancestorIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['id', 'kind', 'title', 'ancestorIds', 'archived'],
+              },
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
+              },
+            },
+          },
+          resources: {},
+        },
         sessionRead: {
           mode: 'query',
           input: {
@@ -71065,6 +71644,26 @@ export const contracts: {
                   },
                 ],
               },
+              choiceResolution: {
+                description:
+                  "Updates an existing message's inline choice resolution without advancing the unread cursor.",
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              choiceResolutions: {
+                description:
+                  'Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice\nresolutions so watch coalescing applies multiple cards losslessly without full page rescans.',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentBotChoiceResolutionUpdate',
+                },
+              },
               messages: {
                 type: 'array',
                 items: {
@@ -71134,6 +71733,72 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['recordId', 'workerSessionId', 'workerTurnId'],
               },
+              AgentBotChoiceResolutionUpdate: {
+                description:
+                  'Most recent inline choice resolution written in place without advancing the unread cursor.',
+                type: 'object',
+                properties: {
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  sequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  turnId: {
+                    type: ['string', 'null'],
+                  },
+                  choiceId: {
+                    type: 'string',
+                  },
+                  resolution: {
+                    $ref: '#/$defs/AgentBotChoiceResolution',
+                  },
+                },
+                additionalProperties: false,
+                required: ['revision', 'sequence', 'choiceId', 'resolution'],
+              },
+              AgentBotChoiceResolution: {
+                description:
+                  "Durable record of the user's submitted choice on a `BotChoicePrompt`.",
+                type: 'object',
+                properties: {
+                  selectedOptionIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  selectedLabels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  note: {
+                    type: ['string', 'null'],
+                  },
+                  resolvedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  messageId: {
+                    description:
+                      'Stable user message id enqueued for this decision (always present for both Followup and Steering).',
+                    type: ['string', 'null'],
+                  },
+                  turnId: {
+                    description:
+                      'Turn id created for this decision when delivered as a standalone Followup/new Turn;\nomitted when steered into an already-active Run step.',
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['selectedOptionIds', 'selectedLabels', 'resolvedAt'],
+              },
               AgentBotMessage: {
                 description: 'One message the Bot deliberately sent to its user.',
                 type: 'object',
@@ -71175,6 +71840,18 @@ export const contracts: {
                     items: {
                       $ref: '#/$defs/AgentBotAttachment',
                     },
+                  },
+                  choices: {
+                    description:
+                      'Optional non-blocking inline choice card attached to this message.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBotChoicePrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                   at: {
                     description: 'Milliseconds since the Unix epoch when the message was recorded.',
@@ -71220,6 +71897,66 @@ export const contracts: {
               AttachmentKind: {
                 type: 'string',
                 enum: ['image', 'audio', 'video', 'pdf', 'doc', 'code', 'other'],
+              },
+              AgentBotChoicePrompt: {
+                description:
+                  'Non-blocking structured decision prompt attached to a Bot outbox message.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  prompt: {
+                    type: 'string',
+                  },
+                  mode: {
+                    $ref: '#/$defs/AgentBotChoiceMode',
+                  },
+                  options: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentBotChoiceOption',
+                    },
+                  },
+                  allowOther: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  resolution: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBotChoiceResolution',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'prompt', 'mode', 'options'],
+              },
+              AgentBotChoiceMode: {
+                description: 'Selection cardinality for an inline Bot decision prompt.',
+                type: 'string',
+                enum: ['single', 'multi'],
+              },
+              AgentBotChoiceOption: {
+                description: 'One selectable option inside a `BotChoicePrompt`.',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'label'],
               },
             },
           },
@@ -74006,6 +74743,75 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'name', 'createdAt', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchSessionMetadata: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataRead',
+            type: 'object',
+            properties: {
+              sessionIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionIds'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionMetadataPage',
+            type: 'object',
+            properties: {
+              sessions: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSessionMetadataItem',
+                },
+              },
+            },
+            required: ['sessions'],
+            $defs: {
+              AgentSessionMetadataItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentSessionKind',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  workspacePath: {
+                    type: ['string', 'null'],
+                  },
+                  parentSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  ancestorIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['id', 'kind', 'title', 'ancestorIds', 'archived'],
+              },
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
               },
             },
           },

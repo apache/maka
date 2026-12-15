@@ -1086,6 +1086,276 @@ fn whats_new_dismiss_and_terminal_stay_quiet() {
 }
 
 #[test]
+fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismiss() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    let card = "role:status[Updated to 0.4.0]";
+    app.wait_for(card).unwrap();
+    app.wait_for("text:stateCalls:1").unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+
+    let floating_bounds = app.screen().layout(card).unwrap().unwrap().bounds;
+    assert!(
+        floating_bounds.origin.x > px(700.0),
+        "expected top-right floating card when sidebar collapsed, got {:?}",
+        floating_bounds
+    );
+
+    // Expanding the sidebar docks the card inside Conversations above the fixed Settings footer.
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.wait_until(
+        "card docks in conversations sidebar",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x < px(220.0))
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+    assert_eq!(app.screen().matches("role:button[Got it]"), Ok(false));
+    let conv_card = app.screen().layout(card).unwrap().unwrap().bounds;
+    let conv_settings = app
+        .screen()
+        .layout("role:button[Sidebar Settings]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        conv_card.origin.y + conv_card.size.height <= conv_settings.origin.y,
+        "expected docked card above fixed Settings footer: card={:?} footer={:?}",
+        conv_card,
+        conv_settings
+    );
+
+    // Switching to Rooms keeps the card docked above the Rooms Settings footer without jumping.
+    app.press("role:button[Toggle Mode]").unwrap();
+    app.wait_for("text:mode:rooms").unwrap();
+    app.wait_for("role:button[Rooms Settings]").unwrap();
+    app.wait_until(
+        "card docks in rooms sidebar",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x < px(220.0))
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+    let rooms_card = app.screen().layout(card).unwrap().unwrap().bounds;
+    let rooms_settings = app
+        .screen()
+        .layout("role:button[Rooms Settings]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        rooms_card.origin.y + rooms_card.size.height <= rooms_settings.origin.y,
+        "expected Rooms docked card above Settings footer: card={:?} footer={:?}",
+        rooms_card,
+        rooms_settings
+    );
+
+    // Collapsing moves the single card back to top-right without re-triggering updater.state IPC.
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.wait_until(
+        "card moves back to top-right",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x > px(700.0))
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().count(card), Ok(1));
+    assert_eq!(app.screen().matches("text:stateCalls:1"), Ok(true));
+
+    // Dismissing from the docked sidebar persists across subsequent sidebar toggles.
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.wait_until(
+        "card re-docks in sidebar before dismiss",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout(card)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.bounds.origin.x < px(220.0))
+        },
+    )
+    .unwrap();
+    app.press("role:button[Dismiss]").unwrap();
+    app.wait_for("text:dismissed:1").unwrap();
+    assert_eq!(app.screen().count(card), Ok(0));
+    app.press("role:button[Toggle Sidebar]").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.screen().count(card), Ok(0));
+}
+
+#[test]
+fn whats_new_top_right_yields_to_active_toast_and_compact_rooms_drawer() {
+    let card = "role:status[Updated to 0.4.0]";
+
+    // Active Toaster toast suppresses the top-right card and restores it once cleared.
+    let mut desktop = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(1280.0), px(800.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    desktop.wait_for(card).unwrap();
+    desktop.press("role:button[Show Toast]").unwrap();
+    desktop.wait_for("text:Connection interrupted").unwrap();
+    assert_eq!(desktop.screen().count(card), Ok(0));
+    desktop.press("role:button[Clear Toast]").unwrap();
+    desktop.wait_for(card).unwrap();
+    assert_eq!(desktop.screen().count(card), Ok(1));
+
+    // Compact viewport (< 768px) Rooms drawer suppresses the top-right fallback card.
+    let mut compact = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(640.0), px(600.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    compact.wait_for(card).unwrap();
+    compact.press("role:button[Toggle Mode]").unwrap();
+    compact.wait_for("text:mode:rooms").unwrap();
+    assert_eq!(compact.screen().count(card), Ok(1));
+
+    compact.press("role:button[Toggle Sidebar]").unwrap();
+    compact.wait_for("text:Compact Navigation Drawer").unwrap();
+    assert_eq!(compact.screen().count(card), Ok(0));
+
+    compact.press("role:button[Close Drawer]").unwrap();
+    compact.wait_for(card).unwrap();
+    assert_eq!(compact.screen().count(card), Ok(1));
+}
+
+#[test]
+fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
+    let card = "role:status[Updated to 0.4.0]";
+
+    // At 800x540 with heavy non-scrolling sidebar chrome, docking yields to top-right
+    // so the fixed Settings footer stays completely visible inside the viewport.
+    let mut short_sidebar = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(800.0), px(540.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    short_sidebar.wait_for(card).unwrap();
+    short_sidebar
+        .press("role:button[Toggle Heavy Chrome]")
+        .unwrap();
+    short_sidebar.press("role:button[Toggle Sidebar]").unwrap();
+    short_sidebar.wait_for("text:Heavy sidebar chrome").unwrap();
+    short_sidebar.run_for(Duration::from_millis(50)).unwrap();
+
+    let card_bounds = short_sidebar.screen().layout(card).unwrap().unwrap().bounds;
+    assert!(
+        card_bounds.origin.x > px(380.0),
+        "expected fallback to top-right when 800x540 sidebar lacks vertical budget, got {:?}",
+        card_bounds
+    );
+    let footer_bounds = short_sidebar
+        .screen()
+        .layout("role:button[Sidebar Settings]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        footer_bounds.size.height >= px(30.0)
+            && footer_bounds.origin.y + footer_bounds.size.height <= px(540.0),
+        "expected unclipped Sidebar Settings footer in 800x540 viewport, got {:?}",
+        footer_bounds
+    );
+
+    // At 640x380 with a long changelog, ModalDialog + flexShrink Scroll naturally keeps
+    // both DialogHeader and DialogFooter inside the viewport without crowding or clipping.
+    let mut short_modal = fixture_app_with(
+        "tests/fixtures/whats-new.tsx",
+        Size::new(px(640.0), px(380.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    short_modal
+        .wait_for("role:button[Manual What's New]")
+        .unwrap();
+    short_modal.press("role:button[Manual What's New]").unwrap();
+    short_modal.wait_for("text:What's New in 0.4.0").unwrap();
+    short_modal.wait_for("role:button[Done]").unwrap();
+
+    let header_bounds = short_modal
+        .screen()
+        .layout("text:What's New in 0.4.0")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let done_bounds = short_modal
+        .screen()
+        .layout("role:button[Done]")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        header_bounds.origin.y >= px(0.0) && header_bounds.size.height > px(10.0),
+        "expected visible modal header at 380px height, got {:?}",
+        header_bounds
+    );
+    assert!(
+        done_bounds.size.height >= px(28.0)
+            && done_bounds.origin.y + done_bounds.size.height <= px(380.0),
+        "expected unclipped Done footer button at 380px height, got {:?}",
+        done_bounds
+    );
+    assert!(
+        header_bounds.origin.y + header_bounds.size.height < done_bounds.origin.y,
+        "expected non-overlapping header and footer: header={:?} done={:?}",
+        header_bounds,
+        done_bounds
+    );
+    short_modal.press("role:button[Done]").unwrap();
+    assert_eq!(
+        short_modal.screen().matches("text:What's New in 0.4.0"),
+        Ok(false)
+    );
+}
+
+#[test]
 fn catalog_update_keeps_sidebar_row_mounted_and_clears_hover_on_leave() {
     use std::sync::{
         Arc,

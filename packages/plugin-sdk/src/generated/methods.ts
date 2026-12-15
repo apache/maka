@@ -275,6 +275,10 @@ export type AgentBotOutboxOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -1418,6 +1422,10 @@ export type AgentMarkBotReadOutput_AttachmentKind =
   | 'doc'
   | 'code'
   | 'other';
+/**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentMarkBotReadOutput_AgentBotChoiceMode = 'single' | 'multi';
 export type AgentMemoriesOutput_MemoryMode = 'auto_recall' | 'user_recall' | 'user_always';
 export type AgentMemoriesOutput_MemoryState = 'active' | 'suppressed';
 export type AgentMemoriesOutput_MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
@@ -2246,6 +2254,12 @@ export type AgentResolveRevealTargetInput_FileReadPath =
   | {
       absolute: string;
     };
+export type AgentRespondBotChoiceOutput_AgentSendRejection =
+  | 'model_unavailable'
+  | 'workspace_unavailable'
+  | 'skills_unavailable'
+  | 'turn_stopped'
+  | 'original_operation_unsettled';
 /**
  * Session sandbox policy. Full access disables isolation and permits Computer Use
  * without additional application, browser or audio consent.
@@ -3459,6 +3473,7 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'session_unavailable'
   | 'history_unavailable'
   | 'closed';
+export type AgentSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
 export type AgentSessionReadInput_AgentSessionTranscriptView = 'turns' | 'raw' | 'status_only';
 export type AgentSessionReadInput_AgentSessionWindowPosition = 'tail' | 'start';
 export type AgentSessionReadInput_AgentRoomAnchorMode = 'at' | 'before' | 'after' | 'around';
@@ -4093,6 +4108,10 @@ export type AgentWatchBotOutboxOutput_AttachmentKind =
   | 'code'
   | 'other';
 /**
+ * Selection cardinality for an inline Bot decision prompt.
+ */
+export type AgentWatchBotOutboxOutput_AgentBotChoiceMode = 'single' | 'multi';
+/**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
 export type AgentWatchRolesOutput_RoleSlug = string;
@@ -4179,6 +4198,7 @@ export type AgentWatchRolesOutput_RoleAvailability =
       kind: 'invalidFile';
       message: string;
     };
+export type AgentWatchSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
 export type ToolProviderCallToolOutput_ImageDetail = 'auto' | 'low' | 'high' | 'original';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
@@ -4798,6 +4818,15 @@ export interface ServiceMethods {
          * Updates existing messages without advancing the unread cursor.
          */
         discoveryLink?: AgentBotOutboxOutput_AgentBotDiscoveryLink | null;
+        /**
+         * Updates an existing message's inline choice resolution without advancing the unread cursor.
+         */
+        choiceResolution?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
         /**
          * @maxItems 100
          */
@@ -5787,6 +5816,15 @@ export interface ServiceMethods {
          */
         discoveryLink?: AgentMarkBotReadOutput_AgentBotDiscoveryLink | null;
         /**
+         * Updates an existing message's inline choice resolution without advancing the unread cursor.
+         */
+        choiceResolution?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate | null;
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate[];
+        /**
          * @maxItems 100
          */
         messages: AgentMarkBotReadOutput_AgentBotMessage[];
@@ -6425,6 +6463,42 @@ export interface ServiceMethods {
       input: Runtime.AgentInteractionRespond;
       output: Runtime.AgentInteractionResult;
     };
+    respondBotChoice: {
+      mode: 'mutation';
+      /**
+       * Submit the user's decision for a Bot inline choice card.
+       */
+      input: {
+        sessionId: string;
+        sequence: number;
+        choiceId: string;
+        selectedOptionIds?: string[];
+        note?: string | null;
+      };
+      /**
+       * Atomic settlement outcome for `agent.respondBotChoice`.
+       */
+      output:
+        | {
+            kind: 'resolved';
+            sequence: number;
+            choiceId: string;
+            resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
+            messageId: string;
+            choiceResolutionRevision: number;
+          }
+        | {
+            kind: 'already_resolved';
+            sequence: number;
+            choiceId: string;
+            resolution: AgentRespondBotChoiceOutput_AgentBotChoiceResolution;
+            choiceResolutionRevision?: number | null;
+          }
+        | {
+            kind: 'rejected';
+            reason: AgentRespondBotChoiceOutput_AgentSendRejection;
+          };
+    };
     restoreSessionCheckpoint: {
       mode: 'mutation';
       /**
@@ -6832,6 +6906,16 @@ export interface ServiceMethods {
         tools: string[];
       };
     };
+    sessionMetadata: {
+      mode: 'query';
+      input: {
+        sessionIds: string[];
+      };
+      output: {
+        sessions: AgentSessionMetadataOutput_AgentSessionMetadataItem[];
+        [k: string]: unknown | undefined;
+      };
+    };
     sessionRead: {
       mode: 'query';
       input: {
@@ -7151,6 +7235,15 @@ export interface ServiceMethods {
          */
         discoveryLink?: AgentWatchBotOutboxOutput_AgentBotDiscoveryLink | null;
         /**
+         * Updates an existing message's inline choice resolution without advancing the unread cursor.
+         */
+        choiceResolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate | null;
+        /**
+         * Bounded ring buffer (up to 16 entries, ascending by revision) of recent in-place choice
+         * resolutions so watch coalescing applies multiple cards losslessly without full page rescans.
+         */
+        choiceResolutions?: AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate[];
+        /**
          * @maxItems 100
          */
         messages: AgentWatchBotOutboxOutput_AgentBotMessage[];
@@ -7218,6 +7311,16 @@ export interface ServiceMethods {
       output: {
         revision: string;
         groups: AgentWatchSessionGroupsOutput_AgentSessionGroup[];
+      };
+    };
+    watchSessionMetadata: {
+      mode: 'subscription';
+      input: {
+        sessionIds: string[];
+      };
+      output: {
+        sessions: AgentWatchSessionMetadataOutput_AgentSessionMetadataItem[];
+        [k: string]: unknown | undefined;
       };
     };
     watchWorkerProgress: {
@@ -9023,6 +9126,34 @@ export interface AgentBotOutboxOutput_AgentDiscoveryPublication {
   workerTurnId: string;
 }
 /**
+ * Most recent inline choice resolution written in place without advancing the unread cursor.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceResolutionUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choiceId: string;
+  resolution: AgentBotOutboxOutput_AgentBotChoiceResolution;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
+}
+/**
  * One message the Bot deliberately sent to its user.
  */
 export interface AgentBotOutboxOutput_AgentBotMessage {
@@ -9048,6 +9179,10 @@ export interface AgentBotOutboxOutput_AgentBotMessage {
    */
   attachments?: AgentBotOutboxOutput_AgentBotAttachment[];
   /**
+   * Optional non-blocking inline choice card attached to this message.
+   */
+  choices?: AgentBotOutboxOutput_AgentBotChoicePrompt | null;
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -9067,6 +9202,25 @@ export interface AgentBotOutboxOutput_AgentBotAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentBotOutboxOutput_AttachmentKind;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentBotOutboxOutput_AgentBotChoiceMode;
+  options: AgentBotOutboxOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentBotOutboxOutput_AgentBotChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentBotOutboxOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
 }
 export interface AgentChangeMemoryInput_MemoryEvidenceReference {
   sessionId: string;
@@ -9997,6 +10151,34 @@ export interface AgentMarkBotReadOutput_AgentDiscoveryPublication {
   workerTurnId: string;
 }
 /**
+ * Most recent inline choice resolution written in place without advancing the unread cursor.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceResolutionUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choiceId: string;
+  resolution: AgentMarkBotReadOutput_AgentBotChoiceResolution;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
+}
+/**
  * One message the Bot deliberately sent to its user.
  */
 export interface AgentMarkBotReadOutput_AgentBotMessage {
@@ -10022,6 +10204,10 @@ export interface AgentMarkBotReadOutput_AgentBotMessage {
    */
   attachments?: AgentMarkBotReadOutput_AgentBotAttachment[];
   /**
+   * Optional non-blocking inline choice card attached to this message.
+   */
+  choices?: AgentMarkBotReadOutput_AgentBotChoicePrompt | null;
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -10041,6 +10227,25 @@ export interface AgentMarkBotReadOutput_AgentBotAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentMarkBotReadOutput_AttachmentKind;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentMarkBotReadOutput_AgentBotChoiceMode;
+  options: AgentMarkBotReadOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentMarkBotReadOutput_AgentBotChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentMarkBotReadOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
 }
 export interface AgentMemoriesOutput_MemoryRecord {
   assertion: number;
@@ -10363,6 +10568,24 @@ export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {
 }
 export interface AgentResolveRevealTargetInput_WorkspacePath {
   bytesBase64: string;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentRespondBotChoiceOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead {
   sessionId: string;
@@ -10921,6 +11144,16 @@ export interface AgentSessionManageOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentSessionManageOutput_AgentRoomActor[];
 }
+export interface AgentSessionMetadataOutput_AgentSessionMetadataItem {
+  id: string;
+  kind: AgentSessionMetadataOutput_AgentSessionKind;
+  title: string;
+  workspacePath?: string | null;
+  parentSessionId?: string | null;
+  ancestorIds: string[];
+  archived: boolean;
+  [k: string]: unknown | undefined;
+}
 export interface AgentSessionReadInput_AgentSessionRowLookup {
   through?: number | null;
   position: AgentSessionReadInput_HistoryRowAddress;
@@ -11247,6 +11480,34 @@ export interface AgentWatchBotOutboxOutput_AgentDiscoveryPublication {
   workerTurnId: string;
 }
 /**
+ * Most recent inline choice resolution written in place without advancing the unread cursor.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolutionUpdate {
+  revision: number;
+  sequence: number;
+  turnId?: string | null;
+  choiceId: string;
+  resolution: AgentWatchBotOutboxOutput_AgentBotChoiceResolution;
+}
+/**
+ * Durable record of the user's submitted choice on a `BotChoicePrompt`.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceResolution {
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  note?: string | null;
+  resolvedAt: number;
+  /**
+   * Stable user message id enqueued for this decision (always present for both Followup and Steering).
+   */
+  messageId?: string | null;
+  /**
+   * Turn id created for this decision when delivered as a standalone Followup/new Turn;
+   * omitted when steered into an already-active Run step.
+   */
+  turnId?: string | null;
+}
+/**
  * One message the Bot deliberately sent to its user.
  */
 export interface AgentWatchBotOutboxOutput_AgentBotMessage {
@@ -11272,6 +11533,10 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    */
   attachments?: AgentWatchBotOutboxOutput_AgentBotAttachment[];
   /**
+   * Optional non-blocking inline choice card attached to this message.
+   */
+  choices?: AgentWatchBotOutboxOutput_AgentBotChoicePrompt | null;
+  /**
    * Milliseconds since the Unix epoch when the message was recorded.
    */
   at: number;
@@ -11291,6 +11556,25 @@ export interface AgentWatchBotOutboxOutput_AgentBotAttachment {
   mimeType: string;
   bytes: number;
   kind: AgentWatchBotOutboxOutput_AttachmentKind;
+}
+/**
+ * Non-blocking structured decision prompt attached to a Bot outbox message.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoicePrompt {
+  id: string;
+  prompt: string;
+  mode: AgentWatchBotOutboxOutput_AgentBotChoiceMode;
+  options: AgentWatchBotOutboxOutput_AgentBotChoiceOption[];
+  allowOther?: boolean;
+  resolution?: AgentWatchBotOutboxOutput_AgentBotChoiceResolution | null;
+}
+/**
+ * One selectable option inside a `BotChoicePrompt`.
+ */
+export interface AgentWatchBotOutboxOutput_AgentBotChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
 }
 export interface AgentWatchRolesOutput_RoleSummary {
   slug: AgentWatchRolesOutput_RoleSlug;
@@ -11335,6 +11619,16 @@ export interface AgentWatchSessionGroupsOutput_AgentSessionGroup {
   name: string;
   createdAt: number;
   updatedAt: number;
+}
+export interface AgentWatchSessionMetadataOutput_AgentSessionMetadataItem {
+  id: string;
+  kind: AgentWatchSessionMetadataOutput_AgentSessionKind;
+  title: string;
+  workspacePath?: string | null;
+  parentSessionId?: string | null;
+  ancestorIds: string[];
+  archived: boolean;
+  [k: string]: unknown | undefined;
 }
 export interface ToolProviderCallToolOutput_AgentToolProviderImage {
   data: string;
