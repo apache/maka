@@ -540,13 +540,14 @@ impl Query for RoomChange {
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let (through, revision) = db
-            .query_row(
+            .prepare_cached(
                 "SELECT COALESCE((SELECT MAX(sequence) FROM agent_room_messages
                 WHERE owner=?1 AND session=?2),0), revision
              FROM agent_rooms WHERE owner=?1 AND session=?2",
-                params![owner, self.session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            )?
+            .query_row(params![owner, self.session], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?
             .ok_or(StoreError::SessionNotFound)?;
         if let Some(old) = self

@@ -72,7 +72,7 @@ SELECT s.id,s.revision,s.created_at,
  latest_spec.schema_version,
  (SELECT e.schema_version FROM agent_catalog_events e WHERE e.owner=?1 AND e.session=s.id ORDER BY revision DESC LIMIT 1),
  source.run,COALESCE(source.sequence,0)>COALESCE(k.read_through,0),
- room.session IS NOT NULL,
+ room.revision,
  EXISTS(SELECT 1 FROM active_parents ap WHERE ap.parent_id=s.id),
  (SELECT gm.group_id FROM agent_session_group_members gm WHERE gm.owner=?1 AND gm.session=s.id)
 FROM json_each(?4) AS wanted
@@ -865,7 +865,7 @@ struct Raw {
     control_schema: Option<u32>,
     source_run: Option<String>,
     source_unread: bool,
-    is_room: bool,
+    room_revision: Option<i64>,
     has_active_children: bool,
     group_id: Option<String>,
 }
@@ -906,7 +906,7 @@ impl Raw {
             control_schema: r.get(31)?,
             source_run: r.get(32)?,
             source_unread: r.get(33)?,
-            is_room: r.get(34)?,
+            room_revision: r.get(34)?,
             has_active_children: r.get(35)?,
             group_id: r.get(36)?,
         })
@@ -998,8 +998,10 @@ impl Raw {
             (None, None) => None,
             _ => return Err(invalid("catalog message index incomplete")),
         };
+        let room_revision = self.room_revision.map(unsigned_integer).transpose()?;
         Ok(Record {
-            is_room: self.is_room,
+            is_room: room_revision.is_some(),
+            room_revision,
             has_active_children: self.has_active_children,
             ancestor_ids: Vec::new(),
             parent_title: None,
@@ -1260,22 +1262,7 @@ pub(super) fn page_by_id(
     if let Some(after) = &read.after_id {
         read.catalog.check_session(after)?;
     }
-    let scope = match read.id_prefix {
-        Some(prefix) => CatalogScope::IdPrefix(prefix),
-        None => CatalogScope::Profile,
-    };
-    let filter = Filter {
-        base: CatalogFilter {
-            roots_only: false,
-            archived_only: false,
-            include_archived: true,
-        },
-        activity: ActivityFilter::All,
-        room: None,
-        side: SideQuestions::Any,
-        exclude_incognito: false,
-        grouped_only: false,
-    };
+    let (scope, filter) = SessionCatalog::id_scan_scope_and_filter(read.id_prefix);
     let selection = Selection::new(&read.catalog, &scope, &filter)?;
     let revision = selection.revision(c, &scope, &filter)?;
     if let Some(expected) = read.expected_revision

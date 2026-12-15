@@ -376,6 +376,7 @@ pub(super) async fn run(
         server_policy: MirrorSyncPolicy::default(),
         project_refresh: Instant::now(),
         catalog_dirty: true,
+        synced_catalog_revision: None,
         project_records: Vec::new(),
         checkpoint: Some(checkpoint_store),
     };
@@ -494,10 +495,17 @@ impl<'a> Source<'a> {
         })
     }
 
+    async fn catalog_revision(&self) -> Result<String, HostError> {
+        Ok(self
+            .catalog
+            .revision_by_id(Some(self.prefix.clone()))
+            .await?)
+    }
+
     async fn catalog(
         &self,
         settings: &Settings,
-    ) -> Result<BTreeMap<String, CatalogSession>, HostError> {
+    ) -> Result<(BTreeMap<String, CatalogEntry>, String), HostError> {
         let mut after_id = None;
         let mut revision = None;
         let mut sessions = BTreeMap::new();
@@ -511,12 +519,19 @@ impl<'a> Source<'a> {
                     record.metadata.configuration.clone(),
                 )?;
                 if settings.permits(&record.metadata.id, &configuration) {
+                    let room_revision = record.room_revision;
                     let item = CatalogSession::new(record, configuration)?;
-                    sessions.insert(item.session.session_id.clone(), item);
+                    sessions.insert(
+                        item.session.session_id.clone(),
+                        CatalogEntry {
+                            item,
+                            room_revision,
+                        },
+                    );
                 }
             }
             let Some(next) = page.next_after_id else {
-                return Ok(sessions);
+                return Ok((sessions, page.revision));
             };
             after_id = Some(next);
             revision = Some(page.revision);
@@ -531,6 +546,12 @@ impl<'a> Source<'a> {
             .await?;
         Ok(metadata.is_some_and(|metadata| settings.permits(id, &metadata.configuration)))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogEntry {
+    item: CatalogSession,
+    room_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -610,6 +631,7 @@ impl SyncStepError {
 
 struct FailedSession {
     item: CatalogSession,
+    room_revision: Option<u64>,
     approvals_revision: Option<u64>,
     attempts: u32,
     next_retry_at: Instant,
@@ -629,6 +651,7 @@ struct Publisher<'a> {
     server_policy: MirrorSyncPolicy,
     project_refresh: Instant,
     catalog_dirty: bool,
+    synced_catalog_revision: Option<String>,
     project_records: Vec<ProjectRecord>,
     checkpoint: Option<CheckpointStore>,
 }
@@ -641,6 +664,7 @@ impl Publisher<'_> {
         if next_policy != self.server_policy {
             self.server_policy = next_policy;
             self.catalog_dirty = true;
+            self.synced_catalog_revision = None;
         }
         if let Some(inventory) = status.inventory {
             self.cursor = status.cursor;
@@ -659,6 +683,7 @@ impl Publisher<'_> {
             self.failed_sessions.clear();
             self.project_refresh = Instant::now();
             self.catalog_dirty = true;
+            self.synced_catalog_revision = None;
             self.clear_checkpoint().await;
         }
         Ok(status.mirror_enabled)
@@ -711,6 +736,8 @@ impl Publisher<'_> {
         self.reconciling = false;
         self.remote_history_digests.clear();
         self.failed_sessions.clear();
+        self.catalog_dirty = true;
+        self.synced_catalog_revision = None;
         self.clear_checkpoint().await;
     }
 
@@ -741,9 +768,16 @@ impl Publisher<'_> {
         if data_changed {
             source.changes.borrow_and_update();
         }
-        self.catalog_dirty |= data_changed || settings_changed;
+        if settings_changed {
+            self.catalog_dirty = true;
+        } else if !self.catalog_dirty && data_changed {
+            let revision = source.catalog_revision().await?;
+            if self.synced_catalog_revision.as_deref() != Some(revision.as_str()) {
+                self.catalog_dirty = true;
+            }
+        }
         if self.catalog_dirty {
-            let local_permitted = source.catalog(&settings).await?;
+            let (local_permitted, catalog_rev) = source.catalog(&settings).await?;
             let removed: Vec<_> = self
                 .sessions
                 .keys()
@@ -754,6 +788,7 @@ impl Publisher<'_> {
             self.failed_sessions
                 .retain(|id, _| local_permitted.contains_key(id));
             self.catalog_dirty = false;
+            self.synced_catalog_revision = Some(catalog_rev);
         }
         self.settings = Some(settings);
         Ok(())
@@ -776,7 +811,15 @@ impl Publisher<'_> {
             .failed_sessions
             .values()
             .any(|failed| failed.next_retry_at <= now);
-        self.catalog_dirty |= data_changed || settings_changed || !enabled || retry_due;
+        if settings_changed || !enabled || retry_due {
+            self.catalog_dirty = true;
+        } else if !self.catalog_dirty && data_changed {
+            let revision = source.catalog_revision().await?;
+            if self.synced_catalog_revision.as_deref() != Some(revision.as_str()) {
+                self.catalog_dirty = true;
+            }
+        }
+        let mut full_catalog_rev = None;
         let mut sessions = None;
         if self.catalog_dirty {
             let excluded = self
@@ -786,7 +829,7 @@ impl Publisher<'_> {
                 .cloned()
                 .collect::<Vec<_>>();
             self.remove_sessions(&excluded).await?;
-            let local_permitted = source.catalog(&settings).await?;
+            let (local_permitted, catalog_rev) = source.catalog(&settings).await?;
             // Only emit removals for sessions deleted or excluded locally; server-side retention
             // policies are enforced using the server's own clock so a skewed Host clock cannot
             // delete unexpired mirrored copies.
@@ -799,10 +842,31 @@ impl Publisher<'_> {
             self.remove_sessions(&removed).await?;
             self.failed_sessions
                 .retain(|id, _| local_permitted.contains_key(id));
-            sessions = Some(local_permitted);
+            full_catalog_rev = Some(catalog_rev);
+            sessions = Some(local_permitted.into_values().collect::<Vec<_>>());
+        } else if data_changed {
+            // Non-catalog writes (tool calls, cells, usage, recall, plugin_data) do not bump
+            // catalog revisions; only live Agent sessions can produce new mid-run history facts.
+            let live_sessions: Vec<CatalogEntry> = self
+                .sessions
+                .values()
+                .filter_map(|known| known.as_deref())
+                .filter(|known| {
+                    known.item.session.kind == MirrorSessionKind::Agent
+                        && (known.item.session.activity == MirrorActivity::Working
+                            || known.item.late_evidence)
+                })
+                .map(|known| CatalogEntry {
+                    item: known.item.clone(),
+                    room_revision: None,
+                })
+                .collect();
+            if !live_sessions.is_empty() {
+                sessions = Some(live_sessions);
+            }
         }
         let refresh_projects = self.project_refresh <= Instant::now() || settings_changed;
-        if refresh_projects || self.catalog_dirty {
+        if refresh_projects || self.catalog_dirty || data_changed {
             let records = source
                 .root
                 .projects_with_identity_prefix(&format!("{}project:", source.prefix))
@@ -815,12 +879,20 @@ impl Publisher<'_> {
             }
         }
         if let Some(sessions) = sessions {
+            let full_scan = full_catalog_rev.is_some();
+            if full_scan {
+                self.catalog_dirty = false;
+            }
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let mut agent_client: Option<Client> = None;
             let loop_result: Result<(), HostError> = async {
-                for (_, item) in sessions {
+                for entry in sessions {
+                    let CatalogEntry {
+                        item,
+                        room_revision,
+                    } = entry;
                     let already_mirrored = self.sessions.contains_key(&item.session.session_id);
                     let active = item.session.activity != MirrorActivity::Idle;
                     // Only skip uploading sessions that are not yet on the server; for already-mirrored
@@ -856,6 +928,7 @@ impl Publisher<'_> {
                         .get(&session_id)
                         .is_some_and(|failed| {
                             failed.item == item
+                                && failed.room_revision == room_revision
                                 && failed.next_retry_at > now
                                 && (item.session.activity != MirrorActivity::Waiting
                                     || failed.approvals_revision == current_approvals_revision)
@@ -870,6 +943,7 @@ impl Publisher<'_> {
                             source,
                             &mut agent_client,
                             item,
+                            room_revision,
                             &mut synced_approvals_revision,
                         )
                         .await
@@ -885,6 +959,7 @@ impl Publisher<'_> {
                                 .get(&session_id)
                                 .filter(|failed| {
                                     failed.item == snapshot
+                                        && failed.room_revision == room_revision
                                         && failed.approvals_revision == synced_approvals_revision
                                 })
                                 .map_or(1, |failed| failed.attempts.saturating_add(1));
@@ -899,6 +974,7 @@ impl Publisher<'_> {
                                 session_id,
                                 FailedSession {
                                     item: snapshot,
+                                    room_revision,
                                     approvals_revision: synced_approvals_revision,
                                     attempts,
                                     next_retry_at: Instant::now() + backoff,
@@ -913,11 +989,21 @@ impl Publisher<'_> {
             if let Some(mut client) = agent_client {
                 let _ = client.close().await;
             }
-            loop_result?;
-            self.reconciling = false;
-            self.remote_history_digests
-                .retain(|id, _| self.failed_sessions.contains_key(id));
-            self.catalog_dirty = false;
+            if let Err(error) = loop_result {
+                if full_scan {
+                    self.catalog_dirty = true;
+                    self.synced_catalog_revision = None;
+                }
+                return Err(error);
+            }
+            if let Some(catalog_rev) = full_catalog_rev {
+                self.reconciling = false;
+                self.remote_history_digests
+                    .retain(|id, _| self.failed_sessions.contains_key(id));
+                if !self.catalog_dirty {
+                    self.synced_catalog_revision = Some(catalog_rev);
+                }
+            }
         }
         if self.cursor.is_none() || !enabled && self.cursor == previous_cursor {
             self.send(MirrorDelta::default()).await?;
@@ -978,6 +1064,7 @@ impl Publisher<'_> {
         source: &Source<'_>,
         agent_client: &mut Option<Client>,
         mut item: CatalogSession,
+        room_revision: Option<u64>,
         synced_approvals_revision: &mut Option<u64>,
     ) -> Result<(), SyncStepError> {
         let id = item.session.session_id.clone();
@@ -989,6 +1076,7 @@ impl Publisher<'_> {
                 source,
                 agent_client,
                 &mut item,
+                room_revision,
                 old.as_mut().map(Arc::make_mut),
                 synced_approvals_revision,
             )
@@ -1012,6 +1100,7 @@ impl Publisher<'_> {
                 self.remote_history_digests.remove(&id);
                 self.sessions.remove(&id);
                 self.catalog_dirty = true;
+                self.synced_catalog_revision = None;
                 Ok(())
             }
             Err(error) => {
@@ -1025,6 +1114,7 @@ impl Publisher<'_> {
                     self.remote_history_digests.remove(&id);
                     self.sessions.insert(id, None);
                     self.catalog_dirty = true;
+                    self.synced_catalog_revision = None;
                 }
                 Err(error)
             }
@@ -1036,6 +1126,7 @@ impl Publisher<'_> {
         source: &Source<'_>,
         agent_client: &mut Option<Client>,
         item: &mut CatalogSession,
+        room_revision: Option<u64>,
         old: Option<&mut KnownSession>,
         synced_approvals_revision: &mut Option<u64>,
     ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, SyncStepError> {
@@ -1066,8 +1157,15 @@ impl Publisher<'_> {
             .as_deref()
             .is_none_or(|known| known.item.session != item.session);
         let needs_history = old.as_deref().is_none_or(|known| {
+            let room_changed = match (&item.session.kind, known.history.as_ref()) {
+                (MirrorSessionKind::Room, Some(HistoryState::Room(history))) => {
+                    room_revision != Some(history.cut.revision)
+                }
+                (MirrorSessionKind::Room, _) => true,
+                _ => false,
+            };
             known.history.is_none()
-                || item.session.kind == MirrorSessionKind::Room
+                || room_changed
                 || item.session.activity == MirrorActivity::Working
                 || known.item.session.activity == MirrorActivity::Working
                 || item.revision != known.item.revision
@@ -1519,5 +1617,303 @@ mod tests {
         let mut wrong_version = CheckpointStore::new(root.clone(), server_key);
         assert!(wrong_version.load(&membership).await.is_none());
         assert!(!wrong_version.path.exists());
+    }
+
+    #[tokio::test]
+    async fn refresh_skips_unchanged_catalog_and_untouched_rooms_while_syncing_room_amendments() {
+        use maka_agent_facts::{
+            durable::UnixMillis,
+            input::MessageInput,
+            room::{RoomActor, RoomAuthor},
+        };
+        use maka_agent_state::room::{Post, RoomStore};
+        use maka_event_log::RootStore;
+        use maka_remote_transport::{
+            TlsTrust,
+            maka_server::{MirrorPush, MirrorPushed},
+        };
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let recorded_deltas: Arc<Mutex<Vec<MirrorDelta>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deltas_for_server = recorded_deltas.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let deltas = deltas_for_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let push: MirrorPush =
+                        serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+                    let reply = match push {
+                        MirrorPush::Update { cursor, delta, .. } => {
+                            deltas.lock().unwrap().push(*delta);
+                            MirrorPushed::Applied { cursor }
+                        }
+                        MirrorPush::Disable { .. } => MirrorPushed::Disabled,
+                    };
+                    let body = serde_json::to_vec(&reply).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let root_owner = test_root(temp.path());
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .copied()
+            .collect();
+        let store = RootStore::open(root_owner.clone(), &migrations)
+            .await
+            .unwrap();
+        let owner: RunOwner = serde_json::from_value(serde_json::json!({
+            "deployment": Uuid::new_v4(),
+            "namespace": [Uuid::new_v4()]
+        }))
+        .unwrap();
+        let prefix = "s_".to_owned();
+        let data = store.data_writer().unwrap();
+        let rooms = RoomStore::new(data.clone(), owner.clone());
+        let ws_binding = store
+            .attach_workspace(
+                &prefix,
+                &maka_agent_api::contract::Workspace {
+                    worktree: None,
+                    project_id: None,
+                    path: temp.path().to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        for (id, title, at) in [
+            ("s_room_a", "Room A", 1_000u64),
+            ("s_room_b", "Room B", 1_100u64),
+        ] {
+            let cfg = serde_json::json!({
+                "title": title,
+                "titleIsManual": false,
+                "pinned": false,
+                "labels": [],
+                "workspace": ws_binding,
+                "permissions": {
+                    "access": "read_only",
+                    "requestPermissions": false,
+                },
+                "boundary_revision": 0,
+            });
+            let _: StoredSessionConfiguration = serde_json::from_value(cfg.clone()).unwrap();
+            store
+                .create_session(id, &format!("fp-{id}"), &cfg, at)
+                .await
+                .unwrap();
+            data.write(rooms.create_statement(id.into())).await.unwrap();
+            let content: MessageInput = serde_json::from_value(serde_json::json!({
+                "text": format!("initial {id}"),
+                "displayText": null
+            }))
+            .unwrap();
+            data.write(rooms.post_statement(Post {
+                session: id.into(),
+                id: format!("msg_{id}_1"),
+                at: UnixMillis(at as i64 + 10),
+                author: RoomAuthor::Human,
+                content,
+                reply_to: None,
+                mentions: Vec::new(),
+                deliveries: Vec::new(),
+                published_evidence: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        }
+
+        let settings_path = temp.path().join("mirror.json");
+        let membership = test_membership(&format!("http://{addr}"), None);
+        let client = MakaServerClient::new(&membership.server_url, TlsTrust::System).unwrap();
+        let stop = CancellationToken::new();
+        let catalog = SessionCatalog::new(data.clone(), owner.clone(), prefix.clone())
+            .unwrap()
+            .with_cancellation(stop.clone());
+        let changes = data.subscribe_changes().unwrap();
+        let mut source = Source {
+            root: &store,
+            socket: Path::new("/nonexistent"),
+            epoch: Uuid::new_v4(),
+            settings_path: &settings_path,
+            data: data.clone(),
+            owner: owner.clone(),
+            prefix,
+            catalog,
+            changes,
+        };
+        let mut publisher = Publisher {
+            client: &client,
+            token: &membership.host_token,
+            cursor: None,
+            projects: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            supports_history_digests: true,
+            reconciling: false,
+            remote_history_digests: BTreeMap::new(),
+            failed_sessions: BTreeMap::new(),
+            settings: None,
+            server_policy: MirrorSyncPolicy::default(),
+            project_refresh: Instant::now() + PROJECT_REFRESH,
+            catalog_dirty: true,
+            synced_catalog_revision: None,
+            project_records: Vec::new(),
+            checkpoint: None,
+        };
+
+        // Initial refresh syncs both Rooms and records the catalog revision.
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        let initial_rev = publisher.synced_catalog_revision.clone().unwrap();
+        assert!(!publisher.catalog_dirty);
+        recorded_deltas.lock().unwrap().clear();
+
+        // Non-catalog plugin_data write wakes data_changed but skips catalog scan and pushes nothing.
+        let ns = maka_plugin_core::storage::Namespace::new(
+            "maka.test.mirror",
+            maka_plugin_core::scope::Scope::Profile,
+        )
+        .unwrap();
+        store
+            .plugin_data_batch(
+                &ns,
+                vec![maka_plugin_core::storage::Mutation {
+                    key: "watch/x".into(),
+                    expected_revision: None,
+                    data: maka_plugin_core::storage::Data::Present(serde_json::json!({"ok": true})),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(source.changes.has_changed().unwrap());
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            publisher.synced_catalog_revision.as_deref(),
+            Some(initial_rev.as_str())
+        );
+        assert!(recorded_deltas.lock().unwrap().is_empty());
+
+        // Editing a message in room_a pushes only room_a's rewritten transcript, leaving room_b untouched.
+        data.write(rooms.edit_message_statement(
+            "s_room_a".into(),
+            "msg_s_room_a_1".into(),
+            RoomActor::Human,
+            "edited room_a".into(),
+            UnixMillis(2_000),
+        ))
+        .await
+        .unwrap();
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        let edit_deltas = std::mem::take(&mut *recorded_deltas.lock().unwrap());
+        assert!(
+            edit_deltas.iter().any(|d| {
+                d.history.as_ref().is_some_and(|h| {
+                    h.session_id == "s_room_a"
+                        && h.messages
+                            .iter()
+                            .any(|p| p.message.body_text == "edited room_a")
+                })
+            }),
+            "expected edited room_a transcript delta, got {edit_deltas:?}"
+        );
+        assert!(
+            edit_deltas.iter().all(|d| {
+                d.history
+                    .as_ref()
+                    .is_none_or(|h| h.session_id != "s_room_b")
+                    && d.sessions.iter().all(|s| s.session_id != "s_room_b")
+            }),
+            "untouched room_b must not emit deltas, got {edit_deltas:?}"
+        );
+
+        // Deleting the message in room_a bumps room_revision again and rewrites its mirrored history.
+        data.write(rooms.delete_message_statement(
+            "s_room_a".into(),
+            "msg_s_room_a_1".into(),
+            RoomActor::Human,
+            UnixMillis(2_100),
+        ))
+        .await
+        .unwrap();
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        let delete_deltas = std::mem::take(&mut *recorded_deltas.lock().unwrap());
+        assert!(
+            delete_deltas.iter().any(|d| {
+                d.history
+                    .as_ref()
+                    .is_some_and(|h| h.session_id == "s_room_a" && h.truncate_after == Some(0))
+            }),
+            "expected room_a truncate delta on delete, got {delete_deltas:?}"
+        );
+
+        // Non-history room revision bump (topic update) updates cut.revision without pushing history.
+        data.write(rooms.set_topic_statement("s_room_a".into(), "New Topic".into()))
+            .await
+            .unwrap();
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        assert!(recorded_deltas.lock().unwrap().is_empty());
+        let Some(Some(known_a)) = publisher.sessions.get("s_room_a") else {
+            panic!("missing s_room_a");
+        };
+        let Some(HistoryState::Room(room_a_history)) = known_a.history.as_ref() else {
+            panic!("missing s_room_a history");
+        };
+        assert_eq!(room_a_history.cut.revision, 3);
+
+        server_task.abort();
+        store.shutdown().await.unwrap();
     }
 }
