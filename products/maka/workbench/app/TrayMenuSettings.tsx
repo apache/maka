@@ -27,7 +27,7 @@ import {
   SettingsButton,
   SettingsRow,
   SettingsSection,
-  SettingsSegmented,
+  SettingsSelect,
 } from './SettingsPage';
 import {
   ALL_TRAY_SYSTEM_ACTIONS,
@@ -124,12 +124,29 @@ export function TrayMenuSettings() {
   );
 
   const clickDescription = () => {
-    if (trayMenuPreferences.clickMode() === 'menu') {
+    const mode = trayMenuPreferences.clickMode();
+    if (mode === 'menu') {
       return mac
         ? tr('Press and drag down to select a menu item on release.')
         : tr('Open the menu on primary click.');
     }
-    return tr('Focus the Maka window on primary click and open the menu on secondary click.');
+    if (mode === 'quick-launcher') {
+      if (!quickToolsEnabled()) {
+        return tr(
+          'Quick tools are turned off, so clicking opens the menu below until you turn them back on.',
+        );
+      }
+      return mac
+        ? tr(
+            'Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.',
+          )
+        : tr('Toggle Quick launcher on primary click and open the menu on secondary click.');
+    }
+    return mac
+      ? tr(
+          'Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.',
+        )
+      : tr('Focus the Maka window on primary click and open the menu on secondary click.');
   };
 
   const formatShortcut = (raw: string | undefined): string | undefined => {
@@ -199,13 +216,19 @@ export function TrayMenuSettings() {
       </If>
 
       <SettingsSection>
-        <SettingsSegmented
+        <SettingsSelect
           label={mac ? tr('Clicking the menu bar icon') : tr('Clicking the system tray icon')}
           description={clickDescription()}
           value={trayMenuPreferences.clickMode()}
           choices={[
             { value: 'menu', title: tr('Open menu') },
-            { value: 'focus', title: tr('Focus window') },
+            { value: 'focus', title: mac ? tr('Toggle window') : tr('Focus window') },
+            {
+              value: 'quick-launcher',
+              title: tr('Quick launcher'),
+              disabled:
+                !quickToolsEnabled() && trayMenuPreferences.clickMode() !== 'quick-launcher',
+            },
           ]}
           change={(value) => trayMenuPreferences.setClickMode(value as TrayClickMode)}
         />

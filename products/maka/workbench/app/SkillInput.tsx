@@ -36,6 +36,7 @@ type Props = {
   sourceOffset?: number;
   placeholder: string;
   autoFocus: boolean;
+  fill?: boolean;
   style?: StyleProp<TextStyle>;
   onChange?(event: { value: string }): void;
   onSelectionChange?(event: Selection): void;
@@ -191,7 +192,12 @@ export function SkillInput(props: Props) {
   };
   return (
     <View
-      style={[props.style, { height: height(), minHeight: inputTextStyle.lineHeight }]}
+      style={[
+        props.style,
+        props.fill
+          ? { minHeight: inputTextStyle.lineHeight }
+          : { height: height(), minHeight: inputTextStyle.lineHeight },
+      ]}
       onFileDrop={props.onFileDrop}
       onFileDragEnter={props.onFileDragEnter}
       onFileDragLeave={props.onFileDragLeave}

@@ -1039,12 +1039,30 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
     app.wait_for("text:Added PDF preview").unwrap();
     app.wait_for("text:dismissed:0").unwrap();
 
+    // Switching UI locale updates the What's New reminder card immediately via negotiateLocale.
+    app.press("role:button[Locale zh-CN]").unwrap();
+    app.wait_for("text:新增 PDF 预览").unwrap();
+    app.press("role:button[Locale ja]").unwrap();
+    app.wait_for("text:Added PDF preview").unwrap();
+
     // Open full details panel from the non-blocking corner card.
     app.press("role:button[What's New]").unwrap();
     app.wait_for("text:What's New in 0.4.0").unwrap();
     app.wait_for("text:Updated from 0.3.0").unwrap();
 
-    // Closing the details dialog persists dismissal and hides the corner card.
+    // Switching UI locale to zh-CN selects localized highlights in the modal; unmatched ja falls back to English.
+    app.wait_for("text:Added PDF preview").unwrap();
+    app.press("role:button[Done]").unwrap();
+    app.wait_for("text:dismissed:1").unwrap();
+    app.press("role:button[Locale zh-CN]").unwrap();
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:新增 PDF 预览").unwrap();
+    app.press("role:button[Done]").unwrap();
+    app.press("role:button[Locale ja]").unwrap();
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:Added PDF preview").unwrap();
+
+    // Closing the details dialog hides the modal cleanly.
     app.press("role:button[Done]").unwrap();
     app.wait_for("text:dismissed:1").unwrap();
     assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
@@ -1055,6 +1073,36 @@ fn whats_new_upgrade_card_opens_details_persists_dismiss_and_reopens_manually() 
     app.wait_for("text:What's New in 0.4.0").unwrap();
     app.press("role:button[Done]").unwrap();
     assert_eq!(app.screen().matches("text:What's New in 0.4.0"), Ok(false));
+}
+
+#[test]
+fn whats_new_banner_requires_resolved_notes_for_active_locale_while_manual_open_falls_back() {
+    let mut app = fixture_app("tests/fixtures/whats-new.tsx");
+    app.wait_for("text:bannerVisible:true").unwrap();
+
+    // Switch snapshot to zh-CN-only highlights (no English notes): English UI suppresses auto banner.
+    app.press("role:button[Use Zh-Only Notes]").unwrap();
+    app.wait_for("text:bannerVisible:false").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    // Switching UI locale to zh-CN resolves the localized highlights and presents the banner.
+    app.press("role:button[Locale zh-CN]").unwrap();
+    app.wait_for("text:bannerVisible:true").unwrap();
+    app.wait_for("text:仅中文更新亮点").unwrap();
+
+    // Switching back to English hides the auto banner again, while manual What's New still opens with GitHub fallback copy.
+    app.press("role:button[Locale en]").unwrap();
+    app.wait_for("text:bannerVisible:false").unwrap();
+    assert_eq!(app.screen().matches("text:Updated to 0.4.0"), Ok(false));
+
+    app.press("role:button[Manual What's New]").unwrap();
+    app.wait_for("text:What's New in 0.4.0").unwrap();
+    app.wait_for(
+        "text:Updated to 0.4.0. Open the full release notes on GitHub to view every change.",
+    )
+    .unwrap();
+    app.wait_for("role:button[Full release notes]").unwrap();
+    app.press("role:button[Done]").unwrap();
 }
 
 #[test]

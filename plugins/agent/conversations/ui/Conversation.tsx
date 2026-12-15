@@ -272,12 +272,10 @@ import {
   sideTitle,
 } from '../../../../products/maka/workbench/app/sideQuestions';
 import {
-  canAskDraftQuotes as canAskDraftQuotesAt,
   isRunningQuote as isRunningQuoteAt,
   positionOfQuote as positionOfQuoteAt,
   positionOfTurn as positionOfTurnAt,
   quoteFromSession,
-  resolveDraftQuotesAnchor,
   turnHasPosition as turnHasPositionAt,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
@@ -1400,18 +1398,6 @@ export function Conversation(props: ConversationProps) {
             ];
             askAbout(latestOf(positions), combined);
             return true;
-          },
-          canAskDraftQuotes: () => canAskDraftQuotesAt(quotes(), sessionId, rows(), runTurn()),
-          askDraftQuotes: () => {
-            const currentQuotes = quotes();
-            const anchor = resolveDraftQuotesAnchor(
-              currentQuotes,
-              sessionId,
-              rows(),
-              runTurn(),
-              latestOf,
-            );
-            if (anchor) askAbout(anchor, currentQuotes);
           },
           askBot: (turnId: string, message: BotTranscriptMessage, passage: string | null) => {
             if (turnId === runTurn()) return false;
@@ -6061,8 +6047,6 @@ export function Conversation(props: ConversationProps) {
     setQuoteNote,
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
-    askSideWithQuotes: sideActions ? () => sideActions.askDraftQuotes() : undefined,
-    canAskSideWithQuotes: sideActions ? () => sideActions.canAskDraftQuotes() : undefined,
     addDraftQuotes,
     attachments,
     previewImage: props.previewImage,
@@ -6862,6 +6846,18 @@ export function Conversation(props: ConversationProps) {
                 doing={() => {
                   if (initial.turnKey !== runTurn()) return null;
                   const live = activity();
+                  const activeTools = toolActivity().filter(
+                    (item) =>
+                      (!runId() || item.runId === runId()) &&
+                      (!runTurn() || item.turnId === runTurn()),
+                  );
+                  if (
+                    live.kind !== 'waiting_for_user' &&
+                    live.kind !== 'retrying' &&
+                    activeTools.length > 1
+                  ) {
+                    return `${tr('Running tool')} · ${tr('{count} running', { count: activeTools.length })}`;
+                  }
                   const tool = latestToolActivity(toolActivity(), runId(), runTurn());
                   if (live.kind === 'working' && !tool) {
                     const open = groups().findLast((group) => !group.closed);
@@ -6878,6 +6874,18 @@ export function Conversation(props: ConversationProps) {
                 waiting={() =>
                   initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
                 }
+                loaderState={() => {
+                  if (initial.turnKey !== runTurn()) return 'thinking';
+                  const live = activity();
+                  if (live.kind === 'waiting_for_user' || live.kind === 'retrying')
+                    return 'waiting';
+                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
+                  if (tool) return 'working';
+                  if (live.kind === 'thinking') return 'thinking';
+                  const open = groups().findLast((group) => !group.closed);
+                  if (open && groupLatestIsThought(open, currentRow)) return 'thinking';
+                  return 'working';
+                }}
                 images={{
                   sessionId,
                   through: () => latestKnown,
@@ -6989,6 +6997,11 @@ export function Conversation(props: ConversationProps) {
           if (initial.kind === 'botWorking')
             return (
               <BotWorking
+                state={() => {
+                  if (run() === 'waiting' && retrying(quietWaits(execution()))) return 'thinking';
+                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
+                  return tool ? 'working' : 'thinking';
+                }}
                 detail={() => {
                   if (run() === 'waiting' && retrying(quietWaits(execution())))
                     return tr('Waiting to retry');
