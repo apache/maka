@@ -157,19 +157,24 @@ export function ComputerFilterPopover(props: { fleet: WorkspaceBrowserFleet }) {
     <>
       <ComputerMenu fleet={props.fleet} onUpdate={(root) => update.set(root)} />
       <If when={update()}>
-        {(target) => (
-          <HostUpdates
-            name={target().name}
-            rootId={target().rootId}
-            send={async (request, deploymentId) =>
-              (await host.peerHostUpdate(target().rootId, target().admission!, {
-                request,
-                deploymentId,
-              })) as HostUpdateStatus
-            }
-            close={() => update.set(null)}
-          />
-        )}
+        {(target) => {
+          let admission = target().admission!;
+          return (
+            <HostUpdates
+              name={target().name}
+              rootId={target().rootId}
+              send={async (request, deploymentId) => {
+                const reply = (await host.peerHostUpdate(target().rootId, admission, {
+                  request,
+                  deploymentId,
+                })) as { admission: string; status: HostUpdateStatus };
+                admission = reply.admission;
+                return reply.status;
+              }}
+              close={() => update.set(null)}
+            />
+          );
+        }}
       </If>
     </>
   );

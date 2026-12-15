@@ -1823,25 +1823,27 @@ mod tests {
         assert!(matches!(desktop.lock(), Err(Error::NotInstallable(_))));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn stage_and_finish_replaces_directory_from_tar_gz_archive() {
         use flate2::{Compression, write::GzEncoder};
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::env::consts::EXE_SUFFIX;
 
         let temp = tempfile::tempdir().unwrap();
         let installed = temp.path().join("maka");
         std::fs::create_dir_all(&installed).unwrap();
-        let exe = installed.join("maka-desktop-shell");
+        let exe = installed.join(format!("maka-desktop-shell{EXE_SUFFIX}"));
+        let cli = installed.join(format!("maka{EXE_SUFFIX}"));
         std::fs::write(&exe, b"#!/bin/sh\necho old\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(installed.join("maka"), b"#!/bin/sh\necho old-cli\n").unwrap();
-        std::fs::set_permissions(
-            installed.join("maka"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-
+        std::fs::write(&cli, b"#!/bin/sh\necho old-cli\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&exe, &cli] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        std::fs::write(installed.join("maka-service.exe"), b"service").unwrap();
         let archive_path = temp.path().join("maka-new.tar.gz");
         {
             let file = std::fs::File::create(&archive_path).unwrap();
@@ -1849,10 +1851,13 @@ mod tests {
             let mut builder = tar::Builder::new(encoder);
             for (name, bytes) in [
                 (
-                    "maka/maka-desktop-shell",
+                    format!("maka/maka-desktop-shell{EXE_SUFFIX}"),
                     b"#!/bin/sh\necho new\n".as_slice(),
                 ),
-                ("maka/maka", b"#!/bin/sh\necho new-cli\n".as_slice()),
+                (
+                    format!("maka/maka{EXE_SUFFIX}"),
+                    b"#!/bin/sh\necho new-cli\n".as_slice(),
+                ),
             ] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);
@@ -1864,7 +1869,11 @@ mod tests {
         }
 
         let install = Installation::open(installed.clone(), &exe).unwrap();
-        std::fs::write(installed.join("maka-python-worker"), b"worker").unwrap();
+        std::fs::write(
+            installed.join(format!("maka-python-worker{EXE_SUFFIX}")),
+            b"worker",
+        )
+        .unwrap();
         let contender = stage(install.clone(), archive_path.clone()).await.unwrap();
         let locked = stage(install.clone(), archive_path.clone())
             .await
@@ -1886,12 +1895,7 @@ mod tests {
             Err(Error::NotInstallable(_))
         ));
         assert_eq!(std::fs::read(&db).unwrap(), b"live server data");
-        assert_eq!(
-            std::fs::read(&exe).unwrap(),
-            b"#!/bin/sh
-echo old
-"
-        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho old\n");
         std::fs::remove_dir_all(state).unwrap();
 
         let stale = stage(install.clone(), archive_path.clone()).await.unwrap();
@@ -1900,10 +1904,7 @@ echo old
         assert_eq!(replaced_exe, exe);
         assert!(matches!(finish(stale).await, Err(Error::NotInstallable(_))));
         assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho new\n");
-        assert_eq!(
-            std::fs::read(installed.join("maka")).unwrap(),
-            b"#!/bin/sh\necho new-cli\n"
-        );
+        assert_eq!(std::fs::read(&cli).unwrap(), b"#!/bin/sh\necho new-cli\n");
     }
 
     #[tokio::test]

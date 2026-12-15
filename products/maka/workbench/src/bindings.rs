@@ -942,20 +942,12 @@ impl ApplicationHost {
                 .iter_mut()
                 .zip(&snapshot.snapshot.hosts)
             {
-                let fact = |prefix: &str| {
-                    host.capabilities
-                        .iter()
-                        .find_map(|cap| cap.strip_prefix(prefix))
-                };
                 entry["updateSupported"] = host
                     .capabilities
                     .iter()
                     .any(|cap| cap == "host-update")
                     .into();
-                entry["version"] = serde_json::json!(fact("maka-version:"));
-                entry["contractMismatch"] = fact("agent-contract:")
-                    .is_some_and(|digest| digest != maka_agent_api::CONTRACT_DIGEST.as_str())
-                    .into();
+                remote_access::project_host_build(entry, &host.capabilities);
             }
             Ok(directory)
         })
@@ -983,11 +975,11 @@ impl ApplicationHost {
             request,
         } = serde_json::from_value(request).map_err(|err| err.to_string())?;
         execute(owner.clone(), async move {
-            let status = owner
+            let (admission, status) = owner
                 .fleet
                 .peer_host_update(&id, admission, deployment_id, request)
                 .await?;
-            serde_json::to_value(status).map_err(|err| err.to_string())
+            Ok(serde_json::json!({ "admission": admission, "status": status }))
         })
         .await
     }

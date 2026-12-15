@@ -53,7 +53,7 @@ pub(in crate::deployment) async fn write(
     next: &Record,
 ) -> Result<(), HostError> {
     let (deployment, previous, next) = (deployment.clone(), previous.clone(), next.clone());
-    let connection = store::open_writer(directory, lease, None).await?;
+    let connection = store::open_update_writer(directory, lease, store::MIGRATIONS).await?;
     let result = connection.run(move |connection| {
         let transaction = connection.transaction()?;
         let (active, pending) = updates::load(&transaction)?;

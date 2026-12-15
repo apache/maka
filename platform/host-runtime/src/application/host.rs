@@ -1388,6 +1388,15 @@ impl Host {
                 let result = async {
                     let connected = Connected {
                         version: VERSION,
+                        update_supported: opening.client_instance.is_some()
+                            && self.supports_host_update()
+                            && matches!(
+                                &session.principal,
+                                Principal::AuthenticatedPeer {
+                                    grant: PeerGrant::Device,
+                                    ..
+                                }
+                            ),
                         epoch: self.epoch,
                         session: id,
                         source,

@@ -38,6 +38,9 @@ pub(super) async fn configure(
         return Ok((ServerUpdates::Development, receiver));
     }
     tokio::task::spawn_blocking(maka_updater::remove_stale_leftovers).await?;
+    if build.public_key.is_none() {
+        return Ok((ServerUpdates::Development, receiver));
+    }
     let apply = if options.root.is_some() {
         Err("Stop the local Host and restart Maka Server without --with-host --root before updating.".into())
     } else if [
@@ -52,8 +55,6 @@ pub(super) async fn configure(
     .any(|addr| addr.port() == 0)
     {
         Err("Use fixed listener ports to reconnect after a Server update.".into())
-    } else if build.public_key.is_none() {
-        Err("This build has no signed update channel.".into())
     } else {
         let paths = [
             Some(options.state_dir.clone()),

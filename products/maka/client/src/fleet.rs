@@ -379,7 +379,7 @@ impl Registration {
             ),
             mirrored: self.server_peer.is_some(),
             update_supported: self.connection.as_ref().is_some_and(|root| {
-                root.calls.is_authenticated_peer()
+                root.calls.supports_host_update()
                     && (root.server_scope.is_none() || self.update_supported)
             }),
             admission: self
@@ -1122,7 +1122,7 @@ impl FleetClient {
         admission: Uuid,
         deployment_id: Option<Uuid>,
         request: update::Request,
-    ) -> Result<update::Status> {
+    ) -> Result<(Uuid, update::Status)> {
         let follow = deployment_id.is_some() && matches!(request, update::Request::Status);
         let root = self
             .remotes
@@ -1139,7 +1139,7 @@ impl FleetClient {
         if deployment_id.is_some_and(|id| id != status.target.deployment_id) {
             return Err("Selected Host deployment changed".into());
         }
-        Ok(status)
+        Ok((root.session, status))
     }
 
     pub async fn revoke_server_host(
