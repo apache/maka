@@ -1995,12 +1995,12 @@ pub(crate) fn capture_at(
         digest,
     })
 }
-pub(crate) fn validate_cut(
+pub(crate) fn validate_cut_resolved(
     c: &Connection,
     owner: &RunOwner,
     session: &str,
     cut: &HistoryCut,
-) -> Result<(), StoreError> {
+) -> Result<(String, Option<crate::namespace::NamespaceId>), StoreError> {
     check_cut(
         c,
         &HistoryNamespace {
@@ -2009,7 +2009,14 @@ pub(crate) fn validate_cut(
         },
         cut,
     )
-    .map(|_| ())
+}
+pub(crate) fn validate_cut(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    cut: &HistoryCut,
+) -> Result<(), StoreError> {
+    validate_cut_resolved(c, owner, session, cut).map(|_| ())
 }
 pub(crate) fn sources_at(
     c: &Connection,
@@ -2063,10 +2070,7 @@ pub(super) fn item(
         resolve_cut(c, history, cut)?;
         return Ok(None);
     }
-    Ok(page(c, history, cut, sequence - 1, 1)?
-        .items
-        .into_iter()
-        .find(|item| item.sequence == sequence))
+    Ok(window_items(c, history, cut, &[sequence])?.remove(&sequence))
 }
 pub(super) fn latest(
     c: &Connection,

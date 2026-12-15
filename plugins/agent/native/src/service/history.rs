@@ -225,8 +225,8 @@ pub(super) async fn requests(
     let tree = SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let item = tree
-        .item(&input.position)
+    let (item, order) = tree
+        .item_with_order(&input.position)
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
@@ -237,13 +237,6 @@ pub(super) async fn requests(
             run_terminated: false,
         });
     };
-    let qualified = tree
-        .positions(Some(input.position.clone()), false, true, 1)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|row| row.address == input.position)
-        .ok_or("agent_history_source_missing")?;
     let data = tree
         .source_for_path(input.position.path(), source::snapshot_id(&input.position))
         .await
@@ -257,7 +250,7 @@ pub(super) async fn requests(
         )
         .await
         .map_err(|error| error.to_string())?;
-    let mut path = qualified.order.path;
+    let mut path = order.path;
     let leaf = path
         .len()
         .checked_sub(1)
