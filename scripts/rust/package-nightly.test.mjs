@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readlink, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -34,6 +34,7 @@ import {
   releaseBuildEnv,
   renderInnoSetupScript,
   renderInstallScript,
+  resolveMacDistributionSigning,
   tarballIntegrity,
   windowsTarExecutable,
 } from './package-nightly.mjs';
@@ -93,16 +94,30 @@ test('renderInnoSetupScript configures per-user install and user PATH without el
   assert.match(script, /AddDirToUserPath/);
 });
 
-test('packageNightly packages self-contained Maka.app tar.gz on macOS', {
+test('packageNightly packages and verifies self-contained Maka.app DMG and tar.gz on macOS', {
   skip: process.platform !== 'darwin',
 }, async (t) => {
+  const saved = Object.fromEntries(
+    ['MAKA_CODESIGN_IDENTITY', 'APPLE_API_KEY', 'APPLE_API_KEY_ID', 'APPLE_API_ISSUER'].map((k) => [
+      k,
+      process.env[k],
+    ]),
+  );
+  for (const k of Object.keys(saved)) delete process.env[k];
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
   const root = await mkdtemp(join(tmpdir(), 'maka-pkg-mac-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const binDir = join(root, 'bin');
   const outDir = join(root, 'out');
   await mkdir(binDir, { recursive: true });
   for (const name of ['maka', 'maka-desktop-shell', 'maka-host-shell', 'maka-python-worker']) {
-    await writeFile(join(binDir, name), '#!/bin/sh\necho ' + name + '\n');
+    await copyFile('/usr/bin/true', join(binDir, name));
     await chmod(join(binDir, name), 0o755);
   }
   const notices = join(root, 'THIRD_PARTY_NOTICES.txt');
@@ -114,11 +129,14 @@ test('packageNightly packages self-contained Maka.app tar.gz on macOS', {
     binary: join(binDir, 'maka'),
     notices,
     output: outDir,
-    skipDmg: true,
   });
-  assert.equal(produced.length, 2);
-  assert.match(produced[1], /THIRD_PARTY_NOTICES-darwin-arm64\.txt$/);
-  const listing = execFileSync('/usr/bin/tar', ['-tzf', produced[0]], { encoding: 'utf8' });
+  assert.equal(produced.length, 3);
+  const [dmgPath, tarPath, noticesPath] = produced;
+  assert.match(dmgPath, /Maka-nightly-macos-arm64\.dmg$/);
+  assert.match(tarPath, /Maka-nightly-macos-arm64\.tar\.gz$/);
+  assert.match(noticesPath, /THIRD_PARTY_NOTICES-darwin-arm64\.txt$/);
+
+  const listing = execFileSync('/usr/bin/tar', ['-tzf', tarPath], { encoding: 'utf8' });
   assert.match(listing, /Maka\.app\/Contents\/MacOS\/maka-desktop-shell/);
   assert.match(listing, /Maka\.app\/Contents\/MacOS\/maka$/m);
   assert.match(listing, /Maka\.app\/Contents\/MacOS\/maka-python-worker/);
@@ -128,6 +146,28 @@ test('packageNightly packages self-contained Maka.app tar.gz on macOS', {
     /Maka\.app\/Contents\/Helpers\/Maka Host\.app\/Contents\/Resources\/Maka\.icns/,
   );
   assert.match(listing, /Maka\.app\/Contents\/Resources\/THIRD_PARTY_NOTICES\.txt/);
+
+  const mountDir = await mkdtemp(join(tmpdir(), 'maka-dmg-mount-'));
+  execFileSync('/usr/bin/hdiutil', [
+    'attach',
+    '-readonly',
+    '-nobrowse',
+    '-noautoopen',
+    '-mountpoint',
+    mountDir,
+    dmgPath,
+  ]);
+  t.after(async () => {
+    try {
+      execFileSync('/usr/bin/hdiutil', ['detach', mountDir]);
+    } catch {
+      execFileSync('/usr/bin/hdiutil', ['detach', '-force', mountDir]);
+    }
+    await rm(mountDir, { recursive: true, force: true });
+  });
+  assert.ok((await lstat(join(mountDir, 'Maka.app'))).isDirectory());
+  assert.equal(await readlink(join(mountDir, 'Applications')), '/Applications');
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', join(mountDir, 'Maka.app')]);
 });
 
 test('maka-agent alias and @maka-agent/cli both invoke the native platform binary offline', {
@@ -489,4 +529,50 @@ test('renderInstallScript emits valid shell for nightly and release channels and
   });
   const invoked = execFileSync('cat', [join(fakeHome, 'maka-invoked.txt')], { encoding: 'utf8' });
   assert.equal(invoked.trim(), 'install-cli-path');
+});
+
+test('resolveMacDistributionSigning enforces atomic credential and release boundaries', () => {
+  const devId = 'Developer ID Application: Apache Software Foundation (TEAM123456)';
+  const notary = {
+    APPLE_API_KEY: ' /tmp/AuthKey.p8 ',
+    APPLE_API_KEY_ID: ' KEY123 ',
+    APPLE_API_ISSUER: ' ISSUER-UUID ',
+  };
+
+  assert.deepEqual(
+    resolveMacDistributionSigning({
+      channel: 'release',
+      env: { MAKA_CODESIGN_IDENTITY: ` ${devId} `, ...notary },
+    }),
+    {
+      identity: devId,
+      notary: { key: '/tmp/AuthKey.p8', keyId: 'KEY123', issuer: 'ISSUER-UUID' },
+    },
+  );
+  assert.equal(resolveMacDistributionSigning({ channel: 'nightly', env: {} }), null);
+  assert.equal(
+    resolveMacDistributionSigning({ channel: 'nightly', env: { MAKA_CODESIGN_IDENTITY: '-' } }),
+    null,
+  );
+
+  for (const [channel, env, pattern] of [
+    ['release', {}, /Release macOS builds require/],
+    ['release', { MAKA_CODESIGN_IDENTITY: '-' }, /Release macOS builds require/],
+    ['release', { MAKA_CODESIGN_IDENTITY: devId }, /APPLE_API_KEY/],
+    ['nightly', { MAKA_CODESIGN_IDENTITY: devId }, /APPLE_API_KEY/],
+    ['nightly', { MAKA_CODESIGN_IDENTITY: 'Maka Local Dev' }, /Developer ID Application/],
+    [
+      'release',
+      { MAKA_CODESIGN_IDENTITY: 'Developer ID Installer: Apache (TEAM)', ...notary },
+      /Developer ID Application/,
+    ],
+    [
+      'nightly',
+      { MAKA_CODESIGN_IDENTITY: devId, APPLE_API_KEY: '/tmp/AuthKey.p8' },
+      /APPLE_API_KEY_ID/,
+    ],
+    ['nightly', notary, /Developer ID Application/],
+  ]) {
+    assert.throws(() => resolveMacDistributionSigning({ channel, env }), pattern);
+  }
 });

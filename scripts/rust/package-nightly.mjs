@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import {
@@ -38,7 +38,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { licenseLines } from '../asf-license-headers.mjs';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
-import { buildCli, rustTarget, stageDesktopBundle } from './build-cli.mjs';
+import { buildCli, isDeveloperIdIdentity, rustTarget, stageDesktopBundle } from './build-cli.mjs';
 import { buildV8 } from './build-v8.mjs';
 import { updaterArchiveMap } from './nightly-manifest.mjs';
 import { packV8 } from './v8-prebuilt.mjs';
@@ -450,37 +450,132 @@ async function createMacDmg(appBundlePath, dmgPath, volumeName = 'Maka Nightly')
   }
 }
 
-function notarizeAndStapleMac(dmgPath, appBundlePath) {
-  const key = process.env.APPLE_API_KEY;
-  const keyId = process.env.APPLE_API_KEY_ID;
-  const issuer = process.env.APPLE_API_ISSUER;
-  const identity = process.env.MAKA_CODESIGN_IDENTITY;
-  if (!key || !keyId || !issuer || !identity || identity === '-') {
-    return false;
+export function resolveMacDistributionSigning({ env = process.env, channel = 'nightly' } = {}) {
+  const identity = env.MAKA_CODESIGN_IDENTITY?.trim() ?? '';
+  const notary = {
+    key: env.APPLE_API_KEY?.trim() ?? '',
+    keyId: env.APPLE_API_KEY_ID?.trim() ?? '',
+    issuer: env.APPLE_API_ISSUER?.trim() ?? '',
+  };
+  const missingNotary = [
+    ['APPLE_API_KEY', notary.key],
+    ['APPLE_API_KEY_ID', notary.keyId],
+    ['APPLE_API_ISSUER', notary.issuer],
+  ]
+    .filter(([, value]) => !value)
+    .map(([name]) => name);
+
+  if (missingNotary.length === 3 && (!identity || identity === '-')) {
+    if (channel === 'release') {
+      throw new Error(
+        'Release macOS builds require Developer ID Application signing and Apple notarization credentials',
+      );
+    }
+    return null;
   }
-  execFileSync(
-    '/usr/bin/xcrun',
-    [
-      'notarytool',
-      'submit',
-      dmgPath,
+  if (!isDeveloperIdIdentity(identity)) {
+    throw new Error(
+      'macOS distribution signing requires a Developer ID Application MAKA_CODESIGN_IDENTITY; got ' +
+        (identity ? JSON.stringify(identity) : '<unset>'),
+    );
+  }
+  if (missingNotary.length > 0) {
+    throw new Error(
+      'macOS distribution signing requires Apple notarization credentials: missing ' +
+        missingNotary.join(', '),
+    );
+  }
+  return { identity, notary };
+}
+
+function parseNotarySubmissionJson(stdout) {
+  const text = String(stdout ?? '');
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(text.slice(start, end + 1));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function notarizeAndVerifyMacDmg(dmgPath, appBundlePath, signing) {
+  if (signing) {
+    // Outer DMG signing must precede notarytool submit and omit Mach-O/bundle flags (--options runtime, --entitlements, --identifier).
+    execFileSync(
+      '/usr/bin/codesign',
+      ['--force', '--sign', signing.identity, '--timestamp', dmgPath],
+      {
+        stdio: 'inherit',
+      },
+    );
+
+    const auth = [
       '--key',
-      key,
+      signing.notary.key,
       '--key-id',
-      keyId,
+      signing.notary.keyId,
       '--issuer',
-      issuer,
-      '--wait',
-    ],
-    {
+      signing.notary.issuer,
+    ];
+    const submit = spawnSync(
+      '/usr/bin/xcrun',
+      ['notarytool', 'submit', dmgPath, ...auth, '--wait', '--output-format', 'json'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    if (submit.error) throw submit.error;
+    const parsed = parseNotarySubmissionJson(submit.stdout);
+    if (submit.status !== 0 || parsed?.status !== 'Accepted') {
+      let notaryLog = '';
+      if (parsed?.id) {
+        const logRes = spawnSync(
+          '/usr/bin/xcrun',
+          ['notarytool', 'log', String(parsed.id), ...auth],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        notaryLog = [logRes.stdout?.trim(), logRes.stderr?.trim()].filter(Boolean).join('\n');
+      }
+      const detail = [
+        `exit=${submit.status ?? 1}`,
+        parsed?.status && `status=${parsed.status}`,
+        parsed?.id && `id=${parsed.id}`,
+        submit.stderr?.trim(),
+        !parsed && submit.stdout?.trim(),
+        notaryLog && `notarytool log:\n${notaryLog}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      throw new Error(`macOS DMG notarization failed for ${dmgPath}:\n${detail}`);
+    }
+
+    execFileSync('/usr/bin/xcrun', ['stapler', 'staple', dmgPath], { stdio: 'inherit' });
+    // Single-pass notarization staples the staged app for the .tar.gz updater archive;
+    // Maka.app inside the read-only DMG stays unstapled while the outer DMG holds the ticket.
+    execFileSync('/usr/bin/xcrun', ['stapler', 'staple', appBundlePath], { stdio: 'inherit' });
+  }
+
+  execFileSync('/usr/bin/hdiutil', ['verify', dmgPath], { stdio: 'inherit' });
+  if (signing) {
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', dmgPath], { stdio: 'inherit' });
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', appBundlePath], {
       stdio: 'inherit',
-    },
-  );
-  execFileSync('/usr/bin/xcrun', ['stapler', 'staple', dmgPath], { stdio: 'inherit' });
-  // Notarizing the DMG notarizes the enclosed Maka.app as well; stapling the app
-  // ensures the updater .tar.gz carries an offline notarization ticket too.
-  execFileSync('/usr/bin/xcrun', ['stapler', 'staple', appBundlePath], { stdio: 'inherit' });
-  return true;
+    });
+    execFileSync('/usr/bin/xcrun', ['stapler', 'validate', dmgPath], { stdio: 'inherit' });
+    execFileSync('/usr/bin/xcrun', ['stapler', 'validate', appBundlePath], { stdio: 'inherit' });
+    const spctl = spawnSync(
+      '/usr/sbin/spctl',
+      ['--assess', '--type', 'open', '--context', 'context:primary-signature', '-vv', dmgPath],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    if (spctl.error) throw spctl.error;
+    const spctlOut = [spctl.stdout?.trim(), spctl.stderr?.trim()].filter(Boolean).join('\n');
+    // spctl exits 0 with "assessments disabled" when Gatekeeper is globally off.
+    if (spctl.status !== 0 || !/\baccepted\b/iu.test(spctlOut)) {
+      throw new Error(`spctl rejected ${dmgPath} (exit ${spctl.status ?? 1}):\n${spctlOut}`);
+    }
+  }
 }
 
 export async function packageNightly({
@@ -491,12 +586,12 @@ export async function packageNightly({
   output,
   channel = 'nightly',
   repositoryRoot = repositoryRootDefault,
-  skipDmg = false,
   smoke = false,
 }) {
   const info = NIGHTLY_TARGETS[target];
   if (!info) throw new Error('Unsupported target: ' + target);
   const { archiveName, installerName } = artifactNames(target, channel, version);
+  const signing = info.os === 'darwin' ? resolveMacDistributionSigning({ channel }) : null;
   const binDir = dirname(resolve(binary));
   const outDir = resolve(output);
   await mkdir(outDir, { recursive: true });
@@ -520,6 +615,9 @@ export async function packageNightly({
         {
           executables: [resolve(binary), join(binDir, 'maka-python-worker')],
           version,
+          // Unsigned distribution builds force ad-hoc '-' so a developer's local
+          // keychain certificate never leaks into a packaged DMG or update archive.
+          identity: signing?.identity ?? '-',
         },
       );
       if (smoke) {
@@ -529,13 +627,11 @@ export async function packageNightly({
           worker: join(appPath, 'Contents/MacOS/maka-python-worker'),
         });
       }
-      if (!skipDmg) {
-        const dmgPath = join(outDir, installerName);
-        const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
-        await createMacDmg(appPath, dmgPath, volumeName);
-        notarizeAndStapleMac(dmgPath, appPath);
-        produced.push(dmgPath);
-      }
+      const dmgPath = join(outDir, installerName);
+      const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
+      await createMacDmg(appPath, dmgPath, volumeName);
+      notarizeAndVerifyMacDmg(dmgPath, appPath, signing);
+      produced.push(dmgPath);
       const tarPath = join(outDir, archiveName);
       execFileSync('/usr/bin/tar', ['-czf', tarPath, '-C', stage, 'Maka.app'], {
         env: { ...process.env, COPYFILE_DISABLE: '1' },

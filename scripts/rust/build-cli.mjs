@@ -241,7 +241,12 @@ export async function stageDesktopBundle(
   shell,
   destination,
   resources = [],
-  { executables = [], version: versionOverride, development = false } = {},
+  {
+    executables = [],
+    version: versionOverride,
+    development = false,
+    identity: identityOverride,
+  } = {},
 ) {
   // TCC keys the grant by bundle ID and verifies its stored code requirement.
   // An ad-hoc dev build cannot satisfy the installed release's requirement.
@@ -279,7 +284,7 @@ export async function stageDesktopBundle(
       const desktop = join(signingFiles, 'desktop.plist');
       await writeFile(jit, jitEntitlementsPlist());
       await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
-      const identity = resolveCodesignIdentity();
+      const identity = identityOverride ?? resolveCodesignIdentity();
       if (
         identity === '-' &&
         process.platform === 'darwin' &&
@@ -309,7 +314,7 @@ export async function stageDesktopBundle(
       );
       await chmod(stage, 0o755);
       signBundle(stage, app.id, { identity, entitlements: desktop });
-      if (developerId(identity)) {
+      if (isDeveloperIdIdentity(identity)) {
         const signed = execFileSync(
           '/usr/bin/codesign',
           ['-d', '--entitlements', '-', '--xml', executable],
@@ -425,12 +430,14 @@ function jitEntitlementsPlist({ microphone = false } = {}) {
   ].join('\n');
 }
 
-const developerId = (identity) => /Developer ID/u.test(identity ?? '');
+export function isDeveloperIdIdentity(identity) {
+  return /^Developer ID Application: /u.test(identity ?? '');
+}
 
 function codesignArgs(identity, id, { entitlements } = {}) {
   // Real Developer ID signatures need hardened runtime and a secure timestamp for notarization;
   // V8 on Apple Silicon needs MAP_JIT (allow-jit) under hardened runtime.
-  const hardened = developerId(identity);
+  const hardened = isDeveloperIdIdentity(identity);
   return [
     '--force',
     '--sign',
