@@ -48,14 +48,15 @@ type Live = {
   mode: 'follow' | 'selected' | 'pinned';
 };
 type Source = Omit<RunTarget, 'runId'> & {
+  stageId: string;
   bindingId: string;
   targetId: string;
   revision: number;
 };
 
-const LiveFrame = nativeComponent<{ source: Source }, { ready: {}; unavailable: {} }>(
+const LiveFrame = nativeComponent<{ source: Source }, { ready: {}; stale: {}; unavailable: {} }>(
   'MakaComputerFrame',
-  { props: ['source'], events: ['ready', 'unavailable'] },
+  { props: ['source'], events: ['ready', 'stale', 'unavailable'] },
 );
 
 let watchId = 0;
@@ -84,10 +85,11 @@ function Stage(props: Preview & { space: Size }) {
     const value = state();
     return typeof value === 'object' ? value : null;
   };
+  const stageId = 'computer:' + ++watchId;
   const stop = watchHost<ComputerStageSnapshot>(
     rootId,
     generation,
-    'computer:' + ++watchId,
+    stageId,
     'watchStage',
     { sessionId },
     (stage) => {
@@ -219,6 +221,7 @@ function Stage(props: Preview & { space: Size }) {
             rootId,
             generation,
             sessionId,
+            stageId,
             bindingId: stage.bindingId!,
             targetId: target.id,
             revision: target.revision,
@@ -318,8 +321,7 @@ function Loading() {
 }
 
 function Viewer(props: { source: Source; large: boolean; resize(): void }) {
-  const ready = signal(false);
-  const unavailable = signal(false);
+  const status = signal<'waiting' | 'ready' | 'unavailable'>('waiting');
   let current = true;
   cleanup(() => {
     current = false;
@@ -329,7 +331,7 @@ function Viewer(props: { source: Source; large: boolean; resize(): void }) {
       accessibilityLabel={
         tr('Computer preview') + ' · ' + (props.large ? tr('Show less') : tr('Show more'))
       }
-      disabled={!ready()}
+      disabled={status() !== 'ready'}
       onPress={props.resize}
       style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}
     >
@@ -344,18 +346,18 @@ function Viewer(props: { source: Source; large: boolean; resize(): void }) {
           pointerEvents: 'none',
         }}
         onReady={() => {
-          if (current) ready.set(true);
+          if (current) status.set('ready');
+        }}
+        onStale={() => {
+          if (current) status.set('waiting');
         }}
         onUnavailable={() => {
-          if (current) {
-            ready.set(false);
-            unavailable.set(true);
-          }
+          if (current) status.set('unavailable');
         }}
       />
-      <If when={!ready()}>
+      <If when={status() !== 'ready'}>
         <If
-          when={unavailable()}
+          when={status() === 'unavailable'}
           else={
             <View style={{ paddingHorizontal: 44, maxWidth: '100%' }}>
               <Loading />

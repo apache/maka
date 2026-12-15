@@ -17,7 +17,13 @@
  * under the License.
  */
 
-use super::{Bridge, HostBridge, RemoteCallHandle, RemoteSubscription, RootId};
+use super::{
+    Bridge, HostBridge, RemoteCallHandle, RemoteSubscription, RootId,
+    preview_stream::{
+        Target,
+        frames::{Result, Update, refresh},
+    },
+};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::image::Natural;
@@ -42,7 +48,7 @@ use std::{
     sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 // NSH's standalone iOS component installer is a process-wide function pointer.
@@ -62,10 +68,9 @@ pub(crate) fn register(components: &Components) {
 struct Source {
     root_id: RootId,
     generation: u64,
-    session_id: String,
-    binding_id: String,
-    target_id: String,
-    revision: u64,
+    stage_id: String,
+    #[serde(flatten)]
+    target: Target,
 }
 
 struct Viewer {
@@ -175,19 +180,19 @@ impl NativeComponent for Viewer {
     }
 }
 
-const TTL: Duration = Duration::from_secs(4);
 const INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type ImageView = Arc<MainThreadBound<Retained<UIImageView>>>;
 
-impl Source {
+impl Target {
     fn owns(&self, value: &Value) -> bool {
         value["sessionId"] == self.session_id
             && value["bindingId"] == self.binding_id
             && value["targetId"] == self.target_id
     }
+}
 
+impl Source {
     async fn watch(
         &self,
         host: &Bridge,
@@ -195,43 +200,53 @@ impl Source {
         cx: &ComponentContext,
         stop: &CancellationToken,
     ) -> Result<()> {
-        let (calls, retired) = {
+        let (calls, grant) = {
             let state = host.state.lock().await;
             let active = state
                 .current(self.root_id.as_str(), self.generation)
                 .ok_or("Host retired")?;
-            (
-                host.fleet.remote_calls(&self.root_id)?,
-                active.retired.clone(),
-            )
+            let grant = active
+                .subscriptions
+                .get(&self.stage_id)
+                .and_then(|sub| sub.stage.as_ref())
+                .and_then(|stage| stage.lock().unwrap().grant(&self.target))
+                .ok_or("Preview target retired")?;
+            (host.fleet.remote_calls(&self.root_id)?, grant)
         };
         let stream = async {
             let input = json!({
-                "sessionId": self.session_id, "bindingId": self.binding_id,
-                "targetIds": [&self.target_id], "selectedTargetId": null,
+                "sessionId": self.target.session_id, "bindingId": self.target.binding_id,
+                "targetIds": [&self.target.target_id], "selectedTargetId": null,
             });
-            let mut frames =
-                timeout(TTL, calls.subscribe("computer", "watchFrames", input)).await??;
+            let mut frames = calls.subscribe("computer", "watchFrames", input).await?;
             let mut cursor = Cursor::default();
             let mut next = Instant::now();
             loop {
-                let display = async {
-                    let first = cursor.after == 0;
-                    sleep_until(next).await;
-                    let frame = cursor.read(self, &calls, &mut frames).await?;
+                sleep_until(next).await;
+                let visible = cursor.after != 0;
+                let read = async {
+                    let frame = cursor.read(&self.target, &calls, &mut frames).await?;
                     next = Instant::now() + INTERVAL;
-                    let image =
-                        tokio::task::spawn_blocking(move || autoreleasepool(|_| decode(&frame)))
-                            .await?
-                            .ok_or("Invalid preview JPEG")?;
-                    show(view.clone(), image, first.then(|| cx.clone()), stop.clone()).await
+                    tokio::task::spawn_blocking(move || autoreleasepool(|_| decode(&frame)))
+                        .await?
+                        .ok_or_else(|| "Invalid preview JPEG".into())
                 };
-                timeout(TTL, display).await??;
+                refresh(&grant, visible, read, async |update| {
+                    show(
+                        view.clone(),
+                        update,
+                        cx.clone(),
+                        stop.clone(),
+                        grant.clone(),
+                    )
+                    .await
+                })
+                .await?;
             }
         };
         tokio::select! {
             biased;
-            _ = retired.cancelled() => Err("Host retired".into()),
+            _ = grant.cancelled() => Err("Preview target retired".into()),
             result = stream => result,
         }
     }
@@ -246,7 +261,7 @@ struct Cursor {
 impl Cursor {
     async fn read(
         &mut self,
-        source: &Source,
+        source: &Target,
         calls: &RemoteCallHandle,
         frames: &mut RemoteSubscription,
     ) -> Result<Value> {
@@ -285,19 +300,28 @@ impl Cursor {
 
 async fn show(
     view: ImageView,
-    image: Retained<UIImage>,
-    ready: Option<ComponentContext>,
+    update: Update<Retained<UIImage>>,
+    cx: ComponentContext,
     stop: CancellationToken,
+    grant: CancellationToken,
 ) -> Result<()> {
     let (done, shown) = tokio::sync::oneshot::channel();
     DispatchQueue::main().exec_async(move || {
-        if stop.is_cancelled() || done.is_closed() {
+        if stop.is_cancelled() || grant.is_cancelled() || done.is_closed() {
             return;
         }
-        view.get(MainThreadMarker::new().expect("main queue"))
-            .setImage(Some(&image));
-        if let Some(cx) = ready {
-            cx.emit("ready", json!({}));
+        let view = view.get(MainThreadMarker::new().expect("main queue"));
+        match update {
+            Update::Stale => {
+                view.setImage(None);
+                cx.emit("stale", json!({}));
+            }
+            Update::Frame { image, ready } => {
+                view.setImage(Some(&image));
+                if ready {
+                    cx.emit("ready", json!({}));
+                }
+            }
         }
         let _ = done.send(());
     });

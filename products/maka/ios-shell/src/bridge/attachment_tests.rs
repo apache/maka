@@ -672,6 +672,7 @@ async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
                 id.into(),
                 old_caller,
                 late_subscription,
+                false,
             )
             .await;
         assert_eq!(late.unwrap_err(), "app closed during subscription setup");

@@ -1482,6 +1482,7 @@ export function ChatScreen(
   const previewRun = () =>
     !pending &&
     lifecycle() === 'active' &&
+    !isPairingModalOpen() &&
     network().online &&
     composerAvailable() &&
     !attachmentPreview.state() &&
