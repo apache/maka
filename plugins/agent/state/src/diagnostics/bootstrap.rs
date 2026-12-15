@@ -49,7 +49,7 @@ const NEEDS_ENSURE_SQL: &str = concat!("SELECT EXISTS(SELECT 1", candidate_predi
 // join via agent_diagnostic_coverage_run_revision without touching table pages
 // or agent_facts for already-covered runs.
 const CANDIDATE_RUNS_SQL: &str = concat!(
-    "SELECT s.run, s.session, s.schema_version, r.run, r.schema_version, r.owner, r.session",
+    "SELECT s.run, s.session, s.schema_version, r.run, r.schema_version, r.owner, r.session, r.revision",
     candidate_predicate!()
 );
 
@@ -116,6 +116,7 @@ impl Statement for EnsureOwner {
             let header_schema: Option<u32> = row.get(4)?;
             let header_owner: Option<String> = row.get(5)?;
             let header_session: Option<String> = row.get(6)?;
+            let header_revision: Option<i64> = row.get(7)?;
             if header_run.as_ref() != Some(&run)
                 || header_schema != Some(crate::sql::HEADER_SCHEMA_VERSION)
                 || header_owner.as_deref() != Some(owner_json.as_str())
@@ -134,6 +135,11 @@ impl Statement for EnsureOwner {
             {
                 return Err(invalid(
                     "diagnostic bootstrap has an invalid canonical source head/schema",
+                ));
+            }
+            if header_revision != Some(revision) {
+                return Err(invalid(
+                    "diagnostic bootstrap has an invalid canonical run header",
                 ));
             }
             let coverage: Option<(String, i64, i64)> = c

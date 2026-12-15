@@ -211,15 +211,12 @@ impl Registry {
                                     .iter()
                                     .cloned()
                                     .collect();
-                                let settling_targets =
-                                    format_settling_targets(watch.borrow().settling_targets(IMPORT));
-                                tracing::warn!(
-                                    target: "maka_agent_native::tool_providers",
-                                    timeout_ms = timeout.as_millis() as u64,
-                                    phase = "discovery",
-                                    pending_providers = ?pending_providers,
-                                    settling_targets = ?settling_targets,
-                                    "dynamic tool provider initial readiness timed out; releasing startup barrier"
+                                let snapshot = watch.borrow().clone();
+                                warn_initial_readiness_timeout(
+                                    timeout,
+                                    "discovery",
+                                    &pending_providers,
+                                    snapshot.settling_targets(IMPORT),
                                 );
                                 ready_guard.0.send_replace(true);
                                 discover_fut.await
@@ -249,21 +246,18 @@ impl Registry {
                     if !still_settling {
                         ready_guard.0.send_replace(true);
                     } else if tokio::time::Instant::now() >= initial_deadline {
-                        let settling_targets =
-                            format_settling_targets(latest_snapshot.settling_targets(IMPORT));
-                        tracing::warn!(
-                            target: "maka_agent_native::tool_providers",
-                            timeout_ms = timeout.as_millis() as u64,
-                            phase = "settling",
-                            pending_providers = ?Vec::<String>::new(),
-                            settling_targets = ?settling_targets,
-                            "dynamic tool provider initial readiness timed out; releasing startup barrier"
+                        warn_initial_readiness_timeout(
+                            timeout,
+                            "settling",
+                            &[],
+                            latest_snapshot.settling_targets(IMPORT),
                         );
                         ready_guard.0.send_replace(true);
                     }
                 }
                 let wait_settling = !*ready_guard.0.borrow();
                 tokio::select! {
+                    biased;
                     _ = watch_stop.cancelled() => break,
                     changed = watch.changed() => {
                         if changed.is_err() {
@@ -271,17 +265,17 @@ impl Registry {
                         }
                     }
                     _ = tokio::time::sleep_until(initial_deadline), if wait_settling => {
-                        let settling_targets =
-                            format_settling_targets(watch.borrow().settling_targets(IMPORT));
-                        tracing::warn!(
-                            target: "maka_agent_native::tool_providers",
-                            timeout_ms = timeout.as_millis() as u64,
-                            phase = "settling",
-                            pending_providers = ?Vec::<String>::new(),
-                            settling_targets = ?settling_targets,
-                            "dynamic tool provider initial readiness timed out; releasing startup barrier"
-                        );
-                        ready_guard.0.send_replace(true);
+                        let snapshot = watch.borrow_and_update().clone();
+                        let settling_targets = snapshot.settling_targets(IMPORT);
+                        if !settling_targets.is_empty() {
+                            warn_initial_readiness_timeout(
+                                timeout,
+                                "settling",
+                                &[],
+                                settling_targets,
+                            );
+                            ready_guard.0.send_replace(true);
+                        }
                     }
                 }
             }
@@ -972,6 +966,23 @@ fn format_settling_targets(targets: &[SettlingTarget]) -> Vec<String> {
             format!("{}:{}({location})", target.package_id, target.export)
         })
         .collect()
+}
+
+fn warn_initial_readiness_timeout(
+    timeout: Duration,
+    phase: &'static str,
+    pending_providers: &[String],
+    settling_targets: &[SettlingTarget],
+) {
+    let settling_targets = format_settling_targets(settling_targets);
+    tracing::warn!(
+        target: "maka_agent_native::tool_providers",
+        timeout_ms = timeout.as_millis() as u64,
+        phase,
+        pending_providers = ?pending_providers,
+        settling_targets = ?settling_targets,
+        "dynamic tool provider initial readiness timed out; releasing startup barrier"
+    );
 }
 
 async fn discover_providers(
@@ -3922,46 +3933,34 @@ mod tests {
         use std::io::Write;
         use tokio::sync::Notify;
 
-        thread_local! {
-            static CAPTURED_LOGS: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<u8>>>>> =
-                const { std::cell::RefCell::new(None) };
-        }
         #[derive(Clone)]
-        struct ThreadLocalWriter;
-        struct ThreadLocalGuard(Option<Arc<std::sync::Mutex<Vec<u8>>>>);
-        impl Write for ThreadLocalGuard {
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for BufGuard {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if let Some(sink) = &self.0 {
-                    sink.lock().unwrap().extend_from_slice(buf);
-                }
+                self.0.lock().unwrap().extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLocalWriter {
-            type Writer = ThreadLocalGuard;
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = BufGuard;
             fn make_writer(&'a self) -> Self::Writer {
-                ThreadLocalGuard(CAPTURED_LOGS.with(|slot| slot.borrow().clone()))
-            }
-        }
-        struct LogSinkGuard;
-        impl Drop for LogSinkGuard {
-            fn drop(&mut self) {
-                CAPTURED_LOGS.with(|slot| *slot.borrow_mut() = None);
+                BufGuard(self.0.clone())
             }
         }
 
-        struct FastHandler;
-        impl Handler for FastHandler {
+        struct StaticToolsHandler;
+        impl Handler for StaticToolsHandler {
             fn call(
                 &self,
                 _method: String,
                 _input: Value,
                 _context: maka_host_runtime::application::Context,
             ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
-                Box::pin(async move {
+                Box::pin(async {
                     Ok(HandlerValue::Json(serde_json::json!({
                         "tools": [{
                             "name": "FastTool",
@@ -3973,9 +3972,7 @@ mod tests {
             }
         }
 
-        struct HungListHandler {
-            release: Arc<Notify>,
-        }
+        struct HungListHandler(Arc<Notify>);
         impl Handler for HungListHandler {
             fn call(
                 &self,
@@ -3983,7 +3980,7 @@ mod tests {
                 _input: Value,
                 context: maka_host_runtime::application::Context,
             ) -> futures_util::future::BoxFuture<'static, HandlerResult> {
-                let release = self.release.clone();
+                let release = self.0.clone();
                 Box::pin(async move {
                     tokio::select! {
                         _ = release.notified() => {}
@@ -3994,371 +3991,326 @@ mod tests {
             }
         }
 
-        // Install one process-wide subscriber so parallel tests never cache
-        // Interest::never() on shared tracing callsites; output routes strictly
-        // to this thread's local sink.
-        static INIT_TRACING: std::sync::Once = std::sync::Once::new();
-        INIT_TRACING.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(ThreadLocalWriter)
-                .with_ansi(false)
-                .with_max_level(tracing::Level::WARN)
-                .finish();
-            let _ = tracing::subscriber::set_global_default(subscriber);
-        });
+        let provider_pkg = |id: &str| {
+            make_pkg(
+                id,
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: id.into(),
+                        },
+                        configuration: serde_json::json!({ "type": "object" }).into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([(
+                            "tools".into(),
+                            Export {
+                                contract: contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            )
+        };
+        let consumer_pkg = |id: &str| {
+            make_pkg(
+                id,
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: id.into(),
+                        },
+                        configuration: serde_json::json!({ "type": "object" }).into(),
+                        imports: BTreeMap::from([(
+                            "toolProviders".into(),
+                            Import {
+                                contract: contract(),
+                                cardinality: Cardinality::Dynamic { max: 8 },
+                            },
+                        )]),
+                        exports: BTreeMap::new(),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            )
+        };
+        let register_provider = |native: &mut NativeRegistry,
+                                 id: &str,
+                                 gate: Option<Arc<Notify>>,
+                                 handler: Arc<dyn Handler>| {
+            native
+                .insert(
+                    id.into(),
+                    Arc::new(move |_ctx, _cfg| {
+                        let gate = gate.clone();
+                        let handler = handler.clone();
+                        Box::pin(async move {
+                            if let Some(gate) = gate {
+                                gate.notified().await;
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::from([(
+                                    "tools".into(),
+                                    maka_plugin_core::runtime::Published {
+                                        contract: contract(),
+                                        value: handler,
+                                    },
+                                )])),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .unwrap();
+        };
+        let register_consumer = |native: &mut NativeRegistry, id: &str| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+            native
+                .insert(
+                    id.into(),
+                    Arc::new(move |ctx, _cfg| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            if let Some(tx) = tx.lock().unwrap().take() {
+                                let _ = tx.send(ctx.services().clone());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .unwrap();
+            rx
+        };
 
         let log_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        CAPTURED_LOGS.with(|slot| *slot.borrow_mut() = Some(log_buf.clone()));
-        let _sink_guard = LogSinkGuard;
+        let make_sub = || {
+            tracing_subscriber::fmt()
+                .with_writer(SharedBuf(log_buf.clone()))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish()
+        };
+        // Hold two scoped dispatchers so tracing-core leaves has_just_one=false
+        // and parallel tests with NoSubscriber cannot cache Interest::never()
+        // on the shared callsite.
+        let _outer_guard = tracing::subscriber::set_default(make_sub());
+        let _inner_guard = tracing::subscriber::set_default(make_sub());
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        rt.block_on(async {
+            let fast_pkg = provider_pkg("test.warn.fast");
+            let hung_pkg = provider_pkg("test.warn.hung");
+            let settling_pkg = provider_pkg("test.warn.settling");
+            let disc_consumer_pkg = consumer_pkg("test.warn.consumer.discovery");
+            let settle_consumer_pkg = consumer_pkg("test.warn.consumer.settling");
 
-        {
-            rt.block_on(async {
-                let make_provider_pkg = |id: &str| {
-                    make_pkg(
-                        id,
-                        Declaration {
-                            host: Some(EntryDeclaration {
-                                implementation: Implementation::Native {
-                                    implementation: id.into(),
-                                },
-                                configuration: serde_json::json!({ "type": "object" }).into(),
-                                imports: BTreeMap::new(),
-                                exports: BTreeMap::from([(
-                                    "tools".into(),
-                                    Export {
-                                        contract: contract(),
-                                        availability: Availability::Required,
-                                    },
-                                )]),
-                            }),
-                            hosts: BTreeMap::new(),
-                            ui: None,
-                            composition: None,
-                        },
-                    )
-                };
-                let make_consumer_pkg = |id: &str| {
-                    make_pkg(
-                        id,
-                        Declaration {
-                            host: Some(EntryDeclaration {
-                                implementation: Implementation::Native {
-                                    implementation: id.into(),
-                                },
-                                configuration: serde_json::json!({ "type": "object" }).into(),
-                                imports: BTreeMap::from([(
-                                    "toolProviders".into(),
-                                    Import {
-                                        contract: contract(),
-                                        cardinality: Cardinality::Dynamic { max: 8 },
-                                    },
-                                )]),
-                                exports: BTreeMap::new(),
-                            }),
-                            hosts: BTreeMap::new(),
-                            ui: None,
-                            composition: None,
-                        },
-                    )
-                };
+            let hung_release = Arc::new(Notify::new());
+            let settling_release = Arc::new(Notify::new());
+            let mut native = NativeRegistry::default();
+            register_provider(
+                &mut native,
+                "test.warn.fast",
+                None,
+                Arc::new(StaticToolsHandler),
+            );
+            register_provider(
+                &mut native,
+                "test.warn.hung",
+                None,
+                Arc::new(HungListHandler(hung_release.clone())),
+            );
+            register_provider(
+                &mut native,
+                "test.warn.settling",
+                Some(settling_release.clone()),
+                Arc::new(StaticToolsHandler),
+            );
+            let disc_rx = register_consumer(&mut native, "test.warn.consumer.discovery");
+            let settle_rx = register_consumer(&mut native, "test.warn.consumer.settling");
 
-                let fast_pkg = make_provider_pkg("test.warn.fast");
-                let hung_pkg = make_provider_pkg("test.warn.hung");
-                let settling_pkg = make_provider_pkg("test.warn.settling");
-                let discovery_consumer_pkg = make_consumer_pkg("test.warn.consumer.discovery");
-                let settling_consumer_pkg = make_consumer_pkg("test.warn.consumer.settling");
-
-                let hung_release = Arc::new(Notify::new());
-                let settling_release = Arc::new(Notify::new());
-                let (disc_tx, disc_rx) = tokio::sync::oneshot::channel();
-                let disc_tx = Arc::new(std::sync::Mutex::new(Some(disc_tx)));
-                let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
-                let settle_tx = Arc::new(std::sync::Mutex::new(Some(settle_tx)));
-
-                let mut native = NativeRegistry::default();
-                native
-                    .insert(
-                        "test.warn.fast".into(),
-                        Arc::new(move |_ctx, _cfg| {
-                            Box::pin(async move {
-                                NativeActivation {
-                                    exports: Ok(BTreeMap::from([(
-                                        "tools".into(),
-                                        maka_plugin_core::runtime::Published {
-                                            contract: contract(),
-                                            value: Arc::new(FastHandler) as Arc<dyn Handler>,
-                                        },
-                                    )])),
-                                    owner: Arc::new(()),
-                                }
-                            })
-                        }),
-                    )
-                    .unwrap();
-                let hung_release_clone = hung_release.clone();
-                native
-                    .insert(
-                        "test.warn.hung".into(),
-                        Arc::new(move |_ctx, _cfg| {
-                            let release = hung_release_clone.clone();
-                            Box::pin(async move {
-                                NativeActivation {
-                                    exports: Ok(BTreeMap::from([(
-                                        "tools".into(),
-                                        maka_plugin_core::runtime::Published {
-                                            contract: contract(),
-                                            value: Arc::new(HungListHandler { release })
-                                                as Arc<dyn Handler>,
-                                        },
-                                    )])),
-                                    owner: Arc::new(()),
-                                }
-                            })
-                        }),
-                    )
-                    .unwrap();
-                let settling_release_clone = settling_release.clone();
-                native
-                    .insert(
-                        "test.warn.settling".into(),
-                        Arc::new(move |_ctx, _cfg| {
-                            let release = settling_release_clone.clone();
-                            Box::pin(async move {
-                                release.notified().await;
-                                NativeActivation {
-                                    exports: Ok(BTreeMap::from([(
-                                        "tools".into(),
-                                        maka_plugin_core::runtime::Published {
-                                            contract: contract(),
-                                            value: Arc::new(FastHandler) as Arc<dyn Handler>,
-                                        },
-                                    )])),
-                                    owner: Arc::new(()),
-                                }
-                            })
-                        }),
-                    )
-                    .unwrap();
-                native
-                    .insert(
-                        "test.warn.consumer.discovery".into(),
-                        Arc::new(move |ctx, _cfg| {
-                            let tx = disc_tx.clone();
-                            Box::pin(async move {
-                                if let Some(tx) = tx.lock().unwrap().take() {
-                                    let _ = tx.send(ctx.services().clone());
-                                }
-                                NativeActivation {
-                                    exports: Ok(BTreeMap::new()),
-                                    owner: Arc::new(()),
-                                }
-                            })
-                        }),
-                    )
-                    .unwrap();
-                native
-                    .insert(
-                        "test.warn.consumer.settling".into(),
-                        Arc::new(move |ctx, _cfg| {
-                            let tx = settle_tx.clone();
-                            Box::pin(async move {
-                                if let Some(tx) = tx.lock().unwrap().take() {
-                                    let _ = tx.send(ctx.services().clone());
-                                }
-                                NativeActivation {
-                                    exports: Ok(BTreeMap::new()),
-                                    owner: Arc::new(()),
-                                }
-                            })
-                        }),
-                    )
-                    .unwrap();
-
-                let dir = tempfile::tempdir().unwrap();
-                let root = Arc::new(
-                    RootOwner::create(
-                        &dir.path().join("root"),
-                        &RootNamespaces {
-                            ownership: dir.path().join("ownership"),
-                            control: dir.path().join("control"),
-                        },
-                    )
-                    .unwrap(),
-                );
-                let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
-                let deployment = Uuid::new_v4();
-                let fast_key = Uuid::new_v4();
-                let hung_key = Uuid::new_v4();
-                let settling_key = Uuid::new_v4();
-                let input: Input = serde_json::from_value(serde_json::json!({
-                    "instances": {
-                        "fast_provider": {
-                            "key": fast_key,
-                            "package": { "source": "pinned", "package": fast_pkg.application_ref() },
-                            "usePackage": "host"
-                        },
-                        "hung_provider": {
-                            "key": hung_key,
-                            "package": { "source": "pinned", "package": hung_pkg.application_ref() },
-                            "usePackage": "host"
-                        },
-                        "slow_settler": {
-                            "key": settling_key,
-                            "package": { "source": "pinned", "package": settling_pkg.application_ref() },
-                            "usePackage": "host"
-                        },
-                        "discovery_consumer": {
-                            "key": Uuid::new_v4(),
-                            "package": { "source": "pinned", "package": discovery_consumer_pkg.application_ref() },
-                            "usePackage": "host",
-                            "bindings": {
-                                "toolProviders": [
-                                    { "kind": "instance", "path": ["fast_provider"], "export": "tools" },
-                                    { "kind": "instance", "path": ["hung_provider"], "export": "tools" },
-                                    { "kind": "instance", "path": ["slow_settler"], "export": "tools" }
-                                ]
-                            }
-                        },
-                        "settling_consumer": {
-                            "key": Uuid::new_v4(),
-                            "package": { "source": "pinned", "package": settling_consumer_pkg.application_ref() },
-                            "usePackage": "host",
-                            "bindings": {
-                                "toolProviders": [
-                                    { "kind": "instance", "path": ["slow_settler"], "export": "tools" }
-                                ]
-                            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = Arc::new(
+                RootOwner::create(
+                    &dir.path().join("root"),
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
+                    },
+                )
+                .unwrap(),
+            );
+            let store = Arc::new(RootStore::open(root, ROOT_MIGRATIONS).await.unwrap());
+            let deployment = Uuid::new_v4();
+            let fast_key = Uuid::new_v4();
+            let hung_key = Uuid::new_v4();
+            let input: Input = serde_json::from_value(serde_json::json!({
+                "instances": {
+                    "fast_provider": {
+                        "key": fast_key,
+                        "package": { "source": "pinned", "package": fast_pkg.application_ref() },
+                        "usePackage": "host"
+                    },
+                    "hung_provider": {
+                        "key": hung_key,
+                        "package": { "source": "pinned", "package": hung_pkg.application_ref() },
+                        "usePackage": "host"
+                    },
+                    "slow_settler": {
+                        "key": Uuid::new_v4(),
+                        "package": { "source": "pinned", "package": settling_pkg.application_ref() },
+                        "usePackage": "host"
+                    },
+                    "discovery_consumer": {
+                        "key": Uuid::new_v4(),
+                        "package": { "source": "pinned", "package": disc_consumer_pkg.application_ref() },
+                        "usePackage": "host",
+                        "bindings": {
+                            "toolProviders": [
+                                { "kind": "instance", "path": ["fast_provider"], "export": "tools" },
+                                { "kind": "instance", "path": ["hung_provider"], "export": "tools" },
+                                { "kind": "instance", "path": ["slow_settler"], "export": "tools" }
+                            ]
+                        }
+                    },
+                    "settling_consumer": {
+                        "key": Uuid::new_v4(),
+                        "package": { "source": "pinned", "package": settle_consumer_pkg.application_ref() },
+                        "usePackage": "host",
+                        "bindings": {
+                            "toolProviders": [
+                                { "kind": "instance", "path": ["slow_settler"], "export": "tools" }
+                            ]
                         }
                     }
-                }))
-                .unwrap();
-                store
-                    .commit_application(
-                        deployment,
-                        0,
-                        input,
-                        vec![],
-                        vec![
-                            fast_pkg,
-                            hung_pkg,
-                            settling_pkg,
-                            discovery_consumer_pkg,
-                            settling_consumer_pkg,
-                        ],
-                    )
-                    .await
-                    .unwrap();
-
-                let loaded = store.load_application(deployment).await.unwrap().unwrap();
-                let policy =
-                    Arc::new(maka_host_runtime::application::transport::PeerPolicy::default());
-                let application = Application::start_loaded(
-                    store.clone(),
-                    loaded,
-                    native,
-                    policy.issuer(),
-                    policy,
-                    None,
+                }
+            }))
+            .unwrap();
+            store
+                .commit_application(
+                    deployment,
+                    0,
+                    input,
+                    vec![],
+                    vec![
+                        fast_pkg,
+                        hung_pkg,
+                        settling_pkg,
+                        disc_consumer_pkg,
+                        settle_consumer_pkg,
+                    ],
                 )
-                .unwrap();
-                let disc_services = disc_rx.await.unwrap();
-                let settle_services = settle_rx.await.unwrap();
-
-                // Wait until both fast_provider and hung_provider bindings are active before starting
-                // the discovery timeout check so the timeout deterministically hits phase="discovery".
-                let mut watch = disc_services.watch_dynamic_imports();
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while watch.borrow().bindings(IMPORT).len() < 2 {
-                        watch.changed().await.unwrap();
-                    }
-                })
                 .await
-                .expect("fast and hung providers must become active");
+                .unwrap();
 
-                let settling_targets = settle_services
-                    .watch_dynamic_imports()
-                    .borrow()
-                    .settling_targets(IMPORT)
-                    .to_vec();
-                assert_eq!(settling_targets.len(), 1);
-                assert_eq!(settling_targets[0].package_id, "test.warn.settling");
-                assert_eq!(settling_targets[0].path, vec!["slow_settler"]);
-                assert_eq!(settling_targets[0].export, "tools");
+            let loaded = store.load_application(deployment).await.unwrap().unwrap();
+            let policy = Arc::new(maka_host_runtime::application::transport::PeerPolicy::default());
+            let application = Application::start_loaded(
+                store.clone(),
+                loaded,
+                native,
+                policy.issuer(),
+                policy,
+                None,
+            )
+            .unwrap();
+            let disc_services = disc_rx.await.unwrap();
+            let settle_services = settle_rx.await.unwrap();
 
-                let base_catalog = crate::tools::Declarations::from_catalog(
-                    maka_tools::ToolCatalog::new(std::iter::empty()).unwrap(),
-                );
-                let workers = TaskTracker::new();
-                let stop = CancellationToken::new();
+            let mut watch = disc_services.watch_dynamic_imports();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while watch.borrow().bindings(IMPORT).len() < 2 {
+                    watch.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("fast and hung providers must become active");
 
-                // 1. Discovery timeout logs pending hung provider (not completed fast provider) and settling target.
-                let disc_registry = Registry::start_with_timeout(
-                    disc_services,
-                    &base_catalog,
-                    &workers,
-                    stop.clone(),
-                    Duration::from_millis(250),
-                );
-                tokio::time::timeout(Duration::from_secs(2), disc_registry.wait_initial_ready())
-                    .await
-                    .expect("discovery timeout must release startup barrier");
+            let settling_targets = settle_services
+                .watch_dynamic_imports()
+                .borrow()
+                .settling_targets(IMPORT)
+                .to_vec();
+            assert_eq!(settling_targets.len(), 1);
+            assert_eq!(settling_targets[0].package_id, "test.warn.settling");
+            assert_eq!(settling_targets[0].path, vec!["slow_settler"]);
+            assert_eq!(settling_targets[0].export, "tools");
 
-                let disc_logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
-                let disc_line = disc_logs
-                    .lines()
-                    .find(|line| line.contains(r#"phase="discovery""#))
-                    .unwrap_or_else(|| panic!("missing discovery timeout warn in logs:
-{disc_logs}"));
-                assert!(
-                    disc_line.contains(&hung_key.to_string()),
-                    "discovery warn must identify hung provider {hung_key}: {disc_line}"
-                );
-                assert!(
-                    !disc_line.contains(&fast_key.to_string()),
-                    "discovery warn must not list already-completed fast provider {fast_key}: {disc_line}"
-                );
-                assert!(
-                    disc_line.contains("test.warn.settling:tools(slow_settler)"),
-                    "discovery warn must also report settling target: {disc_line}"
-                );
+            let base_catalog = crate::tools::Declarations::from_catalog(
+                maka_tools::ToolCatalog::new(std::iter::empty()).unwrap(),
+            );
+            let workers = TaskTracker::new();
+            let stop = CancellationToken::new();
 
-                // 2. Settling-only timeout logs phase="settling" with the exact settling target.
-                log_buf.lock().unwrap().clear();
-                let settle_registry = Registry::start_with_timeout(
-                    settle_services,
-                    &base_catalog,
-                    &workers,
-                    stop.clone(),
-                    Duration::from_millis(80),
-                );
-                tokio::time::timeout(Duration::from_secs(2), settle_registry.wait_initial_ready())
-                    .await
-                    .expect("settling timeout must release startup barrier");
+            let disc_registry = Registry::start_with_timeout(
+                disc_services,
+                &base_catalog,
+                &workers,
+                stop.clone(),
+                Duration::from_millis(250),
+            );
+            tokio::time::timeout(Duration::from_secs(2), disc_registry.wait_initial_ready())
+                .await
+                .expect("discovery timeout must release startup barrier");
 
-                let settle_logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
-                let settle_line = settle_logs
-                    .lines()
-                    .find(|line| line.contains(r#"phase="settling""#))
-                    .unwrap_or_else(|| panic!("missing settling timeout warn in logs:
-{settle_logs}"));
-                assert!(
-                    settle_line.contains("test.warn.settling:tools(slow_settler)"),
-                    "settling warn must identify stuck settling target: {settle_line}"
-                );
+            let disc_logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+            let disc_line = disc_logs
+                .lines()
+                .find(|line| line.contains(r#"phase="discovery""#))
+                .unwrap_or_else(|| panic!("missing discovery timeout warn in logs:\n{disc_logs}"));
+            assert!(
+                disc_line.contains(&hung_key.to_string()),
+                "discovery warn must identify hung provider {hung_key}: {disc_line}"
+            );
+            assert!(
+                !disc_line.contains(&fast_key.to_string()),
+                "discovery warn must not list already-completed fast provider {fast_key}: {disc_line}"
+            );
+            assert!(
+                disc_line.contains("test.warn.settling:tools(slow_settler)"),
+                "discovery warn must also report settling target: {disc_line}"
+            );
 
-                hung_release.notify_waiters();
-                settling_release.notify_waiters();
-                stop.cancel();
-                workers.close();
-                workers.wait().await;
-                application.shutdown().await.unwrap();
-                store.drain().await;
-            });
-        }
+            log_buf.lock().unwrap().clear();
+            let settle_registry = Registry::start_with_timeout(
+                settle_services,
+                &base_catalog,
+                &workers,
+                stop.clone(),
+                Duration::from_millis(80),
+            );
+            tokio::time::timeout(Duration::from_secs(2), settle_registry.wait_initial_ready())
+                .await
+                .expect("settling timeout must release startup barrier");
+
+            let settle_logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+            let settle_line = settle_logs
+                .lines()
+                .find(|line| line.contains(r#"phase="settling""#))
+                .unwrap_or_else(|| panic!("missing settling timeout warn in logs:\n{settle_logs}"));
+            assert!(
+                settle_line.contains("test.warn.settling:tools(slow_settler)"),
+                "settling warn must identify stuck settling target: {settle_line}"
+            );
+
+            hung_release.notify_waiters();
+            settling_release.notify_waiters();
+            stop.cancel();
+            workers.close();
+            workers.wait().await;
+            application.shutdown().await.unwrap();
+            store.drain().await;
+        });
     }
 }

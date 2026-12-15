@@ -265,7 +265,6 @@ async fn cold_start_warm_skip_and_incremental_single_run_catch_up() {
     let fx = Fixture::open().await;
     let data = fx.root.data_writer().unwrap();
 
-    // Admit runs across two sessions; run1 fails (emits a diagnostic), run2 completes cleanly.
     let (run1, head1, claim1) = fx.admit_at("sess-a", 1_700_000_000_000).await;
     let head1 = fx
         .terminate(&claim1, head1, Terminal::Failed, 1_700_000_000_100)
@@ -278,11 +277,9 @@ async fn cold_start_warm_skip_and_incremental_single_run_catch_up() {
         .await;
     assert_eq!(head2.revision, 2);
 
-    // Before cold start ensure_diagnostics, neither run has a coverage row yet.
     assert_eq!(data.query(ReadCoverage(run1)).await.unwrap(), None);
     assert_eq!(data.query(ReadCoverage(run2)).await.unwrap(), None);
 
-    // 1. First cold start backfills all uncovered runs.
     fx.store.ensure_diagnostics(fx.owner.clone()).await.unwrap();
     let cov1_initial = data.query(ReadCoverage(run1)).await.unwrap().unwrap();
     let cov2_initial = data.query(ReadCoverage(run2)).await.unwrap().unwrap();
@@ -305,7 +302,6 @@ async fn cold_start_warm_skip_and_incremental_single_run_catch_up() {
         }
     ));
 
-    // 2. Second cold start with unchanged revisions must strictly skip covered runs without writing.
     let mut changes = data.subscribe_changes().unwrap();
     let _ = changes.borrow_and_update();
     fx.store.ensure_diagnostics(fx.owner.clone()).await.unwrap();
@@ -326,7 +322,6 @@ async fn cold_start_warm_skip_and_incremental_single_run_catch_up() {
         diag1_rowids
     );
 
-    // 3. Admit run3 in sess-a, cover it at revision 1, then advance ONLY run3 to revision 2.
     let (run3, head3, claim3) = fx.admit_at("sess-a", 1_700_000_000_400).await;
     fx.store.ensure_diagnostics(fx.owner.clone()).await.unwrap();
     let cov3_rev1 = data.query(ReadCoverage(run3)).await.unwrap().unwrap();
@@ -343,7 +338,6 @@ async fn cold_start_warm_skip_and_incremental_single_run_catch_up() {
     let cov3_rev2 = data.query(ReadCoverage(run3)).await.unwrap().unwrap();
     assert_eq!(cov3_rev2.revision, 2);
     assert!(cov3_rev2.sequence > cov3_rev1.sequence);
-    // Sibling run1 in the SAME session and run2 in another session must stay untouched.
     assert_eq!(
         data.query(ReadCoverage(run1)).await.unwrap(),
         Some(cov1_before_advance)
@@ -367,7 +361,6 @@ async fn cold_start_warm_skip_and_incremental_single_run_catch_up() {
         }
     ));
 
-    // 4. Add a brand-new uncovered run4 in sess-a and verify only run4 is indexed.
     let cov3_before_run4 = data.query(ReadCoverage(run3)).await.unwrap().unwrap();
     let (run4, head4, claim4) = fx.admit_at("sess-a", 1_700_000_000_600).await;
     let _ = fx
@@ -397,7 +390,6 @@ async fn recovers_missing_or_stale_headers_and_fails_closed_on_corrupt_coverage(
     let fx = Fixture::open().await;
     let data = fx.root.data_writer().unwrap();
 
-    // Missing agent_runs header (e.g. upgraded DB without header row).
     let (run_missing_hdr, head1, claim1) = fx.admit_at("sess-missing-hdr", 1_700_000_001_000).await;
     let _ = fx
         .terminate(&claim1, head1, Terminal::Failed, 1_700_000_001_100)
@@ -408,7 +400,6 @@ async fn recovers_missing_or_stale_headers_and_fails_closed_on_corrupt_coverage(
     .await
     .unwrap();
 
-    // Stale agent_runs.schema_version.
     let (run_stale_hdr, head2, claim2) = fx.admit_at("sess-stale-hdr", 1_700_000_001_200).await;
     let _ = fx
         .terminate(&claim2, head2, Terminal::Cancelled, 1_700_000_001_300)
@@ -437,8 +428,6 @@ async fn recovers_missing_or_stale_headers_and_fails_closed_on_corrupt_coverage(
         2
     );
 
-    // Corrupt lagging coverage (sequence belongs to another run's fact) alongside an uncovered run:
-    // ensure_diagnostics must reject before mutating the uncovered sibling session.
     let (run_corrupt, head3, claim3) = fx.admit_at("sess-corrupt", 1_700_000_001_400).await;
     let _ = fx
         .terminate(&claim3, head3, Terminal::Completed, 1_700_000_001_500)
@@ -473,4 +462,45 @@ async fn recovers_missing_or_stale_headers_and_fails_closed_on_corrupt_coverage(
     );
 
     fx.root.drain().await;
+}
+
+#[tokio::test]
+async fn fails_closed_when_run_header_revision_is_non_positive_or_lags_facts_tail() {
+    for (label, corrupt_revision) in [("non_positive", 0i64), ("lagging", 1i64)] {
+        let fx = Fixture::open().await;
+        let data = fx.root.data_writer().unwrap();
+
+        let (run_bad_hdr, head1, claim1) = fx
+            .admit_at(&format!("sess-bad-hdr-{label}"), 1_700_000_002_000)
+            .await;
+        let _ = fx
+            .terminate(&claim1, head1, Terminal::Failed, 1_700_000_002_100)
+            .await;
+        let (run_uncovered, _, _) = fx
+            .admit_at(&format!("sess-sibling-{label}"), 1_700_000_002_200)
+            .await;
+
+        data.write(ExecSql(format!(
+            "UPDATE agent_runs SET revision = {corrupt_revision} WHERE run = '{run_bad_hdr}';"
+        )))
+        .await
+        .unwrap();
+
+        let err = fx
+            .store
+            .ensure_diagnostics(fx.owner.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid canonical run header"),
+            "{label}: unexpected error: {err}"
+        );
+        assert_eq!(
+            data.query(ReadCoverage(run_uncovered)).await.unwrap(),
+            None,
+            "{label}: corrupt header must fail before mutating other sessions"
+        );
+
+        fx.root.drain().await;
+    }
 }
