@@ -99,7 +99,7 @@ export function attachmentPickerItems(composer: AttachmentComposer): MenuButtonI
   return items;
 }
 
-function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {
+export function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {
   return (
     <Icon
       name={

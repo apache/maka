@@ -105,7 +105,7 @@ impl ExternalEffect {
     /// Whether this effect still has an unsettled execution or unconfirmed
     /// cleanup that blocks settlement or retirement.
     pub fn unsettled(&self) -> bool {
-        self.pending() && !self.ended_unknown()
+        self.admitted && self.pending() && !self.ended_unknown()
     }
 
     fn prepared(descriptor: &ContentRef) -> Self {

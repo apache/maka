@@ -21,6 +21,9 @@ mod consent;
 #[cfg(target_os = "ios")]
 pub(crate) mod dictation;
 mod operation;
+#[cfg(target_os = "ios")]
+pub(crate) mod preview;
+mod preview_stream;
 #[cfg(any(target_os = "ios", test))]
 mod wav;
 
@@ -237,14 +240,29 @@ struct ActiveHost {
     id: u64,
     info: Value,
     retired: CancellationToken,
-    subscriptions: BTreeMap<String, (u64, AbortHandle)>,
+    subscriptions: BTreeMap<String, Subscription>,
+}
+
+struct Subscription {
+    generation: u64,
+    task: AbortHandle,
+    stage: Option<Arc<SyncMutex<preview_stream::Stage>>>,
+}
+
+impl Subscription {
+    fn abort(&self) {
+        if let Some(stage) = &self.stage {
+            stage.lock().unwrap().clear();
+        }
+        self.task.abort();
+    }
 }
 
 impl Drop for ActiveHost {
     fn drop(&mut self) {
         self.retired.cancel();
-        for (_, task) in self.subscriptions.values() {
-            task.abort();
+        for subscription in self.subscriptions.values() {
+            subscription.abort();
         }
     }
 }
@@ -1032,24 +1050,24 @@ impl Bridge {
                     generation,
                 } = decode(data)?;
                 let mut state = self.state.lock().await;
-                let task = state
+                let subscription = state
                     .connections
                     .get_mut(root_id.as_str())
                     .and_then(|host| {
                         if host
                             .subscriptions
                             .get(&subscription_id)
-                            .is_some_and(|(id, _)| *id == generation)
+                            .is_some_and(|sub| sub.generation == generation)
                         {
                             host.subscriptions.remove(&subscription_id)
                         } else {
                             None
                         }
                     });
-                if let Some((_, task)) = &task {
-                    task.abort();
+                if let Some(sub) = &subscription {
+                    sub.abort();
                 }
-                Ok(json!({"cancelled": task.is_some()}))
+                Ok(json!({"cancelled": subscription.is_some()}))
             }
             _ => unreachable!("registered iOS Host call"),
         }
@@ -2097,7 +2115,8 @@ impl Bridge {
             }
             Err(cause) => return Err(error(cause)),
         };
-        self.register_subscription(root, active, id, sender, subscription)
+        let stage = rpc.endpoint == "computer" && rpc.method == "watchStage";
+        self.register_subscription(root, active, id, sender, subscription, stage)
             .await
     }
 
@@ -2108,14 +2127,20 @@ impl Bridge {
         id: String,
         sender: HostSender,
         mut subscription: RemoteSubscription,
+        is_stage: bool,
     ) -> Result<SubscriptionSetup, String> {
         let mut state = self.state.lock().await;
         if sender.is_closed() {
             return Err("app closed during subscription setup".into());
         }
-        if state.current(root.as_str(), active).is_none() {
+        let Some(host) = state.current(root.as_str(), active) else {
             return Err("remote Host changed during subscription setup".into());
-        }
+        };
+        let stage = is_stage.then(|| {
+            let stage = preview_stream::Stage::new(host.retired.clone());
+            Arc::new(SyncMutex::new(stage))
+        });
+        let updates = stage.clone();
         let generation = state.next_generation();
         let (start, wait) = oneshot::channel::<()>();
         let bridge = self.clone();
@@ -2130,6 +2155,9 @@ impl Bridge {
                     loop {
                         match subscription.next().await {
                             Ok(Some(item)) => {
+                                if let Some(stage) = &updates {
+                                    stage.lock().unwrap().update(&item);
+                                }
                                 if !sender.send(
                                     "ios.subscriptionItem",
                                     json!({
@@ -2145,10 +2173,13 @@ impl Bridge {
                     }
                 } => outcome,
             };
+            if let Some(stage) = updates {
+                stage.lock().unwrap().clear();
+            }
             drop(subscription);
             let mut state = bridge.state.lock().await;
             if let Some(host) = state.connections.get_mut(host_root.as_str())
-                && host.subscriptions.get(&key).is_some_and(|(current, _)| *current == generation)
+                && host.subscriptions.get(&key).is_some_and(|sub| sub.generation == generation)
             {
                 host.subscriptions.remove(&key);
                 if let Some(outcome) = outcome {
@@ -2167,10 +2198,12 @@ impl Bridge {
             .connections
             .get_mut(root.as_str())
             .expect("matched active Host");
-        if let Some((_, replaced)) = host
-            .subscriptions
-            .insert(id.clone(), (generation, task.abort_handle()))
-        {
+        let subscription = Subscription {
+            generation,
+            task: task.abort_handle(),
+            stage,
+        };
+        if let Some(replaced) = host.subscriptions.insert(id.clone(), subscription) {
             replaced.abort();
         }
         Ok(SubscriptionSetup::Opened(root, id, generation, start))

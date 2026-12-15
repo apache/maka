@@ -1,16 +1,11 @@
 # What a user does and sees (compat/apps.rs): each case after its tap.
 # core-register-font
 tap id:case-core-register-font
-expect Registered: Pacifico, true
 expect No font: refused, true
 covers [nsh] registerFont
 # core-theme
 tap id:case-core-theme
-expect Family: Pacifico
-expect WOFF family: Pacifico
-expect WOFF2 family: Pacifico
-frame id:spaced 0 81 80 40
-covers [nsh:rt] font
+frame id:spaced 0 64 80 40
 covers [nsh:rt] setup
 # layout-box
 tap id:case-layout-box

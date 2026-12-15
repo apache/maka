@@ -107,6 +107,11 @@ static MIGRATIONS: &[Migration] = &[
         "channel attachments",
         include_str!("../migrations/0013_channel_attachments.sql"),
     ),
+    Migration::sql(
+        14,
+        "channel outbox recipient sequence index",
+        include_str!("../migrations/0014_channel_outbox_recipient_seq.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

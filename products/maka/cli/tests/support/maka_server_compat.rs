@@ -787,7 +787,17 @@ pub(super) async fn verify_live(
             let directory = client.directory(ADMIN).await.unwrap();
             let host = &directory.hosts[0];
             if host.online && host.relay_urls == health.relay_urls {
-                assert_eq!(host.capabilities, ["native-peer"]);
+                assert_eq!(
+                    host.capabilities,
+                    [
+                        "native-peer".to_owned(),
+                        format!(
+                            "maka-version:{}",
+                            maka_updater::BuildInfo::current().version
+                        ),
+                        format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+                    ]
+                );
                 assert!(directory.directory_revision > fixture.revision);
                 if let Some(url) = &fixture.alternate_url {
                     let data = tokio::fs::read(dirs.root.join("maka-server.json"))

@@ -30,7 +30,7 @@ import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbenc
 import type { Host, Output } from './host';
 import { Icon } from './Icon';
 import { delayed } from './delayed';
-import { LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
+import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { InteractionAction } from './InteractionComposer';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { tr } from './locale';
@@ -759,6 +759,7 @@ export function RoomWorkingFooter(props: {
             }}
           </Each>
         </View>
+        <AgentLoader state={() => 'working'} size={16} surface={() => C.panel} />
         <ShimmerText text={summary()} style={captionTextStyle} />
       </View>
     </If>

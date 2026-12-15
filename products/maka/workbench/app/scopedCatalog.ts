@@ -25,8 +25,8 @@ import type {
   AgentSessionListScope,
   AgentSessionPage,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Host } from './host';
 import { assembleChildren } from './botTranscriptCore';
+import type { Host } from './host';
 import { isObservationCancelled } from './text';
 
 export type ScopedCatalogOptions = {
@@ -34,6 +34,37 @@ export type ScopedCatalogOptions = {
   filter?: AgentSessionFilter;
   rootsOnly?: boolean;
 };
+
+/** One-shot read of every page in a catalog scope (used for on-demand actions like sibling stepping). */
+export async function loadScopedCatalog(
+  host: Pick<Host, 'query'>,
+  scope: AgentSessionListScope,
+  options?: ScopedCatalogOptions,
+): Promise<AgentSession[]> {
+  const filter = options?.filter ?? 'all';
+  const rootsOnly = options?.rootsOnly;
+  const first = await host.query('agent', 'list', {
+    ...(options?.kind && { kind: options.kind }),
+    filter,
+    includeArchived: false,
+    ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+    scope,
+    position: { kind: 'start' },
+  });
+  return assembleChildren<AgentSession, AgentSessionPage>(first, (previous) =>
+    host.query('agent', 'list', {
+      ...(options?.kind && { kind: options.kind }),
+      filter,
+      includeArchived: false,
+      ...(rootsOnly !== undefined ? { rootsOnly } : {}),
+      scope,
+      position: {
+        kind: 'after',
+        cursor: previous.after!,
+      },
+    }),
+  );
+}
 
 /**
  * The conversations of one catalog scope, kept current by the Host's catalog stream: the
@@ -47,11 +78,13 @@ export function createScopedCatalog(
   const filter = options?.filter ?? 'all';
   const rootsOnly = options?.rootsOnly;
   const children = signal<readonly AgentSession[]>([]);
+  const totalCount = signal<number | null>(null);
   const ready = signal(false);
   let shown = '';
   effect(() => {
     const scope = scoped();
     ready.set(false);
+    totalCount.set(null);
     if (!scope) {
       if (shown !== '') {
         shown = '';
@@ -101,7 +134,6 @@ export function createScopedCatalog(
                       scope,
                       position: {
                         kind: 'after',
-                        revision: previous.revision,
                         cursor: previous.after!,
                       },
                     }),
@@ -115,6 +147,7 @@ export function createScopedCatalog(
                       shown = key;
                       children.set(rows);
                     }
+                    totalCount.set(page.totalCount ?? null);
                     ready.set(true);
                   });
                 }
@@ -142,9 +175,12 @@ export function createScopedCatalog(
         }
       }
     })().catch(() => {
-      if (!stopped && shown !== '') {
-        shown = '';
-        children.set([]);
+      if (!stopped) {
+        totalCount.set(null);
+        if (shown !== '') {
+          shown = '';
+          children.set([]);
+        }
       }
     });
     cleanup(() => {
@@ -154,5 +190,8 @@ export function createScopedCatalog(
       if (open) void open.close().catch(() => {});
     });
   });
-  return Object.assign(() => children(), { ready: () => ready() });
+  return Object.assign(() => children(), {
+    ready: () => ready(),
+    totalCount: () => totalCount(),
+  });
 }

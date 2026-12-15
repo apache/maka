@@ -259,12 +259,15 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             .collect();
         names.sort_unstable();
         assert_eq!(names, ["Alpha", "Beta"]);
-        assert!(
-            directory
-                .hosts
-                .iter()
-                .all(|host| host.online && host.capabilities == ["native-peer"])
-        );
+        let expected_capabilities = [
+                "native-peer".to_owned(),
+                format!("maka-version:{}", maka_updater::BuildInfo::current().version),
+                format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+            ];
+        for host in &directory.hosts {
+            assert!(host.online);
+            assert_eq!(host.capabilities, expected_capabilities);
+        }
         for join in [joined_a, joined_b] {
             assert!(
                 directory

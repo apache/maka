@@ -52,6 +52,7 @@ import type { TerminalModel } from './terminalState';
 import { terminalStatus } from './terminalState';
 import { createTerminalFollow } from './terminalFollow';
 import { Icon } from './Icon';
+import { StreamText } from './StreamText';
 import { tr } from './locale';
 import {
   C,
@@ -703,9 +704,12 @@ export function Terminal(props: { model: TerminalModel }) {
           </If>
           <If when={model.entry().result.mode === 'pipes'}>
             <Scroll style={{ flex: 1 }}>
-              <Text style={[{ ...codeTextStyle, color: SURFACE.text }, { userSelect: 'text' }]}>
-                {pipes()}
-              </Text>
+              <StreamText
+                text={pipes}
+                active={() => model.running()}
+                color={() => SURFACE.text}
+                style={{ ...codeTextStyle, userSelect: 'text' }}
+              />
             </Scroll>
           </If>
           <If

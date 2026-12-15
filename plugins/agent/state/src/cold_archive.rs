@@ -671,9 +671,9 @@ fn session_is_eligible_for_freeze(
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND (a.pending=1 OR a.cleanup_pending=1)))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_approvals a WHERE a.run=r.run AND a.pending=1))
-                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1))
+                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1 AND NOT (json_extract(b.body,'$.reason.kind')='external_effect_unknown' AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=b.run AND e.task=json_extract(b.body,'$.reason.task') AND e.operation=json_extract(b.body,'$.reason.operation') AND json_extract(e.body,'$.admitted')=0))))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))
-                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1))
+                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1 AND json_extract(e.body,'$.admitted')=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_steering s WHERE s.run=r.run AND s.admitted_fact IS NULL))
                 OR EXISTS(SELECT 1 FROM agent_cells cell WHERE cell.session=?1 AND cell.pending=1)
                 OR EXISTS(SELECT 1 FROM agent_cell_notifications n WHERE n.session=?1 AND n.consumed_step IS NULL)
@@ -1466,6 +1466,101 @@ fn commit_freeze_in_tx(
     })
 }
 
+/// Recompute `agent_catalog_sessions.activity_at` for sessions already frozen
+/// in `agent_session_archives` during v100 migration, where hot history markers
+/// and snapshot adoptions live inside the compressed archive payload.
+pub fn backfill_archived_catalog_activity(c: &Connection) -> Result<(), StoreError> {
+    let namespace_ids: Vec<i64> = {
+        let mut stmt = c.prepare_cached(
+            "SELECT namespace_id FROM agent_session_archives ORDER BY namespace_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row.get(0)?);
+        }
+        out
+    };
+    for ns_id in namespace_ids {
+        let (owner, session, payload): (String, String, Vec<u8>) = c
+            .prepare_cached(
+                "SELECT owner, session, payload FROM agent_session_archives WHERE namespace_id = ?1",
+            )?
+            .query_row([ns_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let decoded = decode_archive(&payload)?;
+        drop(payload);
+        let Some(marker) = decoded
+            .meta
+            .history
+            .iter()
+            .filter(|row| row.historical == 1)
+            .max_by_key(|row| row.sequence)
+        else {
+            continue;
+        };
+        let cutoff = marker.sequence;
+        let snapshot_id = decoded
+            .meta
+            .snapshot_adoptions
+            .iter()
+            .find(|row| row.run == marker.run)
+            .map(|row| row.snapshot.as_str());
+        let admitted_at: i64 = c
+            .prepare_cached(
+                "SELECT COALESCE((
+                     SELECT m.at
+                     FROM agent_catalog_runs admitted
+                     JOIN agent_catalog_messages m
+                       ON m.owner = admitted.owner
+                      AND m.session = admitted.session
+                      AND m.sequence = admitted.admission_sequence
+                     WHERE admitted.owner = ?1
+                       AND admitted.session = ?2
+                       AND admitted.admission_sequence > ?3
+                     ORDER BY admitted.admission_sequence DESC
+                     LIMIT 1
+                 ), 0)",
+            )?
+            .query_row(params![&owner, &session, cutoff], |r| r.get(0))?;
+        let room_at: i64 = c
+            .prepare_cached(
+                "SELECT COALESCE((
+                     SELECT m.at
+                     FROM agent_room_messages m
+                     WHERE m.owner = ?1
+                       AND m.session = ?2
+                       AND EXISTS(
+                           SELECT 1 FROM agent_rooms r
+                           WHERE r.owner = ?1 AND r.session = ?2
+                       )
+                     ORDER BY m.sequence DESC
+                     LIMIT 1
+                 ), 0)",
+            )?
+            .query_row(params![&owner, &session], |r| r.get(0))?;
+        let snapshot_at: i64 = if let Some(snapshot) = snapshot_id {
+            c.prepare_cached(
+                "SELECT COALESCE((
+                     SELECT CAST(json_extract(summary_json, '$.summary.updatedAt') AS INTEGER)
+                     FROM agent_history_snapshot_catalog
+                     WHERE snapshot = ?1
+                 ), 0)",
+            )?
+            .query_row([snapshot], |r| r.get(0))?
+        } else {
+            0
+        };
+        let activity_at = admitted_at.max(room_at).max(snapshot_at);
+        c.prepare_cached(
+            "INSERT INTO agent_catalog_sessions(owner, session, last_sequence, terminal_sequence, activity_at)
+             VALUES(?1, ?2, 0, 0, ?3)
+             ON CONFLICT(owner, session) DO UPDATE SET activity_at = excluded.activity_at",
+        )?
+        .execute(params![&owner, &session, activity_at])?;
+    }
+    Ok(())
+}
+
 pub fn freeze_session_sync(
     c: &Connection,
     owner_json: &str,
@@ -1860,6 +1955,15 @@ fn restore_decoded_in_tx(
 
     c.prepare_cached("DELETE FROM agent_session_archives WHERE namespace_id=?1")?
         .execute([ns_id])?;
+    if let Some((owner_json, session)) = c
+        .prepare_cached("SELECT owner, session FROM agent_namespaces WHERE id=?1")?
+        .query_row([ns_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+    {
+        crate::session_catalog::refresh_activity_at(c, &owner_json, &session)?;
+    }
     Ok(())
 }
 

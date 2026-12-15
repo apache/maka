@@ -32,6 +32,10 @@ on:
         description: "Optional short note appended to the pre-release description"
         type: string
         required: false
+      notes_zh_cn:
+        description: "Optional Simplified Chinese (zh-CN) release highlights"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -133,6 +137,9 @@ jobs:
         with:
           node-version: "26"
           package-manager-cache: false
+
+      - name: Install JavaScript build dependencies
+        run: npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
 
       - name: Install Rust and iOS target
         run: |
@@ -362,6 +369,7 @@ jobs:
           COMMIT: ${{ needs.prepare.outputs.commit }}
           BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
           NIGHTLY_NOTES: ${{ inputs.notes }}
+          NIGHTLY_NOTES_ZH_CN: ${{ inputs.notes_zh_cn }}
           NPM_PUBLISHED: ${{ needs.publish-npm.result == 'success' }}
         run: |
           args=(
@@ -377,6 +385,9 @@ jobs:
           )
           if [[ -n "$NIGHTLY_NOTES" ]]; then
             args+=(--notes-env NIGHTLY_NOTES)
+          fi
+          if [[ -n "$NIGHTLY_NOTES_ZH_CN" ]]; then
+            args+=(--notes-zh-cn-env NIGHTLY_NOTES_ZH_CN)
           fi
           if [[ -s auto-notes.md ]]; then
             args+=(--notes-file auto-notes.md)
