@@ -111,6 +111,7 @@ export function MessageCopy(props: {
   sessionId: string;
   through(): number;
   menu?: MessageMenu;
+  textOverride?: () => string | null;
 }) {
   const host = useHost();
   const busy = signal(false);
@@ -147,7 +148,11 @@ export function MessageCopy(props: {
     if (original === null || !owns(original) || busy()) return;
     busy.set(true);
     try {
-      const content = await readOriginal(host, original, () => owns(original));
+      const override = props.textOverride?.();
+      const content =
+        override && override.trim().length > 0
+          ? override
+          : await readOriginal(host, original, () => owns(original));
       if (content === null) return;
       await writeClipboardText(content);
       if (owns(original)) {

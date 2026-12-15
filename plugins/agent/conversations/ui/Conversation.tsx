@@ -248,9 +248,11 @@ import {
   createScopedCatalog,
   loadScopedCatalog,
 } from '../../../../products/maka/workbench/app/scopedCatalog';
-import type {
-  BotChoiceRespondInput,
-  BotChoiceRespondResultLike,
+import {
+  formatBotChoiceLandmarkLabel,
+  formatBotChoiceUserDisplayText,
+  type BotChoiceRespondInput,
+  type BotChoiceRespondResultLike,
 } from '../../../../products/maka/workbench/app/botChoicesCore';
 import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
@@ -2234,6 +2236,16 @@ export function Conversation(props: ConversationProps) {
       rowsByTurn: history.byTurn,
       botView: view,
       botMessagesForTurn: botTurns ? (turnKey) => botTurns.get(turnKey) ?? [] : undefined,
+      formatUserRowLabel:
+        view === 'bot'
+          ? (userRow) =>
+              formatBotChoiceUserDisplayText(userRow, (id) => bot.choiceResolutionForMessage(id))
+          : undefined,
+      formatLandmarkLabel:
+        view === 'bot'
+          ? (turnKey, label) =>
+              formatBotChoiceLandmarkLabel(label, bot.choiceResolutionForTurn(turnKey))
+          : undefined,
       onInvalidLandmark: () => {
         throw new UiError('A history landmark has no source turn identity.');
       },
@@ -7174,6 +7186,13 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
+              userDisplayText={(current) =>
+                botView() === 'bot' && current.role === 'user' && current.origin === undefined
+                  ? formatBotChoiceUserDisplayText(current, (id) =>
+                      bot.choiceResolutionForMessage(id),
+                    )
+                  : null
+              }
               conversationTitle={() => title() ?? undefined}
               multiSelect={batchExport.selection}
               multiSelectId={() => historySelectionId(initial.rowId)}
