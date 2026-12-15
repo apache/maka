@@ -30,7 +30,6 @@ import {
   Text,
   untracked,
   View,
-  windowSize,
   type JSX,
   type Signal,
 } from 'nsh';
@@ -105,6 +104,7 @@ import {
   Workbench,
   canDockBrowser,
   canDockPreview,
+  isBrowserDocked,
   isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
@@ -112,8 +112,7 @@ import {
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
-import { WhatsNewOverlay, WhatsNewSidebarCard } from './WhatsNew';
-import { resolveWhatsNewBannerPlacement } from './whatsNewCore';
+import { WhatsNewOverlay } from './WhatsNew';
 import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
 import { Icon } from './Icon';
 import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
@@ -2069,33 +2068,14 @@ function App(
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
   const conversationSidebarDocked = () =>
-    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
-  const conversationSidebarDockedNow = () =>
-    sidebarExpanded() &&
-    canDockBrowser(
-      previewShown() && !previewFullscreen(),
-      previewFullscreen() ? 0 : sideCardBudget(),
-    );
-  const whatsNewPlacement = () => {
-    const size = windowSize();
-    return resolveWhatsNewBannerPlacement({
-      sidebarDockedVisible:
-        !settingsOpened() && workspaceMode() === 'conversations' && conversationSidebarDockedNow(),
-      windowWidth: size.width,
-      windowHeight: size.height,
-      sidebarWidth: sidebarWidth(),
+    isBrowserDocked({
+      expanded: sidebarExpanded(),
+      previewShown: previewShown(),
+      previewFullscreen: previewFullscreen(),
+      cardWidth: sideCardBudget(),
     });
-  };
-  const whatsNewMobileDrawerOpen = () => {
-    if (settingsOpened() || !isCompactViewport()) return false;
-    if (workspaceMode() === 'conversations') {
-      return sidebarExpanded() && !conversationSidebarDockedNow() && !previewFullscreen();
-    }
-    if (workspaceMode() === 'rooms') {
-      return roomWorkspace()?.sidebar?.shown() ?? sidebarExpanded();
-    }
-    return false;
-  };
+  const whatsNewMobileDrawerOpen = () =>
+    !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
       !sidebarExpanded() &&
@@ -2291,7 +2271,11 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
+    sidebarDocked: () =>
+      canDockBrowser(
+        previewShown() && !previewFullscreen(),
+        previewFullscreen() ? 0 : sideCardBudget(),
+      ),
     previewDocked: () =>
       sideCardBudget() > 0 ||
       (previewShown() && canDockPreview(sideCardBudget())) ||
@@ -2752,7 +2736,8 @@ function App(
   const renderWebFallbackSidebar = () => (
     <HostProvider value={appHost}>
       <WorkspaceBrowser
-        docked={shell.sidebarDocked}
+        docked={conversationSidebarDocked}
+        visible={shell.visible}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -2900,52 +2885,47 @@ function App(
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
           navigation={(peek) => (
-            <View style={{ flex: 1, minHeight: 0, backgroundColor: C.chrome }}>
-              <View style={{ flex: 1, minHeight: 0 }}>
-                <If
-                  when={platform.os === 'web'}
-                  else={
-                    <If when={runtime.ready()} else={<SidebarListSkeleton />}>
-                      {runtime.renderView(
+            <View style={{ flex: 1, minHeight: 0 }}>
+              <If
+                when={platform.os === 'web'}
+                else={
+                  <If when={runtime.ready()} else={<SidebarListSkeleton />}>
+                    {runtime.renderView(
+                      configuration.navigation,
+                      conversationNavigationView,
+                      {
+                        shell: localNavShell,
+                        openRooms: () => void switchWorkspace('rooms'),
+                        modeSwitch,
+                        fleet,
+                        pinSidebar: peek ? shell.showSidebar : undefined,
+                      },
+                      { loading: () => <SidebarListSkeleton /> },
+                    )}
+                  </If>
+                }
+              >
+                <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>
+                  <Each
+                    of={activeViewOwner() ? [activeViewOwner()!] : []}
+                    key={(owner) => owner.key}
+                  >
+                    {(owner) =>
+                      owner().runtime.renderView(
                         configuration.navigation,
                         conversationNavigationView,
                         {
-                          shell: localNavShell,
+                          shell,
                           openRooms: () => void switchWorkspace('rooms'),
                           modeSwitch,
                           fleet,
                           pinSidebar: peek ? shell.showSidebar : undefined,
                         },
-                        { loading: () => <SidebarListSkeleton /> },
-                      )}
-                    </If>
-                  }
-                >
-                  <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>
-                    <Each
-                      of={activeViewOwner() ? [activeViewOwner()!] : []}
-                      key={(owner) => owner.key}
-                    >
-                      {(owner) =>
-                        owner().runtime.renderView(
-                          configuration.navigation,
-                          conversationNavigationView,
-                          {
-                            shell,
-                            openRooms: () => void switchWorkspace('rooms'),
-                            modeSwitch,
-                            fleet,
-                            pinSidebar: peek ? shell.showSidebar : undefined,
-                          },
-                          { loading: () => renderWebFallbackSidebar() },
-                        )
-                      }
-                    </Each>
-                  </If>
+                        { loading: () => renderWebFallbackSidebar() },
+                      )
+                    }
+                  </Each>
                 </If>
-              </View>
-              <If when={!peek}>
-                <WhatsNewSidebarCard visible={() => whatsNewPlacement() === 'sidebar'} />
               </If>
             </View>
           )}
@@ -3539,7 +3519,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay placement={whatsNewPlacement} mobileDrawerOpen={whatsNewMobileDrawerOpen} />
+      <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
   );
 }

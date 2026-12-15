@@ -80,19 +80,11 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
 
 export type WhatsNewBannerPlacement = 'sidebar' | 'top-right';
 
-export type WhatsNewBannerPlacementInput = {
-  /** Whether the left navigation sidebar is currently docked and visible on screen. */
-  sidebarDockedVisible: boolean;
-  /** Current viewport width in logical pixels. */
-  windowWidth: number;
-  /** Current viewport height in logical pixels. */
-  windowHeight: number;
-  /** Current sidebar width in logical pixels when known. */
-  sidebarWidth?: number;
-};
-
-export const WHATS_NEW_SIDEBAR_MIN_WIDTH = 180;
-export const WHATS_NEW_SIDEBAR_MIN_WINDOW_HEIGHT = 540;
+/** Minimum scrollable list height preserved above the docked sidebar card (~3 rows). */
+export const WHATS_NEW_SIDEBAR_MIN_LIST_HEIGHT = 96;
+/** Initial vertical footprint (card + 8pt flex gap) before the card's first onLayout. */
+export const WHATS_NEW_SIDEBAR_CARD_ESTIMATE = 116;
+export const WHATS_NEW_SIDEBAR_DOCK_GAP = 8;
 
 export const WHATS_NEW_FLOATING_MAX_WIDTH = 356;
 export const WHATS_NEW_FLOATING_FALLBACK_WIDTH = 260;
@@ -104,36 +96,35 @@ export const WHATS_NEW_FLOATING_COMPACT_BREAKPOINT = 360;
 export const WHATS_NEW_FLOATING_MIN_TOP = 8;
 export const WHATS_NEW_FLOATING_HEIGHT_RESERVE = 160;
 
-export const WHATS_NEW_MODAL_SCROLL_FALLBACK_HEIGHT = 160;
-export const WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT = 560;
-export const WHATS_NEW_MODAL_CHROME_RESERVE = 240;
-
-export function resolveWhatsNewBannerPlacement(
-  input: WhatsNewBannerPlacementInput,
-): WhatsNewBannerPlacement {
-  if (!input.sidebarDockedVisible) return 'top-right';
-  if (!Number.isFinite(input.windowWidth) || input.windowWidth <= 0) return 'top-right';
+/**
+ * Decides from the measured flexible list+dock container height whether docking leaves enough
+ * room for the scrollable list without overflowing the fixed sidebar footer.
+ */
+export function canDockWhatsNewInSidebar(
+  availableHeight: number | null | undefined,
+  measuredCardHeight = 0,
+): boolean {
   if (
-    !Number.isFinite(input.windowHeight) ||
-    input.windowHeight < WHATS_NEW_SIDEBAR_MIN_WINDOW_HEIGHT
+    typeof availableHeight !== 'number' ||
+    !Number.isFinite(availableHeight) ||
+    availableHeight <= 0
   ) {
-    return 'top-right';
+    return false;
   }
-  if (
-    input.sidebarWidth !== undefined &&
-    (!Number.isFinite(input.sidebarWidth) || input.sidebarWidth < WHATS_NEW_SIDEBAR_MIN_WIDTH)
-  ) {
-    return 'top-right';
-  }
-  return 'sidebar';
+  const cardFootprint =
+    Number.isFinite(measuredCardHeight) && measuredCardHeight > 0
+      ? Math.ceil(measuredCardHeight) + WHATS_NEW_SIDEBAR_DOCK_GAP
+      : WHATS_NEW_SIDEBAR_CARD_ESTIMATE;
+  return (
+    availableHeight >=
+    WHATS_NEW_SIDEBAR_MIN_LIST_HEIGHT + Math.max(WHATS_NEW_SIDEBAR_CARD_ESTIMATE, cardFootprint)
+  );
 }
 
 export type WhatsNewTopRightLayoutInput = {
   windowWidth: number;
   windowHeight: number;
-  /** Base top offset clear of title bar and panel header (e.g. TOASTER_TOP). */
   topOffset?: number;
-  /** Base right inset (e.g. PANEL_INSET + 16). */
   rightInset?: number;
   safeTop?: number;
   safeRight?: number;
@@ -193,47 +184,4 @@ export function computeWhatsNewTopRightLayout(
       : WHATS_NEW_FLOATING_FALLBACK_WIDTH;
 
   return { top, right, width };
-}
-
-export type WhatsNewFloatingVisibilityInput = {
-  placement: WhatsNewBannerPlacement;
-  bannerVisible: boolean;
-  hasOpenModal: boolean;
-  hasActiveToasts: boolean;
-  mobileDrawerOpen: boolean;
-};
-
-/**
- * Top-right fallback card yields to open modals, active toasts (such as connection warnings
- * with Retry actions), and open compact/mobile navigation drawers.
- */
-export function shouldShowWhatsNewFloatingCard(input: WhatsNewFloatingVisibilityInput): boolean {
-  return (
-    input.placement === 'top-right' &&
-    input.bannerVisible &&
-    !input.hasOpenModal &&
-    !input.hasActiveToasts &&
-    !input.mobileDrawerOpen
-  );
-}
-
-export function computeWhatsNewModalScrollMaxHeight(
-  windowHeight: number,
-  options?: { safeTop?: number; safeBottom?: number },
-): number {
-  if (!Number.isFinite(windowHeight) || windowHeight <= 0) {
-    return WHATS_NEW_MODAL_SCROLL_FALLBACK_HEIGHT;
-  }
-  const safeTop = Math.max(
-    0,
-    Number.isFinite(options?.safeTop) ? Math.round(options!.safeTop!) : 0,
-  );
-  const safeBottom = Math.max(
-    0,
-    Number.isFinite(options?.safeBottom) ? Math.round(options!.safeBottom!) : 0,
-  );
-  const available = Math.floor(
-    windowHeight - WHATS_NEW_MODAL_CHROME_RESERVE - safeTop - safeBottom,
-  );
-  return Math.max(0, Math.min(WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT, available));
 }

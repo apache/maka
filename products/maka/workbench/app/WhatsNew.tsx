@@ -19,8 +19,9 @@
 
 import {
   cleanup,
-  keyboardFrame,
+  effect,
   openUrl,
+  platform,
   safeArea,
   Scroll,
   signal,
@@ -34,6 +35,7 @@ import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
+import { getToastStore, type ToastStore } from './toastStore';
 import {
   actionFocusStyle,
   Button,
@@ -52,36 +54,34 @@ import {
   radius,
   sheetStyle,
 } from './ui';
-import { getToastStore, type ToastStore } from './toastStore';
 import {
-  computeWhatsNewModalScrollMaxHeight,
+  canDockWhatsNewInSidebar,
   computeWhatsNewTopRightLayout,
   sanitizeWhatsNewExternalUrl,
-  shouldShowWhatsNewFloatingCard,
   summarizeReleaseNotes,
   type WhatsNewBannerPlacement,
 } from './whatsNewCore';
 import { type createWhatsNewController, whatsNew } from './whatsNewState';
 
+const WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT = 560;
+
 export type WhatsNewSidebarCardProps = {
   controller?: ReturnType<typeof createWhatsNewController>;
-  /** Reactive placement guard so only one reminder card mounts across sidebar and overlay. */
-  visible?: () => boolean;
+  eligible?: () => boolean;
+  availableHeight: () => number | null;
+  availableWidth?: () => number | null;
 };
 
 export type WhatsNewOverlayProps = {
   controller?: ReturnType<typeof createWhatsNewController>;
-  /** Active reminder placement; defaults to `'top-right'` for standalone hosts and fixtures. */
-  placement?: () => WhatsNewBannerPlacement;
-  /** Whether a compact/mobile navigation drawer currently covers the viewport. */
   mobileDrawerOpen?: () => boolean;
-  /** Toast store observed so top-right fallback cards yield to active toasts. */
   toastStore?: ToastStore;
 };
 
 function WhatsNewReminderCard(props: {
   controller: ReturnType<typeof createWhatsNewController>;
   variant: WhatsNewBannerPlacement;
+  onMeasureHeight?: (height: number) => void;
 }) {
   const controller = props.controller;
   const isSidebar = props.variant === 'sidebar';
@@ -126,12 +126,18 @@ function WhatsNewReminderCard(props: {
     <View
       role="status"
       accessibilityLabel={tr('Updated to {version}', { version: version() })}
+      onLayout={
+        props.onMeasureHeight
+          ? ({ bounds }) => props.onMeasureHeight?.(bounds.size.height)
+          : undefined
+      }
       style={
         isSidebar
           ? {
               ...sheetStyle(12),
               width: '100%',
               minWidth: 0,
+              flexShrink: 0,
               paddingHorizontal: 10,
               paddingVertical: 10,
               gap: 8,
@@ -211,38 +217,40 @@ function WhatsNewReminderCard(props: {
           gap: 6,
         }}
       >
-        <Button
-          accessibilityLabel={tr('Got it')}
-          onPress={controller.dismiss}
-          style={{
-            ...interactiveTransition(),
-            height: 26,
-            paddingHorizontal: isSidebar ? 8 : 10,
-            borderRadius: radius(PILL),
-            maxWidth: '100%',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
-        >
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.secondary },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
+        <If when={!isSidebar}>
+          <Button
+            accessibilityLabel={tr('Got it')}
+            onPress={controller.dismiss}
+            style={{
+              ...interactiveTransition(),
+              height: 26,
+              paddingHorizontal: 10,
+              borderRadius: radius(PILL),
+              maxWidth: '100%',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
           >
-            {tr('Got it')}
-          </Text>
-        </Button>
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.secondary },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {tr('Got it')}
+            </Text>
+          </Button>
+        </If>
         <Button
           accessibilityLabel={tr("What's New")}
           onPress={controller.openFromBanner}
           style={{
             ...interactiveTransition(),
             height: 26,
-            paddingHorizontal: isSidebar ? 9 : 10,
+            paddingHorizontal: 10,
             borderRadius: radius(PILL),
             maxWidth: '100%',
             alignItems: 'center',
@@ -269,22 +277,40 @@ function WhatsNewReminderCard(props: {
 
 export function WhatsNewSidebarCard(props: WhatsNewSidebarCardProps) {
   const controller = props.controller ?? whatsNew;
-  const off = controller.init();
-  cleanup(off);
+  const measuredCardHeight = signal(0);
+  let lastMeasuredWidth = 0;
 
-  const show = () => (props.visible?.() ?? true) && controller.bannerVisible();
+  // Re-measure only when the sidebar widens so a previously wrapped card can reclaim
+  // height without oscillating at a fixed width.
+  effect(() => {
+    const width = props.availableWidth?.() ?? null;
+    if (width !== null && lastMeasuredWidth > 0 && width > lastMeasuredWidth) {
+      lastMeasuredWidth = width;
+      measuredCardHeight.set(0);
+    }
+  });
+
+  const dock = controller.registerDock(
+    () =>
+      platform.idiom !== 'terminal' &&
+      (props.eligible?.() ?? true) &&
+      canDockWhatsNewInSidebar(props.availableHeight(), measuredCardHeight()),
+  );
+  cleanup(dock.dispose);
 
   return (
-    <If when={show()}>
-      <View
-        style={{
-          paddingHorizontal: 12,
-          paddingBottom: 12,
-          flexShrink: 0,
+    <If when={dock.claimed() && controller.bannerVisible()}>
+      <WhatsNewReminderCard
+        controller={controller}
+        variant="sidebar"
+        onMeasureHeight={(height) => {
+          if (height <= 0) return;
+          const rounded = Math.ceil(height);
+          const width = props.availableWidth?.() ?? null;
+          if (width !== null && width > 0) lastMeasuredWidth = width;
+          if (rounded !== measuredCardHeight()) measuredCardHeight.set(rounded);
         }}
-      >
-        <WhatsNewReminderCard controller={controller} variant="sidebar" />
-      </View>
+      />
     </If>
   );
 }
@@ -301,7 +327,6 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   });
   cleanup(offToast);
 
-  const placement = props.placement ?? (() => 'top-right' as const);
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
   const previousVersion = () => snap()?.previousVersion ?? null;
@@ -314,23 +339,12 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
     void openUrl(safe).catch(() => undefined);
   };
 
-  const modalScrollMaxHeight = () => {
-    const insets = safeArea();
-    const bottomInset = Math.max(insets.bottom, keyboardFrame().height);
-    return computeWhatsNewModalScrollMaxHeight(windowSize().height, {
-      safeTop: insets.top,
-      safeBottom: bottomInset,
-    });
-  };
-
   const showFloatingCard = () =>
-    shouldShowWhatsNewFloatingCard({
-      placement: placement(),
-      bannerVisible: controller.bannerVisible(),
-      hasOpenModal: hasOpenModalSurface(),
-      hasActiveToasts: hasActiveToasts(),
-      mobileDrawerOpen: props.mobileDrawerOpen?.() ?? false,
-    });
+    !controller.hasDockedSlot() &&
+    controller.bannerVisible() &&
+    !hasOpenModalSurface() &&
+    !hasActiveToasts() &&
+    !(props.mobileDrawerOpen?.() ?? false);
   const showPanel = () => controller.panelOpen() && snap() !== null;
 
   return (
@@ -357,7 +371,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
 
           <Scroll
             style={{
-              maxHeight: modalScrollMaxHeight(),
+              maxHeight: WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT,
               flexShrink: 1,
               minHeight: 0,
             }}
