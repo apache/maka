@@ -1576,6 +1576,7 @@ impl Owner {
 
         self.create_for_session_tool(
             Create {
+                host_capabilities: input.host_capabilities,
                 incognito: false,
                 kind,
                 role: input.role,
@@ -1588,7 +1589,6 @@ impl Owner {
                 labels: input.labels,
                 workspace,
             },
-            input.host_capabilities,
             operation,
             scope,
             relay,

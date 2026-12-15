@@ -33,6 +33,7 @@ import type {
   AgentToolImageRead,
   AgentWorkspacePermissions,
   AgentWorkspaceAccess,
+  HostCapabilities,
   ClientDraftAttachment,
   AgentBackendPreference,
   AgentModelChoice,
@@ -173,7 +174,11 @@ export interface ComposerPermissions {
   snapshot(): AgentSession | null;
   pending(): boolean;
   error(): string;
-  select(input: { session: AgentSession; settings: AgentWorkspacePermissions }): Promise<void>;
+  select(input: {
+    session: AgentSession;
+    settings: AgentWorkspacePermissions;
+    capability?: { name: keyof HostCapabilities; value: boolean };
+  }): Promise<void>;
 }
 
 export interface PendingComposerPermissions {
@@ -181,6 +186,8 @@ export interface PendingComposerPermissions {
   access(): AgentWorkspaceAccess | null;
   requestPermissions(): boolean | null;
   pending(): boolean;
+  host(): Pick<AgentSession, 'hostCapabilities' | 'hostCapabilityCeiling'>;
+  selectHost(name: keyof HostCapabilities, value: boolean): void;
   selectAccess(access: AgentWorkspaceAccess): void;
   selectRequests(request: boolean): void;
 }

@@ -34,7 +34,6 @@ import { useToolbarCompact } from './composerToolbar';
 import { delayed } from './delayed';
 import { Icon } from './Icon';
 import { displayText, tr } from './locale';
-import type { PermissionSelection } from './sessionPermissions';
 import {
   C,
   captionTextStyle,
@@ -76,6 +75,7 @@ const accessIcon = {
 
 type MenuSnapshot = {
   session: AgentSession | null;
+  host: ReturnType<PendingComposerPermissions['host']> | null;
   permissions: { access: AgentWorkspaceAccess | null; requestPermissions: boolean | null };
 };
 type PermissionChange =
@@ -122,18 +122,19 @@ export function SessionPermissionsSelect(props: {
             error: owner.error,
             snapshot: () => {
               const session = owner.snapshot();
-              return session ? { session, permissions: session.permissions } : null;
+              return session
+                ? {
+                    session,
+                    permissions: session.permissions,
+                    host: session.kind === 'agent' ? session : null,
+                  }
+                : null;
             },
             select: ({ snapshot, change }) => {
               const session = owner.snapshot() ?? snapshot.session;
               if (!session) return;
               if (change.kind === 'host') {
-                const input: PermissionSelection = {
-                  session,
-                  settings: session.permissions,
-                  capability: change,
-                };
-                void owner.select(input);
+                void owner.select({ session, settings: session.permissions, capability: change });
                 return;
               }
               const settings =
@@ -157,6 +158,7 @@ export function SessionPermissionsSelect(props: {
             error: () => '',
             snapshot: () => ({
               session: null,
+              host: owner.host(),
               permissions: {
                 access: owner.access(),
                 requestPermissions: owner.requestPermissions(),
@@ -170,6 +172,7 @@ export function SessionPermissionsSelect(props: {
                 return;
               if (change.kind === 'access') owner.selectAccess(change.value);
               else if (change.kind === 'requests') owner.selectRequests(change.value);
+              else owner.selectHost(change.name, change.value);
             },
           };
           return <PermissionsMenu owner={menu} />;
@@ -340,16 +343,15 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Default')}</Text>
               </If>
             </Button>
-            <If when={owner.snapshot()?.session?.kind === 'agent'}>
+            <If when={owner.snapshot()?.host}>
               <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
               <Each<'desktop' | 'browser'> of={['desktop', 'browser']} key={(name) => name}>
                 {(name) => {
-                  const checked = () =>
-                    owner.snapshot()?.session?.hostCapabilities?.[name()] === true;
+                  const checked = () => owner.snapshot()?.host?.hostCapabilities?.[name()] === true;
                   const locked = () =>
                     disabled() ||
                     access() === 'read_only' ||
-                    owner.snapshot()?.session?.hostCapabilityCeiling?.[name()] === false;
+                    owner.snapshot()?.host?.hostCapabilityCeiling?.[name()] === false;
                   const label = () =>
                     name() === 'desktop'
                       ? displayText({

@@ -1344,6 +1344,7 @@ impl Owner {
             },
         ];
         let create = Create {
+            host_capabilities: Default::default(),
             incognito: false,
             kind: SessionKind::Agent,
             role: None,

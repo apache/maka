@@ -96,6 +96,7 @@ import type {
   AgentMarkReadResult,
   AgentSession,
   AgentWorkspaceAccess,
+  HostCapabilities,
   SettingsAssistantPreferences,
   SettingsPreferencesUpdated,
   ModelSelection,
@@ -154,6 +155,12 @@ import {
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
+import {
+  clipAccessByRole,
+  draftCreation,
+  draftHostPermissions,
+  draftPermissionChange,
+} from './draftPermissions';
 import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
 import {
   RecallSearch,
@@ -356,15 +363,6 @@ function isExternalBackend(backend: ModelBackend | null | undefined): boolean {
   );
 }
 
-function clipAccessByRole(
-  access: AgentWorkspaceAccess | null,
-  role: RoleSummary | null,
-): AgentWorkspaceAccess | null {
-  if (!role || role.permissions === 'inherit') return access;
-  if (role.permissions === 'read_only') return 'read_only';
-  return access === 'danger_full_access' ? 'workspace_write' : access;
-}
-
 type PendingDraft = {
   workspace: BrowserWorkspace;
   workspaceLabel: string;
@@ -375,6 +373,7 @@ type PendingDraft = {
   rememberedModel: boolean;
   access: AgentWorkspaceAccess | null;
   requests: boolean | null;
+  hostCapabilities: HostCapabilities;
   modelChosen: boolean;
   files: PendingFile[];
   target: { kind: 'creating'; operationId: string } | { kind: 'session'; sessionId: string } | null;
@@ -669,6 +668,14 @@ export function createConversationUi(
   const pendingRole = computed(() => pending()?.role ?? null);
   const pendingRequests = computed(() => pending()?.requests ?? null);
   const pendingBackend = computed(() => pending()?.backend ?? null);
+  const pendingHostCapabilities = computed(() => pending()?.hostCapabilities);
+  const draftHost = computed(() =>
+    draftHostPermissions(
+      draftAccess(),
+      pendingRole(),
+      isExternalBackend(pendingBackend()) ? {} : (pendingHostCapabilities() ?? {}),
+    ),
+  );
   const pendingBackendLabel = computed(() => pending()?.backendLabel ?? null);
   const pendingModelChosen = computed(() => pending()?.modelChosen ?? false);
   const pendingModelDetails = signal<ModelDetails>({
@@ -1315,6 +1322,8 @@ export function createConversationUi(
           pendingRole() !== null ||
           pendingAccess() !== null ||
           pendingRequests() !== null ||
+          pendingHostCapabilities()?.desktop ||
+          pendingHostCapabilities()?.browser ||
           pendingModelChosen())
       ) {
         overlay.set(null);
@@ -1331,6 +1340,7 @@ export function createConversationUi(
         rememberedModel: false,
         access: null,
         requests: null,
+        hostCapabilities: {},
         modelChosen: false,
         files: [],
         target: null,
@@ -1607,7 +1617,13 @@ export function createConversationUi(
       modelDetails: pendingModelDetails,
       permissions: {
         id: `pending/${generation}`,
-        access: draftAccess,
+        access: () => clipAccessByRole(draftAccess(), pendingRole()),
+        host: draftHost,
+        selectHost: (name: keyof HostCapabilities, value: boolean) => {
+          if (!owns() || pendingSending() || draftHost().hostCapabilityCeiling?.[name] === false)
+            return;
+          updatePending({ hostCapabilities: { ...draftHost().hostCapabilities, [name]: value } });
+        },
         requestPermissions: pendingRequests,
         pending: pendingSending,
         selectAccess: (access: AgentWorkspaceAccess) => {
@@ -1617,7 +1633,11 @@ export function createConversationUi(
               currentRole !== null &&
               currentRole.permissions !== 'inherit' &&
               currentRole.permissions !== access;
-            updatePending({ access, ...(roleDeviated ? { role: null } : {}) });
+            updatePending({
+              access,
+              ...(roleDeviated ? { role: null } : {}),
+              ...(access === 'read_only' ? { hostCapabilities: {} } : {}),
+            });
             rememberDefaultAccess(access);
           }
         },
@@ -1660,6 +1680,7 @@ export function createConversationUi(
         const files = staged.map((item) => item.file);
         const access = clipAccessByRole(draftAccess(), role);
         const requests = pendingRequests();
+        const { hostCapabilities } = draftHost();
         if (
           !owns() ||
           !workspace ||
@@ -1731,19 +1752,10 @@ export function createConversationUi(
             }
             const reusingSession = id !== null;
             if (!id) {
-              const createWorkspace =
-                role?.workspace === 'worktree' &&
-                (workspace.kind === 'directory' || workspace.kind === 'project')
-                  ? ({ kind: 'isolated_git', path: workspace.path } as const)
-                  : workspace;
-              const result = await control('create', {
-                title: tr('New conversation'),
-                automaticTitle: true,
-                labels: [],
-                workspace: createWorkspace,
-                backend,
-                ...(role ? { role: role.slug, roleLocation: role.location } : {}),
-              });
+              const result = await control(
+                'create',
+                draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
+              );
               if (result.kind !== 'created')
                 throw new UiError('Conversation creation rejected: {reason}', {
                   reason: result.reason ?? result.kind,
@@ -1765,21 +1777,14 @@ export function createConversationUi(
                 sessionId: id,
               });
               const session = observed.session;
-              const settings = {
-                access: effectiveAccess ?? session.permissions.access,
-                requestPermissions: requests ?? session.permissions.requestPermissions,
-              };
-              const permissionsChanged =
-                settings.access !== session.permissions.access ||
-                settings.requestPermissions !== session.permissions.requestPermissions;
-              if (permissionsChanged) {
-                const changed = await control('metadata', {
-                  sessionId: id,
-                  expectedRevision: session.revision,
-                  title: session.title,
-                  labels: session.labels,
-                  permissions: { settings, revokeGrants: false },
-                });
+              const change = draftPermissionChange(
+                session,
+                effectiveAccess,
+                requests,
+                hostCapabilities,
+              );
+              if (change) {
+                const changed = await control('metadata', change);
                 if (changed.kind !== 'committed')
                   throw new UiError('Sandbox settings rejected: {reason}', {
                     reason: changed.reason ?? changed.kind,
@@ -2434,6 +2439,7 @@ export function createConversationUi(
       const files = pendingFiles().map((item) => item.file);
       const access = clipAccessByRole(draftAccess(), role);
       const requests = pendingRequests();
+      const { hostCapabilities } = draftHost();
       const owns = () =>
         alive &&
         selected() === null &&
@@ -2467,19 +2473,10 @@ export function createConversationUi(
         let id = pendingCreated();
         const reusingSession = id !== null;
         if (!id) {
-          const createWorkspace =
-            role?.workspace === 'worktree' &&
-            (workspace.kind === 'directory' || workspace.kind === 'project')
-              ? ({ kind: 'isolated_git', path: workspace.path } as const)
-              : workspace;
-          const result = await control('create', {
-            title: tr('New conversation'),
-            automaticTitle: true,
-            labels: [],
-            workspace: createWorkspace,
-            backend,
-            ...(role ? { role: role.slug, roleLocation: role.location } : {}),
-          });
+          const result = await control(
+            'create',
+            draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
+          );
           if (result.kind !== 'created')
             throw new Error(`Goal conversation creation rejected: ${result.reason ?? result.kind}`);
           if (role) rememberUsedRole(role.slug, host.rootId);
@@ -2488,21 +2485,9 @@ export function createConversationUi(
         requireOwner();
         const effectiveAccess = isExternalBackend(backend) ? null : access;
         const session = (await host.query('agent', 'observe', { sessionId: id })).session;
-        const settings = {
-          access: effectiveAccess ?? session.permissions.access,
-          requestPermissions: requests ?? session.permissions.requestPermissions,
-        };
-        if (
-          settings.access !== session.permissions.access ||
-          settings.requestPermissions !== session.permissions.requestPermissions
-        ) {
-          const changed = await control('metadata', {
-            sessionId: id,
-            expectedRevision: session.revision,
-            title: session.title,
-            labels: session.labels,
-            permissions: { settings, revokeGrants: false },
-          });
+        const change = draftPermissionChange(session, effectiveAccess, requests, hostCapabilities);
+        if (change) {
+          const changed = await control('metadata', change);
           if (changed.kind !== 'committed')
             throw new Error(`Goal conversation permission update rejected: ${changed.kind}`);
         }
@@ -4656,7 +4641,14 @@ export function createConversationUi(
                         disabled={() => pendingSending() || pendingFileBusy()}
                         select={(role) => {
                           if (pendingSending()) return;
-                          const patch: Partial<Omit<PendingDraft, 'revision'>> = { role };
+                          const patch: Partial<Omit<PendingDraft, 'revision'>> = {
+                            role,
+                            hostCapabilities: draftHostPermissions(
+                              draftAccess(),
+                              role,
+                              draftHost().hostCapabilities,
+                            ).hostCapabilities,
+                          };
                           if (role.backendDisplay?.backend) {
                             patch.backend = role.backendDisplay.backend;
                             patch.backendLabel = role.backendDisplay.label;

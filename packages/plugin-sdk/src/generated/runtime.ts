@@ -8159,6 +8159,7 @@ export interface AgentList {
   titleQuery?: string;
 }
 export interface AgentCreate {
+  hostCapabilities?: HostCapabilities;
   /**
    * Immutable memory privacy boundary; descendants inherit it.
    */

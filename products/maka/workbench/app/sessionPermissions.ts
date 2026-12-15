@@ -24,15 +24,12 @@ import type {
   AgentSession,
   AgentWorkspacePermissions,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { ComposerPermissions } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { Control } from '../../../../plugins/agent/conversations/ui/Conversation';
 import type { Host } from './host';
 import { createText, errorText, UiError } from './text';
 
-export type PermissionSelection = {
-  session: AgentSession;
-  settings: AgentWorkspacePermissions;
-  capability?: { name: 'desktop' | 'browser'; value: boolean };
-};
+type PermissionSelection = Parameters<ComposerPermissions['select']>[0];
 export type SessionPermissions = ReturnType<typeof createSessionPermissions>;
 
 export function createSessionPermissions(host: Host, sessionId: string, control: Control) {

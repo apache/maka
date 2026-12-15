@@ -10451,6 +10451,13 @@ export const contracts: {
             title: 'AgentCreate',
             type: 'object',
             properties: {
+              hostCapabilities: {
+                $ref: '#/$defs/HostCapabilities',
+                default: {
+                  desktop: false,
+                  browser: false,
+                },
+              },
               incognito: {
                 description: 'Immutable memory privacy boundary; descendants inherit it.',
                 type: 'boolean',
@@ -10536,6 +10543,20 @@ export const contracts: {
             additionalProperties: false,
             required: ['title', 'labels', 'workspace'],
             $defs: {
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+              },
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],

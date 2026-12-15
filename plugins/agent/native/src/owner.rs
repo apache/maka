@@ -1132,7 +1132,6 @@ impl Owner {
     async fn create_for_session_tool(
         self: &Arc<Self>,
         input: Create,
-        host_capabilities: HostCapabilities,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         relay: Option<creation::Relay>,
@@ -1150,7 +1149,7 @@ impl Owner {
                     },
                 };
                 owner
-                    .create_with_delegation(input, &operation, &scope, purpose, host_capabilities)
+                    .create_inner(input, &operation, &scope, purpose)
                     .await
                     .map(creation::PreparedCreation::into_session_create)
             })
@@ -1163,24 +1162,6 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         purpose: creation::Purpose,
-    ) -> Result<creation::PreparedCreation, String> {
-        self.create_with_delegation(
-            input,
-            operation,
-            scope,
-            purpose,
-            HostCapabilities::default(),
-        )
-        .await
-    }
-
-    async fn create_with_delegation(
-        &self,
-        input: Create,
-        operation: &maka_plugin_core::operation::RecoveryRef,
-        scope: &maka_capabilities::call::Scope,
-        purpose: creation::Purpose,
-        requested: HostCapabilities,
     ) -> Result<creation::PreparedCreation, String> {
         if self.store.checkpoint_execution().is_some()
             && (input.role.is_some()
@@ -1494,8 +1475,22 @@ impl Owner {
         if let Some(role_permissions) = role_permissions {
             permissions.access = role_permissions.clip(permissions.access);
         }
-        let host_capabilities = if parent_session_id.is_some() {
-            requested.intersect(host_capability_ceiling.unwrap_or_default())
+        let delegated = parent_session_id.is_some()
+            && matches!(
+                purpose,
+                creation::Purpose::Session {
+                    session_create_tool: true
+                }
+            );
+        let host_capabilities = if permissions.access != WorkspaceAccess::ReadOnly
+            && (delegated
+                || matches!(
+                    scope.identity,
+                    maka_capabilities::call::Identity::Remote { .. }
+                )) {
+            input
+                .host_capabilities
+                .intersect(host_capability_ceiling.unwrap_or(HostCapabilities::ALL))
         } else {
             HostCapabilities::default()
         };
