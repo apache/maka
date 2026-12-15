@@ -48,12 +48,15 @@ pub(crate) use media::{
 pub(super) use media::{attachment_descriptor, attachment_image, attachment_is_image, tool_image};
 pub(crate) use source::snapshot_source;
 
-pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
-    owner.scoped_session(scope, session).await?;
+pub(super) fn check_cancelled(scope: &Scope) -> Result<(), String> {
     if scope.cancellation.is_cancelled() {
         return Err("agent_observation_cancelled".into());
     }
     Ok(())
+}
+pub(super) async fn authorize(owner: &Owner, scope: &Scope, session: &str) -> Result<(), String> {
+    owner.scoped_session(scope, session).await?;
+    check_cancelled(scope)
 }
 pub(super) async fn open(
     owner: &Owner,
@@ -113,7 +116,8 @@ pub(crate) async fn read(
             .map_err(|e| e.to_string())?;
     }
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
@@ -133,16 +137,16 @@ pub(crate) async fn read(
             .page(input.session_id.clone(), input.through, position, 48)
             .await
             .map_err(|error| error.to_string())?;
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryPage::Room { page: page.into() });
     }
-    let history = open(owner, scope, &input.session_id).await?;
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
     if input.view == wire::HistoryView::Chat && owner.has_bot_history(&input.session_id).await? {
         input.view = wire::HistoryView::Conversation;
     }
     let cut = cut(&history, input.through).await?;
     let page = window(scope, &history, &cut, &input).await?;
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(page.into())
 }
 
@@ -163,7 +167,7 @@ pub(super) async fn images(
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryImages {
             tools: Vec::new(),
             next: None,
@@ -202,7 +206,7 @@ pub(super) async fn images(
             tools.push(tool);
         }
     }
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryImages { tools, next })
 }
 
@@ -221,25 +225,18 @@ pub(super) async fn requests(
     let tree = SourceTree::live(&history, &cut)
         .await
         .map_err(|error| error.to_string())?;
-    let item = tree
-        .item(&input.position)
+    let (item, order) = tree
+        .item_with_order(&input.position)
         .await
         .map_err(|error| error.to_string())?;
     let SourceItem::Canonical(item) = item else {
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::HistoryRequests {
             requests: Vec::new(),
             next: None,
             run_terminated: false,
         });
     };
-    let qualified = tree
-        .positions(Some(input.position.clone()), false, true, 1)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|row| row.address == input.position)
-        .ok_or("agent_history_source_missing")?;
     let data = tree
         .source_for_path(input.position.path(), source::snapshot_id(&input.position))
         .await
@@ -253,7 +250,7 @@ pub(super) async fn requests(
         )
         .await
         .map_err(|error| error.to_string())?;
-    let mut path = qualified.order.path;
+    let mut path = order.path;
     let leaf = path
         .len()
         .checked_sub(1)
@@ -312,7 +309,7 @@ pub(super) async fn requests(
             },
         });
     }
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryRequests {
         requests: result,
         next: if more { last } else { None },
@@ -940,7 +937,8 @@ pub(super) async fn observation(
     input: ui::SessionRead,
 ) -> Result<ui::Observation, String> {
     authorize(owner, scope, &input.session_id).await?;
-    let rooms = scoped_state(owner, scope)?.rooms(owner.run_owner());
+    let state = scoped_state(owner, scope)?;
+    let rooms = state.rooms(owner.run_owner());
     if rooms
         .exists(&input.session_id)
         .await
@@ -953,7 +951,7 @@ pub(super) async fn observation(
         let session = owner
             .session_summary(&input.session_id, &scope.cancellation)
             .await?;
-        authorize(owner, scope, &input.session_id).await?;
+        check_cancelled(scope)?;
         return Ok(ui::Observation {
             session,
             latest_run_id: None,
@@ -967,7 +965,7 @@ pub(super) async fn observation(
             metrics: None,
         });
     }
-    let history = open(owner, scope, &input.session_id).await?;
+    let history = state.session_history(owner.run_owner(), input.session_id.clone());
     let observed = history
         .live_observation()
         .await
@@ -1164,7 +1162,7 @@ pub(super) async fn observation(
                 ),
             })
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::Observation {
         session,
         last_completed_turn_id,

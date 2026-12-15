@@ -561,7 +561,7 @@ fn root_filter() -> Filter {
             archived_only: false,
             include_archived: false,
         },
-        needs_you_only: false,
+        activity: maka_agent_state::session_catalog::ActivityFilter::All,
         room: None,
         side: SideQuestions::Hidden,
         exclude_incognito: false,

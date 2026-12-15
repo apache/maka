@@ -46,21 +46,39 @@ mod index;
 mod planned;
 mod query;
 pub(crate) use index::{
-    fact_message, has_unknown_effects, index_batch, index_fact, index_run, run_status,
-    sets_message_backend,
+    fact_message, has_unknown_effects, index_batch, index_fact, index_run, refresh_activity_at,
+    refresh_snapshot_activity, run_status, sets_message_backend,
 };
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
 pub(crate) use query::records_in_snapshot;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum ActivityFilter {
+    #[default]
+    All,
+    NeedsYou,
+    Active,
+    ActiveOrUnread,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Filter {
     pub base: CatalogFilter,
-    pub needs_you_only: bool,
+    pub activity: ActivityFilter,
     pub room: Option<bool>,
     pub side: SideQuestions,
     pub exclude_incognito: bool,
     pub grouped_only: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionMetadata {
+    pub id: String,
+    pub is_room: bool,
+    pub title: String,
+    pub workspace_path: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub ancestor_ids: Vec<String>,
+    pub archived: bool,
 }
 /// Which sessions a read keeps with respect to side questions.
 #[derive(Clone, Debug, Serialize)]
@@ -135,6 +153,7 @@ pub struct Page {
     pub revision: String,
     pub sessions: Vec<Record>,
     pub pending_session_count: u64,
+    pub total_count: Option<u64>,
     pub next_cursor: Option<String>,
     pub previous_cursor: Option<String>,
 }
@@ -152,7 +171,8 @@ pub struct IdPage {
 )]
 pub enum ControlEdit {
     MarkRead {
-        message_id: String,
+        #[serde(default)]
+        message_id: Option<String>,
     },
     EstablishLineage {
         lineage: Lineage,
@@ -220,6 +240,19 @@ impl SessionCatalog {
             })
             .await
     }
+    pub async fn structure_revision(
+        &self,
+        scope: CatalogScope,
+        filter: Filter,
+    ) -> Result<String, StoreError> {
+        self.data
+            .query(ReadStructureRevision {
+                catalog: self.clone(),
+                scope,
+                filter,
+            })
+            .await
+    }
     pub async fn page(
         &self,
         scope: CatalogScope,
@@ -269,30 +302,44 @@ impl SessionCatalog {
             .await
     }
     pub async fn record(&self, session: &str) -> Result<Option<Record>, StoreError> {
-        let page = self
-            .page(
-                CatalogScope::Session(session.to_owned()),
-                None,
-                Position::Start,
-                Filter {
-                    base: CatalogFilter {
-                        roots_only: false,
-                        archived_only: false,
-                        include_archived: true,
-                    },
-                    needs_you_only: false,
-                    room: None,
-                    side: SideQuestions::Any,
-                    exclude_incognito: false,
-                    grouped_only: false,
-                },
-                1,
-            )
-            .await?;
-        Ok(page.sessions.into_iter().next())
+        self.check_session(session)?;
+        crate::session_history::snapshot::run_with_snapshot_rebuild(self.stop.as_ref(), || {
+            self.data.query(ReadRecord {
+                catalog: self.clone(),
+                session: session.to_owned(),
+            })
+        })
+        .await
+    }
+    pub async fn metadata_batch(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<SessionMetadata>, StoreError> {
+        for session in &session_ids {
+            self.check_session(session)?;
+        }
+        self.data
+            .query(ReadMetadataBatch {
+                catalog: self.clone(),
+                session_ids,
+            })
+            .await
     }
     /// Preparing neither writes the marker nor replays a handler. Host may
     /// atomically commit this decision with its original provider receipt.
+    pub fn record_in_tx(
+        &self,
+        c: &Connection,
+        session: &str,
+    ) -> Result<Option<Record>, StoreError> {
+        self.check_session(session)?;
+        Ok(query::records_in_snapshot(c, self, &[session.to_owned()])
+            .map_err(|error| {
+                error.into_store("snapshot catalog index is unavailable; cold rebuild required")
+            })?
+            .into_iter()
+            .next())
+    }
     pub fn control_statement(&self, session: String, command: ControlCommand) -> ControlStatement {
         ControlStatement(self.clone(), session, command)
     }
@@ -327,15 +374,34 @@ impl Query for ReadLineage {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let owner = self.catalog.owner_key()?;
         let raw: Option<Option<String>> = c
-            .query_row(
+            .prepare_cached(
                 "SELECT lineage FROM agent_catalog_controls WHERE owner=?1 AND session=?2",
-                params![owner, self.session],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![owner, self.session], |row| row.get(0))
             .optional()?;
         raw.flatten()
             .map(|json| serde_json::from_str(&json).map_err(StoreError::from))
             .transpose()
+    }
+}
+struct ReadRecord {
+    catalog: SessionCatalog,
+    session: String,
+}
+impl Query for ReadRecord {
+    type Output = crate::session_history::snapshot::IndexedRead<Option<Record>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        query::record(c, self)
+    }
+}
+struct ReadMetadataBatch {
+    catalog: SessionCatalog,
+    session_ids: Vec<String>,
+}
+impl Query for ReadMetadataBatch {
+    type Output = Vec<SessionMetadata>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        query::metadata_batch(c, &self.catalog, &self.session_ids)
     }
 }
 struct ReadRevision {
@@ -347,6 +413,17 @@ impl Query for ReadRevision {
     type Output = String;
     fn execute(self, c: &Connection) -> Result<String, StoreError> {
         query::revision(c, &self.catalog, &self.scope, &self.filter)
+    }
+}
+struct ReadStructureRevision {
+    catalog: SessionCatalog,
+    scope: CatalogScope,
+    filter: Filter,
+}
+impl Query for ReadStructureRevision {
+    type Output = String;
+    fn execute(self, c: &Connection) -> Result<String, StoreError> {
+        query::structure_revision(c, &self.catalog, &self.scope, &self.filter)
     }
 }
 struct ReadPage {

@@ -25,6 +25,7 @@ import {
   fontScale,
   keyboardFrame,
   keymap,
+  lifecycle,
   List,
   platform,
   reduceMotion,
@@ -39,6 +40,7 @@ import {
   type InputRef,
   type JSX,
   type ListRef,
+  untracked,
 } from 'nsh';
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
@@ -98,12 +100,14 @@ import {
   hostStatusKind,
   hostStatusText,
   isHostConnected,
+  isPairingModalOpen,
   manualHostConnection,
   openChatLink,
   savedHosts,
   showToast,
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
+import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { watchSideQuestions, type ScopedSession } from '../../state/sessions';
 import {
   createSideDraft,
@@ -138,6 +142,7 @@ import {
   attachmentPickerItems,
   attachmentStripReserve,
 } from './AttachmentStrip';
+import { DropHighlight, DropSheet } from './ChatDrop';
 import {
   formatInlineMention,
   roomMemberId,
@@ -185,6 +190,7 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
+import { replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -722,7 +728,7 @@ export function ChatScreen(
     queueExpanded.set(true);
     composerSheet.set('pending');
   };
-  const followLatest = signal(true);
+  const followLatest = signal(!ctrl.isRoom());
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
   const reading = createReadingDrag();
@@ -798,7 +804,9 @@ export function ChatScreen(
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
-  const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
+  const composerAvailable = () =>
+    props.active() && picker() === null && !attachments?.picking() && !drop?.review();
+
   const members = computed(
     () => new Map(ctrl.roomState()?.members.map((member) => [roomMemberId(member), member])),
   );
@@ -1396,6 +1404,31 @@ export function ChatScreen(
 
   const detailsOpen = signal(false);
   const tocOpen = signal(false);
+  const drop = attachments?.dropTarget(
+    () =>
+      ctrl.observation()?.session.archived === false &&
+      !ctrl.sending() &&
+      !dictation.active() &&
+      !queueEditor() &&
+      moving() === null &&
+      !composerSheet() &&
+      !attachmentPreview.state() &&
+      !picker() &&
+      !goalOpen() &&
+      !familyOpen() &&
+      !sideList() &&
+      !thinkingOpen() &&
+      !detailsOpen() &&
+      !tocOpen(),
+  );
+  effect(() => {
+    if (drop?.review()) inputRef?.blur();
+  });
+  const dropHint = () =>
+    drop?.listening() && drop.hovering() ? tr('Release to preview') : undefined;
+  // Short pages hide the context pill. Reuse the title there instead of covering messages.
+  const headerTitle = () =>
+    (compact() || keyboardFrame().height ? dropHint() : undefined) ?? sessionTitle();
   const entries = computed(() =>
     tocOpen()
       ? turns().flatMap((turn) => {
@@ -1428,6 +1461,7 @@ export function ChatScreen(
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
+    openedTranscript = true;
     ctrl.leaveRoomWindow();
     cancelJump();
     followLatest.set(true);
@@ -1466,12 +1500,6 @@ export function ChatScreen(
   const loadEarlierFromDrag = () => {
     if (props.active() && pagingDrag !== undefined && pagingDrag === generation()) startEarlier();
   };
-
-  effect(() => {
-    if (openedTranscript || !ctrl.historyLoaded()) return;
-    openedTranscript = true;
-    scrollToBottom(false);
-  });
 
   const expandedUserMessages = signal<ReadonlySet<string>>(new Set());
   const toggleUserMessage = (key: string) =>
@@ -1694,13 +1722,14 @@ export function ChatScreen(
     inputRef?.setSelection(range.start, range.end);
     inputRef?.insertText(formatInlineMention(roomMemberId(member), member.title));
   };
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
+  const AssistantBody = (props: { row: HistoryRow; projected: boolean; share?: ReplyShare }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         rootId={rootId}
         row={props.row}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
+        share={props.share}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1764,11 +1793,25 @@ export function ChatScreen(
     </View>
   );
 
+  const active = props.active;
   let headSize: { key: string; height: number } | undefined;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
+    const hasReply = () =>
+      props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
+    const share = computed(() => {
+      if (props.turn.role !== 'assistant' || !hasReply()) return;
+      const action = replyShare(props.turn.bodies);
+      if (!action) return;
+      return {
+        id: action.id,
+        async onSelect() {
+          if (active()) await action.onSelect();
+        },
+      };
+    });
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1802,14 +1845,11 @@ export function ChatScreen(
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => <AssistantBody row={row()} projected />}
+              {(row) => <AssistantBody row={row()} projected share={share()} />}
             </Each>
-            <If
-              when={
-                props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-              }
-            >
+            <If when={hasReply()}>
               <ReplyActions
+                share={share()}
                 bodies={props.turn.bodies}
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
                 limitReached={quoteLimitReached()}
@@ -2076,9 +2116,9 @@ export function ChatScreen(
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={sessionTitle()}
+      title={headerTitle()}
       headerTitle={
-        fitsTitleStatus() && titleStatus() ? (
+        !dropHint() && fitsTitleStatus() && titleStatus() ? (
           <View
             accessible
             role="header"
@@ -2118,7 +2158,7 @@ export function ChatScreen(
       header={
         <ScreenHeader
           compact
-          title={sessionTitle()}
+          title={headerTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
           trailing={sideDraft ? undefined : headerActions()}
@@ -2225,7 +2265,60 @@ export function ChatScreen(
     const showRoomPins = () => !compact() && !ctrl.roomWindow() && roomPins().length > 0;
     const roomHeader = () => ctrl.jumping() || ctrl.roomWindow() || showRoomPins();
     const transcriptTop = () => (roomHeader() ? 8 : contextBottom());
+    const firstUnread = signal<string>();
+    const roomForeground = () =>
+      props.active() && lifecycle() === 'active' && !isPairingModalOpen();
+    effect(() => {
+      if (!ctrl.isRoom()) {
+        if (!openedTranscript && ctrl.historyLoaded()) scrollToBottom(false);
+        return;
+      }
+      if (openedTranscript || !props.active() || !ctrl.historyLoaded()) return;
+      const connection = generation();
+      if (connection === undefined) return;
+      let live = true;
+      const current = () => live && generation() === connection && props.active();
+      const placement = roomPlacement(
+        () => current() && !openedTranscript && !ctrl.roomWindow(),
+        roomForeground,
+      );
+      cleanup(() => {
+        live = false;
+        placement.resume();
+      });
+      effect(placement.resume);
+      void untracked(async () => {
+        const plan = await ctrl.beginRoomVisit(connection, placement).catch((cause) => {
+          if (current()) console.warn('Could not locate the Room read position', cause);
+        });
+        if (!current()) return;
+        if (plan && plan.kind !== 'none') firstUnread.set(plan.target);
+        const place = () => {
+          if (plan?.kind === 'place') {
+            if (plan.window) ctrl.roomWindow.set(plan.window);
+            const destination = roomVisitDestination(transcript(), plan.target);
+            const list = transcriptRef();
+            if (destination.kind === 'message' && list) {
+              openedTranscript = true;
+              // A clamped jump may emit no scroll event. Let the list apply its end threshold.
+              followLatest.set(plan.window === null);
+              list.scrollToIndex({
+                index: destination.index,
+                viewOffset: transcriptTop() + 80,
+                animated: false,
+              });
+              return;
+            }
+            firstUnread.set(undefined);
+          }
+          if (ctrl.historyLoaded()) scrollToBottom(false);
+        };
+        placement.schedule(() => untracked(place));
+      });
+    });
+
     const jumpTo = async (key: string, page = false) => {
+      if (ctrl.isRoom()) openedTranscript = true;
       detailsOpen.set(false);
       tocOpen.set(false);
       pagingDrag = undefined;
@@ -2777,6 +2870,10 @@ export function ChatScreen(
 
     return (
       <View
+        nativeID={drop?.listening() ? 'maka-chat-drop' : undefined}
+        onFileDragEnter={drop?.listening() ? drop.enter : undefined}
+        onFileDragLeave={drop?.listening() ? drop.leave : undefined}
+        onFileDrop={drop?.listening() ? drop.receive : undefined}
         onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
@@ -2823,6 +2920,7 @@ export function ChatScreen(
             folded.set(reading.contentHeight(folded(), size.height))
           }
           onScrollDragStart={({ offset }) => {
+            if (ctrl.isRoom()) openedTranscript = true;
             if (props.active() && showContext()) reading.start();
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
@@ -2834,6 +2932,7 @@ export function ChatScreen(
           }}
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
+            if (ctrl.isRoom() && !openedTranscript) return;
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -3050,25 +3149,50 @@ export function ChatScreen(
                     </If>
                   }
                 >
-                  <RoomTranscriptItem
-                    rootId={rootId}
-                    message={(row() as RoomTranscriptRow).message}
-                    members={transcriptMembers()}
-                    pinned={
-                      ctrl.roomState()
-                        ? pinIds().has(row().key)
-                        : !!(row() as RoomTranscriptRow).message.pinned
-                    }
-                    disabled={roomDisabled()}
-                    reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
-                    replyName={replyName}
-                    onJump={(id) => void jumpTo(id)}
-                    onReply={startReply}
-                    change={(action) => void ctrl.changeRoom(action)}
-                    onPreview={openRemotePreview}
-                    expanded={expandedUserMessages().has(row().key)}
-                    onToggle={() => toggleUserMessage(row().key)}
-                  />
+                  <View>
+                    <If when={firstUnread() === row().key}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 10,
+                          paddingBottom: 12,
+                        }}
+                      >
+                        <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
+                        <Text
+                          style={{
+                            ...type.footnote,
+                            color: token('glass-accent'),
+                            flexShrink: 1,
+                            textAlign: 'center',
+                          }}
+                        >
+                          {tr('New messages')}
+                        </Text>
+                        <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
+                      </View>
+                    </If>
+                    <RoomTranscriptItem
+                      rootId={rootId}
+                      message={(row() as RoomTranscriptRow).message}
+                      members={transcriptMembers()}
+                      pinned={
+                        ctrl.roomState()
+                          ? pinIds().has(row().key)
+                          : !!(row() as RoomTranscriptRow).message.pinned
+                      }
+                      disabled={roomDisabled()}
+                      reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                      replyName={replyName}
+                      onJump={(id) => void jumpTo(id)}
+                      onReply={startReply}
+                      change={(action) => void ctrl.changeRoom(action)}
+                      onPreview={openRemotePreview}
+                      expanded={expandedUserMessages().has(row().key)}
+                      onToggle={() => toggleUserMessage(row().key)}
+                    />
+                  </View>
                 </If>
               )}
             </Each>
@@ -3090,20 +3214,22 @@ export function ChatScreen(
               testID="chat-context"
               style={{
                 maxWidth: '100%',
-                width: contextPins().length ? '100%' : 'auto',
+                width: !dropHint() && contextPins().length ? '100%' : 'auto',
                 alignItems: 'center',
                 pointerEvents: 'box-none',
               }}
             >
               <If
-                when={contextPins().length}
+                when={!dropHint() && contextPins().length}
                 else={
                   <View
                     class="transition-opacity duration-150 motion-reduce:transition-none"
                     onLayout={({ bounds }) => pillHeight.set(Math.ceil(bounds.size.height))}
                     style={{
                       opacity:
-                        folded() && !foldedStatus() && hostOnline() && !ctrl.forking() ? 0 : 1,
+                        !dropHint() && folded() && !foldedStatus() && hostOnline() && !ctrl.forking()
+                          ? 0
+                          : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
                       maxWidth: '100%',
                       paddingHorizontal: 10,
@@ -3128,7 +3254,7 @@ export function ChatScreen(
                         textOverflow: 'ellipsis',
                       }}
                     >
-                      {foldedStatus() ?? subtitleLine()}
+                      {dropHint() ?? foldedStatus() ?? subtitleLine()}
                     </Text>
                   </View>
                 }
@@ -3575,6 +3701,13 @@ export function ChatScreen(
             </View>
           </InputAccessoryView>
         </If>
+
+        <If when={dropHint()}>
+          <DropHighlight top={insets().top} bottom={bottomInset()} />
+        </If>
+        <Each of={drop?.review() ? [drop.review()!] : []} key={(review) => review.entries[0].key}>
+          {(review) => <DropSheet review={review()} computer={hostName()} title={sessionTitle()} />}
+        </Each>
 
         <If when={moving() !== null}>
           <MoveToGroupSheet

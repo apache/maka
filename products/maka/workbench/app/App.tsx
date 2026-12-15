@@ -71,7 +71,6 @@ import { QuickLauncher } from './QuickLauncher';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
-import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
   createHostQuickToolsDeployment,
@@ -82,7 +81,7 @@ import {
   type QuickTools,
 } from './QuickTools';
 import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
-import logo from './assets/maka.png';
+import brandMark from './assets/tray-bold.svg';
 import {
   controlsLeft,
   controlsRight,
@@ -104,6 +103,7 @@ import {
   Workbench,
   canDockBrowser,
   canDockPreview,
+  isBrowserDocked,
   isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
@@ -1107,6 +1107,10 @@ function App(
     () => hasMultiComputer() && workspaceMode() === 'conversations' && !settingsOpened(),
     roots,
     checkConnections,
+    {
+      excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
+      selectedRef: scopedSelection,
+    },
   );
   checkConnections();
   const mainWindow = desktopAvailable ? currentWindow() : null;
@@ -2063,7 +2067,14 @@ function App(
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
   const conversationSidebarDocked = () =>
-    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+    isBrowserDocked({
+      expanded: sidebarExpanded(),
+      previewShown: previewShown(),
+      previewFullscreen: previewFullscreen(),
+      cardWidth: sideCardBudget(),
+    });
+  const whatsNewMobileDrawerOpen = () =>
+    !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
       !sidebarExpanded() &&
@@ -2098,8 +2109,14 @@ function App(
       let kind: AgentSessionKind = 'agent';
       if (found.connected && found.endpoints.includes('agent')) {
         try {
-          kind = (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session
-            .kind;
+          const meta = (
+            await rootClient(targetRootId).query('agent', 'sessionMetadata', {
+              sessionIds: [sessionId],
+            })
+          ).sessions[0];
+          kind =
+            meta?.kind ??
+            (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session.kind;
         } catch {
           kind = 'agent';
         }
@@ -2253,7 +2270,11 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
+    sidebarDocked: () =>
+      canDockBrowser(
+        previewShown() && !previewFullscreen(),
+        previewFullscreen() ? 0 : sideCardBudget(),
+      ),
     previewDocked: () =>
       sideCardBudget() > 0 ||
       (previewShown() && canDockPreview(sideCardBudget())) ||
@@ -2706,7 +2727,6 @@ function App(
     sessionGroupsError: () => '',
     hasMore: () => false,
     loading: () => rootCatalog.merged().loading,
-    waitingForRevision: () => false,
     error: () => '',
     projectError: () => '',
     setScope: () => {},
@@ -2718,7 +2738,8 @@ function App(
   const renderWebFallbackSidebar = () => (
     <HostProvider value={appHost}>
       <WorkspaceBrowser
-        docked={shell.sidebarDocked}
+        docked={conversationSidebarDocked}
+        visible={shell.visible}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -2774,27 +2795,25 @@ function App(
             flexShrink: 0,
             flexDirection: 'row',
             alignItems: 'center',
-            paddingLeft: topChromeEdgePadding(controlsLeft(true)),
+            // Align the 18 px brand mark center (19 + 9) with sidebar row icon centers (12 + 8 + 8).
+            paddingLeft: topChromeEdgePadding(controlsLeft(true), 19),
             paddingRight: topChromeEdgePadding(controlsRight(true)),
             gap: 8,
             backgroundColor: C.chrome,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <Image
-              src={appIcons.preview() ?? logo}
-              style={[{ width: 18, height: 18 }, { objectFit: 'contain' }]}
-            />
-            <Text
-              style={{
-                fontSize: fontSizes.caption,
-                fontWeight: fontWeights.semibold,
-                color: C.text,
-              }}
-            >
-              Maka
-            </Text>
-          </View>
+          <Image
+            accessibilityElementsHidden
+            src={brandMark}
+            style={{
+              width: 18,
+              height: 18,
+              objectFit: 'contain',
+              flexShrink: 0,
+              pointerEvents: 'none',
+              tintColor: C.text,
+            }}
+          />
           <If when={!settingsOpened()}>
             <SidebarToggle
               expanded={topChromeSidebar.shown()}
@@ -3500,7 +3519,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay />
+      <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
   );
 }

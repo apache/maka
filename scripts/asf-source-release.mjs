@@ -66,8 +66,6 @@ const knownNonCategoryXLicenses = new Set([
   'ISC',
   'MIT',
   'MIT OR Apache-2.0',
-  'MPL-2.0',
-  'OFL-1.1',
   'Public Domain',
   'Python-2.0',
   'Unlicense',

@@ -496,11 +496,17 @@ fn failed_scenario_reaps_its_host() {
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn bundled_fonts_leave_the_host_running() {
     supervise::run(
         "bundled_fonts_leave_the_host_running",
         ExpectedExit::Success,
         || {
+            let font_bytes = std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+            )
+            .expect("OFL font fixture");
             let mut host = Host::spawn_source(
                 false,
                 false,
@@ -511,10 +517,7 @@ fn bundled_fonts_leave_the_host_running() {
             const family = font('asset:/fonts/Pacifico-Regular.ttf', 'Pacifico');
             setTimeout(() => mount(() => <Text style={{ fontFamily: family }}>Font-ready</Text>), 100);
         "#,
-                &[(
-                    "fonts/Pacifico-Regular.ttf",
-                    include_bytes!("../../../../examples/gallery/fonts/Pacifico-Regular.ttf"),
-                )],
+                &[("fonts/Pacifico-Regular.ttf", font_bytes.as_slice())],
             );
             let deadline = Instant::now() + STARTUP_TIMEOUT;
             let mut output = Vec::new();

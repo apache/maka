@@ -244,7 +244,10 @@ import {
   botChatHidesRow,
   createBotTranscript,
 } from '../../../../products/maka/workbench/app/botTranscript';
-import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
+import {
+  createScopedCatalog,
+  loadScopedCatalog,
+} from '../../../../products/maka/workbench/app/scopedCatalog';
 import type {
   BotChoiceRespondInput,
   BotChoiceRespondResultLike,
@@ -1522,19 +1525,48 @@ export function Conversation(props: ConversationProps) {
     }
     familyAction.set({ session: target, action });
   };
-  const stepSibling = (step: -1 | 1) => {
-    if (props.compact || !parentSessionId()) return;
-    const target = siblingTarget(familySiblings(), sessionId, step);
-    if (target) openFamilySession(target.id);
-  };
+  const familyChildrenOpen = signal(false);
+  const familySiblingsOpen = signal(false);
+  const isBotHeader = computed(
+    () =>
+      bot.identity() === 'bot' && Boolean(props.restartBot) && props.botSession?.() === sessionId,
+  );
+  const familyActiveChildren = createScopedCatalog(
+    host,
+    () =>
+      props.compact || isBotHeader() || platform.idiom === 'terminal'
+        ? null
+        : { kind: 'children', sessionId },
+    { filter: 'active' },
+  );
   const familyChildren = createScopedCatalog(host, () =>
-    props.compact ? null : { kind: 'children', sessionId },
+    !props.compact && !isBotHeader() && platform.idiom !== 'terminal' && familyChildrenOpen()
+      ? { kind: 'children', sessionId }
+      : null,
   );
   const familySiblings = createScopedCatalog(host, () =>
-    !props.compact && parentSessionId()
+    !props.compact && parentSessionId() && familySiblingsOpen()
       ? { kind: 'children', sessionId: parentSessionId()! }
       : null,
   );
+  let siblingStepToken = 0;
+  const stepSibling = (step: -1 | 1) => {
+    const pid = parentSessionId();
+    if (props.compact || !pid) return;
+    if (familySiblingsOpen() && familySiblings.ready()) {
+      const target = siblingTarget(familySiblings(), sessionId, step);
+      if (target) openFamilySession(target.id);
+      return;
+    }
+    const token = ++siblingStepToken;
+    void loadScopedCatalog(host, { kind: 'children', sessionId: pid })
+      .then((all) => {
+        if (!alive || siblingStepToken !== token || parentSessionId() !== pid) return;
+        const target = siblingTarget(all, sessionId, step);
+        if (target) openFamilySession(target.id);
+      })
+      .catch(() => {});
+  };
   const familyParent = signal<FamilyParent | null>(null);
   const setFamilyParent = (next: FamilyParent | null) => {
     const prev = untracked(familyParent);
@@ -1553,10 +1585,6 @@ export function Conversation(props: ConversationProps) {
     familyParent.set(next);
   };
   const hasFamilyParent = computed(() => platform.idiom !== 'terminal' && familyParent() !== null);
-  const isBotHeader = computed(
-    () =>
-      bot.identity() === 'bot' && Boolean(props.restartBot) && props.botSession?.() === sessionId,
-  );
   effect(() => {
     const pid = parentSessionId();
     if (props.compact || !pid) {
@@ -1568,26 +1596,30 @@ export function Conversation(props: ConversationProps) {
     // otherwise every active session update re-runs this effect and re-queries observe.
     const known = untracked(() => props.knownSession?.(pid));
     if (known) {
+      const knownAncestors = known.ancestorIds ?? [];
+      const knownRoot = knownAncestors.at(-1) ?? (known.parentSessionId === null ? known.id : null);
       setFamilyParent({
         id: known.id,
         title: known.title,
         workspacePath: known.workspace.path,
         hasGrandparent: known.parentSessionId !== null,
-        rootId: known.parentSessionId === null ? known.id : null,
+        rootId: knownRoot,
       });
+      if (knownRoot !== null) return;
     }
     void (async () => {
       try {
-        const obs = await host.query('agent', 'observe', { sessionId: pid });
+        const page = await host.query('agent', 'sessionMetadata', { sessionIds: [pid] });
         if (!alive || cancelled) return;
-        const ancestors = obs.session.ancestorIds ?? [];
-        const rootId =
-          ancestors.at(-1) ?? (obs.session.parentSessionId === null ? obs.session.id : null);
+        const meta = page.sessions[0];
+        if (!meta) return;
+        const ancestors = meta.ancestorIds ?? [];
+        const rootId = ancestors.at(-1) ?? (meta.parentSessionId === null ? meta.id : null);
         setFamilyParent({
-          id: obs.session.id,
-          title: obs.session.title,
-          workspacePath: obs.session.workspace.path,
-          hasGrandparent: obs.session.parentSessionId !== null,
+          id: meta.id,
+          title: meta.title,
+          workspacePath: meta.workspacePath ?? '',
+          hasGrandparent: meta.parentSessionId !== null,
           rootId,
         });
       } catch {
@@ -7440,6 +7472,7 @@ export function Conversation(props: ConversationProps) {
               }
               parent={() => familyParent()!}
               siblings={familySiblings}
+              onOpenChange={(next) => familySiblingsOpen.set(next)}
               openSession={openFamilySession}
               onSessionAction={props.changeSession ? handleFamilyAction : undefined}
               canOpenBeside={canOpenFamilyBeside}
@@ -7507,6 +7540,9 @@ export function Conversation(props: ConversationProps) {
               </If>
               <SessionFamilyTrigger
                 children={familyChildren}
+                activeChildren={familyActiveChildren}
+                totalCount={familyActiveChildren.totalCount}
+                onOpenChange={(next) => familyChildrenOpen.set(next)}
                 workspacePath={() => workspace()}
                 openSession={openFamilySession}
                 onSessionAction={props.changeSession ? handleFamilyAction : undefined}

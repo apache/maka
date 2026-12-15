@@ -1940,6 +1940,7 @@ export function createConversationUi(
     () =>
       (!side && platform.idiom !== 'terminal') ||
       (Boolean(botSession()) && selected() === botSession()),
+    () => selected(),
   );
   const connectionLost = computed(() => shell()?.connectionLost() ?? false);
   const isBotSession = computed(() => {
@@ -2213,14 +2214,16 @@ export function createConversationUi(
     }
     let cancelled = false;
     void host
-      .query('agent', 'observe', { sessionId: id })
-      .then((observed) => {
+      .query('agent', 'sessionMetadata', { sessionIds: [id] })
+      .then((page) => {
         if (!alive || cancelled) return;
+        const meta = page.sessions[0];
+        if (!meta) return;
         selectedAncestors.set(
-          observed.session.ancestorIds?.length
-            ? observed.session.ancestorIds
-            : observed.session.parentSessionId
-              ? [observed.session.parentSessionId]
+          meta.ancestorIds?.length
+            ? meta.ancestorIds
+            : meta.parentSessionId
+              ? [meta.parentSessionId]
               : [],
         );
       })
@@ -2700,14 +2703,10 @@ export function createConversationUi(
       if (alive && fleetBotId && botSession() !== fleetBotId) botSession.set(fleetBotId);
     });
     if (ownTitleBar) {
-      // Browser paging and project selection do not narrow app-wide alerts.
-      const sessions = createScopedCatalog(host, () => ({ kind: 'all' }), {
+      // Track only active or unread sessions app-wide instead of paginating every idle root.
+      const activeOrUnread = createScopedCatalog(host, () => ({ kind: 'all' }), {
         kind: 'agent',
-        rootsOnly: true,
-      });
-      const waiting = createScopedCatalog(host, () => ({ kind: 'all' }), {
-        kind: 'agent',
-        filter: 'needs_you',
+        filter: 'active_or_unread',
         rootsOnly: false,
       });
       const botHead = watchBotHead(host);
@@ -2715,16 +2714,17 @@ export function createConversationUi(
         const head = botHead();
         if (alive && head) botSession.set(head.sessionId ?? null);
       });
-      notificationCatalogs = [sessions, waiting];
+      notificationCatalogs = [activeOrUnread];
       notificationBotHeadRef.set(() => botHead());
-      const notificationSessions = computed(() => {
-        if (!sessions.ready() || !waiting.ready()) return null;
-        const rows = new Map(sessions().map((row) => [row.id, row]));
-        for (const child of waiting()) if (!rows.has(child.id)) rows.set(child.id, child);
-        return [...rows.values()];
-      });
+      const notificationSessions = computed(() =>
+        activeOrUnread.ready() ? activeOrUnread() : null,
+      );
       notificationSessionsRef.set(notificationSessions);
-      notificationRootSessionsRef.set(() => (sessions.ready() ? sessions() : null));
+      notificationRootSessionsRef.set(() =>
+        activeOrUnread.ready()
+          ? activeOrUnread().filter((row) => row.parentSessionId === null || row.pinned)
+          : null,
+      );
       const pressed = signal<string | null>(null);
       effect(() => {
         const id = pressed();
@@ -3248,11 +3248,9 @@ export function createConversationUi(
   };
   const markingRead = signal(false);
   const markOneSessionRead = async (session: Pick<AgentSession, 'id' | 'tailMessageId'>) => {
-    const messageId = session.tailMessageId;
-    if (!messageId) return;
+    if (!session.tailMessageId) return;
     const reply = await host.control('markRead', {
       sessionId: session.id,
-      messageId,
     });
     const result = returned('markRead', reply.reply) as AgentMarkReadResult;
     if (result.kind === 'rejected') {
@@ -3708,6 +3706,9 @@ export function createConversationUi(
         }),
       );
       if (known !== null) return known;
+      const meta = (await host.query('agent', 'sessionMetadata', { sessionIds: [sessionId] }))
+        .sessions[0];
+      if (meta) return meta.kind;
       return (await host.query('agent', 'observe', { sessionId })).session.kind;
     },
     async openBot() {
@@ -3876,6 +3877,7 @@ export function createConversationUi(
         <WorkspaceBrowser
           {...browserProps}
           active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
+          visible={() => shell()?.visible() ?? true}
           openRooms={input.openRooms}
           modeSwitch={input.modeSwitch}
           fleet={nextFleet}

@@ -662,24 +662,6 @@ mod tests {
         assert!(typeset(&"{".repeat(10_000), false).is_none());
     }
 
-    /// Writes `fonts/katex.pack.zst` from KaTeX's fonts:
-    /// `KATEX_FONTS=<katex>/fonts cargo test -p nsh-base --features math pack_katex_fonts -- --ignored`.
-    #[test]
-    #[ignore = "writes the font pack"]
-    fn pack_katex_fonts() {
-        let dir = std::path::PathBuf::from(
-            std::env::var("KATEX_FONTS").expect("KATEX_FONTS: KaTeX's fonts/"),
-        );
-        let mut pack = Vec::new();
-        for (_, name) in FONTS {
-            let bytes = std::fs::read(dir.join(format!("KaTeX_{name}.ttf"))).unwrap();
-            pack.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            pack.extend_from_slice(&bytes);
-        }
-        let out = concat!(env!("CARGO_MANIFEST_DIR"), "/fonts/katex.pack.zst");
-        std::fs::write(out, zstd::encode_all(&pack[..], 19).unwrap()).unwrap();
-    }
-
     #[test]
     fn every_font_unpacks() {
         for (_, name) in FONTS {

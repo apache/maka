@@ -644,12 +644,25 @@ impl Owner {
 
     pub(super) async fn prepare_user_send(
         self: &Arc<Self>,
+        input: Send,
+        key: &str,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        parent: &maka_capabilities::call::Scope,
+    ) -> Result<PreparedSend, String> {
+        self.prepare_user_send_with_display_text(input, None, key, operation, parent)
+            .await
+    }
+
+    pub(super) async fn prepare_user_send_with_display_text(
+        self: &Arc<Self>,
         mut input: Send,
+        display_text: Option<String>,
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
+        message.display_text = display_text.filter(|text| !text.trim().is_empty());
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
         message.stage_context = input.stage_context.take();
         let copy_prefix = format!("{}_send_att", self.operation_id(operation));
