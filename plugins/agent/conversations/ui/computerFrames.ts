@@ -60,12 +60,11 @@ export function createComputerFrames(props: {
     }),
   );
   const binding = computed(() => props.stage.snapshot()?.bindingId ?? null);
-  // Owner/visibility changes revoke all pixels. Target changes revoke only that target.
+  // Owner, visibility, and binding changes revoke cached pixels; finished/hidden toggles keep
+  // the current binding's tail frames so collapsing/expanding the capsule never flashes blank.
   effect(() => {
     props.source();
     props.visible();
-    props.stage.hidden();
-    props.stage.finished();
     binding();
     frames.set(new Map());
     errors.set(new Map());
@@ -94,8 +93,16 @@ export function createComputerFrames(props: {
     const targetIds = targets.map((target) => target.id);
     const revisions = new Map(targets.map((target) => [target.id, target.revision]));
     const finished = props.stage.finished();
-    const selectedTargetId = finished ? null : props.stage.selected();
+    const selectedTargetId = finished ? null : untracked(() => props.stage.selected());
     if (!source || !visible || !bindingId || targetIds.length === 0) return;
+    if (
+      finished &&
+      targets.every((target) => {
+        const cached = untracked(() => frames().get(target.id));
+        return cached && cached.bindingId === bindingId && cached.revision === target.revision;
+      })
+    )
+      return;
     const sessionId = source.sessionId;
     let current = true;
     let stream: UiSubscription<Notice> | null = null;

@@ -127,7 +127,7 @@ export function ComputerStage(props: {
   const present = () =>
     stage.finished()
       ? stage.hidden() || candidates().length > 0
-      : stage.targets().length > 0 || stage.fault() !== null;
+      : stage.hidden() || candidates().length > 0 || error() !== undefined;
   const content = computed(() =>
     !present()
       ? { width: 0, height: 0 }

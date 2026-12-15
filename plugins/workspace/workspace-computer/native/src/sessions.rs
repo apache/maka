@@ -200,25 +200,24 @@ impl Sessions {
         let authority = Arc::new(preview::Authority::new(owner, call, basis).await?);
         let mut changes = call.authority.changes().map_err(failed)?;
         let mut entries = self.entries.lock().unwrap();
-        if let Some(epoch) = entries.get(&session) {
-            if epoch.run == source.run_id {
-                let mut state = epoch.state.lock().unwrap();
-                let State::Live {
-                    run,
-                    authority: current,
-                } = &mut *state
-                else {
-                    return Err(failed("Computer run ended"));
-                };
-                if basis != epoch.basis || run.stop.is_cancelled() {
-                    return Err(failed("Computer permission changed"));
-                }
-                if call.operation.method == "browser" {
-                    *current = authority;
-                }
-                return Ok((epoch.clone(), run.clone()));
+        if let Some(epoch) = entries.get(&session)
+            && epoch.run == source.run_id
+        {
+            let mut state = epoch.state.lock().unwrap();
+            let State::Live {
+                run,
+                authority: current,
+            } = &mut *state
+            else {
+                return Err(failed("Computer run ended"));
+            };
+            if basis != epoch.basis || run.stop.is_cancelled() {
+                return Err(failed("Computer permission changed"));
             }
-            epoch.end(false);
+            if call.operation.method == "browser" {
+                *current = authority;
+            }
+            return Ok((epoch.clone(), run.clone()));
         }
         let native = Session::new(self.driver.clone());
         let preview = native.preview.clone();
@@ -241,8 +240,11 @@ impl Sessions {
             changed: tokio::sync::watch::channel(()).0,
             producers: Default::default(),
         });
-        entries.insert(session.clone(), epoch.clone());
+        let previous = entries.insert(session.clone(), epoch.clone());
         drop(entries);
+        if let Some(previous) = previous {
+            previous.end(false);
+        }
         self.preview_changed.notify_waiters();
         let access = call.authority.clone();
         let service = owner.clone();
