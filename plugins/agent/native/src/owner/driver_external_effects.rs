@@ -56,13 +56,16 @@ type EffectReply = oneshot::Sender<Result<ReturnedToolResult, ToolError>>;
 
 enum AppendError {
     RejectedBeforeCommit(ToolError),
+    ConnectionClosed(ToolError),
     Uncertain(ToolError),
 }
 
 impl AppendError {
     fn into_tool_error(self) -> ToolError {
         match self {
-            Self::RejectedBeforeCommit(error) | Self::Uncertain(error) => error,
+            Self::RejectedBeforeCommit(error)
+            | Self::ConnectionClosed(error)
+            | Self::Uncertain(error) => error,
         }
     }
 }
@@ -407,7 +410,9 @@ impl NativeExternalEffects {
                     .await?;
                 return Err(error);
             }
-            Err(AppendError::Uncertain(error)) => return Err(error),
+            Err(AppendError::ConnectionClosed(error) | AppendError::Uncertain(error)) => {
+                return Err(error);
+            }
         };
         if cancellation.is_cancelled() {
             return self
@@ -989,6 +994,10 @@ impl NativeExternalEffects {
                 }
                 Err(error) if matches!(error.underlying(), StoreError::RevisionConflict { .. }) => {
                     continue;
+                }
+                Err(error) if matches!(error.underlying(), StoreError::ConnectionClosed) => {
+                    drop_uncommitted();
+                    return Err(AppendError::ConnectionClosed(persistence(error)));
                 }
                 Err(error)
                     if !matches!(
@@ -2586,6 +2595,7 @@ mod tests {
             .expect("read reject effect")
             .expect("reject effect persisted");
         assert!(!stored_reject.admitted);
+        assert!(stored_reject.display.is_none());
         assert_eq!(
             stored_reject.rejected.as_ref().map(|r| r.kind),
             Some(RejectionKind::PreparationFailed)

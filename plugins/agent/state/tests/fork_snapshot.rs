@@ -28,10 +28,10 @@ use maka_agent_facts::{
     configuration::policy::StorageLifecyclePolicy,
     context::{ModelPurpose, PreparedContextBreakdown},
     durable::{
-        AcceptedResult, AgentStepLink, BackendSpec, Budget, ContentRef, ExecutionIdentity,
-        ExternalTaskId, Fact, FactId, ModelAttemptId, RequestSpec, RunId, RunOrigin, RunOwner,
-        RunSpec, SCHEMA_VERSION, StepId, StopRequester, Terminal, ToolDecision, ToolDisplay,
-        ToolKey, Trigger, UnixMillis,
+        AcceptedResult, AgentStepLink, BackendSpec, BlockerId, BlockerKind, Budget, ContentRef,
+        ExecutionIdentity, ExternalTaskId, Fact, FactId, ModelAttemptId, RequestSpec, RunId,
+        RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, StepId, StopRequester, Terminal,
+        ToolDecision, ToolDisplay, ToolKey, Trigger, UnixMillis,
     },
     execution::{CollaborationMode, ModelBinding},
     external_effects::{
@@ -1592,6 +1592,418 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
     ));
     assert!(matches!(
         blocked_history.fork_cut(ForkPosition::End).await,
+        Err(StoreError::InvalidTransition(_))
+    ));
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let policy = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(30),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: None,
+    };
+    apply_storage_lifecycle(&data, policy, t0 + 40 * MS_PER_DAY, false, None)
+        .await
+        .unwrap();
+    assert!(
+        data.query(IsArchived(owner_json.clone(), src.into()))
+            .await
+            .unwrap(),
+        "session with unadmitted pending=1 Prepared effect must be cold-archivable"
+    );
+    assert!(
+        !data
+            .query(IsArchived(owner_json, blocked.into()))
+            .await
+            .unwrap(),
+        "session with admitted pending=1 effect must not be cold-archived"
+    );
+}
+
+#[tokio::test]
+async fn unadmitted_external_task_allows_quiescence_and_fork() {
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+    let stop = CancellationToken::new();
+
+    let src = "s_ext_unadmitted_task_src";
+    let src_rev = fx
+        .create_session(src, "Unadmitted External Task Source", t0)
+        .await;
+
+    let input_text = MessageInput::from("cancelled before task admission".to_string());
+    let msg = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: format!("m-{}", Uuid::new_v4()),
+            submitted_content_digest: input_text.content_digest().unwrap(),
+            content: input_text.clone(),
+            origin: None,
+        },
+        unprepared_content: input_text,
+        submitted_placement: Placement::CurrentTurn,
+        disposition: MessageDisposition::Steering,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let input = ContentBlob::json(&RunInput::Message {
+        content: msg.message.content.clone(),
+        request_fingerprint: None,
+        source_messages: vec![msg],
+    })
+    .unwrap();
+    let mut spec = fx.run_spec(src, input.reference().clone());
+    spec.backend = serde_json::from_value(json!({
+        "kind": "executor",
+        "selection": {
+            "executor": "external",
+            "settings": { "runtime": "antigravity" }
+        },
+        "descriptor": fx.empty.reference()
+    }))
+    .unwrap();
+    let run = RunId::new();
+    let head = fx
+        .store
+        .admit(Admission::with_identity(
+            run,
+            spec,
+            UnixMillis((t0 + 100) as i64),
+            vec![input, fx.empty.clone()],
+        ))
+        .await
+        .unwrap()
+        .head;
+    let claim = fx.store.claim(run).await.unwrap();
+    let task = ExternalTaskId::new();
+    let task_descriptor = ContentBlob::json(&json!({
+        "protocol": "maka.native-executor-task",
+        "source": {
+            "executor_id": "external",
+            "package_id": "maka.agent.agent",
+            "entry_id": "external",
+            "activation": Uuid::new_v4().to_string()
+        },
+        "payload": {}
+    }))
+    .unwrap();
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::ExternalTaskPrepared {
+                        task,
+                        descriptor: task_descriptor.reference().clone(),
+                        live_workspace: true,
+                    },
+                    UnixMillis((t0 + 110) as i64),
+                ),
+                Change::new(
+                    Fact::StopRequested {
+                        diagnostic: "cancelled before task admission".into(),
+                        requester: StopRequester::User,
+                    },
+                    UnixMillis((t0 + 120) as i64),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Cancelled,
+                        diagnostic: Some("cancelled before task admission".into()),
+                    },
+                    UnixMillis((t0 + 130) as i64),
+                ),
+            ],
+            vec![task_descriptor],
+        )
+        .await
+        .unwrap();
+
+    let completed_run = fx
+        .append_completed_turn(
+            src,
+            "Follow-up after unadmitted task",
+            "Recovered",
+            t0 + 1_000,
+        )
+        .await;
+
+    assert_eq!(
+        fx.store
+            .session_quiescence(fx.owner.clone(), src.into())
+            .await
+            .unwrap(),
+        SessionQuiescence::Quiescent
+    );
+
+    let history = fx.history(src);
+    history.fork_cut(ForkPosition::End).await.unwrap();
+    let guard = fx.revision_guard(src, src_rev).await;
+    let captured = history
+        .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        captured.source(),
+        ForkSnapshotSource::Canonical { run: completed_run }
+    );
+}
+
+impl Fixture {
+    async fn append_failed_external_effect_blocker_run(
+        &self,
+        session: &str,
+        admitted: bool,
+        at_ms: u64,
+    ) -> RunId {
+        let fx = self;
+        let input_text = MessageInput::from("failed with blocker".to_string());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: None,
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .unwrap();
+        let mut spec = fx.run_spec(session, input.reference().clone());
+        spec.backend = serde_json::from_value(json!({
+            "kind": "executor",
+            "selection": {
+                "executor": "external",
+                "settings": { "runtime": "antigravity" }
+            },
+            "descriptor": fx.empty.reference()
+        }))
+        .unwrap();
+        let turn_id = spec.turn_id.clone();
+        let run = RunId::new();
+        let head = fx
+            .store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(at_ms as i64),
+                vec![input, fx.empty.clone()],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = fx.store.claim(run).await.unwrap();
+
+        let task = ExternalTaskId::new();
+        let operation = Uuid::new_v4();
+        let activation = Uuid::new_v4().to_string();
+        let key = ExternalEffectKey { task, operation };
+        let task_descriptor = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .unwrap();
+        let tool_def = maka_agent_facts::tools::ToolDefinition {
+            name: "Shell".into(),
+            description: "Run shell command".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let def_blob = ContentBlob::json(&tool_def).unwrap();
+        let effect_descriptor = ExternalEffectDescriptor {
+            schema_version: SCHEMA_VERSION,
+            protocol: "maka.external-host-effect".into(),
+            execution: ExecutionIdentity {
+                session_id: session.into(),
+                turn_id,
+                run_id: run,
+            },
+            key,
+            origin: ToolOrigin::External {
+                task,
+                operation,
+                package_id: "maka.agent.agent".into(),
+                entry_id: "external".into(),
+                activation,
+            },
+            operation_id: format!("external:{task}:{operation}"),
+            name: tool_def.name.clone(),
+            input: json!({"command": "echo hi"}),
+            definition: tool_def,
+            catalog_digest: fx.empty.reference().digest.clone(),
+            resources: vec![],
+        };
+        let stored_descriptor = StoredExternalEffectDescriptor::with_definition_ref(
+            &effect_descriptor,
+            def_blob.reference().clone(),
+        );
+        let descriptor_blob = ContentBlob::json(&stored_descriptor).unwrap();
+
+        let head = fx
+            .store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: task_descriptor.reference().clone(),
+                            live_workspace: true,
+                        },
+                        UnixMillis((at_ms + 10) as i64),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskAdmitted { task },
+                        UnixMillis((at_ms + 20) as i64),
+                    ),
+                ],
+                vec![task_descriptor],
+            )
+            .await
+            .unwrap()
+            .head;
+
+        let mut changes = vec![Change::new(
+            Fact::ExternalEffect {
+                event: ExternalEffectEvent::Prepared {
+                    key,
+                    descriptor: descriptor_blob.reference().clone(),
+                },
+            },
+            UnixMillis((at_ms + 30) as i64),
+        )];
+        if admitted {
+            changes.push(Change::new(
+                Fact::ExternalEffect {
+                    event: ExternalEffectEvent::Admitted {
+                        key,
+                        approval: None,
+                    },
+                },
+                UnixMillis((at_ms + 35) as i64),
+            ));
+        }
+        changes.extend([
+            Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::ExternalEffectUnknown { task, operation },
+                },
+                UnixMillis((at_ms + 40) as i64),
+            ),
+            Change::new(
+                Fact::ExternalTaskCleanupObserved {
+                    task,
+                    cleanup: OperationCleanup::Confirmed,
+                },
+                UnixMillis((at_ms + 50) as i64),
+            ),
+            Change::new(
+                Fact::ExternalTaskClosed {
+                    task,
+                    outcome: Terminal::Failed,
+                    diagnostic: Some("native_interrupted".into()),
+                    final_message: None,
+                },
+                UnixMillis((at_ms + 60) as i64),
+            ),
+            Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Failed,
+                    diagnostic: Some("native_interrupted".into()),
+                },
+                UnixMillis((at_ms + 70) as i64),
+            ),
+        ]);
+        fx.store
+            .append(&claim, head, changes, vec![def_blob, descriptor_blob])
+            .await
+            .unwrap();
+        run
+    }
+}
+
+#[tokio::test]
+async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_blocks_admitted() {
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+
+    let unadmitted_session = "s_hist_blocker_unadmitted";
+    fx.create_session(unadmitted_session, "Historical Unadmitted Blocker", t0)
+        .await;
+    let unadmitted_run = fx
+        .append_failed_external_effect_blocker_run(unadmitted_session, false, t0 + 100)
+        .await;
+    let unadmitted_view = fx.store.frontier(unadmitted_run).await.unwrap();
+    assert!(!unadmitted_view.blocks_followup());
+    assert!(!unadmitted_view.blocks_continuation());
+    fx.append_completed_turn(
+        unadmitted_session,
+        "Follow-up after historical unadmitted blocker",
+        "Unblocked",
+        t0 + 1_000,
+    )
+    .await;
+
+    let admitted_session = "s_hist_blocker_admitted";
+    fx.create_session(admitted_session, "Historical Admitted Blocker", t0 + 2_000)
+        .await;
+    let admitted_run = fx
+        .append_failed_external_effect_blocker_run(admitted_session, true, t0 + 2_100)
+        .await;
+    let admitted_view = fx.store.frontier(admitted_run).await.unwrap();
+    assert!(admitted_view.blocks_followup());
+    assert!(admitted_view.blocks_continuation());
+
+    let followup_text = MessageInput::from("must be blocked".to_string());
+    let followup_msg = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: format!("m-{}", Uuid::new_v4()),
+            submitted_content_digest: followup_text.content_digest().unwrap(),
+            content: followup_text.clone(),
+            origin: None,
+        },
+        unprepared_content: followup_text,
+        submitted_placement: Placement::CurrentTurn,
+        disposition: MessageDisposition::Steering,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let followup_input = ContentBlob::json(&RunInput::Message {
+        content: followup_msg.message.content.clone(),
+        request_fingerprint: None,
+        source_messages: vec![followup_msg],
+    })
+    .unwrap();
+    let followup_spec = fx.run_spec(admitted_session, followup_input.reference().clone());
+    let blocked_admission = fx
+        .store
+        .admit(Admission::with_identity(
+            RunId::new(),
+            followup_spec,
+            UnixMillis((t0 + 3_000) as i64),
+            vec![followup_input, fx.empty.clone()],
+        ))
+        .await;
+    assert!(matches!(
+        blocked_admission,
         Err(StoreError::InvalidTransition(_))
     ));
 }

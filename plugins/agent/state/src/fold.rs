@@ -652,7 +652,7 @@ impl RunView {
                     .as_ref()
                     .filter(|current| current.task == *task)
                     .and_then(|current| current.effects.get(operation))
-                    .is_some_and(&ignore_unknown_external);
+                    .is_some_and(|effect| !effect.admitted || ignore_unknown_external(effect));
             }
             if let BlockerKind::OriginalAdmissionUnknown { tool } = reason {
                 return self.tools.get(&tool_key(tool)).is_none_or(|tool| {

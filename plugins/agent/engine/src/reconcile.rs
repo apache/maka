@@ -1212,6 +1212,17 @@ fn next_action(
                                     .recovery_cell(cell)
                                     .is_some_and(|cell| cell.settled_for_cancellation())
                         )
+                        && !matches!(
+                            &blocker.reason,
+                            BlockerKind::ExternalEffectUnknown {
+                                task: blocked_task,
+                                operation,
+                            } if *blocked_task == task.task
+                                && task
+                                    .effects
+                                    .get(operation)
+                                    .is_some_and(|effect| !effect.admitted)
+                        )
                 }) {
                     return Action::Idle;
                 }
@@ -1910,4 +1921,142 @@ fn external(view: &RunView, live: &Live, _now: UnixMillis, _fenced: bool) -> Act
         return Action::ObserveExternal(task.task, descriptor);
     }
     Action::Block(BlockerKind::ExternalTaskUnobservable { descriptor })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        durable::{RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, StopRequester, Trigger},
+        external_effects::{ExternalEffectEvent, ExternalEffectKey},
+    };
+    use maka_plugin_core::operation::OperationCleanup;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn external_stopped_view(admitted: bool) -> RunView {
+        let content = ContentRef {
+            digest: format!("sha256:{}", "0".repeat(64)),
+            bytes: 2,
+        };
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .expect("owner");
+        let spec: RunSpec = serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": "s_reconcile_ext",
+            "owner": owner,
+            "turnId": Uuid::new_v4().to_string(),
+            "origin": RunOrigin::Local,
+            "trigger": Trigger::Message { message_id: "m-1".into() },
+            "workspace": "/tmp",
+            "permissionBasis": {
+                "boundaryRevision": 1,
+                "binding": { "id": Uuid::new_v4(), "permissionEpoch": 1 }
+            },
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "executor",
+                "selection": {
+                    "executor": "external",
+                    "settings": { "runtime": "antigravity" }
+                },
+                "descriptor": content
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "memoryAdmission": "disabled",
+            "automaticMemoryEpoch": null,
+            "systemPrompt": content,
+            "toolSelection": content,
+            "input": content,
+            "budget": { "retries": 0 }
+        }))
+        .expect("spec");
+
+        let run = RunId::new();
+        let mut view = RunView::admitted(run, spec).expect("admitted view");
+        let task = ExternalTaskId::new();
+        let key = ExternalEffectKey {
+            task,
+            operation: Uuid::new_v4(),
+        };
+        let mut rev = view.revision;
+        let mut apply = |fact: Fact| {
+            rev += 1;
+            view.apply(&RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: rev,
+                at: UnixMillis(1_000 + rev as i64),
+                fact,
+            })
+            .expect("apply fact");
+        };
+
+        apply(Fact::RunAdmitted {
+            spec: content.clone(),
+        });
+        apply(Fact::ExternalTaskPrepared {
+            task,
+            descriptor: content.clone(),
+            live_workspace: true,
+        });
+        apply(Fact::ExternalTaskAdmitted { task });
+        apply(Fact::ExternalEffect {
+            event: ExternalEffectEvent::Prepared {
+                key,
+                descriptor: content.clone(),
+            },
+        });
+        if admitted {
+            apply(Fact::ExternalEffect {
+                event: ExternalEffectEvent::Admitted {
+                    key,
+                    approval: None,
+                },
+            });
+        }
+        apply(Fact::Blocked {
+            blocker: BlockerId::new(),
+            reason: BlockerKind::ExternalEffectUnknown {
+                task,
+                operation: key.operation,
+            },
+        });
+        apply(Fact::StopRequested {
+            diagnostic: "native_interrupted".into(),
+            requester: StopRequester::User,
+        });
+        apply(Fact::ExternalTaskCleanupObserved {
+            task,
+            cleanup: OperationCleanup::Confirmed,
+        });
+        view
+    }
+
+    #[test]
+    fn stopped_external_run_converges_past_historical_unadmitted_effect_blocker_but_blocks_admitted()
+     {
+        let live = Live::default();
+        let now = UnixMillis(2_000);
+
+        let unadmitted = external_stopped_view(false);
+        assert!(matches!(
+            next(&unadmitted, &live, now, None, false),
+            Action::Terminate(Terminal::Cancelled)
+        ));
+
+        let admitted = external_stopped_view(true);
+        assert!(matches!(
+            next(&admitted, &live, now, None, false),
+            Action::Idle
+        ));
+    }
 }
