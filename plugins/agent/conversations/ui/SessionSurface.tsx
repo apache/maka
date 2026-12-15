@@ -281,6 +281,8 @@ import {
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
   collectUnread,
+  filterNotificationSessions,
+  isBotFamilySession,
   watchNotifications,
   type BotHead,
   type UnreadSummary,
@@ -2127,9 +2129,11 @@ export function createConversationUi(
   });
   let notificationCatalogs: readonly (() => readonly AgentSession[] | null)[] = [];
   const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
+  const notificationRawSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationRootSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationBotHeadRef = signal<(() => BotHead | null) | null>(null);
   const notificationSessionsSource = () => notificationSessionsRef()?.() ?? null;
+  const notificationRawSessionsSource = () => notificationRawSessionsRef()?.() ?? null;
   const notificationRootSessionsSource = () => notificationRootSessionsRef()?.() ?? null;
   const notificationBotHead = () => notificationBotHeadRef()?.() ?? null;
   const resolvedBotHead = () =>
@@ -2716,15 +2720,29 @@ export function createConversationUi(
       });
       notificationCatalogs = [activeOrUnread];
       notificationBotHeadRef.set(() => botHead());
-      const notificationSessions = computed(() =>
-        activeOrUnread.ready() ? activeOrUnread() : null,
-      );
+      const rawNotificationSessions = () => (activeOrUnread.ready() ? activeOrUnread() : null);
+      notificationRawSessionsRef.set(rawNotificationSessions);
+      const notificationSessions = computed(() => {
+        if (!activeOrUnread.ready()) return null;
+        return filterNotificationSessions(
+          activeOrUnread(),
+          botHead()?.sessionId ?? botSession() ?? null,
+        );
+      });
       notificationSessionsRef.set(notificationSessions);
-      notificationRootSessionsRef.set(() =>
-        activeOrUnread.ready()
-          ? activeOrUnread().filter((row) => row.parentSessionId === null || row.pinned)
-          : null,
-      );
+      notificationRootSessionsRef.set(() => {
+        if (!activeOrUnread.ready()) return null;
+        const rows = activeOrUnread();
+        const botId = botHead()?.sessionId ?? botSession() ?? null;
+        const parents = botId
+          ? new Map(rows.map((row) => [row.id, row.parentSessionId ?? null]))
+          : undefined;
+        return rows.filter(
+          (row) =>
+            (row.parentSessionId === null || row.pinned) &&
+            !isBotFamilySession(row, botId, parents),
+        );
+      });
       const pressed = signal<string | null>(null);
       effect(() => {
         const id = pressed();
@@ -3309,7 +3327,7 @@ export function createConversationUi(
     if (!unreadReady()) return;
     const summary = unreadSummary();
     const botRow = summary.bot
-      ? (notificationSessionsSource() ?? browsing.sessions()).find(
+      ? (notificationRawSessionsSource() ?? browsing.sessions()).find(
           (session) =>
             session.id === summary.bot!.sessionId && session.hasUnread && session.tailMessageId,
         )

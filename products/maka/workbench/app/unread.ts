@@ -17,10 +17,16 @@
  * under the License.
  */
 
+import { descendsFrom } from './sessionNesting.ts';
+
 export type UnreadSessionLike = {
   id: string;
   archived: boolean;
   hasUnread: boolean;
+  parentSessionId?: string | null;
+  ancestorIds?: readonly string[];
+  pinned?: boolean;
+  activity?: 'idle' | 'working' | 'waiting';
 };
 
 export type UnreadBotLike = {
@@ -39,6 +45,48 @@ export type UnreadSummary<T extends UnreadSessionLike = UnreadSessionLike> = {
   count: number;
 };
 
+type SessionLineageLike = {
+  id: string;
+  parentSessionId?: string | null;
+  ancestorIds?: readonly string[];
+};
+
+export function isBotFamilySession(
+  session: SessionLineageLike,
+  botSessionId: string | null | undefined,
+  parents?: ReadonlyMap<string, string | null>,
+): boolean {
+  if (!botSessionId) return false;
+  if (session.id === botSessionId || session.parentSessionId === botSessionId) return true;
+  if (session.ancestorIds?.includes(botSessionId)) return true;
+  if (!parents || !session.parentSessionId) return false;
+  return descendsFrom(session.id, botSessionId, parents, session.ancestorIds);
+}
+
+/**
+ * Filter app-wide active/unread rows to notification-eligible conversations:
+ * root or pinned conversations plus waiting non-Bot children. Bot itself alerts
+ * exclusively through its outbox, and Bot workers report back to Bot.
+ */
+export function filterNotificationSessions<
+  T extends SessionLineageLike & {
+    archived?: boolean;
+    pinned?: boolean;
+    activity?: 'idle' | 'working' | 'waiting';
+  },
+>(sessions: readonly T[], botSessionId: string | null | undefined): T[] {
+  const parents = botSessionId
+    ? new Map(sessions.map((session) => [session.id, session.parentSessionId ?? null]))
+    : undefined;
+  return sessions.filter((session) => {
+    if (session.archived) return false;
+    if (isBotFamilySession(session, botSessionId, parents)) return false;
+    return (
+      session.parentSessionId == null || session.pinned === true || session.activity === 'waiting'
+    );
+  });
+}
+
 /**
  * Single source of truth for app-wide unread targets shared by the Dock badge
  * and sidebar mark-read actions.
@@ -48,9 +96,21 @@ export function collectUnread<T extends UnreadSessionLike>(
   bot: UnreadBotLike | null | undefined,
 ): UnreadSummary<T> {
   const botSessionId = bot?.sessionId ?? null;
+  const list = sessions ?? [];
+  const parents = botSessionId
+    ? new Map(list.map((session) => [session.id, session.parentSessionId ?? null]))
+    : undefined;
   const unreadSessions: T[] = [];
-  for (const session of sessions ?? []) {
-    if (session.id === botSessionId || session.archived) continue;
+  for (const session of list) {
+    if (session.archived) continue;
+    if (isBotFamilySession(session, botSessionId, parents)) continue;
+    if (
+      session.parentSessionId != null &&
+      session.pinned !== true &&
+      session.activity !== 'waiting'
+    ) {
+      continue;
+    }
     if (session.hasUnread) unreadSessions.push(session);
   }
   const unreadBot =

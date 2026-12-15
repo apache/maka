@@ -34,6 +34,7 @@ function checkoutPath(session: {
   return session.workspace.worktree?.directory ?? session.workspace.path;
 }
 import type { SidebarSortMode } from './sidebarPreferences';
+import { isBotFamilySession, type UnreadSummary } from './unread.ts';
 
 const REMOTE_KEY_PREFIX = 'remote:';
 
@@ -585,8 +586,20 @@ export const MAX_SIDEBAR_BOT_WORKERS = 3;
 export type RootBotSummary = {
   readonly sessionId: string | null;
   readonly unread: boolean;
+  readonly unreadThrough?: number | null;
+  readonly hasUnreadSessionRow?: boolean;
   readonly workers: readonly CatalogSession[];
 };
+
+export type FleetMarkReadTarget =
+  | { readonly kind: 'session'; readonly rootId: string; readonly sessionId: string }
+  | {
+      readonly kind: 'bot';
+      readonly rootId: string;
+      readonly sessionId: string;
+      readonly through: number;
+      readonly markSessionRead: boolean;
+    };
 
 export type MultiComputerBotWorker = {
   readonly key: string;
@@ -759,4 +772,93 @@ export function resolveMultiComputerTargetRoot(input: {
     roots.find((r) => r.connected && r.endpoints.includes('agent'))?.rootId ??
     localRootId
   );
+}
+
+/** Append off-page unread remote rows without duplicating already-loaded rows. */
+export function mergeRemoteUnreadRows(
+  loaded: readonly ScopedCatalogRow[],
+  unread: readonly ScopedCatalogRow[],
+): readonly ScopedCatalogRow[] {
+  if (unread.length === 0) return loaded;
+  const seen = new Set(loaded.map((row) => remoteRowKey(row.ref)));
+  const extra: ScopedCatalogRow[] = [];
+  for (const row of unread) {
+    const key = remoteRowKey(row.ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extra.push(row);
+  }
+  return extra.length > 0 ? [...loaded, ...extra] : loaded;
+}
+
+/**
+ * Single source of truth for multi-computer mark-all-read targets across the
+ * local Host and connected remote/WSL Roots, respecting the active computer filter.
+ */
+export function collectMultiComputerUnreadTargets<
+  T extends { id: string; archived: boolean; hasUnread: boolean; tailMessageId?: string | null },
+>(input: {
+  localRootId: string | null;
+  localUnread: UnreadSummary<T>;
+  roots: readonly RootInfo[];
+  remoteUnreadRows: readonly ScopedCatalogRow[];
+  botStates: ReadonlyMap<string, RootBotSummary>;
+  computerFilter: string | null;
+}): {
+  readonly includeLocal: boolean;
+  readonly localSessions: readonly T[];
+  readonly localBot: { readonly sessionId: string; readonly through: number } | null;
+  readonly remoteTargets: readonly FleetMarkReadTarget[];
+  readonly hasAny: boolean;
+} {
+  const { localRootId, localUnread, roots, remoteUnreadRows, botStates, computerFilter } = input;
+  const includeLocal =
+    localRootId !== null && (computerFilter === null || computerFilter === localRootId);
+  const localSessions = includeLocal
+    ? localUnread.sessions.filter((session) => !session.archived && Boolean(session.tailMessageId))
+    : [];
+  const localBot = includeLocal ? localUnread.bot : null;
+
+  const connectedRemoteRoots = new Set<string>();
+  for (const root of roots) {
+    if (!root.connected || !root.endpoints.includes('agent')) continue;
+    if (localRootId !== null && root.rootId === localRootId) continue;
+    if (computerFilter !== null && root.rootId !== computerFilter) continue;
+    connectedRemoteRoots.add(root.rootId);
+  }
+
+  const remoteTargets: FleetMarkReadTarget[] = [];
+  const seenSessionKeys = new Set<string>();
+  for (const row of remoteUnreadRows) {
+    const rootId = row.ref.rootId;
+    if (!connectedRemoteRoots.has(rootId)) continue;
+    const session = row.session;
+    if (session.archived || !session.hasUnread || !session.tailMessageId) continue;
+    const botId = botStates.get(rootId)?.sessionId ?? null;
+    if (isBotFamilySession(session, botId)) continue;
+    const key = remoteRowKey(row.ref);
+    if (seenSessionKeys.has(key)) continue;
+    seenSessionKeys.add(key);
+    remoteTargets.push({ kind: 'session', rootId, sessionId: row.ref.sessionId });
+  }
+
+  for (const rootId of connectedRemoteRoots) {
+    const bot = botStates.get(rootId);
+    if (!bot?.unread || !bot.sessionId || bot.unreadThrough == null) continue;
+    remoteTargets.push({
+      kind: 'bot',
+      rootId,
+      sessionId: bot.sessionId,
+      through: bot.unreadThrough,
+      markSessionRead: Boolean(bot.hasUnreadSessionRow),
+    });
+  }
+
+  return {
+    includeLocal,
+    localSessions,
+    localBot,
+    remoteTargets,
+    hasAny: localSessions.length > 0 || localBot !== null || remoteTargets.length > 0,
+  };
 }

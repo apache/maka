@@ -148,7 +148,7 @@ import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './Computer
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { resolveMultiComputerTargetRoot } from './sidebarMultiComputer';
+import { resolveMultiComputerTargetRoot, type FleetMarkReadTarget } from './sidebarMultiComputer';
 import {
   activateWsl,
   connectRoot,
@@ -2617,6 +2617,7 @@ function App(
       />,
       (target() ?? currentRoot())?.name,
     );
+  const fleetMarkingRead = signal(false);
   const fleet: WorkspaceBrowserFleet = {
     localRootId: platform.os === 'web' ? null : localRootId,
     activeRootId: rootId,
@@ -2685,6 +2686,72 @@ function App(
           { rootId: ref.rootId, sessionId: null, kind: 'agent' },
           () => alive && !blocked() && navigationGeneration === generation,
         );
+      }
+    },
+    markingRead: () => fleetMarkingRead(),
+    markReadTargets: async (targets) => {
+      if (!alive || fleetMarkingRead() || targets.length === 0) return;
+      fleetMarkingRead.set(true);
+      let firstError: unknown = null;
+      const tasks: Array<() => Promise<void>> = [];
+      for (const target of targets) {
+        if (target.kind === 'session') {
+          tasks.push(async () => {
+            const reply = await mutateRoot(
+              rootWrite(target.rootId, 'markRead', { sessionId: target.sessionId }),
+            );
+            if (reply.kind === 'rejected') throw new Error(reply.error);
+            if (reply.value.kind === 'rejected') {
+              throw new UiError('Read confirmation rejected: {reason}', {
+                reason: reply.value.reason,
+              });
+            }
+          });
+        } else {
+          tasks.push(async () => {
+            const reply = await mutateRoot(
+              rootWrite(target.rootId, 'markBotRead', {
+                sessionId: target.sessionId,
+                through: target.through,
+              }),
+            );
+            if (reply.kind === 'rejected') throw new Error(reply.error);
+          });
+          if (target.markSessionRead) {
+            tasks.push(async () => {
+              const reply = await mutateRoot(
+                rootWrite(target.rootId, 'markRead', { sessionId: target.sessionId }),
+              );
+              if (reply.kind === 'rejected') throw new Error(reply.error);
+              if (reply.value.kind === 'rejected') {
+                throw new UiError('Read confirmation rejected: {reason}', {
+                  reason: reply.value.reason,
+                });
+              }
+            });
+          }
+        }
+      }
+      const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
+        for (;;) {
+          const task = tasks.shift();
+          if (!task || !alive) return;
+          try {
+            await task();
+          } catch (reason) {
+            if (firstError === null) firstError = reason;
+          }
+        }
+      });
+      await Promise.all(workers);
+      if (!alive) return;
+      fleetMarkingRead.set(false);
+      if (firstError !== null) {
+        toast.show({
+          id: 'workbench.mark-read-error',
+          tone: 'danger',
+          message: renderText(errorText(firstError, 'Could not mark conversations as read.')),
+        });
       }
     },
   };

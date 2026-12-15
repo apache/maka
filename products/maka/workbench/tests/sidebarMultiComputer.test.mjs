@@ -22,9 +22,11 @@ import test from 'node:test';
 import {
   buildSessionSubtitle,
   collectMultiComputerBotWorkers,
+  collectMultiComputerUnreadTargets,
   hasAnyBotUnread,
   isAnyBotSelected,
   mergeMultiComputerSidebar,
+  mergeRemoteUnreadRows,
   projectHeaderComputer,
   remoteRowKey,
   resolveMultiComputerTargetRoot,
@@ -596,4 +598,134 @@ test('cross-computer Bot @ mentions qualify computer name, match computer names,
 
   const interleaved = interleavePeerGroups([['l1', 'l2', 'l3', 'l4'], ['w1', 'w2'], ['r1']], 5);
   assert.deepEqual(interleaved, ['l1', 'w1', 'r1', 'l2', 'w2']);
+});
+
+test('collectMultiComputerUnreadTargets covers remote sessions and Bots across Desktop filters and Web', () => {
+  const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
+  const botStates = new Map([
+    [
+      'root-wsl',
+      {
+        sessionId: 'bot-wsl',
+        unread: false,
+        unreadThrough: null,
+        hasUnreadSessionRow: false,
+        workers: [],
+      },
+    ],
+    [
+      'root-remote',
+      {
+        sessionId: 'bot-remote',
+        unread: true,
+        unreadThrough: 9,
+        hasUnreadSessionRow: true,
+        workers: [],
+      },
+    ],
+  ]);
+  const wslUnread = {
+    ref: { rootId: 'root-wsl', sessionId: 'wsl-1', kind: 'agent' },
+    session: makeSession('wsl-1', {
+      workspace: { path: '/home/me/maka', projectId: null },
+      hasUnread: true,
+      tailMessageId: 'm-1',
+    }),
+  };
+  const wslBotWorker = {
+    ref: { rootId: 'root-wsl', sessionId: 'wsl-worker', kind: 'agent' },
+    session: makeSession('wsl-worker', {
+      workspace: { path: '/home/me/maka', projectId: null },
+      parentSessionId: 'bot-wsl',
+      hasUnread: true,
+      tailMessageId: 'm-2',
+    }),
+  };
+  const offlineRow = {
+    ref: { rootId: 'root-offline', sessionId: 'off-1', kind: 'agent' },
+    session: makeSession('off-1', {
+      workspace: { path: '/srv/app', projectId: null },
+      hasUnread: true,
+      tailMessageId: 'm-3',
+    }),
+  };
+  const offlineRoot = { ...remoteRoot, rootId: 'root-offline', connected: false, mirrored: true };
+  const emptyLocal = { sessions: [], bot: null, count: 0 };
+
+  // Desktop All Computers: local has zero unread, remote + WSL still expose mark-all-read targets.
+  const desktopAll = collectMultiComputerUnreadTargets({
+    localRootId: 'root-local',
+    localUnread: emptyLocal,
+    roots: [localRoot, wslRoot, remoteOnline, offlineRoot],
+    remoteUnreadRows: [wslUnread, wslBotWorker, offlineRow],
+    botStates,
+    computerFilter: null,
+  });
+  assert.equal(desktopAll.includeLocal, true);
+  assert.equal(desktopAll.hasAny, true);
+  assert.deepEqual(desktopAll.remoteTargets, [
+    { kind: 'session', rootId: 'root-wsl', sessionId: 'wsl-1' },
+    {
+      kind: 'bot',
+      rootId: 'root-remote',
+      sessionId: 'bot-remote',
+      through: 9,
+      markSessionRead: true,
+    },
+  ]);
+
+  // Filtered to WSL only: excludes local and remote Bot.
+  const wslOnly = collectMultiComputerUnreadTargets({
+    localRootId: 'root-local',
+    localUnread: {
+      sessions: [
+        makeSession('local-1', {
+          workspace: { path: '/Users/me/maka', projectId: null },
+          hasUnread: true,
+          tailMessageId: 'm-l',
+        }),
+      ],
+      bot: { sessionId: 'bot-local', through: 3 },
+      count: 2,
+    },
+    roots: [localRoot, wslRoot, remoteOnline],
+    remoteUnreadRows: [wslUnread],
+    botStates,
+    computerFilter: 'root-wsl',
+  });
+  assert.equal(wslOnly.includeLocal, false);
+  assert.deepEqual(wslOnly.localSessions, []);
+  assert.equal(wslOnly.localBot, null);
+  assert.deepEqual(wslOnly.remoteTargets, [
+    { kind: 'session', rootId: 'root-wsl', sessionId: 'wsl-1' },
+  ]);
+
+  // Web mode (localRootId === null): collects all connected computers without needing local surface.
+  const webAll = collectMultiComputerUnreadTargets({
+    localRootId: null,
+    localUnread: emptyLocal,
+    roots: [wslRoot, remoteOnline],
+    remoteUnreadRows: [wslUnread],
+    botStates,
+    computerFilter: null,
+  });
+  assert.equal(webAll.includeLocal, false);
+  assert.equal(webAll.hasAny, true);
+  assert.equal(webAll.remoteTargets.length, 2);
+
+  // Off-page remote unread rows merge without duplicating already-loaded rows.
+  const loaded = [wslUnread];
+  const offPage = {
+    ref: { rootId: 'root-remote', sessionId: 'remote-old', kind: 'agent' },
+    session: makeSession('remote-old', {
+      workspace: { path: '/srv/app', projectId: null },
+      hasUnread: true,
+      tailMessageId: 'm-9',
+    }),
+  };
+  assert.deepEqual(
+    mergeRemoteUnreadRows(loaded, [wslUnread, offPage]).map((r) => remoteRowKey(r.ref)),
+    [remoteRowKey(wslUnread.ref), remoteRowKey(offPage.ref)],
+  );
+  assert.equal(mergeRemoteUnreadRows(loaded, [wslUnread]), loaded);
 });

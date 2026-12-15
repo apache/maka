@@ -23,6 +23,7 @@ import { Popover } from './Workbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import type { RootCatalog } from './rootCatalog';
+import type { FleetMarkReadTarget } from './sidebarMultiComputer';
 import type {
   ProjectCheckout,
   RootInfo,
@@ -75,6 +76,8 @@ export type WorkspaceBrowserFleet = {
   openOfflineMirror(root: RootInfo): void;
   searchAcrossComputers?(): void;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;
+  markReadTargets?(targets: readonly FleetMarkReadTarget[]): Promise<void>;
+  markingRead?(): boolean;
 };
 
 type ComputerRow =

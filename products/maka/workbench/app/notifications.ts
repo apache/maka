@@ -27,8 +27,11 @@ import { sessionStatusCaption } from './sessionStatus';
 
 import {
   collectUnread as collectUnreadCore,
+  filterNotificationSessions,
+  isBotFamilySession,
   type UnreadSummary as GenericUnreadSummary,
 } from './unread';
+export { filterNotificationSessions, isBotFamilySession };
 
 export type BotHead = Pick<
   Output<'agent', 'watchBotOutbox'>,
@@ -262,7 +265,10 @@ export function watchNotifications(props: {
       connected = false;
       return;
     }
-    const sessions = props.sessions();
+    const rawSessions = props.sessions();
+    const sessions = rawSessions
+      ? filterNotificationSessions(rawSessions, head.sessionId ?? null)
+      : null;
     const previous = seen;
     const queued = pending;
     seen = sessions ? new Map(sessions.map((row) => [row.id, row])) : null;
