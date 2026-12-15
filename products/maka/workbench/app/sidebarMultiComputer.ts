@@ -34,6 +34,7 @@ function checkoutPath(session: {
   return session.workspace.worktree?.directory ?? session.workspace.path;
 }
 import type { SidebarSortMode } from './sidebarPreferences';
+import { isBotFamilySession, type UnreadSummary } from './unread.ts';
 
 const REMOTE_KEY_PREFIX = 'remote:';
 
@@ -585,8 +586,20 @@ export const MAX_SIDEBAR_BOT_WORKERS = 3;
 export type RootBotSummary = {
   readonly sessionId: string | null;
   readonly unread: boolean;
+  readonly unreadThrough?: number | null;
+  readonly hasUnreadSessionRow?: boolean;
   readonly workers: readonly CatalogSession[];
 };
+
+export type FleetMarkReadTarget =
+  | { readonly kind: 'session'; readonly rootId: string; readonly sessionId: string }
+  | {
+      readonly kind: 'bot';
+      readonly rootId: string;
+      readonly sessionId: string;
+      readonly through: number;
+      readonly markSessionRead: boolean;
+    };
 
 export type MultiComputerBotWorker = {
   readonly key: string;
@@ -759,4 +772,129 @@ export function resolveMultiComputerTargetRoot(input: {
     roots.find((r) => r.connected && r.endpoints.includes('agent'))?.rootId ??
     localRootId
   );
+}
+
+/**
+ * Single source of truth for multi-computer mark-all-read targets across the
+ * local Host and connected remote/WSL Roots, respecting the active computer filter.
+ */
+export function collectMultiComputerUnreadTargets<
+  T extends { id: string; archived: boolean; hasUnread: boolean; tailMessageId?: string | null },
+>(input: {
+  localRootId: string | null;
+  localUnread: UnreadSummary<T>;
+  roots: readonly RootInfo[];
+  remoteUnreadRows: readonly ScopedCatalogRow[];
+  botStates: ReadonlyMap<string, RootBotSummary>;
+  computerFilter: string | null;
+}): {
+  readonly includeLocal: boolean;
+  readonly localSessions: readonly T[];
+  readonly localBot: { readonly sessionId: string; readonly through: number } | null;
+  readonly remoteRootIds: readonly string[];
+  readonly remoteTargets: readonly FleetMarkReadTarget[];
+  readonly hasAny: boolean;
+} {
+  const { localRootId, localUnread, roots, remoteUnreadRows, botStates, computerFilter } = input;
+  const includeLocal =
+    localRootId !== null && (computerFilter === null || computerFilter === localRootId);
+  const localSessions = includeLocal
+    ? localUnread.sessions.filter((session) => !session.archived && Boolean(session.tailMessageId))
+    : [];
+  const localBot = includeLocal ? localUnread.bot : null;
+
+  const connectedRemoteRoots = new Set<string>();
+  for (const root of roots) {
+    if (!root.connected || !root.endpoints.includes('agent')) continue;
+    if (localRootId !== null && root.rootId === localRootId) continue;
+    if (computerFilter !== null && root.rootId !== computerFilter) continue;
+    connectedRemoteRoots.add(root.rootId);
+  }
+
+  const remoteTargets: FleetMarkReadTarget[] = [];
+  const seenSessionKeys = new Set<string>();
+  for (const row of remoteUnreadRows) {
+    const rootId = row.ref.rootId;
+    if (!connectedRemoteRoots.has(rootId)) continue;
+    const session = row.session;
+    if (session.archived || !session.hasUnread || !session.tailMessageId) continue;
+    const botId = botStates.get(rootId)?.sessionId ?? null;
+    if (isBotFamilySession(session, botId)) continue;
+    const key = remoteRowKey(row.ref);
+    if (seenSessionKeys.has(key)) continue;
+    seenSessionKeys.add(key);
+    remoteTargets.push({ kind: 'session', rootId, sessionId: row.ref.sessionId });
+  }
+
+  for (const rootId of connectedRemoteRoots) {
+    const bot = botStates.get(rootId);
+    if (!bot?.unread || !bot.sessionId || bot.unreadThrough == null) continue;
+    remoteTargets.push({
+      kind: 'bot',
+      rootId,
+      sessionId: bot.sessionId,
+      through: bot.unreadThrough,
+      markSessionRead: Boolean(bot.hasUnreadSessionRow),
+    });
+  }
+
+  return {
+    includeLocal,
+    localSessions,
+    localBot,
+    remoteRootIds: [...connectedRemoteRoots],
+    remoteTargets,
+    hasAny: localSessions.length > 0 || localBot !== null || remoteTargets.length > 0,
+  };
+}
+
+/**
+ * Collect connected remote unread sessions owned by a project group, including
+ * pinned sessions whose workspace belongs to any of the group's remote checkouts.
+ */
+export function collectRemoteProjectUnreadTargets(input: {
+  group: Pick<UnifiedSidebarGroup, 'sessions' | 'checkouts'>;
+  localRootId: string | null;
+  roots: readonly RootInfo[];
+  remoteRows: readonly ScopedCatalogRow[];
+  botStates: ReadonlyMap<string, RootBotSummary>;
+}): FleetMarkReadTarget[] {
+  const { group, localRootId, roots, remoteRows, botStates } = input;
+  const connected = new Set(
+    roots
+      .filter(
+        (root) =>
+          root.connected &&
+          root.endpoints.includes('agent') &&
+          (localRootId === null || root.rootId !== localRootId),
+      )
+      .map((root) => root.rootId),
+  );
+  const groupKeys = new Set(group.sessions.filter(isRemoteRowKey));
+  const checkouts = group.checkouts.filter((checkout) => connected.has(checkout.rootId));
+  const seen = new Set<string>();
+  const targets: FleetMarkReadTarget[] = [];
+  for (const row of remoteRows) {
+    const rootId = row.ref.rootId;
+    if (!connected.has(rootId)) continue;
+    const session = row.session;
+    if (session.archived || !session.hasUnread || !session.tailMessageId) continue;
+    const botId = botStates.get(rootId)?.sessionId ?? null;
+    if (isBotFamilySession(session, botId)) continue;
+    const key = remoteRowKey(row.ref);
+    if (seen.has(key)) continue;
+    const matchesCheckout =
+      groupKeys.has(key) ||
+      checkouts.some(
+        (checkout) =>
+          checkout.rootId === rootId &&
+          (checkout.projectId != null
+            ? session.workspace.projectId === checkout.projectId
+            : session.workspace.projectId == null && checkoutPath(session) === checkout.path),
+      );
+    if (!matchesCheckout) continue;
+    seen.add(key);
+    targets.push({ kind: 'session', rootId, sessionId: row.ref.sessionId });
+  }
+  return targets;
 }
