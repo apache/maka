@@ -707,7 +707,6 @@ export function Terminal(props: { model: TerminalModel }) {
               <StreamText
                 text={pipes}
                 active={() => model.running()}
-                effect="decode"
                 color={() => SURFACE.text}
                 style={{ ...codeTextStyle, userSelect: 'text' }}
               />

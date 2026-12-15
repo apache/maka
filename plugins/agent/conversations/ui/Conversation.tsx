@@ -7014,7 +7014,7 @@ export function Conversation(props: ConversationProps) {
             return (
               <BotWorking
                 state={() => {
-                  if (run() === 'waiting' && retrying(quietWaits(execution()))) return 'waiting';
+                  if (run() === 'waiting' && retrying(quietWaits(execution()))) return 'thinking';
                   const tool = latestToolActivity(toolActivity(), runId(), runTurn());
                   return tool ? 'working' : 'thinking';
                 }}

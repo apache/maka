@@ -110,7 +110,7 @@ function workerStatusColor(activity: ActiveWorker['activity']): string {
 }
 
 function isWaitingActivity(activity: ActiveWorker['activity']): boolean {
-  return activity === 'waiting' || activity === 'retrying' || activity === 'awaitingAccess';
+  return activity === 'waiting' || activity === 'awaitingAccess';
 }
 
 export function BotWorkerPills(props: {
@@ -563,11 +563,21 @@ export function BotWorkerPills(props: {
               >
                 <View style={{ flexShrink: 0 }}>
                   <If
-                    when={worker().activity === 'working' || isWaitingActivity(worker().activity)}
+                    when={
+                      worker().activity === 'working' ||
+                      worker().activity === 'retrying' ||
+                      isWaitingActivity(worker().activity)
+                    }
                     else={<Icon name={marker().name} size={13} color={marker().color} />}
                   >
                     <AgentLoader
-                      state={() => (isWaitingActivity(worker().activity) ? 'waiting' : 'working')}
+                      state={() =>
+                        isWaitingActivity(worker().activity)
+                          ? 'waiting'
+                          : worker().activity === 'retrying'
+                            ? 'thinking'
+                            : 'working'
+                      }
                       size={14}
                       surface={() => C.card}
                       nudgeY={0}

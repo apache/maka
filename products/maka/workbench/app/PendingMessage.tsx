@@ -80,7 +80,10 @@ export function PendingMessage(props: {
           {props.message.attachments.map((file) => file.name).join(', ')}
         </Text>
       </If>
-      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+      <View
+        role={props.message.busy ? 'status' : undefined}
+        style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}
+      >
         <If when={props.message.busy}>
           <AgentLoader
             state={() => 'waiting'}

@@ -32,7 +32,6 @@ import {
   easeOutCubicBezier,
   hexWithAlpha,
   nextStreamLetterEnd,
-  pickDecodeStandin,
   stepStreamPacer,
   STREAM_TOKENS,
 } from '../app/streamPacing.ts';
@@ -77,9 +76,7 @@ test('Pacer smooths bursty chunks and finishes remaining backlog within ~0.3s of
   assert.equal(state.shown, raw.length);
 });
 
-test('Decode stand-ins match width class and ease-out/hex helpers stay bounded', () => {
-  assert.ok('il1!:;|.'.includes(pickDecodeStandin('i', 7, 2)));
-  assert.ok('acenorsuvxz0235689=+*'.includes(pickDecodeStandin('a', 7, 2)));
+test('Ease-out and hex alpha helpers stay bounded', () => {
   assert.ok(easeOutCubicBezier(0.5) > 0.7 && easeOutCubicBezier(1) === 1);
   assert.match(hexWithAlpha('#12161c', 0.5), /^rgba\(/);
 });
@@ -186,4 +183,75 @@ test('AgentLoader curves stay within radius 26, morph continuously, mix opaquely
   assert.equal(subCalls, 0);
   assert.deepEqual(settledHistorical, ['error']);
   historical.stop();
+
+  // Frame throttling caps 120 Hz rAF redraws at ~30 fps active and ~20 fps in steady waiting.
+  let draws = 0;
+  let capCb = null;
+  const capped = createAgentLoaderDriver({
+    initialState: 'working',
+    isStill: () => false,
+    subscribeFrame: (cb) => {
+      capCb = cb;
+      return () => {
+        if (capCb === cb) capCb = null;
+      };
+    },
+    onFrame: () => {
+      draws += 1;
+    },
+  });
+  capped.sync('working', false);
+  let t = 0;
+  for (let i = 0; i < 120; i++) {
+    t += 1000 / 120;
+    capCb(t);
+  }
+  assert.ok(draws <= 32, `expected <= 32 working draws/sec at 120Hz, got ${draws}`);
+
+  capped.sync('waiting', false);
+  for (let i = 0; i < 240; i++) {
+    t += 1000 / 120;
+    capCb(t);
+  }
+  draws = 0;
+  for (let i = 0; i < 120; i++) {
+    t += 1000 / 120;
+    capCb(t);
+  }
+  assert.ok(draws <= 21, `expected <= 21 steady waiting draws/sec at 120Hz, got ${draws}`);
+  capped.stop();
+
+  // Reduced-motion static draw renders a visible outline (>= 0.40 contrast) and a multi-segment rest arc.
+  let lineToCount = 0;
+  const rmStrokes = [];
+  const rmCtx = {
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
+    strokeStyle: '',
+    save() {},
+    restore() {},
+    scale() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {
+      lineToCount += 1;
+    },
+    closePath() {},
+    stroke() {
+      rmStrokes.push(String(this.strokeStyle));
+    },
+  };
+  const rmEngine = createAgentLoaderEngine('waiting');
+  drawAgentLoader(rmCtx, 16, rmEngine, '#ffffff', '#000000', true);
+  assert.equal(rmStrokes.length, 2);
+  const outlineRgb = Number(rmStrokes[0].match(/\d+/)[0]);
+  assert.ok(
+    outlineRgb >= 100,
+    `expected visible reduced-motion waiting outline, got ${rmStrokes[0]}`,
+  );
+  assert.ok(
+    lineToCount > LOADER_TOKENS.samples + 5,
+    'expected multi-segment rest arc under reduced motion',
+  );
 });

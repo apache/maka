@@ -25,7 +25,6 @@ export const STREAM_TOKENS = {
   drainDurationSec: 0.3,
   reducedFadeMs: 150,
   softEdge: { edgeLetters: 18 },
-  decode: { tailLetters: 7, flickerMs: 55, strength: 0.48 },
   blurIn: { durationMs: 400 },
   rise: { durationMs: 500, distanceEm: 0.13 },
   wait: {
@@ -101,20 +100,6 @@ export function easeOutCubicBezier(x: number): number {
   return Math.max(0, Math.min(1, 3 * t * t - 2 * t * t * t));
 }
 
-export function isCjkChar(ch: string): boolean {
-  const cp = ch.codePointAt(0) ?? 0;
-  return (
-    (cp >= 0x2e80 && cp <= 0x2fff) ||
-    (cp >= 0x3040 && cp <= 0x30ff) ||
-    (cp >= 0x31f0 && cp <= 0x31ff) ||
-    (cp >= 0x3400 && cp <= 0x4dbf) ||
-    (cp >= 0x4e00 && cp <= 0x9fff) ||
-    (cp >= 0xac00 && cp <= 0xd7af) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xff66 && cp <= 0xff9f)
-  );
-}
-
 function isCombiningMark(cp: number): boolean {
   return (
     (cp >= 0x0300 && cp <= 0x036f) ||
@@ -139,21 +124,6 @@ export function nextStreamLetterEnd(
     chars += 1;
   }
   return { end, chars };
-}
-
-const DECODE_WIDE = 'acenorsuvxz0235689=+*';
-const DECODE_NARROW = 'il1!:;|.';
-const DECODE_NARROW_SET = new Set(Array.from('ijlftriI1!.,;:\'"|()[]-'));
-const DECODE_CJK =
-  '的一是在不了有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所';
-
-export function pickDecodeStandin(real: string, pos: number, tick: number): string {
-  let h = (Math.imul(pos | 0, 2654435761) ^ Math.imul(tick | 0, 2246822519)) >>> 0;
-  h = Math.imul(h ^ (h >>> 15), 2246822519) >>> 0;
-  h = (h ^ (h >>> 13)) >>> 0;
-  if (isCjkChar(real)) return DECODE_CJK[h % DECODE_CJK.length]!;
-  if (DECODE_NARROW_SET.has(real)) return DECODE_NARROW[h % DECODE_NARROW.length]!;
-  return DECODE_WIDE[h % DECODE_WIDE.length]!;
 }
 
 export function parseHexRgb(color: string): [number, number, number] {

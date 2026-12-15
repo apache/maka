@@ -285,7 +285,6 @@ function StreamRevealHarness() {
           <StreamText
             text={terminalText}
             active={terminalRunning}
-            effect="decode"
             color={() => C.text}
             style={{ ...codeTextStyle, userSelect: 'text' }}
           />

@@ -894,7 +894,6 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
         <StreamText
           text={tailText}
           active={() => props.active?.() ?? true}
-          effect="softEdge"
           color={() => C.muted}
           style={{ ...captionTextStyle, lineHeight: PEEK_LINE, userSelect: 'none' }}
         />

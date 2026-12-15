@@ -1226,7 +1226,8 @@ function GroupHeader(props: TurnPanelProps) {
           size={16}
           state={() => {
             const live = props.activity();
-            if (live.kind === 'waiting_for_user' || live.kind === 'retrying') return 'waiting';
+            if (live.kind === 'waiting_for_user') return 'waiting';
+            if (live.kind === 'retrying') return 'thinking';
             return props.toolActivity() ? 'working' : 'thinking';
           }}
         />

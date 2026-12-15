@@ -17,32 +17,18 @@
  * under the License.
  */
 
-import {
-  cleanup,
-  computed,
-  effect,
-  platform,
-  reduceMotion,
-  signal,
-  Text,
-  untracked,
-  View,
-} from 'nsh';
+import { cleanup, computed, effect, platform, reduceMotion, signal, Text, untracked } from 'nsh';
 import {
   easeOutCubicBezier,
   hexWithAlpha,
   nextStreamLetterEnd,
-  pickDecodeStandin,
   stepStreamPacer,
   STREAM_TOKENS,
   subscribeStreamFrame,
 } from './streamPacing';
 import { C } from './ui';
 
-type Segment =
-  | { kind: 'plain'; text: string }
-  | { kind: 'tinted'; text: string; color: string }
-  | { kind: 'decode'; real: string; standin: string; color: string };
+type Segment = { kind: 'plain'; text: string } | { kind: 'tinted'; text: string; color: string };
 
 function alignCodePointFloor(str: string, index: number): number {
   let idx = Math.max(0, Math.min(str.length, Math.floor(index)));
@@ -56,7 +42,6 @@ function alignCodePointFloor(str: string, index: number): number {
 export function StreamText(props: {
   text: () => string;
   active?: () => boolean;
-  effect: 'softEdge' | 'decode';
   speed?: number;
   color?: () => string;
   style?: object;
@@ -78,10 +63,7 @@ export function StreamText(props: {
   const births = new Map<number, { born: number; end: number }>();
   let unsub: (() => void) | null = null;
 
-  const clearDistance = () =>
-    props.effect === 'softEdge'
-      ? STREAM_TOKENS.softEdge.edgeLetters
-      : STREAM_TOKENS.decode.tailLetters;
+  const clearDistance = () => STREAM_TOKENS.softEdge.edgeLetters;
 
   const birthTime = (offset: number, end: number, nowMs: number): number => {
     if (offset < settledBefore) return Number.NEGATIVE_INFINITY;
@@ -281,24 +263,14 @@ export function StreamText(props: {
     const plainEnd = alignCodePointFloor(visible, Math.max(settledBefore, front - clear));
     if (plainEnd > 0) out.push({ kind: 'plain', text: visible.slice(0, plainEnd) });
 
-    const tick = props.effect === 'decode' ? Math.floor(nowMs / STREAM_TOKENS.decode.flickerMs) : 0;
     for (let i = plainEnd; i < visible.length; ) {
       const ch = String.fromCodePoint(visible.codePointAt(i)!);
       const dist = Math.max(0, front - i);
       if (dist >= clear || /\s/.test(ch)) {
         out.push({ kind: 'plain', text: ch });
-      } else if (props.effect === 'softEdge') {
+      } else {
         const opacity = Math.max(0, Math.min(1, dist / clear));
         out.push({ kind: 'tinted', text: ch, color: hexWithAlpha(baseColor, opacity) });
-      } else {
-        const t = Math.max(0, Math.min(1, dist / clear));
-        const opacity = STREAM_TOKENS.decode.strength * (0.45 + 0.55 * t);
-        out.push({
-          kind: 'decode',
-          real: ch,
-          standin: pickDecodeStandin(ch, i, tick),
-          color: hexWithAlpha(baseColor, opacity),
-        });
       }
       i += ch.length;
     }
@@ -315,23 +287,7 @@ export function StreamText(props: {
           {(seg) => {
             const item = seg();
             if (item.kind === 'plain') return item.text;
-            if (item.kind === 'tinted') {
-              return <Text style={{ color: item.color }}>{item.text}</Text>;
-            }
-            return (
-              <View
-                copyText={item.real}
-                style={{ position: 'relative', alignItems: 'center', justifyContent: 'center' }}
-              >
-                <Text style={{ color: 'transparent' }}>{item.real}</Text>
-                <Text
-                  accessibilityElementsHidden
-                  style={{ position: 'absolute', color: item.color }}
-                >
-                  {item.standin}
-                </Text>
-              </View>
-            );
+            return <Text style={{ color: item.color }}>{item.text}</Text>;
           }}
         </Each>
       </If>

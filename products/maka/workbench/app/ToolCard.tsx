@@ -144,7 +144,8 @@ function Status(props: { label: string; kind?: StatusKind }) {
         : C.muted;
   return (
     <View
-      accessible={!active() && !silent()}
+      accessible={!silent()}
+      role={active() ? 'progressbar' : undefined}
       accessibilityLabel={props.label}
       tooltip={silent() ? undefined : textTooltip(() => props.label)}
       style={{

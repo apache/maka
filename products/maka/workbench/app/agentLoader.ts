@@ -43,6 +43,8 @@ export const LOADER_TOKENS = {
   leaveMarkMs: 160,
   returnLoaderMs: 240,
   terminalHoldMs: 500,
+  activeFrameMs: 33,
+  waitingFrameMs: 50,
   sizeRatio: 1.5,
   states: {
     thinking: { speed: 60, spin: 0, trail: 0.28, guide: 1.0 },
@@ -301,7 +303,7 @@ export function stepAgentLoader(
   const dt =
     engine.lastNowMs === null
       ? 1 / 60
-      : Math.max(0.001, Math.min(0.05, (nowMs - engine.lastNowMs) / 1000));
+      : Math.max(0.001, Math.min(0.08, (nowMs - engine.lastNowMs) / 1000));
   engine.lastNowMs = nowMs;
 
   const isTerminal = engine.state === 'done' || engine.state === 'error';
@@ -347,14 +349,17 @@ export function stepAgentLoader(
 
   if (engine.loaderAlpha > 0.001) {
     engine.headU = (engine.headU + (engine.speed * dt) / engine.curveLength) % 1;
-    if (Math.abs(engine.spin) > 1e-4) {
+    if (Math.abs(engine.spin) > 0.01) {
       engine.angle = (engine.angle + engine.spin * dt) % (Math.PI * 2);
-    } else if (Math.abs(engine.angle) > 1e-4) {
-      let diff = -engine.angle;
-      if (diff > Math.PI) diff -= Math.PI * 2;
-      if (diff < -Math.PI) diff += Math.PI * 2;
-      engine.angle += diff * Math.min(1, dt * 6);
-      if (Math.abs(engine.angle) < 0.002) engine.angle = 0;
+    } else {
+      engine.spin = 0;
+      if (Math.abs(engine.angle) > 0.002) {
+        let diff = -engine.angle;
+        if (diff > Math.PI) diff -= Math.PI * 2;
+        if (diff < -Math.PI) diff += Math.PI * 2;
+        engine.angle += diff * Math.min(1, dt * 6);
+        if (Math.abs(engine.angle) < 0.003) engine.angle = 0;
+      }
     }
   }
 
@@ -457,7 +462,9 @@ export function drawAgentLoader(
       return [cx + lx * cosA - ly * sinA, cy + lx * sinA + ly * cosA];
     };
 
-    const guideTone = LOADER_TOKENS.guideTone * engine.guide * engine.loaderAlpha;
+    const guideTone = reducedMotion
+      ? Math.max(0.42, 0.52 * engine.guide) * engine.loaderAlpha
+      : LOADER_TOKENS.guideTone * engine.guide * engine.loaderAlpha;
     ctx.strokeStyle = mixRgbOpaque(surfaceRgb, inkRgb, guideTone);
     ctx.lineWidth = LOADER_TOKENS.guideWidth;
     ctx.beginPath();
@@ -467,11 +474,12 @@ export function drawAgentLoader(
     ctx.stroke();
 
     if (reducedMotion) {
+      const restArc = Math.max(6, Math.round(count * 0.14));
       ctx.strokeStyle = mixRgbOpaque(surfaceRgb, inkRgb, engine.loaderAlpha);
       ctx.lineWidth = LOADER_TOKENS.headWidth;
       ctx.beginPath();
       ctx.moveTo(px(0), py(0));
-      ctx.lineTo(px(1), py(1));
+      for (let i = 1; i <= restArc; i++) ctx.lineTo(px(i), py(i));
       ctx.stroke();
     } else {
       const trailSpan = count * engine.trail;
@@ -540,12 +548,21 @@ export function createAgentLoaderDriver(options: {
   const engine = createAgentLoaderEngine(options.initialState);
   let unsub: (() => void) | null = null;
   let settledReported: 'done' | 'error' | null = null;
+  let lastDrawMs: number | null = null;
+
+  const isSteadyWaiting = () =>
+    engine.state === 'waiting' &&
+    engine.morphMs >= LOADER_TOKENS.morphMs &&
+    engine.loaderAlpha >= 0.999 &&
+    engine.leavingMark === null &&
+    Math.abs(engine.angle) < 1e-3;
 
   const stop = () => {
     if (unsub) {
       unsub();
       unsub = null;
     }
+    lastDrawMs = null;
   };
 
   const notifySettled = (state: AgentLoaderState) => {
@@ -558,6 +575,11 @@ export function createAgentLoaderDriver(options: {
   const ensureRunning = () => {
     if (options.isStill() || unsub) return;
     unsub = options.subscribeFrame((nowMs) => {
+      const minInterval = isSteadyWaiting()
+        ? LOADER_TOKENS.waitingFrameMs
+        : LOADER_TOKENS.activeFrameMs;
+      if (lastDrawMs !== null && nowMs - lastDrawMs < minInterval) return true;
+      lastDrawMs = nowMs;
       let alive = false;
       let threw = true;
       try {
@@ -568,6 +590,7 @@ export function createAgentLoaderDriver(options: {
       } finally {
         if (threw || !alive) {
           unsub = null;
+          lastDrawMs = null;
           if (!threw) notifySettled(engine.state);
         }
       }
@@ -576,6 +599,7 @@ export function createAgentLoaderDriver(options: {
 
   const sync = (next: AgentLoaderState, isStill: boolean) => {
     if (next !== 'done' && next !== 'error') settledReported = null;
+    lastDrawMs = null;
     setAgentLoaderState(engine, next, isStill);
     if (isStill || isTerminalSettled(engine)) {
       stop();
