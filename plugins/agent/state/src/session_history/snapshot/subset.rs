@@ -355,7 +355,7 @@ async fn select(
         }
         ForkPosition::BeforeSourceTurn { position: address }
         | ForkPosition::ThroughSourceTurn { position: address } => {
-            let index = tree.validate_address(address).await?;
+            let (index, _) = tree.validate_address(address).await?;
             let source = &tree.sections()[index].source;
             let turn = match (source, address) {
                 (

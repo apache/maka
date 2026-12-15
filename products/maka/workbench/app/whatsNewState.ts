@@ -18,8 +18,12 @@
  */
 
 import { host as nativeHost } from 'maka/host';
-import { platform, Storage, signal, untracked } from 'nsh';
+import { openUrl, platform, Storage, signal, untracked } from 'nsh';
 import { appUpdater, type WhatsNewSnapshot } from './appUpdater';
+import { tr } from './locale';
+import { errorText, renderText } from './text';
+import { toast } from './toastStore';
+import { openSafeWhatsNewUrl } from './whatsNewCore';
 import {
   createWhatsNewTranslator,
   type WhatsNewSampleInput,
@@ -175,3 +179,20 @@ const shared = globalThis as {
 };
 
 export const whatsNew = (shared[WHATS_NEW_KEY] ??= createWhatsNewController());
+
+export function openReleaseNotesUrl(url: string | null | undefined): Promise<boolean> {
+  return openSafeWhatsNewUrl(url, {
+    open: openUrl,
+    onFailure: (reason) => {
+      const detail =
+        reason !== undefined
+          ? renderText(errorText(reason, 'Could not open link in browser.'))
+          : '';
+      toast.show({
+        id: 'updater.release-notes',
+        tone: 'danger',
+        message: detail || tr('Could not open link in browser.'),
+      });
+    },
+  });
+}

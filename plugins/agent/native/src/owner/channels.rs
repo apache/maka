@@ -5402,6 +5402,32 @@ mod tests {
         wait_bot_outbox_past(&services, &bot, 2).await;
         wait_bot_run_completed(&services, &bot, res1["messageId"].as_str().unwrap()).await;
 
+        // History projection serves the persisted human-facing display_text while keeping
+        // the top QuoteRef intact and leaving the structured LLM message untouched.
+        let history_after = gateway_query(
+            &services,
+            "history",
+            json!({
+                "sessionId": bot,
+                "position": { "kind": "tail" },
+            }),
+        )
+        .await;
+        let decision_msg_id = res1["messageId"].as_str().unwrap();
+        let decision_row = history_after["chunks"]
+            .as_array()
+            .and_then(|chunks| {
+                chunks.iter().find(|row| {
+                    row["role"] == "user" && row["messageId"].as_str() == Some(decision_msg_id)
+                })
+            })
+            .unwrap_or_else(|| panic!("expected decision user row in history: {history_after}"));
+        assert_eq!(decision_row["text"], "Canary 10%\n— watch latency");
+        assert_eq!(
+            decision_row["quotes"][0]["label"], "Maka",
+            "top QuoteRef must stay attached: {decision_row}"
+        );
+
         let calls_after_first = script.calls.load(Ordering::SeqCst);
         assert!(calls_after_first > calls_before);
 

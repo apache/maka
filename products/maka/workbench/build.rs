@@ -164,7 +164,11 @@ fn build_pdf_viewer_assets(crate_dir: &std::path::Path, output: &std::path::Path
     }
 }
 
+const WIN_ICON_CANVAS: u32 = 256;
+const WIN_ICON_MARGIN: u32 = 6;
+
 fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &str) {
+    let build_script = crate_dir.join("build.rs");
     let directory = crate_dir.join("assets/app-icons");
     println!("cargo:rerun-if-changed={}", directory.display());
     let mut icons: Vec<_> = std::fs::read_dir(directory)
@@ -178,15 +182,27 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &s
         println!("cargo:rerun-if-changed={}", path.display());
         let id = path.file_stem().unwrap().to_str().unwrap();
         let thumb = output.join(format!("app-icon-{id}.png"));
-        if !is_up_to_date(&path, &thumb) {
-            image::open(&path)
-                .expect("valid app icon")
-                .thumbnail(96, 96)
-                .save(&thumb)
-                .expect("write app icon preview");
+        let win_native = output.join(format!(
+            "app-icon-{id}-win-{WIN_ICON_CANVAS}-m{WIN_ICON_MARGIN}.png"
+        ));
+        let sources = [path.as_path(), build_script.as_path()];
+        let need_thumb = !is_up_to_date(&sources, &thumb);
+        let need_win = os == "windows" && !is_up_to_date(&sources, &win_native);
+        if need_thumb || need_win {
+            let source = image::open(&path).expect("valid app icon");
+            if need_thumb {
+                source
+                    .thumbnail(96, 96)
+                    .save(&thumb)
+                    .expect("write app icon preview");
+            }
+            if need_win {
+                write_windows_app_icon(&source, &win_native);
+            }
         }
-        // Win32 needs window-sized images, not the full 1024px Dock artwork.
-        let native = if os == "windows" { &thumb } else { &path };
+        // Win32 taskbar icons do not use macOS's 10% transparent margin; use a
+        // cropped 256px frame so Windows icons match normal taskbar sizing.
+        let native = if os == "windows" { &win_native } else { &path };
         catalog.push_str(&format!(
             "({id:?}, include_bytes!({native:?}), include_bytes!({thumb:?})),\n"
         ));
@@ -196,15 +212,55 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &s
         .expect("write app icon catalog");
 }
 
-fn is_up_to_date(source: &std::path::Path, target: &std::path::Path) -> bool {
-    let Ok(src_mtime) = std::fs::metadata(source).and_then(|meta| meta.modified()) else {
-        return false;
+fn write_windows_app_icon(source: &image::DynamicImage, target: &std::path::Path) {
+    use image::{ImageBuffer, Rgba, imageops};
+    const INNER: u32 = WIN_ICON_CANVAS - 2 * WIN_ICON_MARGIN;
+
+    let rgba = source.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0u32, 0u32);
+    for (x, y, pixel) in rgba.enumerate_pixels() {
+        if pixel[3] > 0 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    let cropped = if min_x <= max_x && min_y <= max_y {
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let side = bw.max(bh).min(width).min(height);
+        let cx = min_x + bw / 2;
+        let cy = min_y + bh / 2;
+        let left = cx.saturating_sub(side / 2).min(width - side);
+        let top = cy.saturating_sub(side / 2).min(height - side);
+        imageops::crop_imm(&rgba, left, top, side, side).to_image()
+    } else {
+        rgba
     };
+    let resized = imageops::resize(&cropped, INNER, INNER, imageops::FilterType::Lanczos3);
+    let mut canvas = ImageBuffer::from_pixel(WIN_ICON_CANVAS, WIN_ICON_CANVAS, Rgba([0, 0, 0, 0]));
+    imageops::overlay(
+        &mut canvas,
+        &resized,
+        i64::from(WIN_ICON_MARGIN),
+        i64::from(WIN_ICON_MARGIN),
+    );
+    canvas.save(target).expect("write Windows app icon");
+}
+
+fn is_up_to_date(sources: &[&std::path::Path], target: &std::path::Path) -> bool {
     let Ok(dst_meta) = std::fs::metadata(target) else {
         return false;
     };
+    let Ok(dst_mtime) = dst_meta.modified() else {
+        return false;
+    };
     dst_meta.len() > 0
-        && dst_meta
-            .modified()
-            .is_ok_and(|dst_mtime| dst_mtime >= src_mtime)
+        && sources.iter().all(|source| {
+            std::fs::metadata(source)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|src_mtime| dst_mtime >= src_mtime)
+        })
 }

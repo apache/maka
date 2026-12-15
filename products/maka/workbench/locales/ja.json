@@ -4683,6 +4683,7 @@
   "That option is no longer valid.": "その選択肢は無効になりました。",
   "Your note is too long. Shorten it and try again.": "メモが長すぎます。短くしてもう一度お試しください。",
   "Could not submit your decision. Try again.": "決定を送信できませんでした。もう一度お試しください。",
+  "Highlights in {version}": "{version} の主な変更点",
   "Translating…": "翻訳中…",
   "View original": "原文を表示",
   "View translation": "翻訳を表示"

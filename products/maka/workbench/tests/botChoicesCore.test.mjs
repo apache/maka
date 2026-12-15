@@ -20,14 +20,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
   buildChoiceRespondInput,
   canSubmitChoice,
   createChoiceDraft,
+  createChoicePointerClickState,
   formatBotChoicePlainText,
   formatBotMessagePlainText,
+  formatChoiceOptionDisplayLabels,
   formatChoiceResolutionSummary,
+  handleBotChoiceOptionPress,
+  initialChoiceFocusIndex,
   mapBotChoiceErrorKey,
   setChoiceNote,
+  stepBotChoiceKeyboard,
   toggleChoiceOption,
 } from '../app/botChoicesCore.ts';
 import { botTurnReply, createBotTranscriptCore } from '../app/botTranscriptCore.ts';
@@ -584,4 +590,228 @@ test('in-flight catchUp returning an older unresolved snapshot never overwrites 
   );
 
   core.close();
+});
+
+test('settled summary joins multi-select with middle dot and disambiguates duplicate labels via description then id', () => {
+  assert.equal(
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['unit', 'lint'],
+        selectedLabels: ['Unit tests', 'Lint & format'],
+        resolvedAt: 1700000000000,
+      },
+      multiPrompt,
+    ),
+    'Unit tests · Lint & format',
+  );
+
+  const dupWithUniqueDescriptions = {
+    id: 'region_approve',
+    prompt: 'Which region should deploy?',
+    mode: 'multi',
+    options: [
+      { id: 'prod_us', label: 'Approve', description: 'US East' },
+      { id: 'prod_eu', label: 'Approve', description: 'EU West' },
+    ],
+  };
+  assert.equal(
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['prod_us', 'prod_eu'],
+        selectedLabels: ['Approve', 'Approve'],
+        resolvedAt: 1700000000000,
+      },
+      dupWithUniqueDescriptions,
+    ),
+    'Approve (US East) · Approve (EU West)',
+  );
+
+  const dupWithCollidingOrMissingDescriptions = {
+    id: 'dup_desc',
+    prompt: 'Choose target',
+    mode: 'multi',
+    options: [
+      { id: 'a', label: 'Approve', description: 'Production' },
+      { id: 'b', label: 'Approve', description: 'Production' },
+      { id: 'c', label: 'Approve' },
+      { id: 'd', label: 'Reject', description: 'Abort rollout' },
+    ],
+  };
+  assert.deepEqual(
+    formatChoiceOptionDisplayLabels(
+      {
+        selectedOptionIds: ['a', 'c', 'd'],
+        selectedLabels: ['Approve', 'Approve', 'Reject'],
+      },
+      dupWithCollidingOrMissingDescriptions,
+    ),
+    ['Approve (a)', 'Approve (c)', 'Reject'],
+  );
+
+  // Cross-field collision (item 1 has id="default" with no description; item 2 has
+  // description="default" with id="custom"): group-level policy falls back to id for the whole group.
+  const crossFieldCollision = {
+    id: 'cross_field',
+    prompt: 'Deploy strategy',
+    mode: 'multi',
+    options: [
+      { id: 'default', label: 'Deploy' },
+      { id: 'custom', label: 'Deploy', description: 'default' },
+    ],
+  };
+  assert.equal(
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['default', 'custom'],
+        selectedLabels: ['Deploy', 'Deploy'],
+        resolvedAt: 1700000000000,
+      },
+      crossFieldCollision,
+    ),
+    'Deploy (default) · Deploy (custom)',
+  );
+});
+
+test('keyboard state machine enforces two-step Enter confirmation in single and multi modes', () => {
+  // Single choice: up/down wraps, first Enter selects, second Enter confirms, moving resets to select-first.
+  let state = { focusedIndex: -1, draft: createChoiceDraft() };
+  let step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
+  assert.equal(step.focusedIndex, 0);
+  assert.equal(step.submit, false);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['canary']);
+  assert.equal(step.submit, false);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['canary']);
+  assert.equal(step.submit, true);
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
+  assert.equal(step.focusedIndex, 1);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['full']);
+  assert.equal(step.submit, false);
+  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
+  assert.equal(step.submit, true);
+
+  assert.equal(
+    stepBotChoiceKeyboard(singlePrompt, { focusedIndex: 0, draft: createChoiceDraft() }, 'up')
+      .focusedIndex,
+    1,
+  );
+  assert.equal(initialChoiceFocusIndex(singlePrompt, { selectedIds: ['full'], note: '' }), 1);
+
+  // Multi choice: Space toggles independently; Enter submits existing selection without toggling focused item.
+  let multiState = { focusedIndex: 0, draft: createChoiceDraft() };
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'space');
+  assert.deepEqual(step.draft.selectedIds, ['unit']);
+  assert.equal(step.submit, false);
+  multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'down');
+  multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['unit']);
+  assert.equal(step.submit, true);
+
+  // Multi choice pure Arrow+Enter: first Enter selects when nothing is selected, second Enter submits.
+  let emptyMulti = { focusedIndex: 1, draft: createChoiceDraft() };
+  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['e2e']);
+  assert.equal(step.submit, false);
+  emptyMulti = { focusedIndex: step.focusedIndex, draft: step.draft };
+
+  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['e2e']);
+  assert.equal(step.submit, true);
+
+  // Settled prompt blocks keyboard actions.
+  const settledPrompt = {
+    ...singlePrompt,
+    resolution: {
+      selectedOptionIds: ['canary'],
+      selectedLabels: ['Canary 10%'],
+      resolvedAt: 1700000000000,
+    },
+  };
+  assert.equal(
+    stepBotChoiceKeyboard(
+      settledPrompt,
+      { focusedIndex: 0, draft: { selectedIds: ['canary'], note: '' } },
+      'enter',
+    ).handled,
+    false,
+  );
+});
+
+test('single-choice double-click submits without allowOther deselect bug, blocks triple-click, and never fires in multi mode', () => {
+  const click1 = handleBotChoiceOptionPress(
+    singlePrompt,
+    createChoiceDraft(),
+    createChoicePointerClickState(),
+    'canary',
+    1000,
+  );
+  assert.deepEqual(click1.draft.selectedIds, ['canary']);
+  assert.equal(click1.submit, false);
+
+  const click2 = handleBotChoiceOptionPress(
+    singlePrompt,
+    click1.draft,
+    click1.nextClickState,
+    'canary',
+    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS - 50,
+  );
+  assert.deepEqual(click2.draft.selectedIds, ['canary']);
+  assert.equal(click2.submit, true);
+
+  // Immediate 3rd click cannot re-trigger a second double-click submit.
+  const click3 = handleBotChoiceOptionPress(
+    singlePrompt,
+    click2.draft,
+    click2.nextClickState,
+    'canary',
+    1400,
+  );
+  assert.equal(click3.submit, false);
+
+  // Slow click (> window) deselects allowOther option; quick re-click reselects without auto-submitting.
+  const slowDeselect = handleBotChoiceOptionPress(
+    singlePrompt,
+    click1.draft,
+    click1.nextClickState,
+    'canary',
+    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS + 100,
+  );
+  assert.deepEqual(slowDeselect.draft.selectedIds, []);
+  assert.equal(slowDeselect.submit, false);
+
+  const reselect = handleBotChoiceOptionPress(
+    singlePrompt,
+    slowDeselect.draft,
+    slowDeselect.nextClickState,
+    'canary',
+    1600,
+  );
+  assert.deepEqual(reselect.draft.selectedIds, ['canary']);
+  assert.equal(reselect.submit, false);
+
+  // Multi-choice double-click toggles without auto-submitting.
+  const m1 = handleBotChoiceOptionPress(
+    multiPrompt,
+    createChoiceDraft(),
+    createChoicePointerClickState(),
+    'unit',
+    1000,
+  );
+  const m2 = handleBotChoiceOptionPress(multiPrompt, m1.draft, m1.nextClickState, 'unit', 1150);
+  assert.deepEqual(m2.draft.selectedIds, []);
+  assert.equal(m2.submit, false);
 });
