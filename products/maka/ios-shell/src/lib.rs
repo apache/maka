@@ -177,8 +177,15 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     // next sheet dismisses the previous one in NSH's fake.
     app.call_fake(fake, "hold", &[]).unwrap();
     let plain = "Hello world\n\nlabel\n\nSummary\n\n完毕";
+    let batch = "role:button[Batch]";
     let mut paths = Vec::new();
     for (button, action, name, expected) in [
+        (
+            batch,
+            "Export Markdown (.md)",
+            "message.md",
+            "```\na*b\n- user\n  2) next\n```\n\n**Hello** world\n\nlabel\n\nSummary\n\n完毕",
+        ),
         (
             reply,
             "Export Markdown (.md)",
@@ -226,14 +233,35 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
         .unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
     app.press(reply).unwrap();
-    app.wait_for("text:closed 6").unwrap();
+    app.wait_for("text:closed 7").unwrap();
     assert_eq!(app.screen().clipboard(), Some("sentinel"));
     let shares = app.call_fake(fake, "shares", &[]).unwrap();
     assert_eq!(
-        shares[4],
+        shares[5],
         json!({"text":plain,"title":null,"url":null,"files":[],"anchored":false})
     );
     for path in paths {
         assert!(!path.parent().unwrap().try_exists().unwrap());
     }
+
+    app.on_dialog(|_| DialogAnswer::Dismiss);
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 8: 2").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 9: 2").unwrap();
+    let shares = app.call_fake(fake, "shares", &[]).unwrap();
+    assert_eq!(
+        shares[6]["text"],
+        format!("a*b\n- user\n  2) next\n\n{plain}")
+    );
+
+    app.on_dialog(|_| DialogAnswer::Press("Export Markdown (.md)".into()));
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 10: 2").unwrap();
+    app.call_fake(fake, "answer", &[json!({"action":"shared"})])
+        .unwrap();
+    app.press(batch).unwrap();
+    app.wait_for("text:batch 11: done").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("sentinel"));
 }
