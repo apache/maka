@@ -3159,6 +3159,10 @@ fn verify_saved_host_upgrade(capsule_dir: &Path, work_dir: &Path) {
     fs::write(&path, old.to_string()).unwrap();
     let mut saved = SavedHosts::load(&path).unwrap();
     let mut host = saved.get("compat-root").unwrap().clone();
+    let pairing_id = host.pairing_id();
+    assert!(!pairing_id.is_nil());
+    let migrated: Value = serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(migrated[0]["pairingId"], json!(pairing_id));
     assert_eq!(host.host_name(), "Compat Mac");
     assert_eq!(host.platform(), None);
     assert!(!host.reconnect_paused());
@@ -3168,12 +3172,14 @@ fn verify_saved_host_upgrade(capsule_dir: &Path, work_dir: &Path) {
 
     let upgraded: Value = serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
     let mut expected = old;
+    expected[0]["pairingId"] = json!(pairing_id);
     expected[0]["hostName"] = json!("Studio Mac");
     expected[0]["reconnectPaused"] = json!(true);
     assert_eq!(upgraded, expected);
 
     let reopened = SavedHosts::load(path).unwrap();
     let host = reopened.get("compat-root").unwrap();
+    assert_eq!(host.pairing_id(), pairing_id);
     assert_eq!(host.host_name(), "Studio Mac");
     assert_eq!(host.platform(), None);
     assert!(host.reconnect_paused());
@@ -3341,6 +3347,21 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     // matching a real user upgrading Maka at the same HOME and State Root path).
     let work_tmp = tempfile::tempdir().unwrap();
     verify_saved_host_upgrade(capsule_dir, work_tmp.path());
+    let membership = work_tmp.path().join("maka-server.json");
+    fs::write(
+        &membership,
+        json!({"serverUrl":"https://example.com/", "deviceToken":"compat-device"}).to_string(),
+    )
+    .unwrap();
+    let load = async || {
+        maka_remote_client::ServerConnection::load(&membership)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let enrollment_id = load().await.enrollment_id();
+    assert!(!enrollment_id.is_nil());
+    assert_eq!(load().await.enrollment_id(), enrollment_id);
     verify_client_journal_upgrade(capsule_dir, work_tmp.path()).await;
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
     let dirs = EnvDirs::in_base(&canonical_base);

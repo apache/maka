@@ -848,6 +848,7 @@ export function ChatScreen(
       moving.set(null);
   });
   const dictation = createDictation(
+    rootId,
     () =>
       props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending() ? generation() : undefined,
     (text) => {
@@ -3080,6 +3081,7 @@ export function ChatScreen(
         onExpandedChange={queueExpanded.set}
         running={isRunning()}
         generation={generation()}
+        dictating={dictation.active()}
         onPreview={openRemotePreview}
         focusComposer={() => {
           composerSheet.set(null);
