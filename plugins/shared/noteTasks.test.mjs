@@ -20,14 +20,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { updateFrontmatterStatus } from './noteFrontmatter.ts';
 import {
   buildDualTaskGroups,
+  countOpenTasks,
   createNoteTaskIndex,
   markNoteStatusWithRetry,
   parseMarkdownTasks,
   toggleTaskInMarkdown,
   toggleTaskWithRetry,
-  updateFrontmatterStatusSafe,
 } from './noteTasks.ts';
 
 test('parseMarkdownTasks strictly skips YAML frontmatter and fenced code blocks', () => {
@@ -175,7 +176,7 @@ test('toggleTaskInMarkdown guards against line drift, duplicate ambiguity, and c
   );
   assert.deepEqual(missingRes, { ok: false, reason: 'not_found' });
 
-  // Already toggled is idempotent.
+  // Already toggled ([x] or uppercase [X]) is idempotent at exact or shifted lines.
   const alreadyRes = toggleTaskInMarkdown(
     '- [x] Already done\n',
     { lineIndex: 0, rawLine: '- [ ] Already done' },
@@ -183,6 +184,24 @@ test('toggleTaskInMarkdown guards against line drift, duplicate ambiguity, and c
   );
   assert.equal(alreadyRes.ok, true);
   assert.equal(alreadyRes.changed, false);
+
+  const upperRes = toggleTaskInMarkdown(
+    '- [X] Already done\n',
+    { lineIndex: 0, rawLine: '- [ ] Already done' },
+    true,
+  );
+  assert.equal(upperRes.ok, true);
+  assert.equal(upperRes.changed, false);
+  assert.equal(upperRes.content, '- [X] Already done\n');
+
+  const shiftedUpperRes = toggleTaskInMarkdown(
+    '# New heading\n\n- [X] Already done\n',
+    { lineIndex: 0, rawLine: '- [ ] Already done' },
+    true,
+  );
+  assert.equal(shiftedUpperRes.ok, true);
+  assert.equal(shiftedUpperRes.changed, false);
+  assert.equal(shiftedUpperRes.lineIndex, 2);
 });
 
 test('toggleTaskWithRetry recovers from single optimistic-lock conflict even when lines shift', async () => {
@@ -229,17 +248,41 @@ test('toggleTaskWithRetry recovers from single optimistic-lock conflict even whe
   assert.equal(res.note.content, '# 2026-12-15\n\nIntro added concurrently\n\n- [x] Write tests\n');
 });
 
-test('updateFrontmatterStatusSafe and markNoteStatusWithRetry update status losslessly with conflict retry', async () => {
+test('markNoteStatusWithRetry uses shared noteFrontmatter and preserves tricky YAML comments', async () => {
+  // Plain scalar with inline comment + CRLF + BOM
   const crlfDoc =
     '\uFEFF---\r\ntitle: Launch\r\nstatus: in-progress # active\r\ntags: [release]\r\n---\r\n# Launch\r\n';
   assert.equal(
-    updateFrontmatterStatusSafe(crlfDoc, 'done'),
+    updateFrontmatterStatus(crlfDoc, 'done'),
     '\uFEFF---\r\ntitle: Launch\r\nstatus: done # active\r\ntags: [release]\r\n---\r\n# Launch\r\n',
+  );
+
+  // Empty status followed by indented comment preserves comment
+  const emptyWithComment = '---\nstatus:\n  # keep this note\ntitle: Keep\n---\n# Body\n';
+  assert.equal(
+    updateFrontmatterStatus(emptyWithComment, 'done'),
+    '---\nstatus: done\n  # keep this note\ntitle: Keep\n---\n# Body\n',
+  );
+
+  // Multiline quoted scalar preserves trailing inline comment on closing line
+  const multilineQuoted =
+    '---\nstatus: "in\n  progress" # keep trailing\ntitle: Multi\n---\n# Body\n';
+  assert.equal(
+    updateFrontmatterStatus(multilineQuoted, 'done'),
+    '---\nstatus: done # keep trailing\ntitle: Multi\n---\n# Body\n',
+  );
+
+  // Unclosed quote never swallows following comment or fields
+  const unclosedQuote =
+    '---\nstatus: "in-progress\n  # untouched comment\ntitle: Safe\n---\n# Body\n';
+  assert.equal(
+    updateFrontmatterStatus(unclosedQuote, 'done'),
+    '---\nstatus: done\n  # untouched comment\ntitle: Safe\n---\n# Body\n',
   );
 
   const noFm = '# Quick Note\nBody\n';
   assert.equal(
-    updateFrontmatterStatusSafe(noFm, 'done'),
+    updateFrontmatterStatus(noFm, 'done'),
     '---\nstatus: done\n---\n\n# Quick Note\nBody\n',
   );
 
@@ -425,4 +468,86 @@ test('createNoteTaskIndex caches by revision, respects bounded concurrency, and 
   assert.equal(index.get('moved/n-3')?.tasks[0]?.checked, true);
   assert.equal(index.remove('n-0'), true);
   assert.equal(index.get('n-0'), undefined);
+});
+
+test('buildDualTaskGroups and countOpenTasks recognize to_do alias consistently with noteFilters', () => {
+  const notes = [
+    {
+      id: 'projects/snake',
+      title: 'Snake Case Status',
+      uri: 'note://projects/snake',
+      status: 'to_do',
+      tags: ['ops'],
+      revision: 'r1',
+      updatedAt: 200,
+    },
+    {
+      id: 'daily/2026-12-15',
+      title: '2026-12-15',
+      uri: 'note://daily/2026-12-15',
+      tags: [],
+      revision: 'r2',
+      updatedAt: 300,
+    },
+  ];
+  const taskMap = new Map([['daily/2026-12-15', parseMarkdownTasks('- [ ] Open\n- [x] Closed\n')]]);
+  const groups = buildDualTaskGroups(notes, taskMap, { completion: 'open' }, '2026-12-15');
+  assert.deepEqual(
+    groups.taskNotes.map((n) => [n.noteId, n.status]),
+    [['projects/snake', 'todo']],
+  );
+  assert.equal(groups.totalOpenCount, 2);
+  assert.equal(countOpenTasks(notes, taskMap), 2);
+});
+
+test('createNoteTaskIndex discards stale slow reads per note without aborting unrelated dirty scans', async () => {
+  const index = createNoteTaskIndex();
+  let releaseSlowRead;
+  const slowReadStarted = new Promise((resolve) => {
+    releaseSlowRead = resolve;
+  });
+  let finishSlowRead;
+  const slowReadGate = new Promise((resolve) => {
+    finishSlowRead = resolve;
+  });
+
+  const docs = new Map([
+    ['n-slow', { id: 'n-slow', revision: 'rev-1', content: '- [ ] Stale open\n' }],
+    ['n-fast-1', { id: 'n-fast-1', revision: 'rev-1', content: '- [ ] Fast one\n' }],
+    ['n-fast-2', { id: 'n-fast-2', revision: 'rev-1', content: '- [ ] Fast two\n' }],
+  ]);
+
+  const readNote = async (id) => {
+    if (id === 'n-slow') {
+      releaseSlowRead();
+      await slowReadGate;
+    }
+    return docs.get(id) ?? null;
+  };
+
+  const summaries = [
+    { id: 'n-slow', revision: 'rev-1' },
+    { id: 'n-fast-1', revision: 'rev-1' },
+    { id: 'n-fast-2', revision: 'rev-1' },
+  ];
+
+  // Concurrency 1 ensures n-slow is in flight while n-fast-1 & n-fast-2 are still queued.
+  const syncPromise = index.syncNotes(summaries, readNote, { concurrency: 1 });
+  await slowReadStarted;
+
+  // Newer local completion lands for n-slow while its older read is still in flight.
+  index.updateFromContent('n-slow', 'rev-2', '- [x] Stale open\n');
+  // Unrelated invalidation on another note must NOT abort scanning n-fast-1 / n-fast-2.
+  index.invalidate(['n-unrelated']);
+
+  finishSlowRead();
+  await syncPromise;
+
+  // n-slow kept the newer completed revision (never rolled back to rev-1 open).
+  assert.equal(index.get('n-slow')?.revision, 'rev-2');
+  assert.equal(index.get('n-slow')?.tasks[0]?.checked, true);
+
+  // Remaining dirty notes in the same batch still completed cleanly!
+  assert.equal(index.get('n-fast-1')?.tasks[0]?.text, 'Fast one');
+  assert.equal(index.get('n-fast-2')?.tasks[0]?.text, 'Fast two');
 });

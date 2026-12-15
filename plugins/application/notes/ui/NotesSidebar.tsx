@@ -149,7 +149,7 @@ export function formatNoteStatusLabel(status: string): string {
   }
 }
 
-function formatPriorityLabel(priority: string): string {
+export function formatPriorityLabel(priority: string): string {
   const lower = priority.toLowerCase();
   if (lower === 'low') return tr('Low');
   if (lower === 'medium') return tr('Medium');
@@ -538,106 +538,102 @@ export function NotesDocList(props: NotesDocListProps) {
       />
       <If when={Boolean(props.onOpenToday || props.onOpenTasks)}>
         <View style={{ gap: 2 }}>
-          <If when={Boolean(props.onOpenToday)}>
-            <Button
-              accessibilityLabel={tr("Open today's note")}
-              onPress={() => props.onOpenToday?.()}
-              style={{
-                minHeight: 28,
-                paddingHorizontal: 8,
-                borderRadius: radius(6),
-                backgroundColor: props.isTodaySelected?.() ? stateLayer('selected') : 'transparent',
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
-              <Icon
-                name="note"
-                size={13}
-                color={props.isTodaySelected?.() ? C.accentText : C.secondary}
-              />
-              <Text
-                style={[
-                  {
-                    ...captionTextStyle,
-                    color: props.isTodaySelected?.() ? C.accentText : C.text,
-                    fontWeight: props.isTodaySelected?.()
-                      ? fontWeights.medium
-                      : fontWeights.regular,
-                    flex: 1,
-                  },
-                  { numberOfLines: 1 },
-                ]}
+          {(
+            [
+              props.onOpenToday
+                ? {
+                    icon: 'note' as const,
+                    label: tr('Today'),
+                    ariaLabel: tr("Open today's note"),
+                    selected: () => Boolean(props.isTodaySelected?.()),
+                    onPress: () => props.onOpenToday?.(),
+                    trailingText: () => props.todayDate?.().slice(5) ?? '',
+                    pill: false,
+                  }
+                : null,
+              props.onOpenTasks
+                ? {
+                    icon: 'statusSuccess' as const,
+                    label: tr('Tasks'),
+                    ariaLabel: tr('Tasks'),
+                    selected: () => Boolean(props.isTasksSelected?.()),
+                    onPress: () => props.onOpenTasks?.(),
+                    trailingText: () => {
+                      const count = props.openTaskCount?.() ?? 0;
+                      return count > 0 ? String(count) : '';
+                    },
+                    pill: true,
+                  }
+                : null,
+            ] as const
+          )
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+            .map((item) => (
+              <Button
+                accessibilityLabel={item.ariaLabel}
+                onPress={item.onPress}
+                style={{
+                  minHeight: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  backgroundColor: item.selected() ? stateLayer('selected') : 'transparent',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
               >
-                {tr('Today')}
-              </Text>
-              <If when={Boolean(props.todayDate?.())}>
-                <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
-                  {props.todayDate?.().slice(5) ?? ''}
-                </Text>
-              </If>
-            </Button>
-          </If>
-          <If when={Boolean(props.onOpenTasks)}>
-            <Button
-              accessibilityLabel={tr('Tasks')}
-              onPress={() => props.onOpenTasks?.()}
-              style={{
-                minHeight: 28,
-                paddingHorizontal: 8,
-                borderRadius: radius(6),
-                backgroundColor: props.isTasksSelected?.() ? stateLayer('selected') : 'transparent',
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
-              <Icon
-                name="statusSuccess"
-                size={13}
-                color={props.isTasksSelected?.() ? C.accentText : C.secondary}
-              />
-              <Text
-                style={[
-                  {
-                    ...captionTextStyle,
-                    color: props.isTasksSelected?.() ? C.accentText : C.text,
-                    fontWeight: props.isTasksSelected?.()
-                      ? fontWeights.medium
-                      : fontWeights.regular,
-                    flex: 1,
-                  },
-                  { numberOfLines: 1 },
-                ]}
-              >
-                {tr('Tasks')}
-              </Text>
-              <If when={(props.openTaskCount?.() ?? 0) > 0}>
-                <View
-                  style={{
-                    minWidth: 18,
-                    height: 16,
-                    paddingHorizontal: 5,
-                    borderRadius: radius(999),
-                    backgroundColor: props.isTasksSelected?.() ? stateLayer('selected') : C.card,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <Text
-                    style={{
+                <Icon
+                  name={item.icon}
+                  size={13}
+                  color={item.selected() ? C.accentText : C.secondary}
+                />
+                <Text
+                  style={[
+                    {
                       ...captionTextStyle,
-                      fontSize: 10,
-                      color: props.isTasksSelected?.() ? C.accentText : C.secondary,
-                    }}
+                      color: item.selected() ? C.accentText : C.text,
+                      fontWeight: item.selected() ? fontWeights.medium : fontWeights.regular,
+                      flex: 1,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {item.label}
+                </Text>
+                <If when={item.trailingText().length > 0}>
+                  <If
+                    when={item.pill}
+                    else={
+                      <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
+                        {item.trailingText()}
+                      </Text>
+                    }
                   >
-                    {String(props.openTaskCount?.() ?? 0)}
-                  </Text>
-                </View>
-              </If>
-            </Button>
-          </If>
+                    <View
+                      style={{
+                        minWidth: 18,
+                        height: 16,
+                        paddingHorizontal: 5,
+                        borderRadius: radius(999),
+                        backgroundColor: item.selected() ? stateLayer('selected') : C.card,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontSize: 10,
+                          color: item.selected() ? C.accentText : C.secondary,
+                        }}
+                      >
+                        {item.trailingText()}
+                      </Text>
+                    </View>
+                  </If>
+                </If>
+              </Button>
+            ))}
         </View>
       </If>
       <View

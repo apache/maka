@@ -18,6 +18,13 @@
  */
 
 import { dailyNoteIdForDate, type DailyNoteClient, type DailyNoteDocument } from './dailyNote.ts';
+import { updateFrontmatterStatus } from './noteFrontmatter.ts';
+import {
+  normalizeNotePriority,
+  normalizeNoteStatus,
+  normalizeNoteTag,
+  prioritySortRank,
+} from './noteMeta.ts';
 
 export const DEFAULT_TASK_SCAN_CONCURRENCY = 6;
 
@@ -40,7 +47,6 @@ export interface ParsedMarkdownTask {
 export interface TaskToggleTarget {
   readonly lineIndex: number;
   readonly rawLine: string;
-  readonly occurrenceIndex?: number;
 }
 
 export type ToggleTaskResult =
@@ -245,10 +251,21 @@ function replaceCheckboxChar(rawLine: string, checked: boolean): string | null {
   return `${match[1]}${checked ? 'x' : ' '}${match[3]}`;
 }
 
+function isAlreadyInDesiredState(
+  task: ParsedMarkdownTask,
+  desiredCanonicalLine: string,
+  nextChecked: boolean,
+): boolean {
+  return (
+    task.checked === nextChecked &&
+    replaceCheckboxChar(task.rawLine, nextChecked) === desiredCanonicalLine
+  );
+}
+
 /**
  * Safely toggle a specific checkbox task in Markdown while preserving exact indentation,
  * bullet marker, surrounding whitespace, and CRLF/LF line endings.
- * Guards against line-offset drift and duplicate-line ambiguity.
+ * Guards against line-offset drift, duplicate-line ambiguity, and `[x]`/`[X]` idempotency.
  */
 export function toggleTaskInMarkdown(
   markdown: string,
@@ -267,10 +284,12 @@ export function toggleTaskInMarkdown(
     (task) => task.lineIndex === target.lineIndex && task.rawLine === target.rawLine,
   );
 
-  // 2. Idempotent check: already toggled at the same line index.
+  // 2. Idempotent check at the same line index (accepts both [x] and [X] for checked: true).
   if (!chosen) {
     const alreadyAtLine = tasks.find(
-      (task) => task.lineIndex === target.lineIndex && task.rawLine === desiredLine,
+      (task) =>
+        task.lineIndex === target.lineIndex &&
+        isAlreadyInDesiredState(task, desiredLine, nextChecked),
     );
     if (alreadyAtLine) {
       return { ok: true, changed: false, content: markdown, lineIndex: alreadyAtLine.lineIndex };
@@ -287,9 +306,11 @@ export function toggleTaskInMarkdown(
     }
   }
 
-  // 4. Idempotent check across shifted lines when unambiguous.
+  // 4. Idempotent check across shifted lines when unambiguous (accepts [x] and [X]).
   if (!chosen) {
-    const alreadyMatches = tasks.filter((task) => task.rawLine === desiredLine);
+    const alreadyMatches = tasks.filter((task) =>
+      isAlreadyInDesiredState(task, desiredLine, nextChecked),
+    );
     if (alreadyMatches.length === 1) {
       return {
         ok: true,
@@ -301,12 +322,13 @@ export function toggleTaskInMarkdown(
     return { ok: false, reason: 'not_found' };
   }
 
+  if (chosen.checked === nextChecked) {
+    return { ok: true, changed: false, content: markdown, lineIndex: chosen.lineIndex };
+  }
+
   const nextLine = replaceCheckboxChar(chosen.rawLine, nextChecked);
   if (nextLine === null) {
     return { ok: false, reason: 'not_found' };
-  }
-  if (nextLine === chosen.rawLine) {
-    return { ok: true, changed: false, content: markdown, lineIndex: chosen.lineIndex };
   }
 
   const lineEntry = lines[chosen.lineIndex]!;
@@ -321,274 +343,6 @@ export function toggleTaskInMarkdown(
     content: nextLines.map((entry) => entry.text + entry.eol).join(''),
     lineIndex: chosen.lineIndex,
   };
-}
-
-// ---------------------------------------------------------------------------
-// Lossless YAML frontmatter status updater (mirrors markdownCodec semantics)
-// ---------------------------------------------------------------------------
-
-const YAML_BLOCK_SCALAR_RE = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?$/;
-const YAML_RESERVED_LITERAL_RE = /^(?:true|false|yes|no|on|off|null|~)$/i;
-const YAML_UNSAFE_SCALAR_RE = /[\r\n\t:#\[\]{},&*!|>'"%@`\\]/;
-
-function isQuoteTokenBoundary(text: string, idx: number): boolean {
-  if (idx === 0) return true;
-  const prev = text[idx - 1]!;
-  return (
-    prev === ' ' ||
-    prev === '\t' ||
-    prev === ',' ||
-    prev === '[' ||
-    prev === ']' ||
-    prev === '{' ||
-    prev === '}' ||
-    prev === ':'
-  );
-}
-
-function splitYamlInlineComment(valuePart: string): { value: string; comment: string } {
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < valuePart.length; i += 1) {
-    const ch = valuePart[i]!;
-    if (inSingle) {
-      if (ch === "'") {
-        if (valuePart[i + 1] === "'") i += 1;
-        else inSingle = false;
-      }
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '\\') {
-        i += 1;
-        continue;
-      }
-      if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (ch === "'" && isQuoteTokenBoundary(valuePart, i)) {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"' && isQuoteTokenBoundary(valuePart, i)) {
-      inDouble = true;
-      continue;
-    }
-    if (ch === '#' && (i === 0 || valuePart[i - 1] === ' ' || valuePart[i - 1] === '\t')) {
-      let start = i;
-      while (start > 0 && (valuePart[start - 1] === ' ' || valuePart[start - 1] === '\t')) {
-        start -= 1;
-      }
-      return { value: valuePart.slice(0, start), comment: valuePart.slice(start) };
-    }
-  }
-  return { value: valuePart.trimEnd(), comment: '' };
-}
-
-function formatInlineComment(comment: string): string {
-  if (!comment) return '';
-  return /^[ \t]/.test(comment) ? comment : ` ${comment}`;
-}
-
-function formatYamlScalar(value: string): string {
-  const needsQuotes =
-    value.length === 0 ||
-    /^\s|\s$/.test(value) ||
-    YAML_UNSAFE_SCALAR_RE.test(value) ||
-    /^[-?](?:\s|$)/.test(value) ||
-    YAML_RESERVED_LITERAL_RE.test(value);
-  if (!needsQuotes) return value;
-  const escaped = value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n')
-    .replace(/\t/g, '\\t');
-  return `"${escaped}"`;
-}
-
-function hasUnclosedQuote(raw: string): "'" | '"' | null {
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    if (inSingle) {
-      if (ch === "'") {
-        if (raw[i + 1] === "'") i += 1;
-        else inSingle = false;
-      }
-    } else if (inDouble) {
-      if (ch === '\\') i += 1;
-      else if (ch === '"') inDouble = false;
-    } else if (ch === "'" && isQuoteTokenBoundary(raw, i)) {
-      inSingle = true;
-    } else if (ch === '"' && isQuoteTokenBoundary(raw, i)) {
-      inDouble = true;
-    }
-  }
-  return inSingle ? "'" : inDouble ? '"' : null;
-}
-
-function isTopLevelYamlKeyLine(text: string): boolean {
-  if (!text || /^[ \t#]/.test(text)) return false;
-  return /^[A-Za-z0-9_-]+[ \t]*:(?:[ \t]|$)/.test(text);
-}
-
-/**
- * Update or insert top-level `status:` in YAML frontmatter without disturbing body text,
- * comments, other fields, BOM, `---`/`...` delimiters, or CRLF/LF line endings.
- */
-export function updateFrontmatterStatusSafe(markdown: string, nextStatus: string | null): string {
-  const bom = markdown.startsWith('\uFEFF') ? '\uFEFF' : '';
-  const withoutBom = bom ? markdown.slice(1) : markdown;
-  const eol = withoutBom.includes('\r\n') ? '\r\n' : '\n';
-  const clean = nextStatus === null ? null : nextStatus.trim() || null;
-
-  const openMatch = /^---(\r?\n)/.exec(withoutBom);
-  if (!openMatch) {
-    if (clean === null) return markdown;
-    const rendered = formatYamlScalar(clean);
-    if (!withoutBom) return `${bom}---${eol}status: ${rendered}${eol}---${eol}`;
-    if (withoutBom.startsWith('\r\n') || withoutBom.startsWith('\n')) {
-      return `${bom}---${eol}status: ${rendered}${eol}---${eol}${withoutBom}`;
-    }
-    return `${bom}---${eol}status: ${rendered}${eol}---${eol}${eol}${withoutBom}`;
-  }
-
-  const openEol = openMatch[1]!;
-  let pos = openMatch[0].length;
-  let closeStart = -1;
-  let closeDelim: '---' | '...' = '---';
-  let afterCloseEol = '';
-  let bodyStart = withoutBom.length;
-
-  while (pos <= withoutBom.length) {
-    const nl = withoutBom.indexOf('\n', pos);
-    const lineEnd = nl === -1 ? withoutBom.length : nl;
-    const hasCr = lineEnd > pos && withoutBom[lineEnd - 1] === '\r';
-    const cleanLine = withoutBom.slice(pos, hasCr ? lineEnd - 1 : lineEnd);
-    const nextPos = nl === -1 ? withoutBom.length : nl + 1;
-    if (cleanLine === '---' || cleanLine === '...') {
-      closeStart = pos;
-      closeDelim = cleanLine;
-      afterCloseEol = nl === -1 ? '' : hasCr ? '\r\n' : '\n';
-      bodyStart = nextPos;
-      break;
-    }
-    if (nl === -1) break;
-    pos = nextPos;
-  }
-
-  if (closeStart === -1) {
-    if (clean === null) return markdown;
-    const rendered = formatYamlScalar(clean);
-    return `${bom}---${eol}status: ${rendered}${eol}---${eol}${eol}${withoutBom}`;
-  }
-
-  const innerRaw = withoutBom.slice(openMatch[0].length, closeStart);
-  const body = withoutBom.slice(bodyStart);
-
-  if (innerRaw.length === 0) {
-    if (clean === null) return markdown;
-    return `${bom}---${openEol}status: ${formatYamlScalar(clean)}${openEol}${closeDelim}${afterCloseEol}${body}`;
-  }
-
-  const lines = splitLinesWithEol(innerRaw);
-  const beforeCloseEol = lines[lines.length - 1]!.eol || openEol;
-
-  const spans: { startIdx: number; endIdx: number; keyName: string; comment: string }[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineText = lines[i]!.text;
-    if (!lineText || /^[ \t#]/.test(lineText)) continue;
-    const match = /^([A-Za-z0-9_-]+)[ \t]*:(.*)$/.exec(lineText);
-    if (!match) continue;
-    const keyName = match[1]!;
-    const afterColon = match[2]!;
-    if (afterColon.length > 0 && afterColon[0] !== ' ' && afterColon[0] !== '\t') continue;
-    if (keyName.toLowerCase() !== 'status') continue;
-
-    const rest = afterColon.replace(/^[ \t]+/, '');
-    const { value: rawValue, comment } = splitYamlInlineComment(rest);
-    let endIdx = i;
-    const trimmed = rawValue.trim();
-
-    if (YAML_BLOCK_SCALAR_RE.test(trimmed)) {
-      while (endIdx + 1 < lines.length) {
-        const nextText = lines[endIdx + 1]!.text;
-        if (nextText.trim() === '' || /^[ \t]+/.test(nextText)) endIdx += 1;
-        else break;
-      }
-    } else if (trimmed === '') {
-      while (endIdx + 1 < lines.length) {
-        const nextText = lines[endIdx + 1]!.text;
-        if (nextText.trim() === '' || /^[ \t]+/.test(nextText)) endIdx += 1;
-        else break;
-      }
-    } else {
-      let acc = rawValue;
-      let unclosed = hasUnclosedQuote(acc);
-      while (endIdx + 1 < lines.length) {
-        const nextText = lines[endIdx + 1]!.text;
-        if (isTopLevelYamlKeyLine(nextText)) break;
-        if (unclosed) {
-          if (nextText.trim() !== '' && !/^[ \t]/.test(nextText)) break;
-          endIdx += 1;
-          acc += `\n${nextText}`;
-          unclosed = hasUnclosedQuote(acc);
-        } else if (/^[ \t]+/.test(nextText)) {
-          if (nextText.trim().startsWith('#')) break;
-          endIdx += 1;
-        } else {
-          break;
-        }
-      }
-    }
-
-    spans.push({ startIdx: i, endIdx, keyName, comment });
-    i = endIdx;
-  }
-
-  if (spans.length > 0) {
-    const lastSpan = spans[spans.length - 1]!;
-    const dropSet = new Set<number>();
-    for (const span of spans) {
-      if (clean !== null && span === lastSpan) continue;
-      for (let idx = span.startIdx; idx <= span.endIdx; idx += 1) dropSet.add(idx);
-    }
-
-    const nextLines: { text: string; eol: string }[] = [];
-    for (let i = 0; i < lines.length; i += 1) {
-      if (dropSet.has(i)) continue;
-      if (clean !== null && i === lastSpan.startIdx) {
-        nextLines.push({
-          text: `${lastSpan.keyName}: ${formatYamlScalar(clean)}${formatInlineComment(lastSpan.comment)}`,
-          eol: lines[lastSpan.endIdx]!.eol,
-        });
-        i = lastSpan.endIdx;
-        continue;
-      }
-      nextLines.push({ ...lines[i]! });
-    }
-
-    if (nextLines.length === 0) {
-      return `${bom}---${openEol}${closeDelim}${afterCloseEol}${body}`;
-    }
-    nextLines[nextLines.length - 1] = {
-      text: nextLines[nextLines.length - 1]!.text,
-      eol: '',
-    };
-    const rebuilt = nextLines.map((l) => l.text + l.eol).join('');
-    return `${bom}---${openEol}${rebuilt}${beforeCloseEol}${closeDelim}${afterCloseEol}${body}`;
-  }
-
-  if (clean === null) return markdown;
-  const nextLines = lines.map((l) => ({ ...l }));
-  if (nextLines.length > 0 && !nextLines[nextLines.length - 1]!.eol) {
-    nextLines[nextLines.length - 1]!.eol = openEol;
-  }
-  nextLines.push({ text: `status: ${formatYamlScalar(clean)}`, eol: '' });
-  const rebuilt = nextLines.map((l) => l.text + l.eol).join('');
-  return `${bom}---${openEol}${rebuilt}${beforeCloseEol}${closeDelim}${afterCloseEol}${body}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -621,7 +375,6 @@ export async function toggleTaskWithRetry(
   if (editOne.kind === 'updated') return { ok: true, note: editOne.note };
   if (editOne.kind === 'not_found') return { ok: false, reason: 'not_found' };
 
-  // Conflict: relocate in the authoritative current document and retry once.
   const latest = editOne.current ?? (await client.read(noteId));
   if (!latest) return { ok: false, reason: 'not_found' };
 
@@ -641,8 +394,8 @@ export async function toggleTaskWithRetry(
 }
 
 /**
- * Update a task note's frontmatter `status` (default `done`) with optimistic concurrency
- * and one automatic conflict retry.
+ * Update a task note's frontmatter `status` (default `done`) using the shared
+ * lossless frontmatter updater with optimistic concurrency and one conflict retry.
  */
 export async function markNoteStatusWithRetry(
   client: Pick<DailyNoteClient, 'read' | 'edit'>,
@@ -652,7 +405,7 @@ export async function markNoteStatusWithRetry(
   const doc = await client.read(noteId);
   if (!doc) return { ok: false, reason: 'not_found' };
 
-  const nextContent = updateFrontmatterStatusSafe(doc.content, nextStatus);
+  const nextContent = updateFrontmatterStatus(doc.content, nextStatus);
   if (nextContent === doc.content) return { ok: true, note: doc };
 
   const editOne = await client.edit({
@@ -667,7 +420,7 @@ export async function markNoteStatusWithRetry(
   const latest = editOne.current ?? (await client.read(noteId));
   if (!latest) return { ok: false, reason: 'not_found' };
 
-  const retryContent = updateFrontmatterStatusSafe(latest.content, nextStatus);
+  const retryContent = updateFrontmatterStatus(latest.content, nextStatus);
   if (retryContent === latest.content) return { ok: true, note: latest };
 
   const editTwo = await client.edit({
@@ -682,104 +435,29 @@ export async function markNoteStatusWithRetry(
 }
 
 // ---------------------------------------------------------------------------
-// Dual-source aggregation, filtering, and sorting
+// Dual-source aggregation, filtering, counting, and sorting
 // ---------------------------------------------------------------------------
 
-const TASK_STATUS_ALIASES: Readonly<Record<string, string>> = {
-  todo: 'todo',
-  'to do': 'todo',
-  'to-do': 'todo',
-  'in-progress': 'in-progress',
-  'in progress': 'in-progress',
-  in_progress: 'in-progress',
-  doing: 'in-progress',
-  done: 'done',
-  complete: 'done',
-  completed: 'done',
-  idea: 'idea',
-  draft: 'draft',
-  active: 'active',
-  archive: 'archived',
-  archived: 'archived',
-};
-
-const PRIORITY_ALIASES: Readonly<Record<string, string>> = {
-  p0: 'p0',
-  urgent: 'urgent',
-  critical: 'critical',
-  p1: 'p1',
-  high: 'high',
-  p2: 'p2',
-  medium: 'medium',
-  med: 'medium',
-  normal: 'medium',
-  p3: 'p3',
-  low: 'low',
-};
-
-const PRIORITY_RANK: Readonly<Record<string, number>> = {
-  p0: 0,
-  urgent: 1,
-  critical: 1,
-  p1: 2,
-  high: 2,
-  p2: 3,
-  medium: 3,
-  p3: 4,
-  low: 4,
-};
-
-export function normalizeTaskNoteStatus(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string') return null;
-  const cleaned = raw
-    .trim()
-    .replace(/^["']|["']$/g, '')
-    .trim()
-    .replace(/\s+/g, ' ');
-  if (!cleaned) return null;
-  const lower = cleaned.toLowerCase();
-  return TASK_STATUS_ALIASES[lower] ?? lower;
-}
-
-export function isOpenTaskNoteStatus(
-  raw: string | null | undefined,
-): raw is 'todo' | 'in-progress' {
-  const norm = normalizeTaskNoteStatus(raw);
-  return norm === 'todo' || norm === 'in-progress';
-}
-
-export function normalizePriorityToken(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string') return null;
-  const cleaned = raw
-    .trim()
-    .replace(/^["']|["']$/g, '')
-    .trim();
-  if (!cleaned) return null;
-  const lower = cleaned.toLowerCase();
-  return PRIORITY_ALIASES[lower] ?? lower;
-}
-
-export function priorityRankOf(raw: string | null | undefined): number {
-  const norm = normalizePriorityToken(raw);
-  if (!norm) return 99;
-  return PRIORITY_RANK[norm] ?? 50;
-}
-
-export function formatPriorityBadgeToken(raw: string | null | undefined): string | null {
-  const norm = normalizePriorityToken(raw);
-  if (!norm) return null;
-  if (/^p\d+$/i.test(norm)) return norm.toUpperCase();
-  return norm;
-}
-
-export function normalizeTagToken(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string') return null;
-  const cleaned = raw
-    .trim()
-    .replace(/^["']|["']$/g, '')
-    .replace(/^#+/, '')
-    .trim();
-  return cleaned || null;
+/** O(N) zero-allocation counter of open checkbox tasks + todo/in-progress task notes. */
+export function countOpenTasks(
+  notes: readonly Pick<TaskSourceNote, 'id' | 'status'>[],
+  tasksByNoteId: ReadonlyMap<string, readonly ParsedMarkdownTask[]>,
+): number {
+  let count = 0;
+  for (let i = 0; i < notes.length; i += 1) {
+    const note = notes[i]!;
+    const tasks = tasksByNoteId.get(note.id);
+    if (tasks) {
+      for (let j = 0; j < tasks.length; j += 1) {
+        if (!tasks[j]!.checked) count += 1;
+      }
+    }
+    const status = normalizeNoteStatus(note.status);
+    if (status === 'todo' || status === 'in-progress') {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function matchesPriorityAndTag(
@@ -787,13 +465,13 @@ function matchesPriorityAndTag(
   filter: DualTaskFilter,
 ): boolean {
   if (filter.priority) {
-    const wanted = normalizePriorityToken(filter.priority);
-    if (wanted && normalizePriorityToken(note.priority) !== wanted) return false;
+    const wanted = normalizeNotePriority(filter.priority);
+    if (wanted && normalizeNotePriority(note.priority) !== wanted) return false;
   }
   if (filter.tag) {
-    const wanted = normalizeTagToken(filter.tag)?.toLowerCase();
+    const wanted = normalizeNoteTag(filter.tag)?.toLowerCase();
     if (wanted) {
-      const matched = note.tags.some((tag) => normalizeTagToken(tag)?.toLowerCase() === wanted);
+      const matched = note.tags.some((tag) => normalizeNoteTag(tag)?.toLowerCase() === wanted);
       if (!matched) return false;
     }
   }
@@ -831,7 +509,7 @@ export function buildDualTaskGroups(
 
   for (const note of notes) {
     const isToday = note.id === todayNoteId;
-    const normalizedStatus = normalizeTaskNoteStatus(note.status);
+    const normalizedStatus = normalizeNoteStatus(note.status);
     const metaMatches = matchesPriorityAndTag(note, filter);
 
     const parsed = tasksByNoteId.get(note.id) ?? [];
@@ -899,7 +577,7 @@ export function buildDualTaskGroups(
   todayTasks.sort((a, b) => a.lineIndex - b.lineIndex);
 
   otherTasks.sort((a, b) => {
-    const priDiff = priorityRankOf(a.notePriority) - priorityRankOf(b.notePriority);
+    const priDiff = prioritySortRank(a.notePriority) - prioritySortRank(b.notePriority);
     if (priDiff !== 0) return priDiff;
     if (b.noteUpdatedAt !== a.noteUpdatedAt) return b.noteUpdatedAt - a.noteUpdatedAt;
     const idDiff = a.noteId.localeCompare(b.noteId);
@@ -910,7 +588,7 @@ export function buildDualTaskGroups(
   taskNotes.sort((a, b) => {
     if (a.isToday !== b.isToday) return a.isToday ? -1 : 1;
     if (a.status !== b.status) return a.status === 'in-progress' ? -1 : 1;
-    const priDiff = priorityRankOf(a.priority) - priorityRankOf(b.priority);
+    const priDiff = prioritySortRank(a.priority) - prioritySortRank(b.priority);
     if (priDiff !== 0) return priDiff;
     if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
     return a.title.localeCompare(b.title);
@@ -929,7 +607,7 @@ export function buildDualTaskGroups(
 }
 
 // ---------------------------------------------------------------------------
-// Incremental revision-keyed cache + bounded-concurrency sync
+// Incremental revision-keyed cache + per-note epoch guard + bounded sync
 // ---------------------------------------------------------------------------
 
 export interface CachedNoteTasks {
@@ -960,12 +638,19 @@ export interface NoteTaskIndex {
 }
 
 /**
- * Incremental `Map<noteId, { revision, tasks }>` index that skips unchanged revisions,
- * prunes deleted notes, and bounds concurrent `notes.read` calls.
+ * Incremental `Map<noteId, { revision, tasks }>` index with per-note monotonic epochs.
+ * Skips unchanged revisions, isolates stale async reads per note without aborting
+ * unrelated notes in the batch, prunes deleted notes, and bounds concurrent reads.
  */
 export function createNoteTaskIndex(): NoteTaskIndex {
   const cache = new Map<string, CachedNoteTasks>();
-  let generation = 0;
+  const noteEpochs = new Map<string, number>();
+  let clearEpoch = 0;
+
+  const epochOf = (id: string): number => noteEpochs.get(id) ?? 0;
+  const bumpEpoch = (id: string): void => {
+    noteEpochs.set(id, epochOf(id) + 1);
+  };
 
   const snapshot = (): ReadonlyMap<string, readonly ParsedMarkdownTask[]> => {
     const out = new Map<string, readonly ParsedMarkdownTask[]>();
@@ -980,6 +665,7 @@ export function createNoteTaskIndex(): NoteTaskIndex {
     revision: string,
     content: string,
   ): readonly ParsedMarkdownTask[] => {
+    bumpEpoch(id);
     const tasks = parseMarkdownTasks(content);
     cache.set(id, { revision, tasks });
     return tasks;
@@ -988,37 +674,34 @@ export function createNoteTaskIndex(): NoteTaskIndex {
   const invalidate = (ids: readonly string[]): boolean => {
     let changed = false;
     for (const id of ids) {
+      bumpEpoch(id);
       if (cache.delete(id)) changed = true;
     }
-    if (changed) generation += 1;
     return changed;
   };
 
   const remove = (id: string): boolean => {
-    const deleted = cache.delete(id);
-    if (deleted) generation += 1;
-    return deleted;
+    bumpEpoch(id);
+    return cache.delete(id);
   };
 
   const move = (fromId: string, toId: string, revision?: string): boolean => {
+    bumpEpoch(fromId);
+    bumpEpoch(toId);
     const prev = cache.get(fromId);
     const removedFrom = cache.delete(fromId);
     if (prev && (revision === undefined || prev.revision === revision)) {
       cache.set(toId, prev);
-      generation += 1;
       return true;
     }
     const removedTo = cache.delete(toId);
-    if (removedFrom || removedTo) {
-      generation += 1;
-      return true;
-    }
-    return false;
+    return removedFrom || removedTo;
   };
 
   const clear = () => {
+    clearEpoch += 1;
     cache.clear();
-    generation += 1;
+    noteEpochs.clear();
   };
 
   const syncNotes = async (
@@ -1028,12 +711,13 @@ export function createNoteTaskIndex(): NoteTaskIndex {
     ) => Promise<{ readonly revision: string; readonly content: string } | null>,
     options: NoteTaskSyncOptions = {},
   ): Promise<{ readonly changed: boolean; readonly fetchedCount: number }> => {
-    const startGen = generation;
+    const startClearEpoch = clearEpoch;
     const activeIds = new Set(notes.map((n) => n.id));
     let changed = false;
 
     for (const cachedId of [...cache.keys()]) {
       if (!activeIds.has(cachedId)) {
+        bumpEpoch(cachedId);
         cache.delete(cachedId);
         changed = true;
       }
@@ -1046,7 +730,7 @@ export function createNoteTaskIndex(): NoteTaskIndex {
 
       const inMemory = options.knownContent?.(note.id, note.revision);
       if (inMemory !== undefined) {
-        updateFromContent(note.id, note.revision, inMemory);
+        cache.set(note.id, { revision: note.revision, tasks: parseMarkdownTasks(inMemory) });
         changed = true;
         continue;
       }
@@ -1066,12 +750,16 @@ export function createNoteTaskIndex(): NoteTaskIndex {
 
     const worker = async () => {
       while (cursor < dirty.length) {
+        if (clearEpoch !== startClearEpoch) return;
         const idx = cursor;
         cursor += 1;
         const target = dirty[idx]!;
+        const startNoteEpoch = epochOf(target.id);
         try {
           const doc = await readNote(target.id);
-          if (generation !== startGen) return;
+          if (clearEpoch !== startClearEpoch) return;
+          // Discard stale read only for this note; continue scanning remaining dirty notes.
+          if (epochOf(target.id) !== startNoteEpoch) continue;
           fetchedCount += 1;
           if (!doc) {
             if (cache.delete(target.id)) changed = true;
@@ -1079,7 +767,10 @@ export function createNoteTaskIndex(): NoteTaskIndex {
           }
           const current = cache.get(target.id);
           if (!current || current.revision !== doc.revision) {
-            updateFromContent(target.id, doc.revision, doc.content);
+            cache.set(target.id, {
+              revision: doc.revision,
+              tasks: parseMarkdownTasks(doc.content),
+            });
             changed = true;
           }
         } catch {

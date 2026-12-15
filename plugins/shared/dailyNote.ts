@@ -17,9 +17,8 @@
  * under the License.
  */
 
-export const DAILY_NOTE_FOLDER = 'daily';
+const DAILY_NOTE_FOLDER = 'daily';
 const ISO_LOCAL_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const DAILY_NOTE_ID_RE = /^daily\/(\d{4}-\d{2}-\d{2})$/;
 
 export interface DailyNoteDocument {
   readonly id: string;
@@ -89,20 +88,6 @@ function resolveDateString(dateOrStr: Date | string = new Date()): string {
 /** Return the canonical daily note ID (`daily/YYYY-MM-DD`) for a local date. */
 export function dailyNoteIdForDate(dateOrStr: Date | string = new Date()): string {
   return `${DAILY_NOTE_FOLDER}/${resolveDateString(dateOrStr)}`;
-}
-
-/** Extract the `YYYY-MM-DD` portion if `id` is a daily note ID, otherwise `null`. */
-export function parseDailyNoteDate(id: string): string | null {
-  const match = DAILY_NOTE_ID_RE.exec(id);
-  return match ? match[1]! : null;
-}
-
-export function isDailyNoteId(id: string): boolean {
-  return DAILY_NOTE_ID_RE.test(id);
-}
-
-export function isTodayNoteId(id: string, now: Date = new Date()): boolean {
-  return id === dailyNoteIdForDate(now);
 }
 
 /** Minimal initial Markdown content for a new daily note matching Notes style. */

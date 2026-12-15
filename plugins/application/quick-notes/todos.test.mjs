@@ -95,6 +95,18 @@ test('toTaskSourceNote, badges, details, and Maka Bot draft formatters produce c
   });
   assert.equal(source.status, 'in-progress');
   assert.equal(source.priority, 'p1');
+  assert.equal(
+    toTaskSourceNote({
+      id: 'ops/todo',
+      title: 'Ops',
+      uri: 'note://ops/todo',
+      status: 'to_do',
+      tags: [],
+      revision: 'r1',
+      updatedAt: 1,
+    }).status,
+    'todo',
+  );
 
   const checkboxTask = {
     kind: 'checkbox',

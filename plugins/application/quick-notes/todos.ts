@@ -18,12 +18,11 @@
  */
 
 import { normalizeTaskText } from '../../shared/dailyNote.ts';
-import {
-  formatPriorityBadgeToken,
-  normalizeTaskNoteStatus,
-  type AggregatedCheckboxTask,
-  type AggregatedNoteTask,
-  type TaskSourceNote,
+import { formatPriorityBadge, normalizeNoteStatus } from '../../shared/noteMeta.ts';
+import type {
+  AggregatedCheckboxTask,
+  AggregatedNoteTask,
+  TaskSourceNote,
 } from '../../shared/noteTasks.ts';
 import { afterKeyword } from '../../shared/quick-search.ts';
 import { noteFolder } from './notes.ts';
@@ -67,7 +66,7 @@ export function toTaskSourceNote(summary: {
   readonly revision: string;
   readonly updatedAt: number;
 }): TaskSourceNote {
-  const status = normalizeTaskNoteStatus(summary.status);
+  const status = normalizeNoteStatus(summary.status);
   return {
     id: summary.id,
     title: summary.title,
@@ -109,7 +108,7 @@ export function todoTaskNoteDetail(note: AggregatedNoteTask): string | undefined
 }
 
 export function todoTaskNoteBadge(note: AggregatedNoteTask, statusLabel: string): string {
-  const pri = formatPriorityBadgeToken(note.priority);
+  const pri = formatPriorityBadge(note.priority);
   return pri ? `${statusLabel} · ${pri}` : statusLabel;
 }
 

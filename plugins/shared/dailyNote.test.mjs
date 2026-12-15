@@ -27,11 +27,8 @@ import {
   dailyNoteTemplate,
   ensureDailyNote,
   formatLocalDate,
-  isDailyNoteId,
   isNoteAlreadyExistsError,
-  isTodayNoteId,
   normalizeTaskText,
-  parseDailyNoteDate,
 } from './dailyNote.ts';
 
 function makeDoc(overrides = {}) {
@@ -51,13 +48,6 @@ test('formatLocalDate and dailyNoteIdForDate use local calendar fields and valid
   assert.equal(formatLocalDate(localMorning), '2026-01-05');
   assert.equal(dailyNoteIdForDate(localMorning), 'daily/2026-01-05');
   assert.equal(dailyNoteTemplate(localMorning), '# 2026-01-05\n\n');
-  assert.equal(isDailyNoteId('daily/2026-01-05'), true);
-  assert.equal(isDailyNoteId('daily/2026-1-5'), false);
-  assert.equal(isDailyNoteId('notes/2026-01-05'), false);
-  assert.equal(parseDailyNoteDate('daily/2026-12-15'), '2026-12-15');
-  assert.equal(parseDailyNoteDate('project/roadmap'), null);
-  assert.equal(isTodayNoteId('daily/2026-01-05', localMorning), true);
-  assert.equal(isTodayNoteId('daily/2026-01-04', localMorning), false);
   assert.throws(() => dailyNoteIdForDate('not-a-date'));
 });
 

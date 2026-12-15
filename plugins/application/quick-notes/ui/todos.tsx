@@ -42,11 +42,11 @@ import {
   type DailyNoteClient,
   type DailyNoteDocument,
 } from '../../../shared/dailyNote.ts';
+import { formatPriorityBadge } from '../../../shared/noteMeta.ts';
 import {
   buildDualTaskGroups,
   createNoteTaskIndex,
   DEFAULT_TASK_SCAN_CONCURRENCY,
-  formatPriorityBadgeToken,
   markNoteStatusWithRetry,
   toggleTaskWithRetry,
   type AggregatedCheckboxTask,
@@ -146,7 +146,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     },
   };
 
-  const upsertLocalDoc = (doc: DailyNoteDocument) => {
+  const upsertLocalDoc = (doc: DailyNoteDocument, statusOverride?: string) => {
     taskIndex.updateFromContent(doc.id, doc.revision, doc.content);
     indexVersion.set(untracked(indexVersion) + 1);
     const current = untracked(summaries);
@@ -159,6 +159,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
                 ...s,
                 title: doc.title,
                 uri: doc.uri,
+                ...(statusOverride !== undefined ? { status: statusOverride } : {}),
                 revision: doc.revision,
                 updatedAt: doc.updatedAt,
               }
@@ -171,7 +172,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
           id: doc.id,
           title: doc.title,
           uri: doc.uri,
-          status: '',
+          status: statusOverride ?? '',
           tags: [],
           links: [],
           revision: doc.revision,
@@ -263,11 +264,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       const res = await toggleTaskWithRetry(
         dailyClient,
         task.noteId,
-        {
-          lineIndex: task.lineIndex,
-          rawLine: task.rawLine,
-          occurrenceIndex: task.occurrenceIndex,
-        },
+        { lineIndex: task.lineIndex, rawLine: task.rawLine },
         true,
       );
       if (!alive) return;
@@ -300,14 +297,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       const res = await markNoteStatusWithRetry(dailyClient, note.noteId, 'done');
       if (!alive) return;
       if (res.ok) {
-        upsertLocalDoc(res.note);
-        summaries.set(
-          untracked(summaries).map((s) =>
-            s.id === note.noteId
-              ? { ...s, status: 'done', revision: res.note.revision, updatedAt: res.note.updatedAt }
-              : s,
-          ),
-        );
+        upsertLocalDoc(res.note, 'done');
         getToastStore().show({ tone: 'info', message: tr('Marked note as done') });
       } else {
         getToastStore().show({
@@ -464,7 +454,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       section: string,
       scopedMatch: number,
     ): QuickItem => {
-      const priBadge = formatPriorityBadgeToken(task.notePriority) ?? undefined;
+      const priBadge = formatPriorityBadge(task.notePriority) ?? undefined;
       const homeMatch =
         matchOf([task.text, task.noteTitle, ...task.noteTags], plan.searchTerm) ?? 3;
       const actions: QuickAction[] = [
@@ -622,7 +612,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         ];
         const folder = noteFolder(task.noteId);
         if (folder) fields.push({ label: tr('Folder'), value: folder });
-        const pri = formatPriorityBadgeToken(task.notePriority);
+        const pri = formatPriorityBadge(task.notePriority);
         if (pri) fields.push({ label: tr('Priority'), value: pri });
         if (task.noteTags.length > 0) {
           fields.push({
@@ -645,7 +635,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         const fields: { label: string; value: string }[] = [
           { label: tr('Status'), value: formatTaskStatusLabel(note.status) },
         ];
-        const pri = formatPriorityBadgeToken(note.priority);
+        const pri = formatPriorityBadge(note.priority);
         if (pri) fields.push({ label: tr('Priority'), value: pri });
         const folder = noteFolder(note.noteId);
         if (folder) fields.push({ label: tr('Folder'), value: folder });

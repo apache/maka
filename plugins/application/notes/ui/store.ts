@@ -153,6 +153,11 @@ export function createPersonalNotesStore(host: Host) {
   const folders = signal<readonly string[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
+  const contentEpochs = new Map<string, number>();
+  const contentEpochOf = (id: string) => contentEpochs.get(id) ?? 0;
+  const bumpContentEpoch = (id: string) => {
+    contentEpochs.set(id, contentEpochOf(id) + 1);
+  };
   const taskIndex = createNoteTaskIndex();
   const taskIndexVersion = signal(0);
   const taskIndexLoading = signal(false);
@@ -213,9 +218,12 @@ export function createPersonalNotesStore(host: Host) {
           if (!event) break;
           let tasksChanged = false;
           if (event.kind === 'deleted') {
+            bumpContentEpoch(event.id);
             contentCache.delete(event.id);
             tasksChanged = taskIndex.remove(event.id);
           } else if (event.kind === 'moved') {
+            bumpContentEpoch(event.fromId);
+            bumpContentEpoch(event.toId);
             activeVault.migratePersonalId(event.fromId, event.toId);
             const prev = contentCache.get(event.fromId);
             contentCache.delete(event.fromId);
@@ -227,6 +235,8 @@ export function createPersonalNotesStore(host: Host) {
             tasksChanged = taskIndex.move(event.fromId, event.toId, event.revision);
           } else if (event.kind === 'folder_moved') {
             for (const moved of event.movedNotes) {
+              bumpContentEpoch(moved.fromId);
+              bumpContentEpoch(moved.toId);
               activeVault.migratePersonalId(moved.fromId, moved.toId);
               const prev = contentCache.get(moved.fromId);
               contentCache.delete(moved.fromId);
@@ -241,11 +251,12 @@ export function createPersonalNotesStore(host: Host) {
             }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
-            if (cached && cached.revision !== event.revision) {
+            if (!cached || cached.revision !== event.revision) {
+              bumpContentEpoch(event.id);
               contentCache.delete(event.id);
             }
             const indexed = taskIndex.get(event.id);
-            if (indexed && indexed.revision !== event.revision) {
+            if (!indexed || indexed.revision !== event.revision) {
               tasksChanged = taskIndex.invalidate([event.id]);
             }
           }
@@ -302,18 +313,33 @@ export function createPersonalNotesStore(host: Host) {
     if (added) folders.set([...next].sort());
   };
 
+  const commitAuthoritativeDoc = (doc: NoteDocument): PersonalNote => {
+    bumpContentEpoch(doc.id);
+    contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+    recordTaskContent(doc.id, doc.revision, doc.content);
+    const mapped = docToPersonal(doc);
+    notes.set(
+      [mapped, ...notes().filter((n) => n.id !== doc.id)].sort((a, b) => b.updatedAt - a.updatedAt),
+    );
+    return mapped;
+  };
+
   const readNoteRaw = async (id: string): Promise<NoteDocument | null> => {
+    const startEpoch = contentEpochOf(id);
     const res = await host.query('notes', 'read', { id });
     const doc = res?.note ?? null;
-    if (doc) {
+    if (doc && contentEpochOf(doc.id) === startEpoch) {
       contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
     }
     return doc;
   };
 
   const readNote = async (id: string): Promise<NoteDocument | null> => {
-    const doc = await readNoteRaw(id);
-    if (doc) {
+    const startEpoch = contentEpochOf(id);
+    const res = await host.query('notes', 'read', { id });
+    const doc = res?.note ?? null;
+    if (doc && contentEpochOf(doc.id) === startEpoch) {
+      contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
       recordTaskContent(doc.id, doc.revision, doc.content);
       const mapped = docToPersonal(doc);
       notes.set(
@@ -337,13 +363,9 @@ export function createPersonalNotesStore(host: Host) {
     });
     const out = unwrapMutationReply<{ note: NoteDocument }>(attempt);
     if (!out?.note) throw new Error('Unable to create note on Host.');
-    const doc = out.note;
-    contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
-    recordTaskContent(doc.id, doc.revision, doc.content);
-    const created = docToPersonal(doc);
-    notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
-    registerParentFolders(doc.id);
-    return doc;
+    commitAuthoritativeDoc(out.note);
+    registerParentFolders(out.note.id);
+    return out.note;
   };
 
   const createNote = async (
@@ -362,11 +384,7 @@ export function createPersonalNotesStore(host: Host) {
     });
     const out = unwrapMutationReply<{ note: NoteDocument }>(attempt);
     if (!out?.note) throw new Error('Unable to create note on Host.');
-    const doc = out.note;
-    contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
-    recordTaskContent(doc.id, doc.revision, doc.content);
-    const created = docToPersonal(doc);
-    notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
+    const created = commitAuthoritativeDoc(out.note);
     if (cleanFolder) registerParentFolders(`${cleanFolder}/_`);
     return created;
   };
@@ -403,6 +421,8 @@ export function createPersonalNotesStore(host: Host) {
     if (!out?.path) throw new Error('Unable to move note folder on Host.');
     let tasksMoved = false;
     for (const item of out.movedNotes) {
+      bumpContentEpoch(item.fromId);
+      bumpContentEpoch(item.toId);
       const cached = contentCache.get(item.fromId);
       contentCache.delete(item.fromId);
       if (cached) contentCache.set(item.toId, cached);
@@ -417,11 +437,10 @@ export function createPersonalNotesStore(host: Host) {
     const attempt = await host.mutation('notes', 'moveNote', { id, targetId });
     const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
     if (!out?.note) throw new Error('Unable to move note on Host.');
+    bumpContentEpoch(id);
     contentCache.delete(id);
     taskIndex.remove(id);
-    contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
-    recordTaskContent(out.note.id, out.note.revision, out.note.content);
-    const moved = docToPersonal(out.note);
+    const moved = commitAuthoritativeDoc(out.note);
     notes.set([moved, ...notes().filter((n) => n.id !== id && n.id !== moved.id)]);
     void refresh();
     return moved;
@@ -440,10 +459,9 @@ export function createPersonalNotesStore(host: Host) {
     const out = unwrapMutationReply<NotesEditOutput>(attempt);
     if (!out) throw new Error('Unable to save note on Host.');
     if (out.kind === 'updated') {
-      contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
-      recordTaskContent(out.note.id, out.note.revision, out.note.content);
-      const updated = docToPersonal(out.note);
-      notes.set([updated, ...notes().filter((n) => n.id !== out.note.id)]);
+      commitAuthoritativeDoc(out.note);
+    } else if (out.kind === 'conflict' && out.current) {
+      commitAuthoritativeDoc(out.current);
     }
     return out;
   };
@@ -452,6 +470,7 @@ export function createPersonalNotesStore(host: Host) {
     const attempt = await host.mutation('notes', 'delete', { id });
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
     if (!out) throw new Error('Unable to delete note on Host.');
+    bumpContentEpoch(id);
     contentCache.delete(id);
     if (taskIndex.remove(id)) {
       taskIndexVersion.set(taskIndexVersion() + 1);

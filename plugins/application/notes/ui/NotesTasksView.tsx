@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, Scroll, signal, Text, View } from 'nsh';
+import { computed, Scroll, signal, Text, View, type JSX } from 'nsh';
 import { Input } from 'nsh/base';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -34,19 +34,16 @@ import {
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
 import { appendDailyTask, normalizeTaskText } from '../../../shared/dailyNote.ts';
+import { extractNoteFilterFacets, formatPriorityBadge } from '../../../shared/noteMeta.ts';
 import {
   buildDualTaskGroups,
-  formatPriorityBadgeToken,
   markNoteStatusWithRetry,
-  normalizePriorityToken,
-  normalizeTagToken,
-  priorityRankOf,
   toggleTaskWithRetry,
   type AggregatedCheckboxTask,
   type AggregatedNoteTask,
   type TaskCompletionFilter,
 } from '../../../shared/noteTasks.ts';
-import { formatNoteStatusLabel } from './NotesSidebar';
+import { formatNoteStatusLabel, formatPriorityLabel } from './NotesSidebar';
 import type { PersonalNotesStore } from './store';
 
 export interface NotesTasksViewProps {
@@ -59,12 +56,64 @@ export interface NotesTasksViewProps {
   onSendTaskNoteToSession: (note: AggregatedNoteTask) => void;
 }
 
-function formatPriorityChip(priority: string): string {
-  const lower = priority.toLowerCase();
-  if (lower === 'low') return tr('Low');
-  if (lower === 'medium') return tr('Medium');
-  if (lower === 'high') return tr('High');
-  return formatPriorityBadgeToken(priority) ?? priority;
+const ICON_BTN_STYLE = {
+  width: 24,
+  height: 24,
+  borderRadius: radius(6),
+  alignItems: 'center' as const,
+  justifyContent: 'center' as const,
+};
+
+const CHECK_BTN_STYLE = {
+  width: 22,
+  height: 22,
+  borderRadius: radius(6),
+  alignItems: 'center' as const,
+  justifyContent: 'center' as const,
+  flexShrink: 0,
+};
+
+const INPUT_BOX_STYLE = {
+  flexDirection: 'row' as const,
+  alignItems: 'center' as const,
+  gap: 6,
+  borderRadius: radius(8),
+  borderWidth: lineWidth(),
+  borderColor: C.lineSoft,
+  backgroundColor: C.card,
+};
+
+const CARD_ROW_BASE = {
+  flexDirection: 'row' as const,
+  gap: 8,
+  paddingVertical: 7,
+  paddingHorizontal: 10,
+  borderRadius: radius(8),
+  backgroundColor: C.card,
+  borderWidth: lineWidth(),
+  borderColor: C.lineSoft,
+};
+
+function chipStyle(active: boolean) {
+  return {
+    height: 22,
+    paddingHorizontal: 7,
+    borderRadius: radius(999),
+    borderWidth: lineWidth(),
+    borderColor: active ? C.accent : C.lineSoft,
+    backgroundColor: active ? stateLayer('selected') : C.card,
+    justifyContent: 'center' as const,
+  };
+}
+
+function smallBadgeStyle(selected = false) {
+  return {
+    paddingHorizontal: 5,
+    height: 17,
+    borderRadius: radius(4),
+    backgroundColor: selected ? stateLayer('selected') : stateLayer('hover'),
+    justifyContent: 'center' as const,
+  };
 }
 
 export function NotesTasksView(props: NotesTasksViewProps) {
@@ -84,6 +133,8 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     busyKeys.set(next);
   };
 
+  const refreshAll = () => void store.refresh().then(() => store.syncTasks());
+
   const groups = computed(() =>
     buildDualTaskGroups(
       store.notes(),
@@ -98,32 +149,14 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     ),
   );
 
-  // Extract available priority & tag filter facets from notes that actually hold tasks or task status.
   const facets = computed(() => {
     const snap = store.taskSnapshot();
-    const priorities = new Set<string>();
-    const tags = new Map<string, string>();
-    for (const note of store.notes()) {
+    const relevant = store.notes().filter((note) => {
       const hasTasks = (snap.get(note.id)?.length ?? 0) > 0;
       const isTaskNote = note.status === 'todo' || note.status === 'in-progress';
-      if (!hasTasks && !isTaskNote) continue;
-      const pri = normalizePriorityToken(note.priority);
-      if (pri) priorities.add(pri);
-      for (const rawTag of note.tags) {
-        const clean = normalizeTagToken(rawTag);
-        if (!clean) continue;
-        const lower = clean.toLowerCase();
-        if (!tags.has(lower)) tags.set(lower, clean);
-      }
-    }
-    return {
-      priorities: [...priorities].sort(
-        (a, b) => priorityRankOf(a) - priorityRankOf(b) || a.localeCompare(b),
-      ),
-      tags: [...tags.values()].sort((a, b) =>
-        a.localeCompare(b, undefined, { sensitivity: 'base' }),
-      ),
-    };
+      return hasTasks || isTaskNote;
+    });
+    return extractNoteFilterFacets(relevant);
   });
 
   const hasFilters = computed(
@@ -166,31 +199,18 @@ export function NotesTasksView(props: NotesTasksViewProps) {
       const res = await toggleTaskWithRetry(
         store.dailyNoteClient,
         task.noteId,
-        {
-          lineIndex: task.lineIndex,
-          rawLine: task.rawLine,
-          occurrenceIndex: task.occurrenceIndex,
-        },
+        { lineIndex: task.lineIndex, rawLine: task.rawLine },
         !task.checked,
       );
       if (!res.ok) {
-        if (res.reason === 'conflict') {
-          toast.show({
-            tone: 'warning',
-            message: tr('Note changed externally — refresh and try again.'),
-          });
-        } else if (res.reason === 'ambiguous') {
-          toast.show({
-            tone: 'warning',
-            message: tr('Multiple identical task lines changed — open the note to update it.'),
-          });
-        } else {
-          toast.show({
-            tone: 'warning',
-            message: tr('Task line changed in the note — list refreshed.'),
-          });
-        }
-        void store.syncTasks();
+        const message =
+          res.reason === 'conflict'
+            ? tr('Note changed externally — refresh and try again.')
+            : res.reason === 'ambiguous'
+              ? tr('Multiple identical task lines changed — open the note to update it.')
+              : tr('Task line changed in the note — list refreshed.');
+        toast.show({ tone: 'warning', message });
+        refreshAll();
       }
     } catch (reason) {
       toast.show({
@@ -209,13 +229,15 @@ export function NotesTasksView(props: NotesTasksViewProps) {
       const res = await markNoteStatusWithRetry(store.dailyNoteClient, note.noteId, 'done');
       if (res.ok) {
         toast.show({ tone: 'info', message: tr('Marked note as done') });
-      } else if (res.reason === 'conflict') {
+      } else {
         toast.show({
           tone: 'warning',
-          message: tr('Note changed externally — refresh and try again.'),
+          message:
+            res.reason === 'conflict'
+              ? tr('Note changed externally — refresh and try again.')
+              : tr('This note no longer exists.'),
         });
-      } else {
-        toast.show({ tone: 'warning', message: tr('This note no longer exists.') });
+        refreshAll();
       }
     } catch (reason) {
       toast.show({
@@ -227,22 +249,63 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     }
   };
 
+  const renderRowActions = (onSend: () => void, onOpen: () => void) => (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+      <Button
+        accessibilityLabel={tr('Send to conversation')}
+        tooltip={textTooltip(() =>
+          props.canSendToSession()
+            ? tr('Send to conversation')
+            : tr('Open a conversation to send this note'),
+        )}
+        onPress={onSend}
+        style={ICON_BTN_STYLE}
+      >
+        <Icon name="send" size={12} color={C.muted} />
+      </Button>
+      <Button
+        accessibilityLabel={tr('Open note')}
+        tooltip={textTooltip(() => tr('Open note'))}
+        onPress={onOpen}
+        style={ICON_BTN_STYLE}
+      >
+        <Icon name="right" size={12} color={C.muted} />
+      </Button>
+    </View>
+  );
+
+  const renderSectionHeader = (
+    title: string,
+    count: () => number,
+    rightAction?: () => JSX.Element,
+  ) => (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingHorizontal: 2,
+      }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+        <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.semibold }}>
+          {title}
+        </Text>
+        <Text style={{ ...captionTextStyle, color: C.muted }}>{String(count())}</Text>
+      </View>
+      {rightAction?.()}
+    </View>
+  );
+
   const renderCheckboxRow = (task: () => AggregatedCheckboxTask, showSourceNote: boolean) => {
     const busy = () => busyKeys().has(task().key);
-    const priBadge = () => formatPriorityBadgeToken(task().notePriority);
+    const priBadge = () => formatPriorityBadge(task().notePriority);
     return (
       <View
         style={{
-          flexDirection: 'row',
+          ...CARD_ROW_BASE,
           alignItems: 'flex-start',
-          gap: 8,
-          paddingVertical: 7,
-          paddingHorizontal: 10,
           paddingLeft: 10 + Math.min(task().depth, 3) * 14,
-          borderRadius: radius(8),
-          backgroundColor: C.card,
-          borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
           opacity: busy() ? 0.6 : 1,
         }}
       >
@@ -252,15 +315,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           }
           disabled={busy()}
           onPress={() => void handleToggleCheckbox(task())}
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-            marginTop: 1,
-          }}
+          style={{ ...CHECK_BTN_STYLE, marginTop: 1 }}
         >
           <Icon
             name={task().checked ? 'statusSuccess' : 'statusPending'}
@@ -293,14 +348,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             {task().text}
           </Text>
           <If when={showSourceNote || priBadge() !== null || task().noteTags.length > 0}>
-            <View
-              style={{
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
               <If when={showSourceNote}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
                   <Icon name="note" size={11} color={C.muted} />
@@ -310,15 +358,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 </View>
               </If>
               <If when={priBadge() !== null}>
-                <View
-                  style={{
-                    paddingHorizontal: 5,
-                    height: 16,
-                    borderRadius: radius(4),
-                    backgroundColor: stateLayer('hover'),
-                    justifyContent: 'center',
-                  }}
-                >
+                <View style={smallBadgeStyle()}>
                   <Text style={{ ...captionTextStyle, fontSize: 10, color: C.secondary }}>
                     {priBadge()!}
                   </Text>
@@ -335,75 +375,25 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </If>
         </Button>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-          <Button
-            accessibilityLabel={tr('Send to conversation')}
-            tooltip={textTooltip(() =>
-              props.canSendToSession()
-                ? tr('Send to conversation')
-                : tr('Open a conversation to send this note'),
-            )}
-            onPress={() => props.onSendCheckboxTaskToSession(task())}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: radius(6),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Icon name="send" size={12} color={C.muted} />
-          </Button>
-          <Button
-            accessibilityLabel={tr('Open note')}
-            tooltip={textTooltip(() => tr('Open note'))}
-            onPress={() => props.onOpenNote(task().noteId)}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: radius(6),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Icon name="right" size={12} color={C.muted} />
-          </Button>
-        </View>
+        {renderRowActions(
+          () => props.onSendCheckboxTaskToSession(task()),
+          () => props.onOpenNote(task().noteId),
+        )}
       </View>
     );
   };
 
   const renderTaskNoteRow = (note: () => AggregatedNoteTask) => {
     const busy = () => busyKeys().has(note().key);
-    const priBadge = () => formatPriorityBadgeToken(note().priority);
+    const priBadge = () => formatPriorityBadge(note().priority);
     return (
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          gap: 8,
-          paddingVertical: 7,
-          paddingHorizontal: 10,
-          borderRadius: radius(8),
-          backgroundColor: C.card,
-          borderWidth: lineWidth(),
-          borderColor: C.lineSoft,
-          opacity: busy() ? 0.6 : 1,
-        }}
-      >
+      <View style={{ ...CARD_ROW_BASE, alignItems: 'center', opacity: busy() ? 0.6 : 1 }}>
         <Button
           accessibilityLabel={tr('Mark as done')}
           tooltip={textTooltip(() => tr('Mark as done'))}
           disabled={busy()}
           onPress={() => void handleCompleteTaskNote(note())}
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexShrink: 0,
-          }}
+          style={CHECK_BTN_STYLE}
         >
           <Icon name="statusPending" size={15} color={C.muted} />
         </Button>
@@ -439,12 +429,9 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
             <View
               style={{
+                ...smallBadgeStyle(note().status === 'in-progress'),
                 paddingHorizontal: 6,
-                height: 17,
                 borderRadius: radius(999),
-                backgroundColor:
-                  note().status === 'in-progress' ? stateLayer('selected') : stateLayer('hover'),
-                justifyContent: 'center',
               }}
             >
               <Text
@@ -458,15 +445,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
               </Text>
             </View>
             <If when={priBadge() !== null}>
-              <View
-                style={{
-                  paddingHorizontal: 5,
-                  height: 17,
-                  borderRadius: radius(4),
-                  backgroundColor: stateLayer('hover'),
-                  justifyContent: 'center',
-                }}
-              >
+              <View style={smallBadgeStyle()}>
                 <Text style={{ ...captionTextStyle, fontSize: 10, color: C.secondary }}>
                   {priBadge()!}
                 </Text>
@@ -487,40 +466,10 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </View>
         </Button>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-          <Button
-            accessibilityLabel={tr('Send to conversation')}
-            tooltip={textTooltip(() =>
-              props.canSendToSession()
-                ? tr('Send to conversation')
-                : tr('Open a conversation to send this note'),
-            )}
-            onPress={() => props.onSendTaskNoteToSession(note())}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: radius(6),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Icon name="send" size={12} color={C.muted} />
-          </Button>
-          <Button
-            accessibilityLabel={tr('Open note')}
-            tooltip={textTooltip(() => tr('Open note'))}
-            onPress={() => props.onOpenNote(note().noteId)}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: radius(6),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Icon name="right" size={12} color={C.muted} />
-          </Button>
-        </View>
+        {renderRowActions(
+          () => props.onSendTaskNoteToSession(note()),
+          () => props.onOpenNote(note().noteId),
+        )}
       </View>
     );
   };
@@ -528,7 +477,6 @@ export function NotesTasksView(props: NotesTasksViewProps) {
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: C.panel }}>
       <Scroll style={{ flex: 1 }} contentStyle={{ padding: 16, gap: 14 }}>
-        {/* Header & Quick Add to Today */}
         <View style={{ gap: 10 }}>
           <View
             style={{
@@ -576,7 +524,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
               <Button
                 accessibilityLabel={tr('Refresh')}
                 tooltip={textTooltip(() => tr('Refresh'))}
-                onPress={() => void store.refresh().then(() => store.syncTasks())}
+                onPress={refreshAll}
                 style={{
                   width: 26,
                   height: 26,
@@ -593,20 +541,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             </View>
           </View>
 
-          {/* Inline quick capture to daily/YYYY-MM-DD */}
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-              paddingHorizontal: 10,
-              height: 34,
-              borderRadius: radius(8),
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              backgroundColor: C.card,
-            }}
-          >
+          <View style={{ ...INPUT_BOX_STYLE, paddingHorizontal: 10, height: 34 }}>
             <Icon name="plus" size={13} color={C.muted} />
             <Input
               value={quickDraft()}
@@ -648,7 +583,6 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             </If>
           </View>
 
-          {/* Status Filter + Search */}
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
             <View
               style={{
@@ -696,17 +630,11 @@ export function NotesTasksView(props: NotesTasksViewProps) {
 
             <View
               style={{
+                ...INPUT_BOX_STYLE,
                 flex: 1,
                 minWidth: 160,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
                 paddingHorizontal: 8,
                 height: 28,
-                borderRadius: radius(8),
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                backgroundColor: C.card,
               }}
             >
               <Icon name="search" size={12} color={C.muted} />
@@ -714,13 +642,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 value={query()}
                 onChange={({ value }) => query.set(value)}
                 placeholder={tr('Filter tasks…')}
-                style={{
-                  ...captionTextStyle,
-                  flex: 1,
-                  minWidth: 0,
-                  height: 24,
-                  color: C.text,
-                }}
+                style={{ ...captionTextStyle, flex: 1, minWidth: 0, height: 24, color: C.text }}
               />
               <If when={query().length > 0}>
                 <Button
@@ -734,25 +656,16 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             </View>
           </View>
 
-          {/* Optional Priority & Tag Chips */}
           <If when={facets().priorities.length > 0 || facets().tags.length > 0}>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 5 }}>
-              <Each of={facets().priorities} key={(pri) => `pri:${pri}`}>
-                {(pri) => {
-                  const active = () => priorityFilter() === pri();
+              <Each of={facets().priorities} key={(opt) => `pri:${opt.value}`}>
+                {(opt) => {
+                  const active = () => priorityFilter() === opt().value;
                   return (
                     <Button
-                      accessibilityLabel={formatPriorityChip(pri())}
-                      onPress={() => priorityFilter.set(active() ? null : pri())}
-                      style={{
-                        height: 22,
-                        paddingHorizontal: 7,
-                        borderRadius: radius(999),
-                        borderWidth: lineWidth(),
-                        borderColor: active() ? C.accent : C.lineSoft,
-                        backgroundColor: active() ? stateLayer('selected') : C.card,
-                        justifyContent: 'center',
-                      }}
+                      accessibilityLabel={formatPriorityLabel(opt().value)}
+                      onPress={() => priorityFilter.set(active() ? null : opt().value)}
+                      style={chipStyle(active())}
                     >
                       <Text
                         style={{
@@ -761,28 +674,20 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                           color: active() ? C.accentText : C.secondary,
                         }}
                       >
-                        {formatPriorityChip(pri())}
+                        {formatPriorityLabel(opt().value)}
                       </Text>
                     </Button>
                   );
                 }}
               </Each>
-              <Each of={facets().tags.slice(0, 8)} key={(tag) => `tag:${tag}`}>
-                {(tag) => {
-                  const active = () => tagFilter()?.toLowerCase() === tag().toLowerCase();
+              <Each of={facets().tags.slice(0, 8)} key={(opt) => `tag:${opt.value}`}>
+                {(opt) => {
+                  const active = () => tagFilter()?.toLowerCase() === opt().value.toLowerCase();
                   return (
                     <Button
-                      accessibilityLabel={`#${tag()}`}
-                      onPress={() => tagFilter.set(active() ? null : tag())}
-                      style={{
-                        height: 22,
-                        paddingHorizontal: 7,
-                        borderRadius: radius(999),
-                        borderWidth: lineWidth(),
-                        borderColor: active() ? C.accent : C.lineSoft,
-                        backgroundColor: active() ? stateLayer('selected') : C.card,
-                        justifyContent: 'center',
-                      }}
+                      accessibilityLabel={`#${opt().value}`}
+                      onPress={() => tagFilter.set(active() ? null : opt().value)}
+                      style={chipStyle(active())}
                     >
                       <Text
                         style={{
@@ -791,7 +696,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                           color: active() ? C.accentText : C.secondary,
                         }}
                       >
-                        {`#${tag()}`}
+                        {`#${opt().value}`}
                       </Text>
                     </Button>
                   );
@@ -812,22 +717,15 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </If>
         </View>
 
-        {/* Loading Notice */}
         <If when={store.taskIndexLoading() && !hasAnyVisibleItems()}>
           <View style={{ paddingVertical: 24, alignItems: 'center' }}>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading tasks…')}</Text>
           </View>
         </If>
 
-        {/* Empty State */}
         <If when={!store.taskIndexLoading() && !hasAnyVisibleItems()}>
           <View
-            style={{
-              paddingVertical: 32,
-              paddingHorizontal: 16,
-              alignItems: 'center',
-              gap: 10,
-            }}
+            style={{ paddingVertical: 32, paddingHorizontal: 16, alignItems: 'center', gap: 10 }}
           >
             <Icon name="statusSuccess" size={24} color={C.muted} />
             <Text style={{ ...bodyTextStyle, color: C.secondary }}>
@@ -876,41 +774,23 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </View>
         </If>
 
-        {/* Group 1: Today's Checkbox Tasks */}
         <If when={groups().todayTasks.length > 0}>
           <View style={{ gap: 6 }}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                paddingHorizontal: 2,
-              }}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: C.secondary,
-                    fontWeight: fontWeights.semibold,
-                  }}
+            {renderSectionHeader(
+              tr('Today'),
+              () => groups().todayTasks.length,
+              () => (
+                <Button
+                  accessibilityLabel={tr("Open today's note")}
+                  onPress={props.onOpenToday}
+                  style={{ height: 20, paddingHorizontal: 4, justifyContent: 'center' }}
                 >
-                  {tr('Today')}
-                </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>
-                  {String(groups().todayTasks.length)}
-                </Text>
-              </View>
-              <Button
-                accessibilityLabel={tr("Open today's note")}
-                onPress={props.onOpenToday}
-                style={{ height: 20, paddingHorizontal: 4, justifyContent: 'center' }}
-              >
-                <Text style={{ ...captionTextStyle, color: C.accentText }}>
-                  {props.todayDate()}
-                </Text>
-              </Button>
-            </View>
+                  <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                    {props.todayDate()}
+                  </Text>
+                </Button>
+              ),
+            )}
             <View style={{ gap: 5 }}>
               <Each of={groups().todayTasks} key={(task) => task.key}>
                 {(task) => renderCheckboxRow(task, false)}
@@ -919,25 +799,9 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </View>
         </If>
 
-        {/* Group 2: Other Notes Checkbox Tasks */}
         <If when={groups().otherTasks.length > 0}>
           <View style={{ gap: 6 }}>
-            <View
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 2 }}
-            >
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: C.secondary,
-                  fontWeight: fontWeights.semibold,
-                }}
-              >
-                {tr('Other Notes')}
-              </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                {String(groups().otherTasks.length)}
-              </Text>
-            </View>
+            {renderSectionHeader(tr('Other Notes'), () => groups().otherTasks.length)}
             <View style={{ gap: 5 }}>
               <Each of={groups().otherTasks} key={(task) => task.key}>
                 {(task) => renderCheckboxRow(task, true)}
@@ -946,7 +810,6 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </View>
         </If>
 
-        {/* Secondary Group: Task Notes (status === todo | in-progress) */}
         <If when={groups().taskNotes.length > 0}>
           <View
             style={{
@@ -957,22 +820,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
               borderTopColor: C.lineSoft,
             }}
           >
-            <View
-              style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 2 }}
-            >
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: C.secondary,
-                  fontWeight: fontWeights.semibold,
-                }}
-              >
-                {tr('Task Notes')}
-              </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                {String(groups().taskNotes.length)}
-              </Text>
-            </View>
+            {renderSectionHeader(tr('Task Notes'), () => groups().taskNotes.length)}
             <View style={{ gap: 5 }}>
               <Each of={groups().taskNotes} key={(note) => note.key}>
                 {(note) => renderTaskNoteRow(note)}

@@ -117,7 +117,7 @@ import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
 import { dailyNoteIdForDate, ensureDailyNote, formatLocalDate } from '../../../shared/dailyNote.ts';
 import {
-  buildDualTaskGroups,
+  countOpenTasks,
   type AggregatedCheckboxTask,
   type AggregatedNoteTask,
 } from '../../../shared/noteTasks.ts';
@@ -218,11 +218,7 @@ export function NotesStageView(props: {
     return formatLocalDate(new Date(snap.now), snap.timeZone);
   });
   const todayNoteId = computed(() => dailyNoteIdForDate(todayDate()));
-  const openTaskCount = computed(
-    () =>
-      buildDualTaskGroups(store.notes(), store.taskSnapshot(), { completion: 'open' }, todayDate())
-        .totalOpenCount,
-  );
+  const openTaskCount = computed(() => countOpenTasks(store.notes(), store.taskSnapshot()));
   const sendingToSession = signal(false);
   const statusMenuOpen = signal(false);
   const statusSaving = signal(false);
@@ -1928,8 +1924,13 @@ export function NotesStageView(props: {
   });
 
   effect(() => {
+    if (!stageProps.active()) return;
+    const dockedToolbarVisible = !(stageProps.fullscreen() && sidebarOpen());
     const needsTasks =
-      stageMode() === 'tasks' || switcherOpen() || (stageProps.fullscreen() && sidebarOpen());
+      stageMode() === 'tasks' ||
+      switcherOpen() ||
+      dockedToolbarVisible ||
+      (stageProps.fullscreen() && sidebarOpen());
     if (!needsTasks) return;
     // Track notes revisions reactively so edits & watch updates re-sync only changed notes.
     void store.notes();
