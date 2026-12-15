@@ -23,19 +23,15 @@ import {
   BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
   buildChoiceRespondInput,
   canSubmitChoice,
-  canSubmitChoiceFromNoteEnter,
   createChoiceDraft,
   createChoicePointerClickState,
-  formatBotChoiceLandmarkLabel,
   formatBotChoicePlainText,
-  formatBotChoiceUserDisplayText,
   formatBotMessagePlainText,
-  formatChoiceResolutionDisplayText,
+  formatChoiceOptionDisplayLabels,
   formatChoiceResolutionSummary,
   handleBotChoiceOptionPress,
   initialChoiceFocusIndex,
   mapBotChoiceErrorKey,
-  parseColdBotChoiceUserMessage,
   setChoiceNote,
   stepBotChoiceKeyboard,
   toggleChoiceOption,
@@ -43,7 +39,6 @@ import {
 import { botTurnReply, createBotTranscriptCore } from '../app/botTranscriptCore.ts';
 import { exportMessageFromBotMessage } from '../app/messageExport.ts';
 import { isBotMessageExportable } from '../app/messageExportSelectionCore.ts';
-import { buildTurnNavigationItems } from '../app/turnNavigationCore.ts';
 
 const singlePrompt = {
   id: 'D12',
@@ -593,581 +588,129 @@ test('in-flight catchUp returning an older unresolved snapshot never overwrites 
     settled,
     'in-flight catchUp with older snapshot must preserve settled choice resolution',
   );
-  assert.deepEqual(core.choiceResolutionForMessage('u-settled-2'), settled);
-  assert.deepEqual(core.choiceResolutionForTurn('t-settled-2'), settled);
 
   core.close();
 });
 
-test('user bubble display text prefers exact outbox resolution match by messageId', () => {
-  const resolutions = new Map([
-    [
-      'msg-single',
-      {
-        selectedOptionIds: ['canary'],
-        selectedLabels: ['Canary 10%'],
-        resolvedAt: 1700000001000,
-        messageId: 'msg-single',
-      },
-    ],
-    [
-      'msg-multi-note',
+test('settled summary joins multi-select with middle dot and disambiguates duplicate labels via description then id', () => {
+  assert.equal(
+    formatChoiceResolutionSummary(
       {
         selectedOptionIds: ['unit', 'lint'],
         selectedLabels: ['Unit tests', 'Lint & format'],
-        note: 'Run on macOS first\nThen Linux',
-        resolvedAt: 1700000002000,
-        messageId: 'msg-multi-note',
+        resolvedAt: 1700000000000,
       },
-    ],
-    [
-      'msg-note-only',
-      {
-        selectedOptionIds: [],
-        selectedLabels: [],
-        note: 'Defer rollout until Monday',
-        resolvedAt: 1700000003000,
-        messageId: 'msg-note-only',
-      },
-    ],
-  ]);
-  const lookup = (id) => resolutions.get(id) ?? null;
-
-  assert.equal(
-    formatBotChoiceUserDisplayText(
-      {
-        messageId: 'msg-single',
-        text: '[Decision D12] How should we roll out v2?\nSelected: Canary 10% (canary)',
-      },
-      lookup,
-    ),
-    'Canary 10%',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText(
-      {
-        messageId: 'msg-multi-note',
-        text: '[Decision D5 / qa_targets] Which test suites should run?\nSelected: Unit tests (unit), Lint & format (lint)\nNote: Run on macOS first\nThen Linux',
-      },
-      lookup,
-    ),
-    'Unit tests · Lint & format\nRun on macOS first\nThen Linux',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText(
-      {
-        messageId: 'msg-note-only',
-        text: '[Decision D12] How should we roll out v2?\nNote: Defer rollout until Monday',
-      },
-      lookup,
-    ),
-    'Defer rollout until Monday',
-  );
-  assert.equal(
-    formatChoiceResolutionDisplayText({ selectedLabels: ['   '], note: '   ' }),
-    null,
-    'empty resolution must return null so bubbles never render blank',
-  );
-});
-
-test('cold-history fallback cleanly strips protocol framing and preserves tricky labels/notes', () => {
-  // Single choice with parentheses inside label
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-1',
-      quotes: [{ sourceMessageId: 'bot/12' }],
-      text: '[Decision D12] Roll out v2?\nSelected: Canary (10%) (canary)',
-    }),
-    'Canary (10%)',
-  );
-
-  // Multi choice with comma inside label and multi-line note
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-2',
-      quotes: [{ sourceMessageId: 'bot/8' }],
-      text: '[Decision D8 / region_approve] Which regions?\nSelected: Yes, US East (prod_us), Approve (prod_eu)\nNote: Start with US\nMonitor p99',
-    }),
-    'Yes, US East · Approve\nStart with US\nMonitor p99',
-  );
-
-  // Note-only decision
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-3',
-      quotes: [{ sourceMessageId: 'bot/3' }],
-      text: '[Decision D3] Proceed?\nNote: Hold until QA signs off',
-    }),
-    'Hold until QA signs off',
-  );
-
-  // CRLF line endings
-  assert.deepEqual(
-    parseColdBotChoiceUserMessage({
-      quotes: [{ sourceMessageId: 'bot/4' }],
-      text: '[Decision D4] Deploy?\r\nSelected: Staging first (staging)\r\nNote: Watch logs',
-    }),
-    { selectedLabels: ['Staging first'], note: 'Watch logs' },
-  );
-
-  // Cold HistoryQuote (omits sourceMessageId on wire; matched via label="Maka" + prompt prefix)
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-history-1',
-      quotes: [{ text: 'How should we roll out v2?', label: 'Maka', truncated: false, note: null }],
-      text: '[Decision D12] How should we roll out v2?\nSelected: Canary 10% (canary)',
-    }),
-    'Canary 10%',
-  );
-
-  // Parenthetical + comma inside a single option label must NEVER be split or silently stripped
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-zh-paren-comma',
-      quotes: [{ sourceMessageId: 'bot/21' }],
-      text: '[Decision D21] 请选择发布方案\nSelected: 选项 A (推荐), 含回滚 (opt_a)',
-    }),
-    '选项 A (推荐), 含回滚',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-space-paren-comma',
-      quotes: [{ sourceMessageId: 'bot/22' }],
-      text: '[Decision D22] 请选择发布方案\nSelected: 选项 A (dry run), 含回滚 (opt_a)',
-    }),
-    '选项 A (dry run), 含回滚',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-ascii-paren-comma-structured-id',
-      quotes: [{ sourceMessageId: 'bot/23' }],
-      text: '[Decision D23] How should we deploy?\nSelected: Deploy (fast), then verify (opt_fast)',
-    }),
-    'Deploy (fast), then verify',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-ascii-paren-comma-plain-id',
-      quotes: [{ sourceMessageId: 'bot/24' }],
-      text: '[Decision D24] How should we deploy?\nSelected: Deploy (fast), then verify (verify)',
-    }),
-    'Deploy (fast), then verify',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-upper-paren-comma',
-      quotes: [{ sourceMessageId: 'bot/25' }],
-      text: '[Decision D25] How should we deploy?\nSelected: Deploy (Recommended), then verify (opt_1)',
-    }),
-    'Deploy (Recommended), then verify',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-percent-paren-comma',
-      quotes: [{ sourceMessageId: 'bot/26' }],
-      text: '[Decision D26] Rollout?\nSelected: Canary (10%), then full (canary)',
-    }),
-    'Canary (10%), then full',
-  );
-  // Genuine multi-choice with plain word IDs and mixed plain + structured IDs still splits cleanly
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-multi-plain-ids',
-      quotes: [{ sourceMessageId: 'bot/27' }],
-      text: '[Decision D27 / qa_targets] Which test suites should run?\nSelected: Unit tests (unit), Lint & format (lint)',
-    }),
-    'Unit tests · Lint & format',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-multi-mixed-e2e',
-      quotes: [{ sourceMessageId: 'bot/28' }],
-      text: '[Decision D28 / qa_targets] Which test suites should run?\nSelected: Unit tests (unit), End-to-end tests (e2e)',
-    }),
-    'Unit tests · End-to-end tests',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-multi-mixed-prod-v2',
-      quotes: [{ sourceMessageId: 'bot/29' }],
-      text: '[Decision D29] Which targets should roll out?\nSelected: Canary (canary), Prod v2 (prod_v2)',
-    }),
-    'Canary · Prod v2',
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-multi-mixed-zh-api-v2',
-      quotes: [{ sourceMessageId: 'bot/30' }],
-      text: '[Decision D30] 需要同时发布哪些模块？\nSelected: 前端 (web), 后端 v2 (api_v2)',
-    }),
-    '前端 · 后端 v2',
-  );
-
-  // Cold HistoryQuote with mismatched prompt or user comment note must NOT match
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-history-mismatch',
-      quotes: [{ text: 'Different quoted text', label: 'Maka', truncated: false, note: null }],
-      text: '[Decision D12] How should we roll out v2?\nSelected: Canary 10% (canary)',
-    }),
-    null,
-  );
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'cold-history-commented',
-      quotes: [
-        {
-          text: 'How should we roll out v2?',
-          label: 'Maka',
-          truncated: false,
-          note: { text: 'My comment' },
-        },
-      ],
-      text: '[Decision D12] How should we roll out v2?\nSelected: Canary 10% (canary)',
-    }),
-    null,
-  );
-});
-
-test('ordinary hand-typed user messages are never misclassified by cold-history fallback', () => {
-  // Hand-typed text mimicking protocol format without a bot/<seq> quote
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'hand-1',
-      text: '[Decision D12] Roll out v2?\nSelected: Canary 10% (canary)',
-    }),
-    null,
-  );
-
-  // Hand-typed text with a non-bot quote
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'hand-2',
-      quotes: [{ sourceMessageId: 'msg-other-user' }],
-      text: '[Decision D12] Roll out v2?\nSelected: Canary 10% (canary)',
-    }),
-    null,
-  );
-
-  // Quote sequence mismatch (quoted bot/5 but wrote [Decision D12])
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'hand-3',
-      quotes: [{ sourceMessageId: 'bot/5' }],
-      text: '[Decision D12] Roll out v2?\nSelected: Canary 10% (canary)',
-    }),
-    null,
-  );
-
-  // Quoting a Bot card manually and replying with freeform prose
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'hand-4',
-      quotes: [{ sourceMessageId: 'bot/12' }],
-      text: 'Can you explain option 1 vs option 2 first?',
-    }),
-    null,
-  );
-
-  // Missing (<id>) suffix in Selected line
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'hand-5',
-      quotes: [{ sourceMessageId: 'bot/12' }],
-      text: '[Decision D12] Roll out v2?\nSelected: Canary 10%',
-    }),
-    null,
-  );
-
-  // Unexpected trailing line not prefixed with Note:
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'hand-6',
-      quotes: [{ sourceMessageId: 'bot/12' }],
-      text: '[Decision D12] Roll out v2?\nSelected: Canary 10% (canary)\nExtra unframed line',
-    }),
-    null,
-  );
-
-  // Header only with no Selected/Note body
-  assert.equal(
-    formatBotChoiceUserDisplayText({
-      messageId: 'hand-7',
-      quotes: [{ sourceMessageId: 'bot/12' }],
-      text: '[Decision D12] Roll out v2?',
-    }),
-    null,
-  );
-});
-
-test('Navigation Rail cleans choice user rows and landmarks without mutating ordinary turns or producing blanks', () => {
-  const settled = {
-    selectedOptionIds: ['canary'],
-    selectedLabels: ['Canary 10%'],
-    note: 'Watch p99',
-    resolvedAt: 1700000000000,
-    messageId: 'u-choice-1',
-    turnId: 'turn-choice-1',
-  };
-  const landmarkSettled = {
-    selectedOptionIds: ['unit', 'lint'],
-    selectedLabels: ['Unit tests', 'Lint & format'],
-    resolvedAt: 1700000000100,
-    messageId: 'u-choice-2',
-    turnId: 'turn-choice-2',
-  };
-  const byMessage = new Map([[settled.messageId, settled]]);
-  const byTurn = new Map([
-    [settled.turnId, settled],
-    [landmarkSettled.turnId, landmarkSettled],
-    ['turn-ordinary-steered', settled],
-  ]);
-
-  assert.equal(
-    formatBotChoiceLandmarkLabel(
-      '[Decision D2 / qa_targets] Which test suites should run? Selected: Unit tests (unit)',
-      landmarkSettled,
+      multiPrompt,
     ),
     'Unit tests · Lint & format',
   );
+
+  const dupWithUniqueDescriptions = {
+    id: 'region_approve',
+    prompt: 'Which region should deploy?',
+    mode: 'multi',
+    options: [
+      { id: 'prod_us', label: 'Approve', description: 'US East' },
+      { id: 'prod_eu', label: 'Approve', description: 'EU West' },
+    ],
+  };
   assert.equal(
-    formatBotChoiceLandmarkLabel(
-      'Refactor the authentication module first',
-      byTurn.get('turn-ordinary-steered'),
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['prod_us', 'prod_eu'],
+        selectedLabels: ['Approve', 'Approve'],
+        resolvedAt: 1700000000000,
+      },
+      dupWithUniqueDescriptions,
     ),
-    null,
-    'ordinary user landmark must not be overwritten even if a steered choice shares the turnId',
+    'Approve (US East) · Approve (EU West)',
   );
 
-  const items = buildTurnNavigationItems({
-    botView: 'bot',
-    landmarks: {
-      through: 20,
-      items: [
-        {
-          turnId: 'turn-choice-2',
-          order: { path: [1], itemIndex: 0 },
-          position: { kind: 'live', sequence: 1, fact: 'fact-1', itemIndex: 0 },
-          lastPosition: { kind: 'live', sequence: 2, fact: 'fact-2', itemIndex: 0 },
-          label:
-            '[Decision D2 / qa_targets] Which suites? Selected: Unit tests (unit), Lint & format (lint)',
-        },
-        {
-          turnId: 'turn-ordinary-steered',
-          order: { path: [3], itemIndex: 0 },
-          position: { kind: 'live', sequence: 3, fact: 'fact-3', itemIndex: 0 },
-          lastPosition: { kind: 'live', sequence: 4, fact: 'fact-4', itemIndex: 0 },
-          label: 'Refactor the authentication module first',
-        },
-      ],
-    },
-    userRows: [
-      {
-        role: 'user',
-        field: 'body',
-        messageId: 'u-choice-1',
-        turnId: 'turn-choice-1',
-        order: { path: [5], itemIndex: 0 },
-        position: { kind: 'live', sequence: 5, fact: 'fact-5', itemIndex: 0 },
-        quotes: [{ sourceMessageId: 'bot/12', text: 'How should we roll out v2?' }],
-        text: '[Decision D12] How should we roll out v2?\nSelected: Canary 10% (canary)\nNote: Watch p99',
-      },
+  const dupWithCollidingOrMissingDescriptions = {
+    id: 'dup_desc',
+    prompt: 'Choose target',
+    mode: 'multi',
+    options: [
+      { id: 'a', label: 'Approve', description: 'Production' },
+      { id: 'b', label: 'Approve', description: 'Production' },
+      { id: 'c', label: 'Approve' },
+      { id: 'd', label: 'Reject', description: 'Abort rollout' },
     ],
-    formatUserRowLabel: (row) => formatBotChoiceUserDisplayText(row, (id) => byMessage.get(id)),
-    formatLandmarkLabel: (turnKey, label) =>
-      formatBotChoiceLandmarkLabel(label, byTurn.get(turnKey)),
-  });
-
+  };
   assert.deepEqual(
-    items.map((item) => ({ turnKey: item.turnKey, label: item.label })),
-    [
-      { turnKey: 'turn-choice-2', label: 'Unit tests · Lint & format' },
-      { turnKey: 'turn-ordinary-steered', label: 'Refactor the authentication module first' },
-      { turnKey: 'turn-choice-1', label: 'Canary 10% Watch p99' },
-    ],
+    formatChoiceOptionDisplayLabels(
+      {
+        selectedOptionIds: ['a', 'c', 'd'],
+        selectedLabels: ['Approve', 'Approve', 'Reject'],
+      },
+      dupWithCollidingOrMissingDescriptions,
+    ),
+    ['Approve (a)', 'Approve (c)', 'Reject'],
   );
 });
 
-test('single-choice keyboard state machine supports Arrow navigation and two-step Enter (select then confirm)', () => {
+test('keyboard state machine enforces two-step Enter confirmation in single and multi modes', () => {
+  // Single choice: up/down wraps, first Enter selects, second Enter confirms, moving resets to select-first.
   let state = { focusedIndex: -1, draft: createChoiceDraft() };
-
-  // ArrowDown from unfocused (-1) focuses index 0
-  let step = stepBotChoiceKeyboard(singlePrompt, state, { key: 'ArrowDown' });
-  assert.equal(step.handled, true);
+  let step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
   assert.equal(step.focusedIndex, 0);
   assert.equal(step.submit, false);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  // First Enter on unselected option 0 selects it without submitting
-  step = stepBotChoiceKeyboard(singlePrompt, state, { key: 'Enter' });
-  assert.equal(step.handled, true);
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['canary']);
   assert.equal(step.submit, false);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  // Second Enter on already-selected option 0 confirms immediately
-  step = stepBotChoiceKeyboard(singlePrompt, state, { key: 'Enter' });
-  assert.equal(step.handled, true);
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['canary']);
   assert.equal(step.submit, true);
 
-  // Moving to option 1 via ArrowDown then pressing Enter switches selection first (no premature submit)
-  step = stepBotChoiceKeyboard(singlePrompt, state, { key: 'ArrowDown' });
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'down');
   assert.equal(step.focusedIndex, 1);
-  assert.equal(step.submit, false);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(singlePrompt, state, { key: 'Enter' });
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['full']);
   assert.equal(step.submit, false);
   state = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  // Pressing Enter again on now-selected option 1 confirms
-  step = stepBotChoiceKeyboard(singlePrompt, state, { key: 'Enter' });
-  assert.deepEqual(step.draft.selectedIds, ['full']);
+  step = stepBotChoiceKeyboard(singlePrompt, state, 'enter');
   assert.equal(step.submit, true);
 
-  // ArrowUp wraps from 0 to last option
-  const wrappedUp = stepBotChoiceKeyboard(
-    singlePrompt,
-    { focusedIndex: 0, draft: createChoiceDraft() },
-    { key: 'ArrowUp' },
+  assert.equal(
+    stepBotChoiceKeyboard(singlePrompt, { focusedIndex: 0, draft: createChoiceDraft() }, 'up')
+      .focusedIndex,
+    1,
   );
-  assert.equal(wrappedUp.focusedIndex, 1);
-
-  // initialChoiceFocusIndex prefers already-selected option
   assert.equal(initialChoiceFocusIndex(singlePrompt, { selectedIds: ['full'], note: '' }), 1);
-  assert.equal(initialChoiceFocusIndex(singlePrompt, createChoiceDraft()), 0);
-});
 
-test('multi-choice keyboard state machine supports both Space+Enter and pure Arrow+Enter workflows', () => {
-  // Workflow A: Space to toggle multiple options, then Enter to confirm without toggling focused unselected option
-  let state = { focusedIndex: 0, draft: createChoiceDraft() };
-
-  let step = stepBotChoiceKeyboard(multiPrompt, state, { key: ' ' });
-  assert.equal(step.handled, true);
+  // Multi choice: Space toggles independently; Enter submits existing selection without toggling focused item.
+  let multiState = { focusedIndex: 0, draft: createChoiceDraft() };
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'space');
   assert.deepEqual(step.draft.selectedIds, ['unit']);
   assert.equal(step.submit, false);
-  state = { focusedIndex: step.focusedIndex, draft: step.draft };
+  multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(multiPrompt, state, { key: 'ArrowDown' });
-  state = { focusedIndex: step.focusedIndex, draft: step.draft };
-  step = stepBotChoiceKeyboard(multiPrompt, state, { key: 'ArrowDown' });
-  assert.equal(step.focusedIndex, 2);
-  state = { focusedIndex: step.focusedIndex, draft: step.draft };
-
-  step = stepBotChoiceKeyboard(multiPrompt, state, { key: 'Space' });
-  assert.deepEqual(step.draft.selectedIds, ['unit', 'lint']);
-  assert.equal(step.submit, false);
-  state = { focusedIndex: step.focusedIndex, draft: step.draft };
-
-  // Move focus to unselected middle option (e2e) and press Enter -> submits ['unit', 'lint'] cleanly
-  step = stepBotChoiceKeyboard(multiPrompt, state, { key: 'ArrowUp' });
-  assert.equal(step.focusedIndex, 1);
-  state = { focusedIndex: step.focusedIndex, draft: step.draft };
-
-  step = stepBotChoiceKeyboard(multiPrompt, state, { key: 'Enter' });
-  assert.deepEqual(step.draft.selectedIds, ['unit', 'lint']);
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'down');
+  multiState = { focusedIndex: step.focusedIndex, draft: step.draft };
+  step = stepBotChoiceKeyboard(multiPrompt, multiState, 'enter');
+  assert.deepEqual(step.draft.selectedIds, ['unit']);
   assert.equal(step.submit, true);
 
-  // Space again on checked option unchecks it
-  const toggledOff = stepBotChoiceKeyboard(
-    multiPrompt,
-    { focusedIndex: 0, draft: { selectedIds: ['unit'], note: '' } },
-    { key: ' ' },
-  );
-  assert.deepEqual(toggledOff.draft.selectedIds, []);
-  assert.equal(toggledOff.submit, false);
-
-  // Workflow B: Pure Arrow + Enter (first Enter selects when empty, second Enter confirms)
-  let pureState = { focusedIndex: 1, draft: createChoiceDraft() };
-  step = stepBotChoiceKeyboard(multiPrompt, pureState, { key: 'Enter' });
-  assert.equal(step.handled, true);
+  // Multi choice pure Arrow+Enter: first Enter selects when nothing is selected, second Enter submits.
+  let emptyMulti = { focusedIndex: 1, draft: createChoiceDraft() };
+  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['e2e']);
   assert.equal(step.submit, false);
-  pureState = { focusedIndex: step.focusedIndex, draft: step.draft };
+  emptyMulti = { focusedIndex: step.focusedIndex, draft: step.draft };
 
-  step = stepBotChoiceKeyboard(multiPrompt, pureState, { key: 'Enter' });
-  assert.equal(step.handled, true);
+  step = stepBotChoiceKeyboard(multiPrompt, emptyMulti, 'enter');
   assert.deepEqual(step.draft.selectedIds, ['e2e']);
   assert.equal(step.submit, true);
-});
 
-test('keyboard state machine and note Enter strictly block IME composition, modifiers, and inactive states', () => {
-  const selectedSingle = { focusedIndex: 0, draft: { selectedIds: ['canary'], note: '' } };
-
-  // IME composing blocked on both option list and note input
-  assert.equal(
-    stepBotChoiceKeyboard(singlePrompt, selectedSingle, { key: 'Enter', isComposing: true })
-      .handled,
-    false,
-  );
-  assert.equal(
-    canSubmitChoiceFromNoteEnter(
-      singlePrompt,
-      { selectedIds: [], note: 'Wait until tomorrow' },
-      { key: 'Enter', isComposing: true },
-    ),
-    false,
-  );
-
-  // Modifier chords are never hijacked
-  assert.equal(
-    stepBotChoiceKeyboard(singlePrompt, selectedSingle, { key: 'Enter', metaKey: true }).handled,
-    false,
-  );
-  assert.equal(
-    stepBotChoiceKeyboard(singlePrompt, selectedSingle, {
-      key: 'ArrowDown',
-      modifiers: { control: true },
-    }).handled,
-    false,
-  );
-  assert.equal(
-    canSubmitChoiceFromNoteEnter(
-      singlePrompt,
-      { selectedIds: ['canary'], note: 'ok' },
-      { key: 'Enter', shiftKey: true },
-    ),
-    false,
-  );
-
-  // Valid note-only Enter submits when allowOther is true and note is non-empty
-  assert.equal(
-    canSubmitChoiceFromNoteEnter(
-      singlePrompt,
-      { selectedIds: [], note: 'Wait until tomorrow' },
-      { key: 'Enter', isComposing: false },
-    ),
-    true,
-  );
-  // Empty note with no selection cannot submit
-  assert.equal(
-    canSubmitChoiceFromNoteEnter(
-      singlePrompt,
-      { selectedIds: [], note: '   ' },
-      { key: 'Enter', isComposing: false },
-    ),
-    false,
-  );
-
-  // Guarded states: submitting, readOnly, disabled, and resolved
-  for (const guard of [{ submitting: true }, { readOnly: true }, { disabled: true }]) {
-    const blocked = stepBotChoiceKeyboard(singlePrompt, selectedSingle, { key: 'Enter' }, guard);
-    assert.equal(blocked.handled, false);
-    assert.equal(blocked.submit, false);
-    assert.equal(
-      canSubmitChoiceFromNoteEnter(
-        singlePrompt,
-        { selectedIds: ['canary'], note: 'ok' },
-        { key: 'Enter' },
-        guard,
-      ),
-      false,
-    );
-  }
-
-  const resolvedPrompt = {
+  // Settled prompt blocks keyboard actions.
+  const settledPrompt = {
     ...singlePrompt,
     resolution: {
       selectedOptionIds: ['canary'],
@@ -1176,142 +719,76 @@ test('keyboard state machine and note Enter strictly block IME composition, modi
     },
   };
   assert.equal(
-    stepBotChoiceKeyboard(resolvedPrompt, selectedSingle, { key: 'Enter' }).handled,
-    false,
-  );
-  assert.equal(
-    canSubmitChoiceFromNoteEnter(
-      resolvedPrompt,
-      { selectedIds: ['canary'], note: 'ok' },
-      { key: 'Enter' },
-    ),
+    stepBotChoiceKeyboard(
+      settledPrompt,
+      { focusedIndex: 0, draft: { selectedIds: ['canary'], note: '' } },
+      'enter',
+    ).handled,
     false,
   );
 });
 
-test('single-choice double-click submits within window without allowOther deselect bug or triple-click double submit', () => {
-  // Single choice with allowOther: true — double click within 400ms keeps option selected and submits once
-  let draft = createChoiceDraft();
-  let clickState = createChoicePointerClickState();
-
-  const click1 = handleBotChoiceOptionPress(singlePrompt, draft, clickState, 'canary', 1000);
-  assert.deepEqual(click1.draft.selectedIds, ['canary']);
-  assert.equal(click1.submit, false);
-  draft = click1.draft;
-  clickState = click1.nextClickState;
-
-  const click2 = handleBotChoiceOptionPress(
-    singlePrompt,
-    draft,
-    clickState,
-    'canary',
-    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS - 50,
-  );
-  assert.deepEqual(
-    click2.draft.selectedIds,
-    ['canary'],
-    'double-clicking an allowOther single-choice option must NOT deselect it',
-  );
-  assert.equal(click2.submit, true);
-  assert.deepEqual(click2.nextClickState, { optionId: null, atMs: 0 });
-  draft = click2.draft;
-  clickState = click2.nextClickState;
-
-  // Immediate 3rd click (even if submitting flag weren't checked) cannot trigger a second double-click submit
-  const click3 = handleBotChoiceOptionPress(singlePrompt, draft, clickState, 'canary', 1400);
-  assert.equal(click3.submit, false);
-
-  // Slow click (> 400ms) on allowOther single-choice deselects, and an immediate re-click does NOT auto-submit
-  const slowStart = handleBotChoiceOptionPress(
+test('single-choice double-click submits without allowOther deselect bug, blocks triple-click, and never fires in multi mode', () => {
+  const click1 = handleBotChoiceOptionPress(
     singlePrompt,
     createChoiceDraft(),
     createChoicePointerClickState(),
     'canary',
-    2000,
+    1000,
   );
+  assert.deepEqual(click1.draft.selectedIds, ['canary']);
+  assert.equal(click1.submit, false);
+
+  const click2 = handleBotChoiceOptionPress(
+    singlePrompt,
+    click1.draft,
+    click1.nextClickState,
+    'canary',
+    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS - 50,
+  );
+  assert.deepEqual(click2.draft.selectedIds, ['canary']);
+  assert.equal(click2.submit, true);
+
+  // Immediate 3rd click cannot re-trigger a second double-click submit.
+  const click3 = handleBotChoiceOptionPress(
+    singlePrompt,
+    click2.draft,
+    click2.nextClickState,
+    'canary',
+    1400,
+  );
+  assert.equal(click3.submit, false);
+
+  // Slow click (> window) deselects allowOther option; quick re-click reselects without auto-submitting.
   const slowDeselect = handleBotChoiceOptionPress(
     singlePrompt,
-    slowStart.draft,
-    slowStart.nextClickState,
+    click1.draft,
+    click1.nextClickState,
     'canary',
-    2000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS + 100,
+    1000 + BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS + 100,
   );
   assert.deepEqual(slowDeselect.draft.selectedIds, []);
   assert.equal(slowDeselect.submit, false);
-  assert.deepEqual(slowDeselect.nextClickState, { optionId: null, atMs: 0 });
 
-  const reselectSoon = handleBotChoiceOptionPress(
+  const reselect = handleBotChoiceOptionPress(
     singlePrompt,
     slowDeselect.draft,
     slowDeselect.nextClickState,
     'canary',
-    2600,
+    1600,
   );
-  assert.deepEqual(reselectSoon.draft.selectedIds, ['canary']);
-  assert.equal(reselectSoon.submit, false);
+  assert.deepEqual(reselect.draft.selectedIds, ['canary']);
+  assert.equal(reselect.submit, false);
 
-  // Clicking option A then quickly clicking option B does not double-click submit
-  const clickA = handleBotChoiceOptionPress(
-    singlePrompt,
+  // Multi-choice double-click toggles without auto-submitting.
+  const m1 = handleBotChoiceOptionPress(
+    multiPrompt,
     createChoiceDraft(),
     createChoicePointerClickState(),
-    'canary',
-    3000,
+    'unit',
+    1000,
   );
-  const clickB = handleBotChoiceOptionPress(
-    singlePrompt,
-    clickA.draft,
-    clickA.nextClickState,
-    'full',
-    3120,
-  );
-  assert.deepEqual(clickB.draft.selectedIds, ['full']);
-  assert.equal(clickB.submit, false);
-});
-
-test('multi-choice double-click never auto-submits and guarded states block option presses', () => {
-  let draft = createChoiceDraft();
-  let clickState = createChoicePointerClickState();
-
-  const first = handleBotChoiceOptionPress(multiPrompt, draft, clickState, 'unit', 1000);
-  assert.deepEqual(first.draft.selectedIds, ['unit']);
-  assert.equal(first.submit, false);
-  draft = first.draft;
-  clickState = first.nextClickState;
-
-  const second = handleBotChoiceOptionPress(multiPrompt, draft, clickState, 'unit', 1150);
-  assert.deepEqual(second.draft.selectedIds, []);
-  assert.equal(second.submit, false);
-
-  // Guarded states prevent re-entry on double-click
-  const armed = { optionId: 'canary', atMs: 1000 };
-  for (const guard of [{ submitting: true }, { readOnly: true }, { disabled: true }]) {
-    const blocked = handleBotChoiceOptionPress(
-      singlePrompt,
-      { selectedIds: ['canary'], note: '' },
-      armed,
-      'canary',
-      1100,
-      guard,
-    );
-    assert.equal(blocked.submit, false);
-    assert.deepEqual(blocked.nextClickState, { optionId: null, atMs: 0 });
-  }
-
-  const resolvedPrompt = {
-    ...singlePrompt,
-    resolution: {
-      selectedOptionIds: ['canary'],
-      selectedLabels: ['Canary 10%'],
-      resolvedAt: 1700000000000,
-    },
-  };
-  const blockedResolved = handleBotChoiceOptionPress(
-    resolvedPrompt,
-    { selectedIds: ['canary'], note: '' },
-    armed,
-    'canary',
-    1100,
-  );
-  assert.equal(blockedResolved.submit, false);
+  const m2 = handleBotChoiceOptionPress(multiPrompt, m1.draft, m1.nextClickState, 'unit', 1150);
+  assert.deepEqual(m2.draft.selectedIds, []);
+  assert.equal(m2.submit, false);
 });

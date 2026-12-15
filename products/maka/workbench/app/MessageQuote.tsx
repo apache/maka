@@ -64,7 +64,6 @@ export function MessageQuote(props: {
   selection?: MessageSelection;
   quote(quote: QuoteRef): boolean;
   comment?(quote: QuoteRef): boolean;
-  textOverride?: () => string | null;
 }) {
   const host = useHost();
   const busy = signal(false);
@@ -104,11 +103,6 @@ export function MessageQuote(props: {
     if (original === null || !owns(original) || busy()) return;
     if (selected && selected.trim()) {
       if (props.quote(buildQuote(original, selected))) props.selection?.clear();
-      return;
-    }
-    const override = props.textOverride?.();
-    if (override && override.trim()) {
-      props.quote(buildQuote(original, override));
       return;
     }
     const current = props.row();

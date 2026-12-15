@@ -52,10 +52,6 @@ export function createBotTranscript(
     forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
     turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),
-    choiceResolutionForMessage: (messageId: string) => (
-      version(), core.choiceResolutionForMessage(messageId)
-    ),
-    choiceResolutionForTurn: (turnId: string) => (version(), core.choiceResolutionForTurn(turnId)),
     applyChoiceResolution: core.applyChoiceResolution,
     close: () => core.close(),
   };

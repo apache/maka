@@ -336,6 +336,87 @@ pub(super) fn format_bot_choice_user_message(
     lines.join("\n")
 }
 
+/// Format selected option labels for human-facing display.
+/// When multiple options on the same card share a label, disambiguates with the
+/// option's `description` if unique among the duplicates, otherwise falls back to `id`.
+pub(super) fn format_bot_choice_display_labels(
+    prompt: &BotChoicePrompt,
+    selected_ids: &[String],
+    selected_labels: &[String],
+) -> Vec<String> {
+    let mut label_counts: HashMap<String, usize> = HashMap::with_capacity(prompt.options.len());
+    let mut label_desc_counts: HashMap<(String, String), usize> =
+        HashMap::with_capacity(prompt.options.len());
+    let mut by_id: HashMap<&str, &BotChoiceOption> = HashMap::with_capacity(prompt.options.len());
+
+    for option in &prompt.options {
+        let norm_label = normalize_single_line(&option.label);
+        *label_counts.entry(norm_label.clone()).or_insert(0) += 1;
+        if let Some(desc) = option
+            .description
+            .as_deref()
+            .map(normalize_single_line)
+            .filter(|d| !d.is_empty())
+        {
+            *label_desc_counts.entry((norm_label, desc)).or_insert(0) += 1;
+        }
+        by_id.insert(option.id.as_str(), option);
+    }
+
+    selected_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, id)| {
+            let option = by_id.get(id.as_str()).copied();
+            let raw_label = selected_labels
+                .get(idx)
+                .map(String::as_str)
+                .or_else(|| option.map(|opt| opt.label.as_str()))?;
+            let label = normalize_single_line(raw_label);
+            if label.is_empty() {
+                return None;
+            }
+            let duplicate = label_counts.get(&label).copied().unwrap_or(0) > 1;
+            if !duplicate {
+                return Some(label);
+            }
+            if let Some(desc) = option
+                .and_then(|opt| opt.description.as_deref())
+                .map(normalize_single_line)
+                .filter(|d| !d.is_empty())
+                && label_desc_counts
+                    .get(&(label.clone(), desc.clone()))
+                    .copied()
+                    .unwrap_or(0)
+                    == 1
+            {
+                return Some(format!("{label} ({desc})"));
+            }
+            Some(format!("{label} ({id})"))
+        })
+        .collect()
+}
+
+/// Human-facing `MessageInput.display_text` persisted alongside the structured LLM message.
+/// Multi-select options join with `" · "`; when both options and a note are present, the note
+/// starts on a new line prefixed with `"— "` so multi-line bubbles stay clean and single-line
+/// projections (Navigation Rail, queue previews) retain an explicit separator.
+pub(super) fn format_bot_choice_display_text(
+    prompt: &BotChoicePrompt,
+    selected_ids: &[String],
+    selected_labels: &[String],
+    note: Option<&str>,
+) -> Option<String> {
+    let labels = format_bot_choice_display_labels(prompt, selected_ids, selected_labels);
+    let trimmed_note = note.map(str::trim).filter(|n| !n.is_empty());
+    match (labels.is_empty(), trimmed_note) {
+        (false, Some(note)) => Some(format!("{}\n— {note}", labels.join(" · "))),
+        (false, None) => Some(labels.join(" · ")),
+        (true, Some(note)) => Some(note.to_owned()),
+        (true, None) => None,
+    }
+}
+
 /// Parsed explicit IM choice card command (`D<sequence> <body>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::owner) struct BotChoiceImCommand {
@@ -963,6 +1044,12 @@ impl Owner {
             &validated.selected_labels,
             validated.note.as_deref(),
         );
+        let display_text = format_bot_choice_display_text(
+            prompt,
+            &validated.selected_option_ids,
+            &validated.selected_labels,
+            validated.note.as_deref(),
+        );
         let quote_text: String = prompt.prompt.chars().take(240).collect();
         let quote = QuoteRef {
             source_message_id: Some(format!("bot/{}", message.sequence)),
@@ -989,7 +1076,13 @@ impl Owner {
 
         let send_key = self.send_key(operation, &input.session_id);
         match self
-            .prepare_user_send(send_input, &send_key, operation, parent)
+            .prepare_user_send_with_display_text(
+                send_input,
+                display_text,
+                &send_key,
+                operation,
+                parent,
+            )
             .await?
         {
             PreparedSend::Returned(SendResult::Rejected { reason, .. }) => {
@@ -1283,6 +1376,72 @@ mod tests {
         assert_eq!(
             msg,
             "[Decision D8 / region_approve] Which region should deploy?\nSelected: Approve (prod_us), Approve (prod_eu)\nNote: Start with US"
+        );
+
+        // Human-facing display_text disambiguates duplicate labels via unique descriptions
+        // and separates notes with an explicit em-dash line so single-line previews stay clear.
+        assert_eq!(
+            format_bot_choice_display_text(
+                &prompt,
+                &["prod_us".into(), "prod_eu".into()],
+                &["Approve".into(), "Approve".into()],
+                Some("Start with US"),
+            )
+            .as_deref(),
+            Some("Approve (US East) · Approve (EU West)\n— Start with US")
+        );
+
+        // Duplicate labels with identical or missing descriptions fall back to option id.
+        let colliding = BotChoicePrompt {
+            id: "dup_desc".into(),
+            prompt: "Choose target".into(),
+            mode: BotChoiceMode::Multi,
+            options: vec![
+                BotChoiceOption {
+                    id: "a".into(),
+                    label: "Approve".into(),
+                    description: Some("Production".into()),
+                },
+                BotChoiceOption {
+                    id: "b".into(),
+                    label: "Approve".into(),
+                    description: Some("Production".into()),
+                },
+                BotChoiceOption {
+                    id: "c".into(),
+                    label: "Approve".into(),
+                    description: None,
+                },
+                BotChoiceOption {
+                    id: "d".into(),
+                    label: "Reject".into(),
+                    description: Some("Abort rollout".into()),
+                },
+            ],
+            allow_other: true,
+            resolution: None,
+        };
+        assert_eq!(
+            format_bot_choice_display_text(
+                &colliding,
+                &["a".into(), "c".into(), "d".into()],
+                &["Approve".into(), "Approve".into(), "Reject".into()],
+                None,
+            )
+            .as_deref(),
+            Some("Approve (a) · Approve (c) · Reject")
+        );
+
+        // Note-only display_text keeps the note verbatim without framing noise.
+        assert_eq!(
+            format_bot_choice_display_text(
+                &colliding,
+                &[],
+                &[],
+                Some("Wait until Monday\nCheck metrics"),
+            )
+            .as_deref(),
+            Some("Wait until Monday\nCheck metrics")
         );
     }
 

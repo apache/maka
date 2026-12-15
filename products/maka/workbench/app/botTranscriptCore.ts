@@ -134,37 +134,13 @@ export function createBotTranscriptCore(
   // Monotonic cache of terminal choice resolutions (keyed by `sequence:choiceId`) so an
   // in-flight `catchUp` page returning an older snapshot can never regress a settled card back to null.
   const knownResolutions = new Map<string, BotTranscriptChoiceResolution>();
-  const resolutionsByMessageId = new Map<string, BotTranscriptChoiceResolution>();
-  const resolutionsByTurnId = new Map<string, BotTranscriptChoiceResolution>();
   const resolutionKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
-
-  const indexKnownResolution = (
-    sequence: number,
-    choiceId: string,
-    resolution: BotTranscriptChoiceResolution,
-  ): boolean => {
-    const key = resolutionKey(sequence, choiceId);
-    const prevByKey = knownResolutions.get(key);
-    knownResolutions.set(key, resolution);
-    let indexedNew = prevByKey === undefined;
-    const messageId = resolution.messageId?.trim();
-    if (messageId) {
-      if (!resolutionsByMessageId.has(messageId)) indexedNew = true;
-      resolutionsByMessageId.set(messageId, resolution);
-    }
-    const resTurnId = resolution.turnId?.trim();
-    if (resTurnId) {
-      if (!resolutionsByTurnId.has(resTurnId)) indexedNew = true;
-      resolutionsByTurnId.set(resTurnId, resolution);
-    }
-    return indexedNew;
-  };
 
   const preserveKnownResolution = (message: BotTranscriptMessage): BotTranscriptMessage => {
     if (!message.choices) return message;
     const key = resolutionKey(message.sequence, message.choices.id);
     if (message.choices.resolution) {
-      indexKnownResolution(message.sequence, message.choices.id, message.choices.resolution);
+      knownResolutions.set(key, message.choices.resolution);
       return message;
     }
     const known = knownResolutions.get(key);
@@ -177,7 +153,7 @@ export function createBotTranscriptCore(
     resolution: BotTranscriptChoiceResolution,
     turnId?: string | null,
   ): boolean => {
-    const indexedNew = indexKnownResolution(sequence, choiceId, resolution);
+    knownResolutions.set(resolutionKey(sequence, choiceId), resolution);
     const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
       if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
       return { ...m, choices: { ...m.choices, resolution } };
@@ -206,7 +182,7 @@ export function createBotTranscriptCore(
         updated = true;
       }
     }
-    if (updated || indexedNew) changed();
+    if (updated) changed();
     return updated;
   };
 
@@ -453,10 +429,6 @@ export function createBotTranscriptCore(
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
-    choiceResolutionForMessage: (messageId: string): BotTranscriptChoiceResolution | null =>
-      resolutionsByMessageId.get(messageId) ?? null,
-    choiceResolutionForTurn: (turnId: string): BotTranscriptChoiceResolution | null =>
-      resolutionsByTurnId.get(turnId) ?? null,
     // Optimistic UI patch only; `watch`/`sync` remains the single source of truth for
     // `choiceResolutionRevision` so out-of-order AlreadyResolved replies can never skip peer updates.
     applyChoiceResolution: (

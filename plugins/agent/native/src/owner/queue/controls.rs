@@ -78,33 +78,7 @@ impl Owner {
         let mut entries = Vec::with_capacity(queue.entries.len());
         for entry in queue.entries {
             let source = self.queued_source(session, &entry.request).await?;
-            let content = &source.unprepared_content;
-            let text = if content.text.trim().is_empty() {
-                content
-                    .quotes
-                    .iter()
-                    .flatten()
-                    .find_map(|quote| quote.note.as_ref().map(|note| note.as_str()))
-                    .or_else(|| {
-                        content
-                            .quotes
-                            .iter()
-                            .flatten()
-                            .find(|quote| !quote.text.trim().is_empty())
-                            .map(|quote| quote.text.as_str())
-                    })
-                    .or_else(|| {
-                        content
-                            .attachments
-                            .iter()
-                            .flatten()
-                            .next()
-                            .map(|file| file.name.as_str())
-                    })
-                    .unwrap_or_default()
-            } else {
-                &content.text
-            };
+            let text = queue_preview_text(&source.unprepared_content);
             entries.push(QueueEntry {
                 origin: source.message.origin,
                 message_id: entry.request.message_id,
@@ -326,7 +300,7 @@ impl Owner {
             QueueAction::Update { message, .. } => {
                 let (entry, source) = targets.pop().expect("targeted update");
                 let mut source = source;
-                source.unprepared_content.text = message;
+                apply_queue_message_edit(&mut source.unprepared_content, message);
                 if !source.unprepared_content.has_content() {
                     return rejected(QueueRejection::InvalidEdit);
                 }
@@ -522,5 +496,72 @@ impl Owner {
             },
             change,
         })
+    }
+}
+
+fn queue_preview_text(content: &maka_agent_facts::input::MessageInput) -> &str {
+    if let Some(display) = content
+        .display_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        return display;
+    }
+    if !content.text.trim().is_empty() {
+        return &content.text;
+    }
+    content
+        .quotes
+        .iter()
+        .flatten()
+        .find_map(|quote| quote.note.as_ref().map(|note| note.as_str()))
+        .or_else(|| {
+            content
+                .quotes
+                .iter()
+                .flatten()
+                .find(|quote| !quote.text.trim().is_empty())
+                .map(|quote| quote.text.as_str())
+        })
+        .or_else(|| {
+            content
+                .attachments
+                .iter()
+                .flatten()
+                .next()
+                .map(|file| file.name.as_str())
+        })
+        .unwrap_or_default()
+}
+
+fn apply_queue_message_edit(content: &mut maka_agent_facts::input::MessageInput, message: String) {
+    content.text = message;
+    content.display_text = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_queue_message_edit, queue_preview_text};
+    use maka_agent_facts::input::MessageInput;
+
+    #[test]
+    fn queue_preview_prefers_display_text_and_update_clears_stale_display_text() {
+        let mut content = MessageInput::from(
+            "[Decision D12] Deploy to production?\nSelected: Canary 10% (canary)\nNote: Watch p99"
+                .to_owned(),
+        );
+        content.display_text = Some("Canary 10%\n— Watch p99".to_owned());
+
+        assert_eq!(queue_preview_text(&content), "Canary 10%\n— Watch p99");
+
+        // Editing a queued decision replaces text and clears stale display_text so
+        // previews and subsequent history display the edited message cleanly.
+        apply_queue_message_edit(&mut content, "Hold rollout until tomorrow".to_owned());
+        assert_eq!(content.display_text, None);
+        assert_eq!(queue_preview_text(&content), "Hold rollout until tomorrow");
+
+        // Blank display_text falls back safely to raw text.
+        content.display_text = Some("   ".to_owned());
+        assert_eq!(queue_preview_text(&content), "Hold rollout until tomorrow");
     }
 }

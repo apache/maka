@@ -152,11 +152,61 @@ function collapseSingleLine(value: string): string {
   return value.trim().replace(/\s+/g, ' ');
 }
 
-export function formatChoiceResolutionSummary(resolution: BotChoiceResolutionLike): string {
-  const labels = resolution.selectedLabels
-    .map(collapseSingleLine)
-    .filter((label) => label.length > 0);
-  if (labels.length > 0) return labels.join(', ');
+/**
+ * Format settled option labels consistently with backend `MessageInput.display_text`:
+ * disambiguates duplicate labels on the same card using a unique `description` first,
+ * falling back to `id` when descriptions are missing or also collide.
+ */
+export function formatChoiceOptionDisplayLabels(
+  resolution: Pick<BotChoiceResolutionLike, 'selectedOptionIds' | 'selectedLabels'>,
+  prompt?: Pick<BotChoicePromptLike, 'options'> | null,
+): string[] {
+  if (!prompt || prompt.options.length === 0 || resolution.selectedOptionIds.length === 0) {
+    return resolution.selectedLabels.map(collapseSingleLine).filter((label) => label.length > 0);
+  }
+
+  const labelCounts = new Map<string, number>();
+  const labelDescCounts = new Map<string, number>();
+  const byId = new Map<string, BotChoiceOptionLike>();
+
+  for (const option of prompt.options) {
+    const normLabel = collapseSingleLine(option.label);
+    labelCounts.set(normLabel, (labelCounts.get(normLabel) ?? 0) + 1);
+    const desc = option.description ? collapseSingleLine(option.description) : '';
+    if (desc) {
+      const descKey = `${normLabel}\u0000${desc}`;
+      labelDescCounts.set(descKey, (labelDescCounts.get(descKey) ?? 0) + 1);
+    }
+    byId.set(option.id, option);
+  }
+
+  const rendered: string[] = [];
+  for (let i = 0; i < resolution.selectedOptionIds.length; i += 1) {
+    const id = resolution.selectedOptionIds[i]!;
+    const option = byId.get(id);
+    const rawLabel = resolution.selectedLabels[i] ?? option?.label ?? '';
+    const label = collapseSingleLine(rawLabel);
+    if (!label) continue;
+    if ((labelCounts.get(label) ?? 0) <= 1) {
+      rendered.push(label);
+      continue;
+    }
+    const desc = option?.description ? collapseSingleLine(option.description) : '';
+    if (desc && labelDescCounts.get(`${label}\u0000${desc}`) === 1) {
+      rendered.push(`${label} (${desc})`);
+    } else {
+      rendered.push(`${label} (${id})`);
+    }
+  }
+  return rendered;
+}
+
+export function formatChoiceResolutionSummary(
+  resolution: BotChoiceResolutionLike,
+  prompt?: Pick<BotChoicePromptLike, 'options'> | null,
+): string {
+  const labels = formatChoiceOptionDisplayLabels(resolution, prompt);
+  if (labels.length > 0) return labels.join(' · ');
   return resolution.note?.trim() ?? '';
 }
 
@@ -252,225 +302,7 @@ export function mapBotChoiceErrorKey(error: unknown): BotChoiceErrorMessageKey {
   return 'Could not submit your decision. Try again.';
 }
 
-export interface BotChoiceQuoteLike {
-  readonly sourceMessageId?: string | null;
-  readonly text?: string | null;
-  readonly label?: string | null;
-  readonly truncated?: boolean;
-  readonly note?: unknown;
-}
-
-export interface BotChoiceDecisionMessageInput {
-  readonly text: string;
-  readonly messageId?: string | null;
-  readonly quotes?: readonly BotChoiceQuoteLike[] | null;
-}
-
-export interface ParsedBotChoiceDecisionText {
-  readonly selectedLabels: readonly string[];
-  readonly note?: string;
-}
-
-const COLD_DECISION_HEADER_RE = /^\[Decision D([1-9]\d*)(?: \/ [A-Za-z0-9_-]{1,24})?\] (.+)/;
-const COLD_TRAILING_OPTION_ID_RE = /^(.+) \(([^()\r\n]{1,48})\)$/;
-const COLD_STRICT_MID_OPTION_ID_RE = / \(([A-Za-z0-9][A-Za-z0-9_.:/-]{0,47})\), /g;
-const PLAIN_ASCII_WORD_RE = /^[A-Za-z]+$/;
-const TITLE_CASE_ASCII_WORD_RE = /^[A-Z][a-z]+$/;
-
-/**
- * Human-readable body for a settled Bot choice reply bubble:
- * hides protocol framing (`[Decision ...]`, `Selected:`, `Note:`, `(<option_id>)`)
- * while preserving the chosen labels and optional note cleanly.
- */
-export function formatChoiceResolutionDisplayText(
-  resolution: Pick<BotChoiceResolutionLike, 'selectedLabels' | 'note'>,
-): string | null {
-  const labels = resolution.selectedLabels
-    .map(collapseSingleLine)
-    .filter((label) => label.length > 0);
-  const note = resolution.note?.trim() ?? '';
-  if (labels.length > 0 && note.length > 0) {
-    return `${labels.join(' · ')}\n${note}`;
-  }
-  if (labels.length > 0) return labels.join(' · ');
-  if (note.length > 0) return note;
-  return null;
-}
-
-function parseColdSelectedLine(body: string): string[] | null {
-  if (!body) return null;
-  const trailing = COLD_TRAILING_OPTION_ID_RE.exec(body);
-  if (!trailing) return null;
-  const prefix = trailing[1] ?? '';
-  const lastId = (trailing[2] ?? '').trim();
-  if (!lastId || !collapseSingleLine(prefix)) return null;
-
-  const labels: string[] = [];
-  let segmentStart = 0;
-
-  COLD_STRICT_MID_OPTION_ID_RE.lastIndex = 0;
-  for (;;) {
-    const match = COLD_STRICT_MID_OPTION_ID_RE.exec(prefix);
-    if (!match) break;
-    const midId = match[1] ?? '';
-    const candidateLabel = collapseSingleLine(prefix.slice(segmentStart, match.index));
-    const afterSeparator = prefix.slice(match.index + match[0].length).trimStart();
-    if (!candidateLabel || !afterSeparator) continue;
-
-    // Conservative local ambiguity guard: when an interior `(<word>), ` looks like a
-    // natural-language parenthetical inside a single option label (e.g. `Deploy (fast),
-    // then verify (opt_fast)` or `Deploy (Recommended), Rollback Ready (opt_1)`), preserve
-    // the full wording rather than silently stripping the parenthetical and splitting one
-    // option in two, without letting another option's ID style break mixed-ID multi-choice.
-    if (PLAIN_ASCII_WORD_RE.test(midId)) {
-      const continuesLowercaseClause =
-        /^[A-Z]/.test(candidateLabel) && /^[a-z]/.test(afterSeparator);
-      if (continuesLowercaseClause || TITLE_CASE_ASCII_WORD_RE.test(midId)) {
-        continue;
-      }
-    }
-
-    labels.push(candidateLabel);
-    segmentStart = match.index + match[0].length;
-  }
-
-  const finalLabel = collapseSingleLine(prefix.slice(segmentStart));
-  if (!finalLabel) return null;
-  labels.push(finalLabel);
-  return labels;
-}
-
-/**
- * Strictly bounded fallback parser for historical Bot choice user messages when the
- * corresponding outbox card resolution has not been loaded yet.
- * Requires both a matching `bot/<seq>` quote reference and exact `[Decision D<seq>...]`
- * + `Selected:` / `Note:` framing so ordinary user messages are never misclassified.
- */
-export function parseColdBotChoiceUserMessage(
-  message: BotChoiceDecisionMessageInput,
-): ParsedBotChoiceDecisionText | null {
-  const quotes = message.quotes;
-  if (!quotes || quotes.length === 0) return null;
-
-  const normalized = message.text.replace(/\r\n?/g, '\n');
-  const firstBreak = normalized.indexOf('\n');
-  if (firstBreak < 0) return null;
-
-  const headerLine = normalized.slice(0, firstBreak);
-  const headerMatch = COLD_DECISION_HEADER_RE.exec(headerLine);
-  if (!headerMatch) return null;
-
-  const expectedSourceId = `bot/${headerMatch[1]}`;
-  const headerPrompt = collapseSingleLine(headerMatch[2] ?? '');
-  const matchesChoiceQuote = quotes.some((quote) => {
-    if (typeof quote.sourceMessageId === 'string') {
-      return quote.sourceMessageId === expectedSourceId;
-    }
-    // Cold-history `HistoryQuote` omits `sourceMessageId` on the wire; verify the
-    // canonical backend quote metadata (`label: "Maka"`, no user note, and prompt prefix match).
-    if (quote.label !== 'Maka' || quote.note != null) return false;
-    const quoteText = typeof quote.text === 'string' ? collapseSingleLine(quote.text) : '';
-    if (!quoteText || !headerPrompt) return false;
-    if (!quote.truncated && headerPrompt.length <= 240) {
-      return headerPrompt === quoteText;
-    }
-    return headerPrompt.startsWith(quoteText);
-  });
-  if (!matchesChoiceQuote) {
-    return null;
-  }
-
-  const rest = normalized.slice(firstBreak + 1);
-  if (!rest) return null;
-
-  let selectedLabels: string[] = [];
-  let note: string | undefined;
-
-  if (rest.startsWith('Selected: ')) {
-    const secondBreak = rest.indexOf('\n');
-    const selectedLine =
-      secondBreak >= 0
-        ? rest.slice('Selected: '.length, secondBreak)
-        : rest.slice('Selected: '.length);
-    const parsedLabels = parseColdSelectedLine(selectedLine);
-    if (!parsedLabels) return null;
-    selectedLabels = parsedLabels;
-
-    if (secondBreak >= 0) {
-      const afterSelected = rest.slice(secondBreak + 1);
-      if (!afterSelected.startsWith('Note: ')) return null;
-      const parsedNote = afterSelected.slice('Note: '.length).trim();
-      if (!parsedNote) return null;
-      note = parsedNote;
-    }
-  } else if (rest.startsWith('Note: ')) {
-    const parsedNote = rest.slice('Note: '.length).trim();
-    if (!parsedNote) return null;
-    note = parsedNote;
-  } else {
-    return null;
-  }
-
-  return note !== undefined ? { selectedLabels, note } : { selectedLabels };
-}
-
-/**
- * Resolve the clean UI display text for a Bot choice user message bubble.
- * Prefers an exact outbox resolution match by `messageId`, falling back to
- * `parseColdBotChoiceUserMessage` only for cold history with a matching `bot/<seq>` quote.
- * Returns `null` for ordinary user messages so callers keep rendering `row.text`.
- */
-export function formatBotChoiceUserDisplayText(
-  message: BotChoiceDecisionMessageInput,
-  lookupResolution?: (messageId: string) => BotChoiceResolutionLike | null | undefined,
-): string | null {
-  const messageId = message.messageId?.trim();
-  if (messageId && lookupResolution) {
-    const resolution = lookupResolution(messageId);
-    if (resolution) {
-      const formatted = formatChoiceResolutionDisplayText(resolution);
-      if (formatted) return formatted;
-    }
-  }
-  const parsed = parseColdBotChoiceUserMessage(message);
-  if (!parsed) return null;
-  return formatChoiceResolutionDisplayText(parsed);
-}
-
-/**
- * Clean a Bot view Navigation Rail landmark label when the landmark originated from a
- * choice decision user message and a settled outbox resolution is known for its turn.
- * Requires the landmark label to begin with a valid `[Decision D<seq>...]` prefix so
- * ordinary user prompts in turns that also received a steered choice reply are never altered.
- */
-export function formatBotChoiceLandmarkLabel(
-  label: string,
-  resolution: Pick<BotChoiceResolutionLike, 'selectedLabels' | 'note'> | null | undefined,
-): string | null {
-  if (!resolution || !COLD_DECISION_HEADER_RE.test(label)) return null;
-  return formatChoiceResolutionDisplayText(resolution);
-}
-
-export interface BotChoiceInteractionGuard {
-  readonly disabled?: boolean;
-  readonly readOnly?: boolean;
-  readonly submitting?: boolean;
-}
-
-export interface BotChoiceKeyEventLike {
-  readonly key: string;
-  readonly isComposing?: boolean;
-  readonly altKey?: boolean;
-  readonly ctrlKey?: boolean;
-  readonly metaKey?: boolean;
-  readonly shiftKey?: boolean;
-  readonly modifiers?: {
-    readonly alt?: boolean;
-    readonly control?: boolean;
-    readonly meta?: boolean;
-    readonly shift?: boolean;
-  };
-}
+export type BotChoiceKeyboardKey = 'up' | 'down' | 'enter' | 'space';
 
 export interface BotChoiceKeyboardState {
   readonly focusedIndex: number;
@@ -482,24 +314,6 @@ export interface BotChoiceKeyboardTransition {
   readonly focusedIndex: number;
   readonly draft: BotChoiceDraft;
   readonly submit: boolean;
-}
-
-function isChoiceInteractionBlocked(
-  prompt: BotChoicePromptLike,
-  guard?: BotChoiceInteractionGuard,
-): boolean {
-  return Boolean(prompt.resolution || guard?.disabled || guard?.readOnly || guard?.submitting);
-}
-
-function hasBlockingModifiers(event: BotChoiceKeyEventLike): boolean {
-  return Boolean(
-    event.altKey ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.modifiers?.alt ||
-      event.modifiers?.control ||
-      event.modifiers?.meta,
-  );
 }
 
 export function clampChoiceFocusIndex(optionCount: number, focusedIndex: number): number {
@@ -521,58 +335,39 @@ export function initialChoiceFocusIndex(
   return 0;
 }
 
-/**
- * Pure keyboard navigation and two-step Enter confirmation state machine for `BotChoiceCard`:
- * - `ArrowUp` / `ArrowDown`: move `focusedIndex` across options (wrapping cleanly).
- * - `Space`: toggle the focused option without submitting.
- * - `Enter`:
- *   - single mode: select the focused option if unselected; confirm immediately if already selected.
- *   - multi mode: if nothing is selected and the focused option is unselected, select it first;
- *     otherwise confirm immediately when a valid selection already exists.
- */
 export function stepBotChoiceKeyboard(
   prompt: BotChoicePromptLike,
   state: BotChoiceKeyboardState,
-  event: BotChoiceKeyEventLike,
-  guard?: BotChoiceInteractionGuard,
+  key: BotChoiceKeyboardKey,
 ): BotChoiceKeyboardTransition {
-  const noop: BotChoiceKeyboardTransition = {
-    handled: false,
-    focusedIndex: state.focusedIndex,
-    draft: state.draft,
-    submit: false,
-  };
   const count = prompt.options.length;
-  if (count === 0 || isChoiceInteractionBlocked(prompt, guard)) return noop;
-  if (event.isComposing || hasBlockingModifiers(event)) return noop;
-
-  if (event.key === 'ArrowDown') {
-    const nextIndex =
-      state.focusedIndex < 0 ? 0 : (clampChoiceFocusIndex(count, state.focusedIndex) + 1) % count;
+  if (count === 0 || prompt.resolution) {
     return {
-      handled: true,
-      focusedIndex: nextIndex,
+      handled: false,
+      focusedIndex: state.focusedIndex,
       draft: state.draft,
       submit: false,
     };
   }
 
-  if (event.key === 'ArrowUp') {
+  if (key === 'down') {
+    const nextIndex =
+      state.focusedIndex < 0 ? 0 : (clampChoiceFocusIndex(count, state.focusedIndex) + 1) % count;
+    return { handled: true, focusedIndex: nextIndex, draft: state.draft, submit: false };
+  }
+
+  if (key === 'up') {
     const nextIndex =
       state.focusedIndex < 0
         ? count - 1
         : (clampChoiceFocusIndex(count, state.focusedIndex) - 1 + count) % count;
-    return {
-      handled: true,
-      focusedIndex: nextIndex,
-      draft: state.draft,
-      submit: false,
-    };
+    return { handled: true, focusedIndex: nextIndex, draft: state.draft, submit: false };
   }
 
-  if (event.key === ' ' || event.key === 'Space' || event.key === 'Spacebar') {
-    const index = clampChoiceFocusIndex(count, state.focusedIndex);
-    const option = prompt.options[index]!;
+  const index = clampChoiceFocusIndex(count, state.focusedIndex);
+  const option = prompt.options[index]!;
+
+  if (key === 'space') {
     return {
       handled: true,
       focusedIndex: index,
@@ -581,33 +376,13 @@ export function stepBotChoiceKeyboard(
     };
   }
 
-  if (event.key === 'Enter') {
-    const index = clampChoiceFocusIndex(count, state.focusedIndex);
-    const option = prompt.options[index]!;
-    const isFocusedSelected = state.draft.selectedIds.includes(option.id);
-
-    if (prompt.mode === 'single') {
-      if (!isFocusedSelected) {
-        return {
-          handled: true,
-          focusedIndex: index,
-          draft: { ...state.draft, selectedIds: [option.id] },
-          submit: false,
-        };
-      }
+  const isFocusedSelected = state.draft.selectedIds.includes(option.id);
+  if (prompt.mode === 'single') {
+    if (!isFocusedSelected) {
       return {
         handled: true,
         focusedIndex: index,
-        draft: state.draft,
-        submit: canSubmitChoice(prompt, state.draft),
-      };
-    }
-
-    if (!isFocusedSelected && state.draft.selectedIds.length === 0) {
-      return {
-        handled: true,
-        focusedIndex: index,
-        draft: toggleChoiceOption(prompt, state.draft, option.id),
+        draft: { ...state.draft, selectedIds: [option.id] },
         submit: false,
       };
     }
@@ -619,30 +394,20 @@ export function stepBotChoiceKeyboard(
     };
   }
 
-  return noop;
-}
-
-/**
- * Guard for submitting from the optional note `<Input>` on `Enter`:
- * blocks IME composition, modifier chords, and inactive/invalid states.
- */
-export function canSubmitChoiceFromNoteEnter(
-  prompt: BotChoicePromptLike,
-  draft: BotChoiceDraft,
-  event: BotChoiceKeyEventLike,
-  guard?: BotChoiceInteractionGuard,
-): boolean {
-  if (event.key !== 'Enter') return false;
-  if (
-    event.isComposing ||
-    hasBlockingModifiers(event) ||
-    event.shiftKey ||
-    event.modifiers?.shift
-  ) {
-    return false;
+  if (!isFocusedSelected && state.draft.selectedIds.length === 0) {
+    return {
+      handled: true,
+      focusedIndex: index,
+      draft: toggleChoiceOption(prompt, state.draft, option.id),
+      submit: false,
+    };
   }
-  if (isChoiceInteractionBlocked(prompt, guard)) return false;
-  return canSubmitChoice(prompt, draft);
+  return {
+    handled: true,
+    focusedIndex: index,
+    draft: state.draft,
+    submit: canSubmitChoice(prompt, state.draft),
+  };
 }
 
 export const BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS = 400;
@@ -662,26 +427,16 @@ export function createChoicePointerClickState(): BotChoicePointerClickState {
   return { optionId: null, atMs: 0 };
 }
 
-/**
- * Pure option press + single-choice double-click detector.
- * - In `single` mode, pressing the same option twice within `windowMs` ensures it stays
- *   selected (even when `allowOther` is true) and triggers immediate confirmation once.
- * - In `multi` mode, rapid clicks toggle normally and never auto-submit.
- */
 export function handleBotChoiceOptionPress(
   prompt: BotChoicePromptLike,
   draft: BotChoiceDraft,
   clickState: BotChoicePointerClickState,
   optionId: string,
   nowMs: number,
-  guard?: BotChoiceInteractionGuard,
   windowMs: number = BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
 ): BotChoiceOptionPressResult {
   const resetState = createChoicePointerClickState();
-  if (
-    isChoiceInteractionBlocked(prompt, guard) ||
-    !prompt.options.some((opt) => opt.id === optionId)
-  ) {
+  if (prompt.resolution || !prompt.options.some((opt) => opt.id === optionId)) {
     return { draft, nextClickState: resetState, submit: false };
   }
 

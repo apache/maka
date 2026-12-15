@@ -62,8 +62,7 @@ export type NavigationRowInput = Pick<
   | 'fragments'
   | 'turnId'
   | 'importedTurn'
-> &
-  Partial<Pick<Row, 'messageId' | 'quotes'>>;
+>;
 
 export type BuildTurnNavigationItemsInput = {
   landmarks: {
@@ -77,10 +76,6 @@ export type BuildTurnNavigationItemsInput = {
   botView: BotIdentity;
   /** Visible `SendUser` messages for a given turn key (only consulted when `botView === 'bot'`). */
   botMessagesForTurn?: (turnKey: string) => readonly BotTranscriptMessage[];
-  /** Optional display label cleaner for structured user rows (e.g. Bot choice decisions). */
-  formatUserRowLabel?: (row: NavigationRowInput) => string | null;
-  /** Optional display label cleaner for human landmarks (e.g. unloaded Bot choice turns). */
-  formatLandmarkLabel?: (turnKey: string, label: string) => string | null;
   /** Invoked when a landmark lacks source turn identity so callers can throw domain-specific errors. */
   onInvalidLandmark?: (landmark: NavigationLandmarkInput) => never;
 };
@@ -168,12 +163,10 @@ export function buildTurnNavigationItems(
       });
       continue;
     }
-    const cleanedLandmark = input.formatLandmarkLabel?.(turnKey, item.label);
-    const normalizedLandmark = cleanedLandmark ? normalizeNavigationLabel(cleanedLandmark) : '';
     items.set(turnKey, {
       turnKey,
       order: item.order,
-      label: normalizedLandmark || item.label,
+      label: item.label,
       anchor: {
         kind: 'landmark',
         through: input.landmarks.through,
@@ -196,10 +189,7 @@ export function buildTurnNavigationItems(
     )
       continue;
     const previous = items.get(turnKey);
-    const cleanedRow = input.formatUserRowLabel?.(row);
-    const label =
-      (cleanedRow ? normalizeNavigationLabel(cleanedRow) : '') ||
-      normalizeNavigationLabel(row.text);
+    const label = normalizeNavigationLabel(row.text);
     if (
       !previous ||
       previous.botReply ||

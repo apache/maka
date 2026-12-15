@@ -66,7 +66,6 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   radius,
-  readingTextStyle,
   secondaryTextStyle,
   textTooltip,
   raisedShadow,
@@ -248,7 +247,6 @@ export function MessageRow({
   conversationTitle,
   multiSelect,
   multiSelectId,
-  userDisplayText,
 }: {
   item: () => Row;
   compactChat?: boolean;
@@ -308,8 +306,6 @@ export function MessageRow({
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
   multiSelectId?: () => string;
-  /** Optional cleaned display text for structured user messages (e.g. Bot choice decisions). */
-  userDisplayText?: (row: Row) => string | null;
 }) {
   const host = useHost();
   const rowKey = (row: Row) => ownerKey?.() ?? messageKey(row);
@@ -614,11 +610,6 @@ export function MessageRow({
           row().tool != null || row().role === 'tool_call' || row().role === 'tool_result';
         const compact = () => thinking() || isTool();
         const user = () => row().role === 'user';
-        const displayUserText = computed(() => {
-          if (!user() || !userDisplayText) return null;
-          const cleaned = userDisplayText(row());
-          return cleaned && cleaned.trim().length > 0 ? cleaned : null;
-        });
         const summary = () => `${tr('Thinking')}${preview() ? ` · ${preview()}` : ''}`;
         const timestamp = () => {
           const value = row().timestamp;
@@ -1073,10 +1064,7 @@ export function MessageRow({
                       style={{
                         alignSelf: compactChat ? 'center' : 'flex-end',
                         maxWidth: '78%',
-                        width:
-                          displayUserText() === null && userPresentation().kind === 'markdown'
-                            ? '78%'
-                            : undefined,
+                        width: userPresentation().kind === 'markdown' ? '78%' : undefined,
                         paddingHorizontal: 16,
                         paddingVertical: compactChat ? 10 : 16,
                         gap: 8,
@@ -1097,47 +1085,22 @@ export function MessageRow({
                     >
                       <MessageQuotes quotes={() => row().quotes ?? []} />
                       <UserMessageBody
-                        text={() => displayUserText() ?? row().text}
+                        text={() => row().text}
                         expanded={expanded}
                         menu={menu ? withMenu : undefined}
                         onCollapse={selection.clear}
                       >
-                        <If
-                          when={displayUserText() !== null}
-                          else={
-                            <SkillMessage
-                              row={row}
-                              presentation={userPresentation}
-                              sourceId={sourceId()}
-                              sessionId={sessionId}
-                              openSession={openSession}
-                              openLink={openLink}
-                              userScroll={userScroll}
-                              menu={menu ? withMenu : undefined}
-                              selection={selection}
-                            />
-                          }
-                        >
-                          {(() => {
-                            const body = (
-                              <View
-                                ref={(node) => selection.bindArea('plain', node)}
-                                selectable
-                                onSelectionChange={(event) =>
-                                  selection.set(event.text, 'plain', {
-                                    pageBounds: event.pageBounds,
-                                    dragging: event.dragging,
-                                  })
-                                }
-                              >
-                                <Text style={{ ...readingTextStyle(), color: C.text }}>
-                                  {displayUserText() ?? ''}
-                                </Text>
-                              </View>
-                            );
-                            return menu ? withMenu(body) : body;
-                          })()}
-                        </If>
+                        <SkillMessage
+                          row={row}
+                          presentation={userPresentation}
+                          sourceId={sourceId()}
+                          sessionId={sessionId}
+                          openSession={openSession}
+                          openLink={openLink}
+                          userScroll={userScroll}
+                          menu={menu ? withMenu : undefined}
+                          selection={selection}
+                        />
                       </UserMessageBody>
                       <If when={(row().attachments?.length ?? 0) > 0}>
                         <HistoryAttachments
@@ -1203,7 +1166,6 @@ export function MessageRow({
                               sessionId={sessionId}
                               through={through}
                               menu={menu}
-                              textOverride={displayUserText}
                             />
                             <If when={showExportButton()}>
                               <MessageExportButton compact={compactChat} exporter={exporter} />
@@ -1220,13 +1182,12 @@ export function MessageRow({
                                 selection={selection}
                                 quote={quoteMessage!}
                                 comment={commentMessage}
-                                textOverride={displayUserText}
                               />
                             </If>
                           </>
                         }
                       >
-                        <LocalMessageCopy user text={() => displayUserText() ?? row().text} />
+                        <LocalMessageCopy user text={() => row().text} />
                         <If when={showExportButton()}>
                           <MessageExportButton compact exporter={exporter} />
                         </If>
