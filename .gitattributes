@@ -25,12 +25,7 @@
 /third-party/nsh/examples/nsh-gallery-ui/theme.ts whitespace=-blank-at-eof
 /third-party/nsh/third-party/icy_sixel/Cargo.toml whitespace=-blank-at-eof
 /third-party/nsh/crates/nsh-base/fonts/katex.LICENSE.txt whitespace=-blank-at-eol
-/third-party/nsh/examples/gallery-rs/native/assets/fonts/OFL.txt whitespace=-blank-at-eol
-/third-party/nsh/examples/gallery/fonts/OFL.txt whitespace=-blank-at-eol
-/third-party/nsh/tests/compat/cases/layout/fonts/OFL.txt whitespace=-blank-at-eol
 /third-party/nsh/third-party/icy_sixel/src/decoder.rs whitespace=-blank-at-eol
 
 # The pinned upstream license checksum includes its published CRLF bytes.
 /third-party/playwright/LICENSE -text whitespace=cr-at-eol
-
-/products/maka/workbench/tests/fonts/OFL.txt whitespace=-blank-at-eol

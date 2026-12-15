@@ -196,6 +196,26 @@ impl PreparedAgentSend {
         }
         Ok(queued)
     }
+
+    pub(super) fn execute_for_bot_choice(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<(Prepared<maka_agent_state::queue::QueueCommit>, bool), StoreError> {
+        self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
+        let (mut queued, steered) = self.queue.execute_for_bot_choice(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
+        if let Some(completion) = &self.completion {
+            let registered = completion.execute(connection)?;
+            queued.changed |= registered.changed;
+            queued.notification = queued.notification.combine(registered.notification);
+        }
+        Ok((queued, steered))
+    }
 }
 
 impl Statement for PreparedAgentSend {
@@ -624,12 +644,25 @@ impl Owner {
 
     pub(super) async fn prepare_user_send(
         self: &Arc<Self>,
+        input: Send,
+        key: &str,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        parent: &maka_capabilities::call::Scope,
+    ) -> Result<PreparedSend, String> {
+        self.prepare_user_send_with_display_text(input, None, key, operation, parent)
+            .await
+    }
+
+    pub(super) async fn prepare_user_send_with_display_text(
+        self: &Arc<Self>,
         mut input: Send,
+        display_text: Option<String>,
         key: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
+        message.display_text = display_text.filter(|text| !text.trim().is_empty());
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
         message.stage_context = input.stage_context.take();
         let copy_prefix = format!("{}_send_att", self.operation_id(operation));

@@ -994,13 +994,17 @@ fn svg_safety_text_free_stylesheet_marker_still_parses() {
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn svg_text_draws_with_the_font_database() {
     // The machine's fonts are not part of this test: the document's family
     // comes from the database it is given.
-    const PACIFICO: &[u8] =
-        include_bytes!("../../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
+    let pacifico = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf"),
+    )
+    .expect("OFL font fixture");
     let mut fontdb = usvg::fontdb::Database::new();
-    fontdb.load_font_data(PACIFICO.to_vec());
+    fontdb.load_font_data(pacifico);
     let mut options = options(true);
     options.fontdb = std::sync::Arc::new(fontdb);
     options.font_family = "Pacifico".into();
