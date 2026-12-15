@@ -2,7 +2,7 @@
 //! them): `asset!` reads each at compile time, the registry ships them all
 //! ([`crate::registry`]).
 
-use nsh_core::element::{FontAsset, ImageAsset, asset};
+use nsh_core::element::{ImageAsset, asset};
 
 /// The gallery's logo (`logo@2x.png`: 2 pixels per point).
 pub(crate) const LOGO: ImageAsset = asset!("logo@2x.png");
@@ -12,9 +12,6 @@ pub(crate) const BOUNCE: ImageAsset = asset!("bounce.gif");
 
 /// An animated WebP.
 pub(crate) const SPINNER: ImageAsset = asset!("spinner.webp");
-
-/// A script font (registered before the first render).
-pub(crate) const PACIFICO: FontAsset = asset!("fonts/Pacifico-Regular.ttf");
 
 #[cfg(test)]
 mod tests {
@@ -33,13 +30,6 @@ mod tests {
             )
         );
         assert_eq!(BOUNCE.size, size(px(192.0), px(192.0)));
-        assert_eq!(
-            PACIFICO,
-            FontAsset {
-                uri: "asset:/@gallery-native/fonts/Pacifico-Regular.ttf",
-                family: "Pacifico",
-            }
-        );
     }
 
     /// A development build (tests are one) keeps where each file of

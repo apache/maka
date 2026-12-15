@@ -236,11 +236,12 @@ export function QuickQuestionPanel(props: {
               </View>
             )}
           </List>
-          <If when={question.running() && !question.thread()?.turns.at(-1)?.answer}>
-            <View style={{ paddingHorizontal: 16 }}>
-              <BotWorking detail={() => ''} />
-            </View>
-          </If>
+          <View style={{ paddingHorizontal: 16 }}>
+            <BotWorking
+              active={() => question.running() && !question.thread()?.turns.at(-1)?.answer}
+              detail={() => ''}
+            />
+          </View>
           <If when={!!question.error()}>
             <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
               <InlineCallout

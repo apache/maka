@@ -3582,16 +3582,18 @@ mod tests {
     /// A font an entry below its app imports is named from the app too
     /// (fonts load by their `asset:/` URL, not through `?url`).
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_font_below_the_app_is_named_from_the_app() {
         let sub = "import { mount, Text } from \"nsh\";\n\
                    import pacifico from \"../assets/Pacifico-Regular.ttf\";\n\
                    mount(() => <Text style={{ fontFamily: pacifico }}>a</Text>);\n";
         let dir = asset_app("font", true, &[("tests/SubApp.tsx", sub)]);
-        std::fs::write(
-            dir.join("assets/Pacifico-Regular.ttf"),
-            include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf"),
+        let fixture = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf"),
         )
-        .unwrap();
+        .expect("OFL font fixture");
+        std::fs::write(dir.join("assets/Pacifico-Regular.ttf"), fixture).unwrap();
         let entry = dir.join("tests/SubApp.tsx");
         let built = release(&entry).unwrap();
         assert!(

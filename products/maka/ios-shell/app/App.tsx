@@ -22,6 +22,7 @@ import {
   cleanup,
   createMotion,
   effect,
+  keyboardFrame,
   nativeComponent,
   Overlay,
   platform,
@@ -45,6 +46,7 @@ import {
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
+import { RunningChats } from './screens/chats/RunningChats';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -56,6 +58,8 @@ import { DiffScreen } from './screens/chats/DiffScreen';
 import { ProjectFilesScreen } from './screens/chats/ProjectFilesScreen';
 import { InboxScreen } from './screens/inbox/InboxScreen';
 import { ReviewDetailScreen } from './screens/inbox/ReviewDetailScreen';
+import { NotesScreen } from './screens/NotesScreen';
+import type { NotesTarget } from './state/notes';
 import { AdvancedConnectSheet } from './screens/onboarding/AdvancedConnectSheet';
 import { ConfirmDeviceScreen } from './screens/onboarding/ConfirmDeviceScreen';
 import { ScanScreen } from './screens/onboarding/ScanScreen';
@@ -122,10 +126,11 @@ import { hapticSelection } from './state/preferences';
 import {
   catalogHeadDeferred,
   findScopedSession,
+  runningChats,
   startSessionsStore,
   type ScopedSession,
 } from './state/sessions';
-import { motion, type } from './theme/tokens';
+import { motion, spacing, type } from './theme/tokens';
 import { BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
@@ -153,6 +158,7 @@ type SettingsRoute =
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
   | { name: 'skill'; rootId: string; target: SkillTarget }
   | { name: 'root' }
+  | ({ name: 'notes' } & NotesTarget)
   | { name: 'device'; rootId: string }
   | { name: 'computer'; rootId: string }
   | { name: 'hostSetting'; domain: HostSettingDomain; rootId: string; backLabel?: string }
@@ -286,6 +292,7 @@ function MainTabShell() {
   const modelSettingsRevision = signal(0);
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
+  const openNotes = (rootId: string) => settingsNav.push({ name: 'notes', rootId });
 
   let mirrorGeneration = joinedServer()?.generation;
   effect(() => {
@@ -299,6 +306,24 @@ function MainTabShell() {
     );
     if (remaining.length !== routes.length) chatsNav.setRoutes(remaining);
   });
+
+  const insets = safeAreaInsets();
+  const tabHeight = signal(0);
+  const accessoryHeight = signal<number>(spacing.rowMinHeight);
+  const atRoot = () =>
+    (activeTab() === 0 && chatsNav.routes().length === 1) ||
+    (activeTab() === 1 && inboxNav.routes().length === 1) ||
+    (activeTab() === 2 && settingsNav.routes().length === 1);
+  const showAccessory = () =>
+    atRoot() && !keyboardFrame().height && !isPairingModalOpen() && tabHeight() > 0;
+
+  const accessoryVisible = () => isAvailable && showAccessory() && runningChats().length > 0;
+  const rootBottomPadding = () => {
+    const clearance = insets().bottom + spacing.tabBarClearance;
+    return accessoryVisible()
+      ? Math.max(clearance, tabHeight() + accessoryHeight() + 8)
+      : clearance;
+  };
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
@@ -359,11 +384,13 @@ function MainTabShell() {
     known: ScopedSession | undefined,
     {
       pending,
+      fromAccessory,
       stillSelected,
       replaceMirror,
       link,
     }: {
       pending?: InboxRoute;
+      fromAccessory?: boolean;
       stillSelected?: () => boolean;
       replaceMirror?: MirrorDetail;
       link?: SessionLink;
@@ -404,7 +431,7 @@ function MainTabShell() {
       }
       if (!current()) return;
       chatsNav.setRoutes([
-        ...(pending || (link && !link.inChat)
+        ...(pending || fromAccessory || (link && !link.inChat)
           ? routes.slice(0, 1)
           : replaceMirror
             ? routes.slice(0, -1)
@@ -705,6 +732,7 @@ function MainTabShell() {
             }
             return (
               <ChatListScreen
+                bottomPadding={rootBottomPadding()}
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
                   openConversation(item.rootId, item.session.id, item.hostName, item, {
@@ -748,7 +776,12 @@ function MainTabShell() {
                 />
               );
             }
-            return <InboxScreen onOpenItem={(item) => inboxNav.push({ name: 'review', item })} />;
+            return (
+              <InboxScreen
+                bottomPadding={rootBottomPadding()}
+                onOpenItem={(item) => inboxNav.push({ name: 'review', item })}
+              />
+            );
           }}
         </NavStack>
       </View>
@@ -797,10 +830,19 @@ function MainTabShell() {
                 />
               );
 
+            if (route.name === 'notes')
+              return (
+                <NotesScreen
+                  target={route}
+                  onOpen={(noteId) => settingsNav.push({ ...route, noteId })}
+                  onBack={() => settingsNav.pop()}
+                />
+              );
             if (route.name === 'computer') {
               return (
                 <ComputerSettingsScreen
                   rootId={route.rootId}
+                  onOpenNotes={openNotes}
                   onBack={() => settingsNav.remove(route)}
                   onOpen={(domain, rootId) =>
                     settingsNav.push({
@@ -817,6 +859,7 @@ function MainTabShell() {
               return (
                 <DeviceDetailScreen
                   rootId={route.rootId}
+                  onOpenNotes={openNotes}
                   onBack={() => settingsNav.remove(route)}
                 />
               );
@@ -1030,6 +1073,7 @@ function MainTabShell() {
             }
             return (
               <SettingsRootScreen
+                bottomPadding={rootBottomPadding()}
                 modelSettingsRevision={modelSettingsRevision()}
                 onOpenServer={() =>
                   settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
@@ -1045,10 +1089,25 @@ function MainTabShell() {
         </NavStack>
       </View>
 
+      <If when={accessoryVisible()}>
+        <RunningChats
+          bottom={tabHeight()}
+          onHeight={accessoryHeight.set}
+          onOpen={(item) => {
+            if (currentDeepLink()?.target === 'session') clearDeepLink();
+            openConversation(item.rootId, item.session.id, item.hostName, item, {
+              fromAccessory: true,
+              stillSelected: showAccessory,
+            });
+          }}
+        />
+      </If>
+
       {/* The visible UIKit stack owns the bar’s visibility; keep the bar mounted. */}
       {isAvailable ? (
         <TabBar
           testID="main-tab-bar"
+          onLayout={({ bounds }) => tabHeight.set(bounds.size.height)}
           items={tabItems()}
           selectedIndex={activeTab()}
           onChange={({ index }) => handleTabChange(index)}
@@ -1060,13 +1119,7 @@ function MainTabShell() {
           }}
         />
       ) : (
-        <If
-          when={
-            (activeTab() === 0 && chatsNav.routes().length === 1) ||
-            (activeTab() === 1 && inboxNav.routes().length === 1) ||
-            (activeTab() === 2 && settingsNav.routes().length === 1)
-          }
-        >
+        <If when={atRoot()}>
           <View
             testID="main-tab-bar"
             style={{

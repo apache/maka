@@ -128,20 +128,17 @@ pub(super) async fn unpaired(
         return Err("agent_history_cancelled".into());
     }
     address.validate().map_err(str::to_owned)?;
-    let item = tree
-        .item(address)
-        .await
-        .map_err(|error| error.to_string())?;
-    let order = if let Some(order) = order {
-        order
-    } else {
-        tree.positions(Some(address.clone()), false, true, 1)
+    let (item, order) = match order {
+        Some(order) => (
+            tree.item(address)
+                .await
+                .map_err(|error| error.to_string())?,
+            order,
+        ),
+        None => tree
+            .item_with_order(address)
             .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|row| row.address == *address)
-            .ok_or("agent_history_source_missing")?
-            .order
+            .map_err(|error| error.to_string())?,
     };
     project_item(tree, address, order, item, cache, stop).await
 }
@@ -1354,13 +1351,15 @@ async fn pair_with_call_order(
         call_order: tool.call.as_ref().map(|_| row.row.chunk.order.clone()),
         rank: (false, 0),
     };
+    const TOOL_PAGE_LIMIT: u32 = 32;
     let mut after = None;
     loop {
         let positions = tree
-            .tool_positions(&id, after.clone(), 32)
+            .tool_positions(&id, after.clone(), TOOL_PAGE_LIMIT)
             .await
             .map_err(|error| error.to_string())?;
-        if positions.is_empty() {
+        let page_len = positions.len();
+        if page_len == 0 {
             break;
         }
         after = positions.last().map(|row| row.address.clone());
@@ -1379,6 +1378,9 @@ async fn pair_with_call_order(
                 cache.tools.insert(key, None);
                 return Ok(None);
             }
+        }
+        if page_len < TOOL_PAGE_LIMIT as usize {
+            break;
         }
     }
     let call_order = pairing.call_order;
@@ -1530,7 +1532,7 @@ pub(crate) async fn source(
         }
         SourceItem::Imported { .. } => None,
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistorySourcePage::Ready {
         through: cut.through_sequence,
         source: Box::new(source),
@@ -1642,7 +1644,7 @@ pub(crate) async fn prompt(
     } else {
         None
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(result)
 }
 

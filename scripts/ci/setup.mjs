@@ -362,12 +362,19 @@ async function main(action) {
         thirdPartyTree = 'none';
       }
     }
+    const katexLock = existsSync('package-lock.json')
+      ? JSON.stringify(
+          JSON.parse(readFileSync('package-lock.json', 'utf8')).packages?.['node_modules/katex'] ??
+            null,
+        )
+      : 'none';
     const configuration = hash(
       Buffer.concat([
         ...selectedManifests.map((manifest) => readFileSync(manifest)),
         readFileSync('.cargo/config.toml'),
         readFileSync('.github/actions/ci-setup/action.yml'),
         readFileSync('.github/actions/ci-cache/action.yml'),
+        Buffer.from(katexLock),
         ...(profile !== 'dev' ? [readFileSync('scripts/rust/build-cli.mjs')] : []),
       ]),
     );
@@ -391,6 +398,7 @@ async function main(action) {
       }
     };
     if (existsSync('third-party')) visit('third-party');
+    if (existsSync('node_modules/katex/dist/fonts')) visit('node_modules/katex/dist/fonts');
   } else if (action === 'clean-third-party') {
     if (!existsSync(TARGET_ROOT)) return;
     ensureCargoTargetTag();

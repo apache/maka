@@ -79731,10 +79731,21 @@ impl TextEngine for FontEngine {
     }
 }
 
-const PACIFICO_TTF: &[u8] =
-    include_bytes!("../../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
-const PACIFICO_WOFF2: &[u8] =
-    include_bytes!("../../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2");
+fn pacifico_ttf() -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf"),
+    )
+    .expect("Pacifico-Regular.ttf fixture")
+}
+
+fn pacifico_woff2() -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2"),
+    )
+    .expect("Pacifico-Regular.woff2 fixture")
+}
 
 thread_local! {
     /// How often the core asked this thread's platform for the WOFF decoder.
@@ -79779,12 +79790,15 @@ fn register_font_answer(
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn a_woff2_font_waits_for_the_decoder_and_registers_in_order_once_it_is_there() {
+    let pacifico_ttf = pacifico_ttf();
+    let pacifico_woff2 = pacifico_woff2();
     let (mut c, fonts) = core_without_woff_decoder();
-    c.register_font(PACIFICO_WOFF2).expect("waits");
+    c.register_font(&pacifico_woff2).expect("waits");
     // A font registered after it waits behind it, and the decoder is asked
     // for once.
-    c.register_font(PACIFICO_TTF).expect("waits");
+    c.register_font(&pacifico_ttf).expect("waits");
     assert!(fonts.borrow().is_empty());
     assert_eq!(WOFF_REQUESTS.with(Cell::get), 1);
     // Another face finishing its load changes nothing while the decoder
@@ -79795,22 +79809,25 @@ fn a_woff2_font_waits_for_the_decoder_and_registers_in_order_once_it_is_there() 
     crate::text::woff::set_decoder(crate::text::woff::decode);
     assert!(crate::text::woff::take_request());
     c.fonts_changed();
-    let decoded = crate::text::woff::decode(PACIFICO_WOFF2).expect("decodes");
-    assert_eq!(*fonts.borrow(), [decoded, PACIFICO_TTF.to_vec()]);
+    let decoded = crate::text::woff::decode(&pacifico_woff2).expect("decodes");
+    assert_eq!(*fonts.borrow(), [decoded, pacifico_ttf.clone()]);
     // From now on a WOFF2 font registers at once.
-    c.register_font(PACIFICO_WOFF2).expect("registered");
+    c.register_font(&pacifico_woff2).expect("registered");
     assert_eq!(fonts.borrow().len(), 3);
     assert_eq!(WOFF_REQUESTS.with(Cell::get), 1);
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn register_font_answers_a_woff2_font_and_a_truetype_one_behind_it_once_the_decoder_is_there() {
+    let pacifico_ttf = pacifico_ttf();
+    let pacifico_woff2 = pacifico_woff2();
     let (mut c, fonts) = core_without_woff_decoder();
-    let mut woff2 = register_font_answer(&mut c, PACIFICO_WOFF2);
+    let mut woff2 = register_font_answer(&mut c, &pacifico_woff2);
     // A TrueType font registered while it waits waits behind it, not to
     // be registered before it.
-    let mut ttf = register_font_answer(&mut c, PACIFICO_TTF);
+    let mut ttf = register_font_answer(&mut c, &pacifico_ttf);
     assert_eq!(answer_now(&mut woff2), None);
     assert_eq!(answer_now(&mut ttf), None);
     assert!(fonts.borrow().is_empty());
@@ -79824,23 +79841,26 @@ fn register_font_answers_a_woff2_font_and_a_truetype_one_behind_it_once_the_deco
     c.fonts_changed();
     assert_eq!(answer_now(&mut woff2), Some(Ok("Pacifico".to_owned())));
     assert_eq!(answer_now(&mut ttf), Some(Ok("Pacifico".to_owned())));
-    let decoded = crate::text::woff::decode(PACIFICO_WOFF2).expect("decodes");
-    assert_eq!(*fonts.borrow(), [decoded, PACIFICO_TTF.to_vec()]);
+    let decoded = crate::text::woff::decode(&pacifico_woff2).expect("decodes");
+    assert_eq!(*fonts.borrow(), [decoded, pacifico_ttf.clone()]);
     // A font registered now is answered at once.
-    let mut later = register_font_answer(&mut c, PACIFICO_WOFF2);
+    let mut later = register_font_answer(&mut c, &pacifico_woff2);
     assert_eq!(answer_now(&mut later), Some(Ok("Pacifico".to_owned())));
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn woff_fonts_that_waited_for_a_decoder_that_did_not_load_are_refused_and_the_next_asks_again() {
+    let pacifico_ttf = pacifico_ttf();
+    let pacifico_woff2 = pacifico_woff2();
     let (mut c, fonts) = core_without_woff_decoder();
-    let mut answer = register_font_answer(&mut c, PACIFICO_WOFF2);
+    let mut answer = register_font_answer(&mut c, &pacifico_woff2);
     // A caller that reports its errors is given the error it would have
     // been returned.
     let reported = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let to = reported.clone();
-    c.register_font_or_report(PACIFICO_WOFF2, move |err| to.borrow_mut().push(err))
+    c.register_font_or_report(&pacifico_woff2, move |err| to.borrow_mut().push(err))
         .expect("waits");
     assert_eq!(answer_now(&mut answer), None);
     // The page answered without running the gate.
@@ -79852,21 +79872,23 @@ fn woff_fonts_that_waited_for_a_decoder_that_did_not_load_are_refused_and_the_ne
     assert!(reported.borrow()[0].contains("WOFF decoder"));
     assert!(fonts.borrow().is_empty());
     // A TrueType font needs no decoder; the next WOFF2 font asks again.
-    c.register_font(PACIFICO_TTF).expect("registered");
+    c.register_font(&pacifico_ttf).expect("registered");
     assert_eq!(fonts.borrow().len(), 1);
-    c.register_font(PACIFICO_WOFF2).expect("waits");
+    c.register_font(&pacifico_woff2).expect("waits");
     assert_eq!(WOFF_REQUESTS.with(Cell::get), 2);
     crate::text::woff::reset_for_test(Some(crate::text::woff::decode), None);
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn a_woff_request_made_again_before_the_refusal_is_handled_keeps_the_fonts_waiting() {
+    let pacifico_woff2 = pacifico_woff2();
     let (mut c, fonts) = core_without_woff_decoder();
-    c.register_font(PACIFICO_WOFF2).expect("waits");
+    c.register_font(&pacifico_woff2).expect("waits");
     // The page answered without the decoder, and another WOFF2 font asked
     // again before the core handled the answer: both wait for the second.
     assert!(crate::text::woff::take_request());
-    c.register_font(PACIFICO_WOFF2).expect("waits");
+    c.register_font(&pacifico_woff2).expect("waits");
     assert_eq!(WOFF_REQUESTS.with(Cell::get), 2);
     c.fonts_changed();
     assert!(fonts.borrow().is_empty());

@@ -4671,5 +4671,22 @@
   "Start task from note": "Avvia attività dalla nota",
   "Change note status": "Modifica stato della nota",
   "Clear status": "Rimuovi stato",
-  "Current conversation cannot accept input right now": "La conversazione corrente non può accettare input al momento"
+  "Current conversation cannot accept input right now": "La conversazione corrente non può accettare input al momento",
+  "Single choice": "Scelta singola",
+  "Multiple choice": "Scelta multipla",
+  "Decided": "Deciso",
+  "Add a note (optional)": "Aggiungi una nota (facoltativo)",
+  "Submit decision": "Invia decisione",
+  "Selected": "Selezionato",
+  "Workspace is unavailable right now. Try again.": "L’area di lavoro non è disponibile al momento. Riprova.",
+  "Model is unavailable right now. Try again.": "Il modello non è disponibile al momento. Riprova.",
+  "That option is no longer valid.": "Questa opzione non è più valida.",
+  "Your note is too long. Shorten it and try again.": "La nota è troppo lunga. Accorciala e riprova.",
+  "Could not submit your decision. Try again.": "Impossibile inviare la decisione. Riprova.",
+  "Highlights in {version}": "Novità in {version}",
+  "Toggle window": "Mostra o nascondi",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Mostra o nasconde la finestra di Maka con il clic principale. Fai clic destro o Control-clic per aprire il menu sotto.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Apre o chiude Avvio rapido con il clic principale. Fai clic destro o Control-clic per aprire il menu sotto.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "Apre o chiude Avvio rapido con il clic principale e apre il menu con il clic secondario.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Gli strumenti rapidi sono disattivati, quindi il clic apre il menu sotto finché non li riattivi."
 }

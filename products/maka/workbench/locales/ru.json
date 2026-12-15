@@ -4671,5 +4671,22 @@
   "Start task from note": "Начать задачу по заметке",
   "Change note status": "Изменить статус заметки",
   "Clear status": "Очистить статус",
-  "Current conversation cannot accept input right now": "Текущий диалог сейчас не может принять ввод"
+  "Current conversation cannot accept input right now": "Текущий диалог сейчас не может принять ввод",
+  "Single choice": "Один вариант",
+  "Multiple choice": "Несколько вариантов",
+  "Decided": "Решено",
+  "Add a note (optional)": "Добавить заметку (необязательно)",
+  "Submit decision": "Отправить решение",
+  "Selected": "Выбрано",
+  "Workspace is unavailable right now. Try again.": "Рабочая область сейчас недоступна. Попробуйте снова.",
+  "Model is unavailable right now. Try again.": "Модель сейчас недоступна. Попробуйте снова.",
+  "That option is no longer valid.": "Этот вариант больше не действителен.",
+  "Your note is too long. Shorten it and try again.": "Заметка слишком длинная. Сократите её и попробуйте снова.",
+  "Could not submit your decision. Try again.": "Не удалось отправить решение. Попробуйте снова.",
+  "Highlights in {version}": "Главное в {version}",
+  "Toggle window": "Показать или скрыть окно",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Показывает или скрывает окно Maka по основному нажатию. Нажмите правой кнопкой или с Control, чтобы открыть меню ниже.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Открывает или закрывает Быстрый запуск по основному нажатию. Нажмите правой кнопкой или с Control, чтобы открыть меню ниже.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "Открывает или закрывает Быстрый запуск по основному нажатию и открывает меню по дополнительному.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Быстрые инструменты выключены, поэтому нажатие открывает меню ниже, пока вы снова не включите их."
 }

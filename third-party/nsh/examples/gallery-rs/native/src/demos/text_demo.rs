@@ -10,7 +10,7 @@ use nsh_core::{
 
 use super::spacex;
 use crate::{
-    assets::{LOGO, PACIFICO},
+    assets::LOGO,
     ui::{
         Card, DemoPage, Finish, Finished, IconName, MONO, caption, colors, press, radius, rgb_a,
         tints,
@@ -208,19 +208,9 @@ fn fonts() -> Card {
         .title("Type")
         .subtitle("Custom fonts, weights, styles, spacing")
         .child(specimen(
-            "Custom font",
-            Some("Pacifico-Regular.ttf"),
-            true,
-            text("Custom fonts")
-                .font_family(PACIFICO.family)
-                .text_size(px(34.0))
-                .text_color(colors::ACCENT)
-                .line_height(px(52.0)),
-        ))
-        .child(specimen(
             "Weight, style, spacing",
             Some("fontWeight, fontStyle"),
-            false,
+            true,
             text("")
                 .text_size(px(17.0))
                 .text_color(colors::TEXT)

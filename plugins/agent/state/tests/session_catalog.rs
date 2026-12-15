@@ -140,7 +140,7 @@ fn root_filter() -> Filter {
             archived_only: false,
             include_archived: false,
         },
-        needs_you_only: false,
+        activity: maka_agent_state::session_catalog::ActivityFilter::All,
         room: None,
         side: SideQuestions::Hidden,
         exclude_incognito: false,
@@ -302,6 +302,10 @@ async fn catalog_revision_ignores_non_catalog_facts_and_tracks_catalog_transitio
         rev_after_non_catalog, rev_admitted,
         "non-catalog facts must not bump catalog revision"
     );
+    let struct_before_text = catalog
+        .structure_revision(CatalogScope::Profile, root_filter())
+        .await
+        .unwrap();
 
     let head = store
         .append(
@@ -329,9 +333,17 @@ async fn catalog_revision_ignores_non_catalog_facts_and_tracks_catalog_transitio
         .revision(CatalogScope::Profile, root_filter())
         .await
         .unwrap();
+    let struct_after_text = catalog
+        .structure_revision(CatalogScope::Profile, root_filter())
+        .await
+        .unwrap();
     assert_ne!(
         rev_after_text, rev_after_non_catalog,
-        "catalog message insert must bump catalog revision"
+        "catalog message insert must bump full catalog revision"
+    );
+    assert_eq!(
+        struct_after_text, struct_before_text,
+        "streaming text delta must not bump catalog structure revision"
     );
 
     let interaction_id = Uuid::new_v4().to_string();
@@ -887,7 +899,7 @@ async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
             archived_only: false,
             include_archived: true,
         },
-        needs_you_only: false,
+        activity: maka_agent_state::session_catalog::ActivityFilter::All,
         room: None,
         side: SideQuestions::Any,
         exclude_incognito: false,
@@ -1304,7 +1316,7 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
     assert_eq!(side_rec.status.pending_interaction_since, Some(4_510));
 
     let f_needs = Filter {
-        needs_you_only: true,
+        activity: maka_agent_state::session_catalog::ActivityFilter::NeedsYou,
         ..root_filter()
     };
     let f_sides = Filter {
@@ -1452,7 +1464,7 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
     let data = root.data_writer().unwrap();
     let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
     let f_needs = Filter {
-        needs_you_only: true,
+        activity: maka_agent_state::session_catalog::ActivityFilter::NeedsYou,
         ..root_filter()
     };
 
@@ -1596,5 +1608,285 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
             .map(|r| (r.metadata.id.as_str(), r.status.pending_interaction_since))
             .collect::<Vec<_>>(),
         vec![("s_cut", Some(6_010)), ("s_mid", Some(3_010))]
+    );
+}
+
+#[tokio::test]
+async fn cold_archived_historical_session_preserves_sort_order_across_v100_upgrade_and_thaw() {
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+
+    // Seed s_src (t=1_100), s_mid (t=3_000), and s_cut (pre-cutoff run at t=5_000,
+    // then historical snapshot adoption at t=2_000). Effective order must be [s_mid, s_cut, s_src].
+    create_session(&root, "s_src", "Source", 1_000, None).await;
+    let src_run = admit_user_message(&store, &owner, "s_src", "source msg", 1_100).await;
+    terminate_run(&store, src_run, 1_200).await;
+    let src_rev = root
+        .get_session::<serde_json::Value>("s_src")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let src_history = store.session_history(owner.clone(), "s_src".into());
+    let guard = root
+        .session("s_src")
+        .await
+        .unwrap()
+        .revision_guard(&data, src_rev)
+        .unwrap();
+    let captured = src_history
+        .capture_fork_snapshot(
+            maka_agent_facts::history_snapshot::SnapshotId::new(),
+            maka_agent_facts::session::ForkPosition::End,
+            guard,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    create_session(&root, "s_mid", "Midpoint", 3_000, None).await;
+    create_session(&root, "s_cut", "Cutoff Session", 1_050, None).await;
+    let pre_run = admit_user_message(&store, &owner, "s_cut", "pre-cutoff", 5_000).await;
+    terminate_run(&store, pre_run, 5_100).await;
+
+    let target_history = store.session_history(owner.clone(), "s_cut".into());
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let src_ref = captured.snapshot().reference().clone();
+    let input = ContentBlob::json(&RunInput::HistorySource {
+        source: src_ref.clone(),
+    })
+    .unwrap();
+    let mut adopt_spec = run_spec(
+        "s_cut",
+        &owner,
+        input.reference().clone(),
+        empty.reference(),
+    );
+    adopt_spec.origin = RunOrigin::Forked {
+        source_run: src_run,
+        source: src_ref,
+    };
+    adopt_spec.trigger = Trigger::HistorySource;
+    adopt_spec.backend = BackendSpec::Historical {};
+    adopt_spec.budget.retries = 0;
+
+    let adoption = captured
+        .snapshot()
+        .adopt(
+            &target_history,
+            Uuid::new_v4(),
+            adopt_spec,
+            UnixMillis(2_000),
+            vec![empty, input],
+        )
+        .unwrap();
+    let guard = root
+        .session("s_src")
+        .await
+        .unwrap()
+        .revision_guard(&data, src_rev)
+        .unwrap();
+    data.write(captured.guard(&src_history, guard, adoption).unwrap())
+        .await
+        .unwrap();
+
+    // Ensure snapshot catalog summary is materialized and order is [s_mid, s_cut, s_src].
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_mid", "s_cut", "s_src"]
+    );
+
+    // Freeze s_cut into agent_session_archives (removes hot history & snapshot adoptions).
+    let owner_json_for_freeze = serde_json::to_string(&owner).unwrap();
+    let frozen = maka_agent_state::cold_archive::freeze_session(
+        &data,
+        owner_json_for_freeze,
+        "s_cut".into(),
+        10_000,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        frozen,
+        maka_agent_state::cold_archive::FreezeOutcome::Frozen { .. }
+    ));
+
+    // Roll schema back to pre-v100 state on disk, then reopen RootStore so real Migration 100
+    // (SQL + backfill_archived_catalog_activity data callback) executes end-to-end.
+    drop(catalog);
+    drop(target_history);
+    drop(src_history);
+    drop(store);
+    drop(data);
+    root.shutdown().await.unwrap();
+    drop(root);
+
+    let db_path = dir
+        .path()
+        .join("root")
+        .join(maka_event_log::root::ROOT_DATABASE);
+    {
+        let c = rusqlite::Connection::open(&db_path).unwrap();
+        maka_event_log::content::register_sql_functions(&c).unwrap();
+        c.create_scalar_function(
+            "maka_nfc",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| ctx.get::<String>(0),
+        )
+        .unwrap();
+        c.execute_batch(
+            "DROP TRIGGER IF EXISTS agent_catalog_messages_insert;
+             DROP TRIGGER IF EXISTS agent_catalog_messages_update;
+             DROP TRIGGER IF EXISTS agent_catalog_messages_delete;
+             DROP INDEX IF EXISTS agent_catalog_sessions_activity;
+             ALTER TABLE agent_catalog_sessions DROP COLUMN activity_at;
+             ALTER TABLE agent_catalog_revision DROP COLUMN message_revision;
+             DELETE FROM _sqlx_migrations WHERE version = 100;",
+        )
+        .unwrap();
+    }
+
+    let root_owner = RootOwner::open_existing(
+        &dir.path().join("root"),
+        &RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        },
+    )
+    .unwrap();
+    let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let root = Arc::new(
+        RootStore::open(Arc::new(root_owner), &migrations)
+            .await
+            .unwrap(),
+    );
+    let data = root.data_writer().unwrap();
+    let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let owner_json = serde_json::to_string(&owner).unwrap();
+
+    struct ReadArchiveAndActivity(String, String);
+    impl maka_event_log::connection::Query for ReadArchiveAndActivity {
+        type Output = (bool, i64);
+        fn execute(
+            self,
+            c: &rusqlite::Connection,
+        ) -> Result<Self::Output, maka_event_log::StoreError> {
+            let archived = maka_agent_state::cold_archive::is_archived_sync(c, &self.0, &self.1)?;
+            let activity_at: i64 = c.query_row(
+                "SELECT activity_at FROM agent_catalog_sessions WHERE owner=?1 AND session=?2",
+                rusqlite::params![self.0, self.1],
+                |r| r.get(0),
+            )?;
+            Ok((archived, activity_at))
+        }
+    }
+
+    // Before thaw: s_cut is still frozen, activity_at respects historical cutoff (not 5_000),
+    // and catalog order matches [s_mid, s_cut, s_src].
+    let (archived_before, activity_before) = data
+        .query(ReadArchiveAndActivity(owner_json.clone(), "s_cut".into()))
+        .await
+        .unwrap();
+    assert!(archived_before);
+    assert!(
+        activity_before < 3_000,
+        "frozen historical session must not adopt pre-cutoff t=5_000 admission (got {activity_before})"
+    );
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_mid", "s_cut", "s_src"]
+    );
+
+    // Thaw s_cut by reading its history and verify sort order & activity_at stay identical.
+    let cut_history = store.session_history(owner.clone(), "s_cut".into());
+    let cut = cut_history.capture().await.unwrap();
+    let _ = cut_history.latest(&cut).await.unwrap();
+    let (archived_after, activity_after) = data
+        .query(ReadArchiveAndActivity(owner_json, "s_cut".into()))
+        .await
+        .unwrap();
+    assert!(!archived_after);
+    assert_eq!(activity_after, activity_before);
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_mid", "s_cut", "s_src"]
+    );
+}
+
+#[tokio::test]
+async fn mark_read_without_message_id_commits_current_durable_tail_atomically() {
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+
+    create_session(&root, "s_stream", "Streaming", 1_000, None).await;
+    let run1 = admit_user_message(&store, &owner, "s_stream", "first", 1_100).await;
+    terminate_run(&store, run1, 1_200).await;
+    let first_record = catalog.record("s_stream").await.unwrap().unwrap();
+    let first_tail = first_record
+        .last_message
+        .as_ref()
+        .unwrap()
+        .tail_message_id
+        .clone();
+    assert!(first_record.read_state.has_unread);
+
+    // A second message arrives so first_tail becomes stale.
+    let run2 = admit_user_message(&store, &owner, "s_stream", "second", 1_300).await;
+    terminate_run(&store, run2, 1_400).await;
+    let second_record = catalog.record("s_stream").await.unwrap().unwrap();
+    let second_tail = second_record
+        .last_message
+        .as_ref()
+        .unwrap()
+        .tail_message_id
+        .clone();
+    assert_ne!(first_tail, second_tail);
+
+    // Exact-tail CAS still rejects a stale message_id.
+    let stale_err = catalog
+        .apply(
+            "s_stream".into(),
+            maka_agent_state::session_catalog::ControlCommand {
+                id: maka_agent_facts::durable::FactId::new(),
+                at: UnixMillis(1_500),
+                expected_revision: second_record.control_revision,
+                edit: maka_agent_state::session_catalog::ControlEdit::MarkRead {
+                    message_id: Some(first_tail),
+                },
+            },
+        )
+        .await;
+    assert!(stale_err.is_err());
+
+    // Omitting message_id atomically marks read through the current durable tail.
+    catalog
+        .apply(
+            "s_stream".into(),
+            maka_agent_state::session_catalog::ControlCommand {
+                id: maka_agent_facts::durable::FactId::new(),
+                at: UnixMillis(1_600),
+                expected_revision: second_record.control_revision,
+                edit: maka_agent_state::session_catalog::ControlEdit::MarkRead { message_id: None },
+            },
+        )
+        .await
+        .unwrap();
+    let after = catalog.record("s_stream").await.unwrap().unwrap();
+    assert!(!after.read_state.has_unread);
+    assert_eq!(
+        after.read_state.last_read_message_id.as_deref(),
+        Some(second_tail.as_str())
     );
 }

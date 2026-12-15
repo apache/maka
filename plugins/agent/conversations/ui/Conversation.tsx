@@ -244,7 +244,14 @@ import {
   botChatHidesRow,
   createBotTranscript,
 } from '../../../../products/maka/workbench/app/botTranscript';
-import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
+import {
+  createScopedCatalog,
+  loadScopedCatalog,
+} from '../../../../products/maka/workbench/app/scopedCatalog';
+import type {
+  BotChoiceRespondInput,
+  BotChoiceRespondResultLike,
+} from '../../../../products/maka/workbench/app/botChoicesCore';
 import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
@@ -265,12 +272,10 @@ import {
   sideTitle,
 } from '../../../../products/maka/workbench/app/sideQuestions';
 import {
-  canAskDraftQuotes as canAskDraftQuotesAt,
   isRunningQuote as isRunningQuoteAt,
   positionOfQuote as positionOfQuoteAt,
   positionOfTurn as positionOfTurnAt,
   quoteFromSession,
-  resolveDraftQuotesAnchor,
   turnHasPosition as turnHasPositionAt,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
@@ -1394,18 +1399,6 @@ export function Conversation(props: ConversationProps) {
             askAbout(latestOf(positions), combined);
             return true;
           },
-          canAskDraftQuotes: () => canAskDraftQuotesAt(quotes(), sessionId, rows(), runTurn()),
-          askDraftQuotes: () => {
-            const currentQuotes = quotes();
-            const anchor = resolveDraftQuotesAnchor(
-              currentQuotes,
-              sessionId,
-              rows(),
-              runTurn(),
-              latestOf,
-            );
-            if (anchor) askAbout(anchor, currentQuotes);
-          },
           askBot: (turnId: string, message: BotTranscriptMessage, passage: string | null) => {
             if (turnId === runTurn()) return false;
             const position = positionOfTurn(turnId);
@@ -1518,19 +1511,48 @@ export function Conversation(props: ConversationProps) {
     }
     familyAction.set({ session: target, action });
   };
-  const stepSibling = (step: -1 | 1) => {
-    if (props.compact || !parentSessionId()) return;
-    const target = siblingTarget(familySiblings(), sessionId, step);
-    if (target) openFamilySession(target.id);
-  };
+  const familyChildrenOpen = signal(false);
+  const familySiblingsOpen = signal(false);
+  const isBotHeader = computed(
+    () =>
+      bot.identity() === 'bot' && Boolean(props.restartBot) && props.botSession?.() === sessionId,
+  );
+  const familyActiveChildren = createScopedCatalog(
+    host,
+    () =>
+      props.compact || isBotHeader() || platform.idiom === 'terminal'
+        ? null
+        : { kind: 'children', sessionId },
+    { filter: 'active' },
+  );
   const familyChildren = createScopedCatalog(host, () =>
-    props.compact ? null : { kind: 'children', sessionId },
+    !props.compact && !isBotHeader() && platform.idiom !== 'terminal' && familyChildrenOpen()
+      ? { kind: 'children', sessionId }
+      : null,
   );
   const familySiblings = createScopedCatalog(host, () =>
-    !props.compact && parentSessionId()
+    !props.compact && parentSessionId() && familySiblingsOpen()
       ? { kind: 'children', sessionId: parentSessionId()! }
       : null,
   );
+  let siblingStepToken = 0;
+  const stepSibling = (step: -1 | 1) => {
+    const pid = parentSessionId();
+    if (props.compact || !pid) return;
+    if (familySiblingsOpen() && familySiblings.ready()) {
+      const target = siblingTarget(familySiblings(), sessionId, step);
+      if (target) openFamilySession(target.id);
+      return;
+    }
+    const token = ++siblingStepToken;
+    void loadScopedCatalog(host, { kind: 'children', sessionId: pid })
+      .then((all) => {
+        if (!alive || siblingStepToken !== token || parentSessionId() !== pid) return;
+        const target = siblingTarget(all, sessionId, step);
+        if (target) openFamilySession(target.id);
+      })
+      .catch(() => {});
+  };
   const familyParent = signal<FamilyParent | null>(null);
   const setFamilyParent = (next: FamilyParent | null) => {
     const prev = untracked(familyParent);
@@ -1549,10 +1571,6 @@ export function Conversation(props: ConversationProps) {
     familyParent.set(next);
   };
   const hasFamilyParent = computed(() => platform.idiom !== 'terminal' && familyParent() !== null);
-  const isBotHeader = computed(
-    () =>
-      bot.identity() === 'bot' && Boolean(props.restartBot) && props.botSession?.() === sessionId,
-  );
   effect(() => {
     const pid = parentSessionId();
     if (props.compact || !pid) {
@@ -1564,26 +1582,30 @@ export function Conversation(props: ConversationProps) {
     // otherwise every active session update re-runs this effect and re-queries observe.
     const known = untracked(() => props.knownSession?.(pid));
     if (known) {
+      const knownAncestors = known.ancestorIds ?? [];
+      const knownRoot = knownAncestors.at(-1) ?? (known.parentSessionId === null ? known.id : null);
       setFamilyParent({
         id: known.id,
         title: known.title,
         workspacePath: known.workspace.path,
         hasGrandparent: known.parentSessionId !== null,
-        rootId: known.parentSessionId === null ? known.id : null,
+        rootId: knownRoot,
       });
+      if (knownRoot !== null) return;
     }
     void (async () => {
       try {
-        const obs = await host.query('agent', 'observe', { sessionId: pid });
+        const page = await host.query('agent', 'sessionMetadata', { sessionIds: [pid] });
         if (!alive || cancelled) return;
-        const ancestors = obs.session.ancestorIds ?? [];
-        const rootId =
-          ancestors.at(-1) ?? (obs.session.parentSessionId === null ? obs.session.id : null);
+        const meta = page.sessions[0];
+        if (!meta) return;
+        const ancestors = meta.ancestorIds ?? [];
+        const rootId = ancestors.at(-1) ?? (meta.parentSessionId === null ? meta.id : null);
         setFamilyParent({
-          id: obs.session.id,
-          title: obs.session.title,
-          workspacePath: obs.session.workspace.path,
-          hasGrandparent: obs.session.parentSessionId !== null,
+          id: meta.id,
+          title: meta.title,
+          workspacePath: meta.workspacePath ?? '',
+          hasGrandparent: meta.parentSessionId !== null,
           rootId,
         });
       } catch {
@@ -6025,8 +6047,6 @@ export function Conversation(props: ConversationProps) {
     setQuoteNote,
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
-    askSideWithQuotes: sideActions ? () => sideActions.askDraftQuotes() : undefined,
-    canAskSideWithQuotes: sideActions ? () => sideActions.canAskDraftQuotes() : undefined,
     addDraftQuotes,
     attachments,
     previewImage: props.previewImage,
@@ -6826,6 +6846,18 @@ export function Conversation(props: ConversationProps) {
                 doing={() => {
                   if (initial.turnKey !== runTurn()) return null;
                   const live = activity();
+                  const activeTools = toolActivity().filter(
+                    (item) =>
+                      (!runId() || item.runId === runId()) &&
+                      (!runTurn() || item.turnId === runTurn()),
+                  );
+                  if (
+                    live.kind !== 'waiting_for_user' &&
+                    live.kind !== 'retrying' &&
+                    activeTools.length > 1
+                  ) {
+                    return `${tr('Running tool')} · ${tr('{count} running', { count: activeTools.length })}`;
+                  }
                   const tool = latestToolActivity(toolActivity(), runId(), runTurn());
                   if (live.kind === 'working' && !tool) {
                     const open = groups().findLast((group) => !group.closed);
@@ -6842,6 +6874,18 @@ export function Conversation(props: ConversationProps) {
                 waiting={() =>
                   initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
                 }
+                loaderState={() => {
+                  if (initial.turnKey !== runTurn()) return 'thinking';
+                  const live = activity();
+                  if (live.kind === 'waiting_for_user' || live.kind === 'retrying')
+                    return 'waiting';
+                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
+                  if (tool) return 'working';
+                  if (live.kind === 'thinking') return 'thinking';
+                  const open = groups().findLast((group) => !group.closed);
+                  if (open && groupLatestIsThought(open, currentRow)) return 'thinking';
+                  return 'working';
+                }}
                 images={{
                   sessionId,
                   through: () => latestKnown,
@@ -6953,6 +6997,11 @@ export function Conversation(props: ConversationProps) {
           if (initial.kind === 'botWorking')
             return (
               <BotWorking
+                state={() => {
+                  if (run() === 'waiting' && retrying(quietWaits(execution()))) return 'thinking';
+                  const tool = latestToolActivity(toolActivity(), runId(), runTurn());
+                  return tool ? 'working' : 'thinking';
+                }}
                 detail={() => {
                   if (run() === 'waiting' && retrying(quietWaits(execution())))
                     return tr('Waiting to retry');
@@ -7082,6 +7131,41 @@ export function Conversation(props: ConversationProps) {
                 }
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
+                onSubmitChoice={
+                  formerBot()
+                    ? undefined
+                    : async (input: BotChoiceRespondInput): Promise<BotChoiceRespondResultLike> => {
+                        const attempt = await host.control('respondBotChoice', input);
+                        const reply = attempt.reply as OperationReply;
+                        if (
+                          reply.receipt.kind !== 'recorded' ||
+                          reply.receipt.outcome.kind !== 'returned'
+                        ) {
+                          throw new Error('bot_choice_outcome_unknown');
+                        }
+                        if (reply.receipt.outcome.result.kind === 'failure') {
+                          throw new Error(reply.receipt.outcome.result.diagnostic);
+                        }
+                        const result = reply.receipt.outcome.result
+                          .value as BotChoiceRespondResultLike;
+                        if (result.kind === 'resolved' || result.kind === 'already_resolved') {
+                          bot.applyChoiceResolution(
+                            result.sequence,
+                            result.choiceId,
+                            {
+                              selectedOptionIds: [...result.resolution.selectedOptionIds],
+                              selectedLabels: [...result.resolution.selectedLabels],
+                              note: result.resolution.note ?? undefined,
+                              resolvedAt: result.resolution.resolvedAt,
+                              messageId: result.resolution.messageId ?? undefined,
+                              turnId: result.resolution.turnId ?? undefined,
+                            },
+                            initial.turnId,
+                          );
+                        }
+                        return result;
+                      }
+                }
                 previewImage={props.previewImage}
                 openAttachment={props.openAttachment}
                 openLink={openLink}
@@ -7401,6 +7485,7 @@ export function Conversation(props: ConversationProps) {
               }
               parent={() => familyParent()!}
               siblings={familySiblings}
+              onOpenChange={(next) => familySiblingsOpen.set(next)}
               openSession={openFamilySession}
               onSessionAction={props.changeSession ? handleFamilyAction : undefined}
               canOpenBeside={canOpenFamilyBeside}
@@ -7468,6 +7553,9 @@ export function Conversation(props: ConversationProps) {
               </If>
               <SessionFamilyTrigger
                 children={familyChildren}
+                activeChildren={familyActiveChildren}
+                totalCount={familyActiveChildren.totalCount}
+                onOpenChange={(next) => familyChildrenOpen.set(next)}
                 workspacePath={() => workspace()}
                 openSession={openFamilySession}
                 onSessionAction={props.changeSession ? handleFamilyAction : undefined}

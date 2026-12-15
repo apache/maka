@@ -73,6 +73,58 @@ impl StagedFile {
     }
 }
 
+pub(crate) fn document_name(mime: &str, name: &str) -> Option<String> {
+    let suffix = match mime {
+        "application/pdf" => "pdf",
+        "text/plain" | "text/markdown" | "text/csv" | "application/json" => "txt",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        _ => return None,
+    };
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_matches([' ', '.']))
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 240
+                && !s.contains(['\\', ':'])
+                && !s.chars().any(char::is_control)
+        })
+        .unwrap_or("Document");
+    Some(format!("{stem}.{suffix}"))
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) async fn preview_document(
+    blob: ImageData,
+    name: String,
+    cancel: CancellationToken,
+) -> Result<(), JsError> {
+    if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
+        return Err(error("Invalid document size"));
+    }
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let file = StagedFile::write(name, blob).await?;
+    let result = ios::quick_look::show(&file.path, cancel).await;
+    blocking(move || file._directory.close())
+        .await
+        .map_err(error)?
+        .map_err(error)?;
+    result
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) async fn preview_document(
+    _: ImageData,
+    _: String,
+    _: CancellationToken,
+) -> Result<(), JsError> {
+    Err(error("Quick Look requires iOS"))
+}
+
 fn video_name(mime: &str) -> Result<&'static str, JsError> {
     match mime {
         "video/mp4" | "video/x-m4v" => Ok("clip.mp4"),
@@ -304,6 +356,19 @@ pub(crate) async fn pick(_: bool, _: u32) -> Result<Vec<Instance<MediaPick>>, Js
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_uses_a_local_basename_and_the_allowed_mime_extension() {
+        assert_eq!(
+            document_name("application/pdf", "../Report.html").as_deref(),
+            Some("Report.pdf")
+        );
+        assert_eq!(
+            document_name("text/plain", "a:b.txt").as_deref(),
+            Some("Document.txt")
+        );
+        assert_eq!(document_name("text/html", "Report.pdf"), None);
+    }
 
     #[test]
     fn only_nonempty_mp4_exports_within_upload_limit_are_admitted() {

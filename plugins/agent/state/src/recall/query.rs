@@ -176,45 +176,58 @@ pub(crate) fn checked_source_range(
     after: u64,
     source_error: impl Fn(StoreError) -> StoreError,
 ) -> Result<u64, StoreError> {
-    crate::session_history::validate_cut(c, namespace, &cut.session, cut).map_err(&source_error)?;
-    let owner = serde_json::to_string(namespace)?;
+    let (owner, ns_id) =
+        crate::session_history::validate_cut_resolved(c, namespace, &cut.session, cut)
+            .map_err(&source_error)?;
     let mut head_seq = 0u64;
     if cut.through_sequence > 0 {
+        let cut_seq = number(cut.through_sequence).expect("validated cut range");
         let indexed: Option<(i64, String)> = c
-            .query_row(
-                "SELECT sequence,digest FROM agent_recall_heads WHERE owner=? AND session=?",
-                params![owner, cut.session],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached(
+                "SELECT sequence,digest FROM agent_recall_heads WHERE owner=?1 AND session=?2",
+            )?
+            .query_row(params![&owner, &cut.session], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         let (sequence, digest) = indexed
-            .filter(|(sequence, _)| {
-                *sequence >= number(cut.through_sequence).expect("validated cut range")
-            })
+            .filter(|(sequence, _)| *sequence >= cut_seq)
             .ok_or_else(|| {
                 invalid("Recall index is incomplete for this cut; explicit rebuild required")
             })?;
-        let expected: Option<String> = match crate::namespace::find_id(c, &owner, &cut.session)? {
-            Some(ns_id) => c
-                .query_row(
-                    "SELECT COALESCE(
-                        (SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2),
-                        (SELECT tail_prefix_digest FROM agent_session_archives WHERE namespace_id=?1 AND tail_sequence=?2)
-                     )",
-                    params![ns_id, sequence],
-                    |r| match r.get_ref(0)? {
+        let digest_matches = if sequence == cut_seq {
+            digest == cut.digest
+        } else {
+            let expected: Option<String> = match ns_id {
+                Some(ns_id) => c
+                    .prepare_cached(
+                        "SELECT COALESCE(
+                            (SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2),
+                            (SELECT tail_prefix_digest FROM agent_session_archives WHERE namespace_id=?1 AND tail_sequence=?2)
+                         )",
+                    )?
+                    .query_row(params![ns_id, sequence], |r| match r.get_ref(0)? {
                         rusqlite::types::ValueRef::Null => Ok(None),
                         other => crate::session_history::decode_prefix_digest(other).map(Some),
-                    },
-                )?,
-            None => None,
+                    })?,
+                None => None,
+            };
+            expected.as_ref() == Some(&digest)
         };
-        if expected.as_ref() != Some(&digest) {
+        if !digest_matches {
             return Err(StoreError::EventConflict);
         }
         head_seq = unsigned(sequence)?;
     }
-    let gap:Option<(i64,String)>=c.query_row("SELECT sequence,reason FROM agent_recall_gaps WHERE owner=? AND session=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT 1",params![owner,cut.session,number(after)?,number(cut.through_sequence)?],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let gap: Option<(i64, String)> = c
+        .prepare_cached(
+            "SELECT sequence,reason FROM agent_recall_gaps WHERE owner=?1 AND session=?2 AND sequence>?3 AND sequence<=?4 ORDER BY sequence LIMIT 1",
+        )?
+        .query_row(
+            params![&owner, &cut.session, number(after)?, number(cut.through_sequence)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     if let Some((sequence, reason)) = gap {
         return Err(source_error(invalid(format!(
             "Recall source {sequence} unreadable: {reason}"
