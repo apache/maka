@@ -1,0 +1,489 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  keymap,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type InputRef,
+} from 'nsh';
+import { Input, type DataTableRef, type DataTableSelection } from 'nsh/base';
+import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
+import type { SelectionAskMode } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
+import { tr } from '../locale';
+import { hasOpenModalSurface } from '../ModalDialog';
+import { buildWorkbookQuote, workbookRange, type WorkbookRange } from '../stageFileQuote';
+import {
+  ActionButton,
+  bodyTextStyle,
+  C,
+  captionTextStyle,
+  floatingStyle,
+  lineWidth,
+  radius,
+  textTooltip,
+} from '../ui';
+import type { SpreadsheetPreviewReady } from './SpreadsheetView';
+
+export type WorkbookDelivery = {
+  mode(): SelectionAskMode;
+  deliver(quote: QuoteRef, text: string, action: 'insert' | 'send'): boolean;
+  viewChat?: () => void;
+};
+
+export function createWorkbookQuestion() {
+  const text = signal('');
+  const pending = signal<{ discard(): void } | null>(null);
+  const editing = signal(false);
+  return {
+    text,
+    pending,
+    editing,
+    leave(discard: () => void) {
+      if (!text()) discard();
+      else pending.set({ discard });
+    },
+  };
+}
+type WorkbookQuestion = ReturnType<typeof createWorkbookQuestion>;
+
+export function WorkbookQuestionGuard(props: { question: WorkbookQuestion }) {
+  const q = props.question;
+  const discard = () => {
+    const next = q.pending();
+    q.pending.set(null);
+    q.text.set('');
+    next?.discard();
+  };
+  return (
+    <If when={q.pending() !== null || (!q.editing() && !!q.text())}>
+      <View style={{ gap: 4, padding: 6, backgroundColor: C.surface }}>
+        <Text style={{ ...captionTextStyle, color: C.text }}>
+          {q.pending()
+            ? tr('Discard the unsent question?')
+            : tr('Select cells again to use your unsent question.')}
+        </Text>
+        <If when={!q.editing()}>
+          <Scroll style={{ maxHeight: 64 }}>
+            <Text style={{ ...bodyTextStyle, color: C.text }}>{q.text()}</Text>
+          </Scroll>
+        </If>
+        <View style={{ flexDirection: 'row', gap: 4 }}>
+          <If when={q.pending() !== null}>
+            <ActionButton label={tr('Keep editing')} onPress={() => q.pending.set(null)} />
+          </If>
+          <ActionButton tone="danger" label={tr('Discard')} onPress={discard} />
+        </View>
+      </View>
+    </If>
+  );
+}
+
+export type WorkbookAsk = {
+  delivery?: WorkbookDelivery;
+  source: string;
+  question: WorkbookQuestion;
+  current(): boolean;
+};
+
+type Point = { x: number; y: number };
+type Snapshot = {
+  range: WorkbookRange;
+  quote: QuoteRef;
+  truncated: boolean;
+  version: string;
+  sheet: string;
+};
+
+export function createWorkbookAsk(options: {
+  ask: WorkbookAsk;
+  active(): SpreadsheetPreviewReady;
+  pages(): Iterable<SpreadsheetPreviewReady>;
+  loading(): boolean;
+  failed(): boolean;
+}) {
+  const { ask, active } = options;
+  const q = ask.question;
+  const tableSelection = signal<DataTableSelection | null>(null);
+  const order = signal<number[] | null>(null);
+  const snapshot = signal<Snapshot | null>(null);
+  const point = signal<Point | null>(null);
+  const width = signal(0);
+  const height = signal(0);
+  const panelHeight = signal(170);
+  const error = signal('');
+  const accepted = signal(false);
+  const mode = () => ask.delivery?.mode() ?? 'unavailable';
+  const valid = () => ask.current() && !options.failed();
+  const canOpen = () => valid() && !options.loading() && !snapshot() && mode() !== 'unavailable';
+  let table: DataTableRef | undefined;
+  let mounted = true;
+  const normalize = (s: DataTableSelection | null) =>
+    s ? workbookRange(s, active().headers, order()) : null;
+  const range = computed(() => normalize(tableSelection()));
+  const resetSelection = () => {
+    table?.select(null);
+    tableSelection.set(null);
+    point.set(null);
+    error.set('');
+  };
+  const close = () => {
+    q.editing.set(false);
+    snapshot.set(null);
+    error.set('');
+    point.set(null);
+  };
+  cleanup(() => {
+    mounted = false;
+    q.editing.set(false);
+    q.pending.set(null);
+  });
+  const matches = (s: Snapshot) =>
+    s.sheet === active().activeSheet && s.version === active().version;
+  effect(() => {
+    const s = snapshot();
+    if (!valid() || (s && !matches(s))) {
+      close();
+      resetSelection();
+    }
+  });
+  const classes = computed(() => {
+    const cells: { row: number; column: number; class: string }[] = [];
+    const s = snapshot();
+    if (s && matches(s)) {
+      for (let row = s.range.firstRow; row <= s.range.lastRow; row++) {
+        for (const column of s.range.columns)
+          cells.push({ row, column, class: 'bg-amber-400/30 underline' });
+      }
+    }
+    return cells;
+  });
+  const open = inputAction(async () => {
+    if (!mounted || !canOpen() || !table || !range()) return;
+    const grid = table;
+    const selected = tableSelection();
+    const selection = await grid.selection();
+    if (!mounted || table !== grid || selected !== tableSelection() || !canOpen()) return;
+    const cells = normalize(selection);
+    if (!cells || cells.address !== range()?.address) {
+      resetSelection();
+      return;
+    }
+    const page = active();
+    const result = buildWorkbookQuote(
+      cells,
+      page,
+      options.pages(),
+      ask.source,
+      tr('Preview values'),
+      tr('Some cells may be shortened.'),
+    );
+    if (result.kind !== 'ready') {
+      error.set(
+        result.kind === 'tooLarge'
+          ? tr('Selection exceeds 4,000 bytes. Select fewer cells.')
+          : tr('Some selected rows are not loaded. Select a smaller range.'),
+      );
+      point.set(null);
+      return;
+    }
+    q.editing.set(true);
+    snapshot.set({
+      range: cells,
+      quote: result.quote,
+      truncated: result.truncated,
+      sheet: page.activeSheet,
+      version: page.version,
+    });
+    error.set('');
+    table.select(null);
+    tableSelection.set(null);
+  }, null);
+  const cancel = () =>
+    q.leave(() => {
+      close();
+      table?.focus();
+    });
+  const submit = (s: Snapshot, action: 'insert' | 'send') => {
+    if (!mounted || snapshot() !== s || !matches(s) || !valid() || q.pending()) return;
+    const text = q.text().trim();
+    if (
+      mode() === 'unavailable' ||
+      (action === 'send' && (!text || mode() !== 'send')) ||
+      !ask.delivery?.deliver(s.quote, text, action)
+    ) {
+      error.set(tr('Could not submit this question. Check the conversation and try again.'));
+      return;
+    }
+    q.text.set('');
+    close();
+    accepted.set(true);
+  };
+  const anchor = (w: number, h: number) => {
+    const p = point();
+    const x = p ? p.x + 8 : width() - w - 6;
+    const y = p ? (p.y + h + 12 <= height() ? p.y + 10 : p.y - h - 10) : height() - h - 6;
+    return {
+      left: Math.max(0, Math.min(x, width() - w - 4)),
+      top: Math.max(0, Math.min(y, height() - h - 4)),
+    };
+  };
+  const label = () =>
+    tr('Ask about {source}', {
+      source: [ask.source, active().activeSheet, range()?.address].join(' · '),
+    });
+  const shortAddress = () => {
+    const a = range()?.address ?? '';
+    return a.length > 14 ? a.slice(0, 13) + '…' : a;
+  };
+  const panelWidth = () => Math.min(370, width());
+  return {
+    bind(node: DataTableRef) {
+      table = node;
+      order.set(null);
+      tableSelection.set(null);
+      point.set(null);
+    },
+    select(s: DataTableSelection | null) {
+      tableSelection.set(s);
+      if (!snapshot()) {
+        point.set(null);
+        accepted.set(false);
+        error.set('');
+      }
+    },
+    release(p: Point) {
+      if (!canOpen()) return;
+      const grid = table;
+      queueMicrotask(() => {
+        if (mounted && grid === table && range() && canOpen()) point.set(p);
+      });
+    },
+    move(keys: readonly string[]) {
+      order.set(keys.map((k) => Number(k.slice(1))));
+      resetSelection();
+    },
+    resize(w: number, h: number) {
+      if (w === width() && h === height()) return;
+      width.set(w);
+      height.set(h);
+      point.set(null);
+    },
+    dock() {
+      point.set(null);
+    },
+    leave(next: () => void) {
+      q.leave(() => {
+        if (!mounted) return;
+        close();
+        resetSelection();
+        next();
+      });
+    },
+    classes,
+    open,
+    toolbar: () => (
+      <If when={canOpen() && !!range()}>
+        <ActionButton
+          label={tr('Ask') + ' ' + shortAddress() + ' ↵'}
+          accessibilityLabel={label()}
+          tone="primary"
+          onPress={open}
+        />
+      </If>
+    ),
+    status: () => (
+      <If when={!snapshot() && !!ask.delivery}>
+        <If when={!!error() || (!!tableSelection() && !range())}>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            {error() || tr('Select cells to ask about their values.')}
+          </Text>
+        </If>
+        <If when={accepted() && !!ask.delivery?.viewChat}>
+          <ActionButton
+            label={tr('View conversation')}
+            onPress={() => ask.delivery?.viewChat?.()}
+          />
+        </If>
+      </If>
+    ),
+    overlay: () => (
+      <>
+        <If when={platform.idiom !== 'terminal' && !!point() && !!range() && canOpen()}>
+          <View tooltip={textTooltip(label)} style={{ position: 'absolute', ...anchor(82, 34) }}>
+            <ActionButton
+              label={tr('Ask')}
+              accessibilityLabel={label()}
+              icon="conversation"
+              tone="primary"
+              onPress={open}
+            />
+          </View>
+        </If>
+        <If when={snapshot() !== null}>
+          <View
+            onLayout={({ bounds }) => panelHeight.set(bounds.size.height)}
+            style={{
+              ...floatingStyle(),
+              position: 'absolute',
+              ...anchor(panelWidth(), panelHeight()),
+              width: panelWidth(),
+              maxHeight: height(),
+              padding: 8,
+            }}
+          >
+            <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
+              <WorkbookEditor
+                snapshot={snapshot()!}
+                question={q}
+                source={ask.source}
+                mode={mode}
+                error={error}
+                submit={submit}
+                cancel={cancel}
+              />
+            </Scroll>
+          </View>
+        </If>
+      </>
+    ),
+  };
+}
+
+function WorkbookEditor(props: {
+  snapshot: Snapshot;
+  source: string;
+  question: WorkbookQuestion;
+  mode: () => SelectionAskMode;
+  error: () => string;
+  submit(s: Snapshot, action: 'insert' | 'send'): void;
+  cancel(): void;
+}) {
+  const s = props.snapshot;
+  const q = props.question;
+  const expanded = signal(false);
+  const focused = signal(false);
+  const disabled = () => props.mode() === 'unavailable' || !!q.pending();
+  const notice = () => {
+    if (props.error()) return props.error();
+    switch (props.mode()) {
+      case 'unavailable':
+        return tr('Conversation unavailable.');
+      case 'needsModel':
+        return tr('Choose a model before sending.');
+      case 'draft':
+        return tr('Review the combined draft before sending.');
+      default:
+        return '';
+    }
+  };
+  let focusedOnce = false;
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('escape', () => props.cancel(), { when: 'always' }));
+  });
+  return (
+    <View
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+      style={{ gap: 6 }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+        <Text
+          style={{
+            ...captionTextStyle,
+            color: C.accentText,
+            flex: 1,
+            numberOfLines: 2,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {[tr('Quoted'), s.range.address, s.sheet, props.source].join(' · ')}
+        </Text>
+        <ActionButton
+          tone="quiet"
+          label={expanded() ? tr('Hide excerpt') : tr('Show excerpt')}
+          onPress={() => expanded.set(!expanded())}
+        />
+      </View>
+      <If when={expanded()}>
+        <Scroll style={{ maxHeight: 110, backgroundColor: C.surface }}>
+          <Text style={{ ...captionTextStyle, color: C.text }}>{s.quote.text}</Text>
+        </Scroll>
+      </If>
+      <If when={s.truncated}>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          {tr('Some cells may be shortened.')}
+        </Text>
+      </If>
+      <Input
+        ref={(node: InputRef | null) => {
+          if (node && !focusedOnce) {
+            focusedOnce = true;
+            focused.set(true);
+            node.focus();
+          }
+        }}
+        multiline
+        submitBehavior="newline"
+        value={q.text()}
+        onChange={({ value }) => q.text.set(value)}
+        placeholder={tr('Ask about these cells…')}
+        accessibilityLabel={tr('Ask about these cells…')}
+        style={{
+          ...bodyTextStyle,
+          minHeight: 56,
+          maxHeight: 116,
+          padding: 6,
+          borderRadius: radius(6),
+          borderWidth: lineWidth(),
+          borderColor: C.line,
+          backgroundColor: C.card,
+          color: C.text,
+        }}
+      />
+      <If when={!!notice()}>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>{notice()}</Text>
+      </If>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, justifyContent: 'flex-end' }}>
+        <ActionButton tone="quiet" label={tr('Cancel')} onPress={props.cancel} />
+        <ActionButton
+          label={props.mode() === 'roomDraft' ? tr('Add to Room draft') : tr('Add to draft')}
+          disabled={disabled()}
+          onPress={() => props.submit(s, 'insert')}
+        />
+        <If when={props.mode() === 'send'}>
+          <ActionButton
+            tone="primary"
+            label={tr('Send')}
+            disabled={disabled() || !q.text().trim()}
+            onPress={() => props.submit(s, 'send')}
+          />
+        </If>
+      </View>
+    </View>
+  );
+}

@@ -132,6 +132,11 @@ import {
   SpreadsheetView,
 } from './viewers/SpreadsheetView';
 import {
+  createWorkbookQuestion,
+  WorkbookQuestionGuard,
+  type WorkbookDelivery,
+} from './viewers/WorkbookAsk';
+import {
   isAttachmentFilePath,
   isExternalFilePath,
   isWorkspacePath,
@@ -171,6 +176,7 @@ export type CurrentFileModel = {
   target: WorkspaceFileTarget;
   readOnly: boolean;
   externalPath?: string;
+  workbookQuestion?: ReturnType<typeof createWorkbookQuestion>;
   anchor(): WorkspaceFileAnchor | undefined;
   setAnchor(anchor?: WorkspaceFileAnchor): void;
   state(): FileState;
@@ -597,6 +603,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     target,
     readOnly,
     externalPath,
+    workbookQuestion: isSpreadsheet ? createWorkbookQuestion() : undefined,
     anchor,
     reveal: localDesktop
       ? () => host.revealWorkspaceFile(target.sessionId, target.path as DiskFileReadPath)
@@ -692,6 +699,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
 }
 
 export function CurrentFile(props: {
+  selectionAsk?: WorkbookDelivery;
   model: CurrentFileModel;
   openImageViewer: OpenImageViewer;
   navigation?: FileCodeNavigation;
@@ -699,6 +707,7 @@ export function CurrentFile(props: {
   onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
+  const question = model.workbookQuestion;
   const view = () => model.buffer()?.view ?? captured(model.state());
   const textCapture = computed(
     () => {
@@ -897,6 +906,7 @@ export function CurrentFile(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      {question ? <WorkbookQuestionGuard question={question} /> : undefined}
       <If when={nonTextTopBar()}>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
@@ -1060,6 +1070,14 @@ export function CurrentFile(props: {
                 </If>
                 <CapturedFileStatus model={model} />
                 <SpreadsheetView
+                  ask={{
+                    question: question ?? createWorkbookQuestion(),
+                    delivery: props.selectionAsk,
+                    source:
+                      (model.target.title.split(/[\\/]/).pop() || tr('File')) +
+                      (isAttachmentFilePath(model.target.path) ? ' · ' + tr('Attachment') : ''),
+                    current: () => model.state().kind === 'spreadsheet' && !model.stale(),
+                  }}
                   initial={() => (value() as SpreadsheetReadyFile).preview}
                   loadPage={(request) =>
                     model.loadSpreadsheetPage
@@ -1093,7 +1111,7 @@ export function CurrentFile(props: {
                         }}
                       >
                         <If when={askEnabled()}>
-                          <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                          <AskFileAction fileLabel hasSelection={false} onPress={askWholeFile} />
                         </If>
                         <RevealFile model={model} />
                         <OpenExternalFile model={model} />
@@ -1259,7 +1277,7 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
   );
 }
 
-function AskFileAction(props: { hasSelection: boolean; onPress(): void }) {
+function AskFileAction(props: { fileLabel?: boolean; hasSelection: boolean; onPress(): void }) {
   const tooltipText = () =>
     props.hasSelection ? tr('Ask about selection') : tr('Ask about this file');
   return (
@@ -1278,7 +1296,9 @@ function AskFileAction(props: { hasSelection: boolean; onPress(): void }) {
       focusStyle={controlFocusStyle()}
     >
       <Icon name="snippet" size={14} color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Ask')}</Text>
+      <Text style={{ ...captionTextStyle, color: C.text }}>
+        {props.fileLabel ? tr('Ask about this file') : tr('Ask')}
+      </Text>
     </Button>
   );
 }

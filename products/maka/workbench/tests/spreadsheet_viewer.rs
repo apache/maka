@@ -73,6 +73,129 @@ fn start_spreadsheet_viewer_app(idiom: Idiom) -> nsh_testing::Headless {
 }
 
 #[test]
+fn workbook_selection_captures_cells_before_focus_moves_and_requires_explicit_delivery() {
+    let mut app = start_spreadsheet_viewer_app(Idiom::Desktop);
+    let timeout = Duration::from_secs(2);
+    app.wait_for("text:APAC").unwrap();
+    app.press("role:button[Ask about this file]").unwrap();
+    app.wait_for("text:file quarterly.xlsx").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("shift+right").unwrap();
+    app.press_key("shift+down").unwrap();
+    app.press("text:Ask A2:B3 ↵").unwrap();
+    app.wait_for("text:Quoted · A2:B3 · Sales · quarterly.xlsx")
+        .unwrap();
+    app.type_text("label:Ask about these cells…", "Compare")
+        .unwrap();
+    app.press("text:2026-01-15").unwrap();
+    app.wait_for("text:Quoted · A2:B3 · Sales · quarterly.xlsx")
+        .unwrap();
+    app.press("role:button[Toggle rejection]").unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("text:Could not submit this question. Check the conversation and try again.")
+        .unwrap();
+    app.wait_for("text:Compare").unwrap();
+    app.press("role:button[Toggle rejection]").unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for(r#"text:send Compare quarterly.xlsx · Sales · A2:B3 · Preview values / 2 ["APAC","128500"] / 3 ["EMEA","94200"]"#).unwrap();
+    app.wait_for_gone("role:button[Show excerpt]", timeout)
+        .unwrap();
+}
+
+#[test]
+fn fullscreen_workbook_draft_keeps_the_quote_above_a_focused_usable_composer() {
+    for (minimized, prefix) in [(false, ""), (true, "Check")] {
+        let mut app = start_spreadsheet_viewer_app(Idiom::Desktop);
+        app.wait_for("text:APAC").unwrap();
+        app.press("role:button[Enter fullscreen]").unwrap();
+        if minimized {
+            app.press("role:button[Collapse conversation]").unwrap();
+        }
+        app.press("text:APAC").unwrap();
+        app.press_key("shift+right").unwrap();
+        app.press_key("shift+down").unwrap();
+        app.press("text:Ask A2:B3 ↵").unwrap();
+        app.wait_for("role:button[Add to draft]").unwrap();
+        if !prefix.is_empty() {
+            app.type_text("label:Ask about these cells…", prefix)
+                .unwrap();
+        }
+        app.press("role:button[Add to draft]").unwrap();
+        app.wait_for("role:button[Remove quote]").unwrap();
+        let layout = |selector| {
+            let view = app.screen().layout(selector).unwrap().unwrap();
+            assert!(!view.hidden && !view.clipped, "{selector}: {view:?}");
+            view.bounds
+        };
+        let quote = layout("role:button[Remove quote]");
+        let input = layout("label:Message composer");
+        let send = layout("role:button[Send message]");
+        assert!(input.size.width > px(0.) && input.top() >= quote.bottom());
+        assert!(
+            send.left() >= input.right()
+                && (input.top()..=input.bottom()).contains(&send.center().y)
+        );
+        app.press_key("x").unwrap();
+        app.press("role:button[Send message]").unwrap();
+        app.wait_for(&format!(
+            "text:sent {prefix}x A2:B3 · Sales · quarterly.xlsx"
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn workbook_keyboard_ask_preserves_text_until_discard_and_room_only_inserts() {
+    let mut app = start_spreadsheet_viewer_app(Idiom::Desktop);
+    let timeout = Duration::from_secs(2);
+    app.wait_for("text:APAC").unwrap();
+    app.press("role:button[Room mode]").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Add to Room draft]").unwrap();
+    app.wait_for_gone("role:button[Send]", timeout).unwrap();
+    app.type_text("label:Ask about these cells…", "Explain")
+        .unwrap();
+    app.press("role:button[Summary]").unwrap();
+    app.wait_for("text:Discard the unsent question?").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.wait_for("text:Explain").unwrap();
+    app.press("role:button[Add to Room draft]").unwrap();
+    app.wait_for(
+        r#"text:insert Explain quarterly.xlsx · Sales · A2 · Preview values / 2 ["APAC"]"#,
+    )
+    .unwrap();
+    app.press("role:button[Summary]").unwrap();
+    app.wait_for("text:Grand Total").unwrap();
+    app.wait_for_gone("role:button[Add to Room draft]", timeout)
+        .unwrap();
+}
+
+#[test]
+fn paged_workbook_ask_shows_preview_warning_and_escape_confirms_unsent_text() {
+    let mut app = start_spreadsheet_viewer_app(Idiom::Desktop);
+    app.wait_for("text:APAC").unwrap();
+    app.press("role:button[Open Truncated Paged]").unwrap();
+    app.wait_for("text:row_1").unwrap();
+    app.wheel("text:row_1", Point::new(px(0.0), px(28.0 * 600.0)))
+        .unwrap();
+    app.wait_for("text:row_605").unwrap();
+    app.press("text:row_605").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Some cells may be shortened.").unwrap();
+    app.press("role:button[Show excerpt]").unwrap();
+    app.wait_for(r#"text:/605 \["row_605"\]/"#).unwrap();
+    app.type_text("label:Ask about these cells…", "Explain")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("text:Discard the unsent question?").unwrap();
+    app.press("role:button[Discard]").unwrap();
+    app.wait_for_gone("role:button[Add to draft]", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for("text:idle").unwrap();
+}
+
+#[test]
 fn spreadsheet_multisheet_switching_empty_sheet_truncation_and_error_states() {
     let mut app = start_spreadsheet_viewer_app(Idiom::Desktop);
     let gone_timeout = Duration::from_secs(5);

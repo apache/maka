@@ -52,6 +52,7 @@ import {
   textTooltip,
 } from '../ui';
 import { dataTableStyles } from './CsvTableView';
+import { createWorkbookAsk, type WorkbookAsk } from './WorkbookAsk';
 import {
   computeShortPageFollowUpOffset,
   computeSpreadsheetFetchOffset,
@@ -122,6 +123,7 @@ export function SpreadsheetView(props: {
   onRefresh: () => void;
   onOpenInDefaultApp?: () => void;
   actions?: JSX.Element;
+  ask: WorkbookAsk;
 }) {
   const terminal = platform.idiom === 'terminal';
   const active = signal<SpreadsheetPreviewReady>(untracked(props.initial));
@@ -167,6 +169,13 @@ export function SpreadsheetView(props: {
     }
   };
   rememberPage(untracked(props.initial));
+  const ask = createWorkbookAsk({
+    ask: props.ask,
+    active,
+    pages: () => pageCache.values(),
+    loading: () => loadingKind() !== 'none',
+    failed: () => !!pageError(),
+  });
 
   cleanup(() => {
     mounted = false;
@@ -298,7 +307,10 @@ export function SpreadsheetView(props: {
   const selectSheet = (sheet: string) => {
     const current = active();
     if (sheet === current.activeSheet && pendingSheet() === null) return;
-    fetchPage(sheet, 0, 'sheet', current.version);
+    ask.leave(() => {
+      lastVisibleRange = null;
+      fetchPage(sheet, 0, 'sheet', current.version);
+    });
   };
 
   const handleVisibleRowsChange = (range: DataTableRange) => {
@@ -524,10 +536,12 @@ export function SpreadsheetView(props: {
               </View>
             </Scroll>
           </If>
+          {ask.toolbar()}
           <If when={props.actions !== undefined}>{props.actions}</If>
         </View>
       </If>
 
+      {ask.status()}
       <If when={Boolean(pageError())}>
         <InlineCallout
           tone="danger"
@@ -596,37 +610,62 @@ export function SpreadsheetView(props: {
           </View>
         }
       >
-        <Each of={[active().activeSheet]} key={(sheetName) => sheetName}>
-          {() => (
-            <DataTable
-              columns={columns()}
-              data={active().rows}
-              dataStart={active().rowOffset}
-              rowCount={active().totalRows}
-              onVisibleRowsChange={({ range }) => handleVisibleRowsChange(range)}
-              rowHeight={terminal ? undefined : 28}
-              headerHeight={terminal ? undefined : 30}
-              fontSize={fontSizes.secondary}
-              stripe={!terminal}
-              rowHeader
-              rowSelectable
-              columnSelectable
-              cellSelectable
-              cellRangeSelectable
-              resizableColumns
-              movableColumns
-              loopSelection={false}
-              accessibilityLabel={tr('Spreadsheet table')}
-              styles={dataTableStyles()}
-              style={{ flex: 1, minHeight: 0 }}
-              empty={
-                <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No data rows')}</Text>
-                </View>
-              }
-            />
-          )}
-        </Each>
+        <View
+          style={{ flex: 1, minHeight: 0 }}
+          onLayout={({ bounds }) => ask.resize(bounds.size.width, bounds.size.height)}
+        >
+          <View
+            style={{ flex: 1, minHeight: 0 }}
+            onWheel={ask.dock}
+            onMouseUp={(event) => {
+              if (event.button === 'left') ask.release(event.position);
+            }}
+          >
+            <Each of={[sheetKey(active().version, active().activeSheet)]} key={(key) => key}>
+              {() => (
+                <DataTable
+                  ref={ask.bind}
+                  cellClasses={ask.classes()}
+                  onColumnMove={({ order }) => ask.move(order)}
+                  onColumnResize={ask.dock}
+                  onSelectionChange={({ selection }) => ask.select(selection)}
+                  onRowActivate={ask.open}
+                  columns={columns()}
+                  data={active().rows}
+                  dataStart={active().rowOffset}
+                  rowCount={active().totalRows}
+                  onVisibleRowsChange={({ range }) => {
+                    ask.dock();
+                    handleVisibleRowsChange(range);
+                  }}
+                  rowHeight={terminal ? undefined : 28}
+                  headerHeight={terminal ? undefined : 30}
+                  fontSize={fontSizes.secondary}
+                  stripe={!terminal}
+                  rowHeader
+                  rowSelectable
+                  columnSelectable
+                  cellSelectable
+                  cellRangeSelectable
+                  resizableColumns
+                  movableColumns
+                  loopSelection={false}
+                  accessibilityLabel={tr('Spreadsheet table')}
+                  styles={dataTableStyles()}
+                  style={{ flex: 1, minHeight: 0 }}
+                  empty={
+                    <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('No data rows')}
+                      </Text>
+                    </View>
+                  }
+                />
+              )}
+            </Each>
+          </View>
+          {ask.overlay()}
+        </View>
       </If>
 
       <View

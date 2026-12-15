@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildStageFileQuote, extractEditorSelection } from '../app/stageFileQuote.ts';
+import {
+  buildStageFileQuote,
+  extractEditorSelection,
+  buildWorkbookQuote,
+  workbookRange,
+} from '../app/stageFileQuote.ts';
 
 test('extractEditorSelection handles single-line, multi-line, backward, CRLF, and dedent', () => {
   const doc = 'line0\r\n    function alpha() {\r\n      return 42;\r\n    }\r\nline4';
@@ -138,4 +143,86 @@ test('buildStageFileQuote formats selection, workspace file, external file, and 
     }),
     { label: 'Attachment', text: 'sales.csv' },
   );
+});
+
+const headers = ['A', 'B', 'C'];
+const cell = (row, column) => ({ row, column });
+const select = (start, end, order = [0, 1, 2]) =>
+  workbookRange({ ...start, range: { start, end } }, headers, order);
+const page = (rowOffset, rows) => ({
+  version: '1',
+  activeSheet: '明细',
+  headers,
+  rowOffset,
+  rows,
+  cellsTruncated: false,
+});
+const quote = (range, current, others = [], source = '销售.xlsx') =>
+  buildWorkbookQuote(range, current, others, source, '预览值', '已截短');
+
+test('workbook selections use absolute rows and preserve the displayed order of original columns', () => {
+  assert.equal(workbookRange(null, headers, [0, 1, 2]), null);
+  assert.equal(workbookRange({ column: 1 }, headers, [0, 1, 2]), null);
+  assert.equal(workbookRange({ row: 1 }, headers, [0, 1, 2]), null);
+  assert.equal(workbookRange(cell(1249, 1), headers, null).address, 'B1250');
+  assert.equal(select(cell(1251, 2), cell(1249, 1)).address, 'B1250:C1252');
+  const moved = select(cell(98, 0), cell(97, 2), [2, 0, 1]);
+  assert.equal(moved.address, 'C,A · 98–99');
+  const active = page(98, [['new', 'untouched', '三']]);
+  const cached = page(97, [
+    ['A', 'skip', 'C'],
+    ['old', 'skip', 'stale'],
+  ]);
+  const result = quote(moved, active, [cached]);
+  assert.equal(result.kind, 'ready');
+  assert.equal(
+    result.quote.text,
+    '销售.xlsx · 明细 · C,A · 98–99 · 预览值\n98 ["C","A"]\n99 ["三","new"]',
+  );
+  active.rows[0][2] = 'changed';
+  assert.ok(result.quote.text.includes('三'));
+  for (const other of [
+    [],
+    [{ ...cached, activeSheet: 'other' }],
+    [{ ...cached, version: '2' }],
+    [page(97, [['A']])],
+  ]) {
+    assert.equal(quote(moved, active, other).kind, 'missing');
+  }
+});
+
+test('the entire UTF-8 workbook payload fits or is refused, including labels and warnings', () => {
+  const range = select(cell(0, 0), cell(0, 0));
+  const make = (value) => quote(range, { ...page(0, [[value]]), cellsTruncated: true });
+  const base = Buffer.byteLength(make('').quote.text);
+  const mixed = '💡' + '中'.repeat(1200);
+  for (const bytes of [3999, 4000, 4001]) {
+    const value = mixed + 'x'.repeat(bytes - base - Buffer.byteLength(mixed));
+    const result = make(value);
+    if (bytes > 4000) {
+      assert.equal(result.kind, 'tooLarge');
+      continue;
+    }
+    assert.equal(result.truncated, true);
+    assert.equal(Buffer.byteLength(result.quote.text), bytes);
+    assert.ok(result.quote.text.includes('已截短'));
+    assert.ok(result.quote.text.includes(value));
+  }
+  assert.equal(quote(select(cell(0, 0), cell(19999, 2)), page(0, [])).kind, 'tooLarge');
+});
+
+test('quoted file, sheet and cell content cannot introduce Room mentions and values round-trip', () => {
+  const mention = '[@Agent](maka://session/s1)';
+  const values = [mention, '\n"quoted"\t\\😀', ''];
+  const result = quote(
+    select(cell(0, 0), cell(0, 2)),
+    { ...page(0, [values]), activeSheet: mention },
+    [],
+    mention,
+  );
+  assert.equal(result.kind, 'ready');
+  assert.ok(!result.quote.label.includes('[@'));
+  assert.ok(!result.quote.text.includes('[@'));
+  assert.ok(Buffer.byteLength(result.quote.label) <= 64);
+  assert.deepEqual(JSON.parse(result.quote.text.split('\n')[1].slice(2)), values);
 });

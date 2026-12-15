@@ -17,11 +17,13 @@
  * under the License.
  */
 
-import { mount, signal, Text, View } from 'nsh';
-import { formatMessage } from '../../../../../packages/plugin-sdk/src/index.js';
+import { mount, signal, Text, View, type JSX } from 'nsh';
+import type { ComposerSession } from '../../../../../packages/plugin-sdk/src/composer-view.js';
+import { formatMessage, type QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import { createCurrentFile, CurrentFile, type CurrentFileModel } from '../../app/CurrentFile';
 import type { Host } from '../../app/host';
 import { registerWorkbenchLocaleRuntime } from '../../app/locale';
+import { StageFloatingComposer } from '../../app/StageFloatingComposer';
 import type {
   SpreadsheetPageRequest,
   SpreadsheetPreviewOutput,
@@ -236,6 +238,26 @@ mount(() => {
   });
 
   const active = signal<CurrentFileModel>(multi.model);
+  const receipt = signal('idle');
+  const room = signal(false);
+  const reject = signal(false);
+  const fullscreen = signal(false);
+  let focusStageDraft: (() => void) | null = null;
+  const quotes = signal<QuoteRef[]>([]);
+  const draft = signal('');
+  const session = {
+    draft,
+    changeDraft: (text: string) => draft.set(text),
+    quotes,
+    editable: () => true,
+    run: () => null,
+    sendBlock: () => null,
+    attachments: { files: () => [] },
+    askSideWithQuotes: () => {},
+    submit: ({ text }: { text: string }) => {
+      receipt.set(['sent', text, ...quotes().map((quote) => quote.label)].join(' '));
+    },
+  } as unknown as ComposerSession<JSX.Element>;
 
   return (
     <View style={{ flex: 1, minHeight: 0, padding: 8, gap: 8 }}>
@@ -281,11 +303,71 @@ mount(() => {
         </View>
         <Text>{`opened:${openCount()} refreshed:${refreshCount()}`}</Text>
       </View>
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View role="button" accessibilityLabel="Room mode" onPress={() => room.set(true)}>
+          <Text>Room</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Toggle rejection"
+          onPress={() => reject.set(!reject())}
+        >
+          <Text>Reject</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Enter fullscreen"
+          onPress={() => fullscreen.set(true)}
+        >
+          <Text>Fullscreen</Text>
+        </View>
+        <Text>{receipt()}</Text>
+      </View>
       <View style={{ flex: 1, minHeight: 0 }}>
         <Each of={[active()]} key={(m) => m}>
-          {(model) => <CurrentFile model={model()} openImageViewer={() => {}} />}
+          {(model) => (
+            <CurrentFile
+              model={model()}
+              openImageViewer={() => {}}
+              onAsk={(quote) => {
+                receipt.set('file ' + quote.text);
+                return true;
+              }}
+              selectionAsk={{
+                mode: () => (room() ? 'roomDraft' : 'send'),
+                deliver: (quote, text, action) => {
+                  if (reject()) return false;
+                  if (fullscreen() && action === 'insert') {
+                    quotes.set([...quotes(), quote]);
+                    draft.set(text);
+                    focusStageDraft?.();
+                    return true;
+                  }
+                  receipt.set([action, text, quote.text].join(' ').replaceAll('\n', ' / '));
+                  return true;
+                },
+              }}
+            />
+          )}
         </Each>
       </View>
+      <If when={fullscreen()}>
+        <View
+          style={{ position: 'absolute', left: 24, right: 24, bottom: 16, alignItems: 'center' }}
+        >
+          <StageFloatingComposer
+            hidden={active().workbookQuestion?.editing()}
+            attachFocus={(focus) => {
+              focusStageDraft = focus;
+            }}
+            title={() => 'Workbook review'}
+            session={() => session}
+            stop={() => {}}
+            exitFullscreen={() => fullscreen.set(false)}
+            transcript={() => null}
+          />
+        </View>
+      </If>
     </View>
   );
 });

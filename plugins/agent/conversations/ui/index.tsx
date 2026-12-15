@@ -78,6 +78,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     ],
     sideViewing: (id) => sides().some((pane) => pane.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
+    selectionAskMode: (sessionId) =>
+      owner(sessionId)?.selectionAskMode() ??
+      (rooms().some((room) => room.id === sessionId) ? 'roomDraft' : 'unavailable'),
     prompt: (sessionId, action) => {
       if (sessionId) {
         const exactPane = [views, ...sides()].find((pane) => pane.sessionId() === sessionId);
@@ -272,6 +275,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               host={host}
               runtime={runtime}
               input={input}
+              sideAskMode={window.selectionAskMode}
               deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
               renderAgentSide={(side) => (
                 <AgentSide

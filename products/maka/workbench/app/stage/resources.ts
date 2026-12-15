@@ -42,6 +42,7 @@ import type {
   WorkspacePath,
 } from '../../../../../packages/plugin-sdk/src/index.js';
 import type {
+  SelectionAskMode,
   WorkspaceAttachmentPreview,
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
@@ -165,6 +166,7 @@ export function createResources(
       },
     ): boolean;
     canPrompt?(): boolean;
+    selectionAskMode?(id: string): SelectionAskMode;
     report(reason: unknown): void;
   },
 ) {
@@ -263,7 +265,9 @@ export function createResources(
       fullscreen.set(false);
       openSections.set([]);
       const drafts = tabs().filter(
-        (tab) => tab.kind === 'file' && (tab.model.dirty() || tab.model.saving()),
+        (tab) =>
+          tab.kind === 'file' &&
+          (tab.model.dirty() || tab.model.saving() || !!tab.model.workbookQuestion?.text()),
       );
       for (const tab of tabs()) {
         if (tab.kind === 'file' && drafts.includes(tab)) {
@@ -964,6 +968,11 @@ export function createResources(
     if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const tab = tabs().find((tab) => tab.instance === target.instance);
     if (!tab) return;
+    if (tab.kind === 'file' && tab.model.workbookQuestion?.text()) {
+      active.set(tab.instance);
+      tab.model.workbookQuestion.leave(() => void closeTab(target));
+      return;
+    }
     if (tab.kind === 'file' && (tab.model.dirty() || tab.model.saving())) {
       const saved = await tab.model.save();
       if (!tabs().includes(tab)) return;
@@ -1586,6 +1595,19 @@ export function createResources(
     goForward,
     reviewStore,
     canPrompt,
+    selectionAskMode(id: string, tab: number): SelectionAskMode {
+      if (
+        !alive ||
+        !shown() ||
+        options.blocked() ||
+        !canPrompt() ||
+        session() !== id ||
+        activeTab()?.instance !== tab ||
+        !admits(id)
+      )
+        return 'unavailable';
+      return options.selectionAskMode?.(id) ?? 'draft';
+    },
     deliverPrompt,
     navigateToLocation,
     jumpToNote,

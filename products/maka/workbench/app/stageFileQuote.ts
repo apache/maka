@@ -18,6 +18,8 @@
  */
 
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type { DataTableSelection } from 'nsh/base';
+import type { SpreadsheetPreviewReady } from './viewers/SpreadsheetView';
 
 export type StageTextPosition = {
   readonly line: number;
@@ -135,5 +137,120 @@ export function buildStageFileQuote(options: {
   return {
     label,
     text: fileRef,
+  };
+}
+
+export type WorkbookRange = {
+  firstRow: number;
+  lastRow: number;
+  columns: number[];
+  address: string;
+};
+
+export function workbookRange(
+  selection: DataTableSelection | null,
+  headers: readonly string[],
+  order: readonly number[] | null,
+): WorkbookRange | null {
+  if (selection?.row == null || selection.column == null) return null;
+  const { row, column, range } = selection;
+  const start = range?.start ?? { row, column };
+  const end = range?.end ?? start;
+  const firstRow = Math.min(start.row, end.row);
+  const lastRow = Math.max(start.row, end.row);
+  const a = order ? order.indexOf(start.column) : start.column;
+  const b = order ? order.indexOf(end.column) : end.column;
+  const left = Math.min(a, b);
+  const right = Math.max(a, b);
+  if (left < 0 || right >= headers.length) return null;
+  const columns = order
+    ? order.slice(left, right + 1)
+    : Array.from({ length: right - left + 1 }, (_, i) => left + i);
+  const contiguous = columns.every((c, i) => c === columns[0] + i);
+  const first = headers[columns[0]] + (firstRow + 1);
+  const last = headers[columns[columns.length - 1]] + (lastRow + 1);
+  const rows = firstRow === lastRow ? String(firstRow + 1) : `${firstRow + 1}–${lastRow + 1}`;
+  const address = contiguous
+    ? first === last
+      ? first
+      : `${first}:${last}`
+    : `${columns.map((c) => headers[c]).join(',')} · ${rows}`;
+  return { firstRow, lastRow, columns, address };
+}
+
+type WorkbookQuoteResult =
+  | { kind: 'ready'; quote: QuoteRef; truncated: boolean }
+  | { kind: 'missing' | 'tooLarge' };
+
+function workbookString(value: string): string {
+  return JSON.stringify(value).replaceAll('[', '\\u005b');
+}
+
+export function buildWorkbookQuote(
+  range: WorkbookRange,
+  active: SpreadsheetPreviewReady,
+  cached: Iterable<SpreadsheetPreviewReady>,
+  source: string,
+  previewLabel: string,
+  truncatedLabel: string,
+): WorkbookQuoteResult {
+  const { firstRow, lastRow, columns, address } = range;
+  const height = lastRow - firstRow + 1;
+  const tooLarge = { kind: 'tooLarge' } as const;
+  if (height * (3 * columns.length + 4) > MAX_QUOTE_UTF8_BYTES) return tooLarge;
+  const pages = [active];
+  for (const page of cached) {
+    if (
+      page !== active &&
+      page.version === active.version &&
+      page.activeSheet === active.activeSheet
+    )
+      pages.push(page);
+  }
+  const encoder = new TextEncoder();
+  const file = workbookString(source).slice(1, -1);
+  const sheet = workbookString(active.activeSheet).slice(1, -1);
+  const header = [file, sheet, address, previewLabel].join(' · ');
+  let remaining = MAX_QUOTE_UTF8_BYTES - encoder.encode(header).length;
+  let truncated = false;
+  const lines = [header];
+  for (let r = firstRow; r <= lastRow; r++) {
+    const page = pages.find((p) => r >= p.rowOffset && r < p.rowOffset + p.rows.length);
+    if (!page) return { kind: 'missing' };
+    const row = page.rows[r - page.rowOffset];
+    if (page.cellsTruncated && !truncated) {
+      truncated = true;
+      const warning = ' · ' + truncatedLabel;
+      lines[0] += warning;
+      remaining -= encoder.encode(warning).length;
+    }
+    const prefix = `${r + 1} [`;
+    remaining -= prefix.length + columns.length + 1;
+    const values: string[] = [];
+    for (const c of columns) {
+      const value = row[c];
+      if (value === undefined) return { kind: 'missing' };
+      if (value.length + 2 > remaining) return tooLarge;
+      const encoded = workbookString(value);
+      remaining -= encoder.encode(encoded).length;
+      if (remaining < 0) return tooLarge;
+      values.push(encoded);
+    }
+    lines.push(prefix + values.join(',') + ']');
+  }
+  const label = [address, sheet, file].join(' · ');
+  const compact = `${firstRow + 1}–${lastRow + 1} × ${columns.length}`;
+  return {
+    kind: 'ready',
+    truncated,
+    quote: {
+      label:
+        encoder.encode(label).length <= 64
+          ? label
+          : encoder.encode(address).length <= 64
+            ? address
+            : compact,
+      text: lines.join('\n'),
+    },
   };
 }

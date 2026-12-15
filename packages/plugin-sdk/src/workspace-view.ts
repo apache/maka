@@ -89,6 +89,7 @@ export interface WorkspaceActions {
 export interface WorkspaceViewHandle extends WorkspaceActions {
   shown(): boolean;
   fullscreen?(): boolean;
+  editingSelection?(): boolean;
   setFullscreen?(value: boolean): void;
   hide(): void;
   close(): void;
@@ -97,7 +98,10 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
   activeContext?(sessionId?: string): StageActiveContext | null;
 }
 
+export type SelectionAskMode = 'send' | 'draft' | 'roomDraft' | 'needsModel' | 'unavailable';
+
 export interface WorkspaceViewInput {
+  selectionAskMode?(sessionId: string): SelectionAskMode;
   /** Mounted conversation identities; each resource request carries its own source. */
   sessions(): readonly string[];
   blocked(): boolean;

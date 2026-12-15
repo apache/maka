@@ -76,7 +76,10 @@ import {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { StageFloatingComposer } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { ComposerUsageLimits } from '../../../../products/maka/workbench/app/ComposerUsageLimits';
-import type { WorkspacePullRequestTarget } from '../../../../packages/plugin-sdk/src/workspace-view.js';
+import type {
+  SelectionAskMode,
+  WorkspacePullRequestTarget,
+} from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import {
   backendName,
   nativeModelSelection,
@@ -395,6 +398,7 @@ export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
+  selectionAskMode?(id: string): SelectionAskMode;
   command(id: string): void;
   prompt?(
     sessionId: string,
@@ -774,6 +778,7 @@ export function createConversationUi(
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
   let editor: ComposerFocusHandle | undefined;
+  let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
     return owner && owner.sessionId === selected()
@@ -3625,6 +3630,10 @@ export function createConversationUi(
     floatingComposer: () =>
       selected() === null ? null : (
         <StageFloatingComposer
+          hidden={workspace()?.editingSelection?.()}
+          attachFocus={(focus) => {
+            focusStageDraft = focus;
+          }}
           title={() => handle()?.title() ?? tr('New conversation')}
           session={composerSession}
           stop={() => stopAction()()}
@@ -3778,6 +3787,18 @@ export function createConversationUi(
     visible: computerVisible,
     report: (reason) => console.warn('Computer Stage:', reason),
   });
+  const selectionAskMode = (): SelectionAskMode => {
+    const owner = handle();
+    if (!owner || owner.sessionId !== selected() || !owner.editable()) return 'unavailable';
+    if (owner.modelDetails().kind !== 'ready') return 'needsModel';
+    return owner.connected() &&
+      !owner.sendBlock() &&
+      !owner.draft() &&
+      !owner.quotes().length &&
+      !owner.attachments.files().length
+      ? 'send'
+      : 'draft';
+  };
   const deliverPrompt = (input: {
     text?: string;
     quotes?: QuoteRef[];
@@ -3807,7 +3828,8 @@ export function createConversationUi(
           prev.length === 0 || prev.endsWith('\n\n') ? '' : prev.endsWith('\n') ? '\n' : '\n\n';
         owner.changeDraft(prev + sep + text);
       }
-      owner.focus();
+      if (resources.fullscreen() && focusStageDraft) focusStageDraft();
+      else owner.focus();
       return true;
     }
     if (!owner.connected()) return false;
@@ -3845,6 +3867,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
     command: invokeOwn,
@@ -3879,6 +3902,7 @@ export function createConversationUi(
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
           },
+          selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
           get docked() {

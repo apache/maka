@@ -49,6 +49,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
     canPrompt: () => input()?.prompt !== undefined,
+    selectionAskMode: (id) => input()?.selectionAskMode?.(id) ?? 'draft',
     prompt: (sessionId, action) => input()?.prompt?.(sessionId, action) ?? false,
     report: (reason) => input()?.report(reason),
   });
@@ -56,6 +57,10 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,
+    editingSelection() {
+      const tab = resources.activeTab();
+      return tab?.kind === 'file' && !!tab.model.workbookQuestion?.editing();
+    },
     setFullscreen: resources.setFullscreen,
     hide: resources.hide,
     close() {
