@@ -36,21 +36,6 @@ inputs:
   save_v8_cache:
     description: Whether to save the V8 build cache after building.
     default: "true"
-  csc_link:
-    description: Optional macOS signing certificate bundle.
-    default: ""
-  csc_key_password:
-    description: Optional macOS signing certificate password.
-    default: ""
-  apple_api_key:
-    description: Optional App Store Connect API key content.
-    default: ""
-  apple_api_key_id:
-    description: Optional App Store Connect API key ID.
-    default: ""
-  apple_api_issuer:
-    description: Optional App Store Connect API issuer ID.
-    default: ""
 
 runs:
   using: composite
@@ -112,54 +97,6 @@ runs:
         Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\target"
         Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
         "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-    - name: Import macOS signing certificate and notarization key
-      if: runner.os == 'macOS'
-      shell: bash
-      env:
-        CSC_LINK: ${{ inputs.csc_link }}
-        CSC_KEY_PASSWORD: ${{ inputs.csc_key_password }}
-        APPLE_API_KEY_CONTENT: ${{ inputs.apple_api_key }}
-        APPLE_API_KEY_ID: ${{ inputs.apple_api_key_id }}
-        APPLE_API_ISSUER: ${{ inputs.apple_api_issuer }}
-      run: |
-        if [[ -z "$CSC_LINK" ]]; then
-          echo "CSC_LINK not set; building ad-hoc signed macOS artifacts."
-          exit 0
-        fi
-        KEYCHAIN="$RUNNER_TEMP/maka-signing.keychain-db"
-        KEYCHAIN_PASS=$(openssl rand -hex 24)
-        P12="$RUNNER_TEMP/maka-cert.p12"
-        umask 077
-        if [[ "$CSC_LINK" == file://* ]]; then
-          cp "${CSC_LINK#file://}" "$P12"
-        elif [[ -f "$CSC_LINK" ]]; then
-          cp "$CSC_LINK" "$P12"
-        else
-          printf '%s' "$CSC_LINK" | base64 --decode > "$P12"
-        fi
-        security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
-        security set-keychain-settings -lut 21600 "$KEYCHAIN"
-        security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
-        security import "$P12" -P "$CSC_KEY_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
-        security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-        IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -nE 's/.*"(Developer ID Application:[^"]*)".*/\1/p' | head -n 1)
-        if [[ -z "$IDENTITY" ]]; then
-          echo "::error::No Developer ID Application identity found in CSC_LINK"
-          exit 1
-        fi
-        echo "MAKA_CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-        if [[ -n "$APPLE_API_KEY_CONTENT" ]]; then
-          KEY_PATH="$RUNNER_TEMP/AuthKey_Maka.p8"
-          printf '%s' "$APPLE_API_KEY_CONTENT" > "$KEY_PATH"
-          echo "APPLE_API_KEY=$KEY_PATH" >> "$GITHUB_ENV"
-          echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID" >> "$GITHUB_ENV"
-          echo "APPLE_API_ISSUER=$APPLE_API_ISSUER" >> "$GITHUB_ENV"
-          # Avoid HTTP/3 UDP 443 ticket delivery stalls on macOS runners.
-          echo 'block return out quick proto udp from any to any port 443' | sudo pfctl -f - || true
-          sudo pfctl -E || true
-        fi
 
     - name: Install JavaScript build dependencies
       shell: bash
