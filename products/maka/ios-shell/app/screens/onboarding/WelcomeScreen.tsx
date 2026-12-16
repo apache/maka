@@ -104,31 +104,11 @@ export function WelcomeScreen(props: {
             <Icon name="maka" color={token('primary')} size={34} strokeWidth={2.1} />
           </View>
 
-          <Text
-            style={{
-              ...type.title2,
-              color: token('foreground'),
-              textAlign: 'center',
-            }}
-          >
-            {props.onCloseModal
-              ? tr('Connect another computer')
-              : tr('Continue your work from any computer')}
-          </Text>
-
-          <Text
-            style={{
-              ...type.subheadline,
-              color: token('muted-foreground'),
-              textAlign: 'center',
-              maxWidth: 300,
-              lineHeight: 21,
-            }}
-          >
-            {tr(
-              'Pair your Mac, Windows, or Linux computer to check progress, handle approvals, and continue conversations from your iPhone.',
-            )}
-          </Text>
+          <If when={!props.onCloseModal}>
+            <Text style={{ ...type.title2, color: token('foreground'), textAlign: 'center' }}>
+              {tr('Add Computer')}
+            </Text>
+          </If>
         </View>
 
         <View style={{ gap: 10 }}>

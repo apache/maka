@@ -47,6 +47,7 @@ import {
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
+import type { Selection } from './screens/chats/chatListSelection';
 import { RunningChats } from './screens/chats/RunningChats';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
@@ -282,6 +283,8 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
 function MainTabShell() {
   const activeTab = signal(0);
+  const chatSelection = signal<Selection | null>(null);
+  const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
   const selectTab = (index: number) => {
     if (index === untracked(activeTab)) return;
@@ -316,7 +319,11 @@ function MainTabShell() {
     (activeTab() === 1 && inboxNav.routes().length === 1) ||
     (activeTab() === 2 && settingsNav.routes().length === 1);
   const showAccessory = () =>
-    atRoot() && !keyboardFrame().height && !isPairingModalOpen() && tabHeight() > 0;
+    atRoot() &&
+    !selectingChats() &&
+    !keyboardFrame().height &&
+    !isPairingModalOpen() &&
+    tabHeight() > 0;
 
   const accessoryVisible = () => isAvailable && showAccessory() && runningChats().length > 0;
   const rootBottomPadding = () => {
@@ -350,7 +357,6 @@ function MainTabShell() {
 
   const handleTabChange = (index: number) => {
     if (currentDeepLink()?.target === 'session') clearDeepLink();
-    hapticSelection();
     if (index === activeTab()) {
       if (index === 0) chatsNav.popToRoot();
       else if (index === 1) inboxNav.popToRoot();
@@ -358,6 +364,7 @@ function MainTabShell() {
       return;
     }
     selectTab(index);
+    hapticSelection();
   };
 
   const scoped = (rootId: string, hostName: string, session: AgentSession): ScopedSession => ({
@@ -624,15 +631,20 @@ function MainTabShell() {
                       seedSideDraft(rootId, session.id, question, quotes);
                       if (activeHostInfo(rootId)?.generation !== request.generation) return;
                       // Only the accepted fork receipt submits the first question, never route mount.
+                      const side = wireSide(
+                        { ...request.main, session: observed.session },
+                        session,
+                      );
+                      if (chatsNav.routes().at(-1) === route) chatsNav.replace(side);
                       void sendDraft(
                         rootId,
                         session.id,
                         observed.session.backend ?? observed.rememberedBackend ?? null,
+                        () =>
+                          activeTab() === 0 &&
+                          chatsNav.routes().at(-1) === side &&
+                          activeHostInfo(rootId)?.generation === request.generation,
                       );
-                      if (chatsNav.routes().at(-1) === route)
-                        chatsNav.replace(
-                          wireSide({ ...request.main, session: observed.session }, session),
-                        );
                     },
                   }}
                 />
@@ -735,7 +747,9 @@ function MainTabShell() {
             }
             return (
               <ChatListScreen
+                active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
                 bottomPadding={rootBottomPadding()}
+                selectedChats={chatSelection}
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
                   openConversation(item.rootId, item.session.id, item.hostName, item, {
@@ -781,6 +795,7 @@ function MainTabShell() {
             }
             return (
               <InboxScreen
+                active={() => activeTab() === 1 && inboxNav.routes().at(-1) === route}
                 bottomPadding={rootBottomPadding()}
                 onOpenItem={(item) => inboxNav.push({ name: 'review', item })}
               />
@@ -1106,10 +1121,11 @@ function MainTabShell() {
         />
       </If>
 
-      {/* The visible UIKit stack owns the bar’s visibility; keep the bar mounted. */}
+      {/* Keep the bar mounted so UIKit can combine navigation and selection visibility. */}
       {isAvailable ? (
         <TabBar
           testID="main-tab-bar"
+          hidden={selectingChats()}
           onLayout={({ bounds }) => tabHeight.set(bounds.size.height)}
           items={tabItems()}
           selectedIndex={activeTab()}
@@ -1122,7 +1138,7 @@ function MainTabShell() {
           }}
         />
       ) : (
-        <If when={atRoot()}>
+        <If when={atRoot() && !selectingChats()}>
           <View
             testID="main-tab-bar"
             style={{
@@ -1203,10 +1219,10 @@ function MirrorPage(props: {
         transcriptTitle() ||
         findScopedSession(props.ref.rootId, props.ref.sessionId)?.session.title ||
         hostById(props.ref.rootId)?.hostName ||
-        tr('Offline mirror')
+        tr('Offline chats')
       );
     }
-    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline mirror');
+    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline chats');
     return tr('Search across computers');
   };
   return (

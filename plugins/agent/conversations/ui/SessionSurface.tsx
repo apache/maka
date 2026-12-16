@@ -33,6 +33,7 @@ import {
   untracked,
   computed,
   effect,
+  host as nativeShell,
   inputAction,
   signal,
   Scroll,
@@ -328,6 +329,10 @@ type OverlayTarget = {
     }
 );
 type Overlay = OverlayTarget & { instance: number };
+type WorkspaceChange = Pick<
+  Extract<Overlay, { kind: 'change-workspace' }>,
+  'sessionId' | 'revision'
+>;
 function unavailableSession(reason: unknown): boolean {
   return (
     reason === 'agent_session_unavailable' ||
@@ -1440,17 +1445,17 @@ export function createConversationUi(
     try {
       const { session } = await owner.refresh();
       if (handle() === owner && !session.archived)
-        open({ kind: 'change-workspace', sessionId: owner.sessionId, revision: session.revision });
+        await openWorkspacePicker(owner.sessionId, {
+          sessionId: owner.sessionId,
+          revision: session.revision,
+        });
     } catch (reason) {
       report(reason);
     }
   };
   const busyWorkspaceMessage =
     'Stop the current run and clear any queued messages before changing workspaces.';
-  const changeSessionWorkspace = async (
-    target: Extract<Overlay, { kind: 'change-workspace' }>,
-    path: string,
-  ) => {
+  const changeSessionWorkspace = async (target: WorkspaceChange, path: string) => {
     const owner = handle();
     if (!alive || !owner || owner.sessionId !== target.sessionId || selected() !== target.sessionId)
       return;
@@ -1494,6 +1499,45 @@ export function createConversationUi(
       }
     }
   };
+  const pickingWorkspaceFolder = signal(false);
+  let projectActionBusy = () => false;
+  const openWorkspacePicker = async (sessionId: string | null, change?: WorkspaceChange) => {
+    if (!alive || selected() !== sessionId || pickingWorkspaceFolder() || projectActionBusy())
+      return;
+    if (!ownTitleBar || host.localFolderPicker === false) {
+      open(change ? { kind: 'change-workspace', ...change } : { kind: 'workspaces', sessionId });
+      return;
+    }
+    if (shell()?.connectionLost() || recovering()) return;
+    if (!(shell()?.visible() ?? false) && !shell()?.dismissRoute()) return;
+    status.set('');
+    browserFocus.set(false);
+    pickingWorkspaceFolder.set(true);
+    try {
+      const folderParams = host.wslDistro ? { wslDistro: host.wslDistro } : {};
+      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
+        timeout: 0,
+      });
+      if (!path || !alive || selected() !== sessionId) return;
+      if (change) {
+        await changeSessionWorkspace(change, path);
+        return;
+      }
+      if (!(await confirmAutomationsLeave()) || !alive || selected() !== sessionId) return;
+      closeAutomations();
+      await create({ kind: 'directory', path }, sessionId, path);
+    } catch (reason) {
+      if (alive)
+        error.set(
+          errorText(
+            reason,
+            'This folder is unavailable or cannot be opened. Choose another location or retry.',
+          ),
+        );
+    } finally {
+      if (alive) pickingWorkspaceFolder.set(false);
+    }
+  };
   const newConversation = (sessionId: string | null) => {
     if (!alive || selected() !== sessionId) return;
     withAutomationsLeave(() => {
@@ -1501,7 +1545,7 @@ export function createConversationUi(
       closeAutomations();
       if (sessionId) void create({ kind: 'session', sessionId }, sessionId);
       else if (pendingWorkspace()) focusComposer();
-      else open({ kind: 'workspaces', sessionId });
+      else void openWorkspacePicker(sessionId);
     });
   };
   const removeSelected = async (sessionId: string) => {
@@ -2368,7 +2412,7 @@ export function createConversationUi(
     await browsing.refresh();
   };
   const commandWorkspace = (context: ActionContext) => {
-    if (closeCommand(context)) open({ kind: 'workspaces', sessionId: context.sessionId });
+    if (closeCommand(context)) void openWorkspacePicker(context.sessionId);
   };
   const commandModels = (context: ActionContext) => {
     if (!closeCommand(context)) return;
@@ -2754,7 +2798,6 @@ export function createConversationUi(
       });
     }
   }
-  let projectActionBusy = () => false;
   const recoverControls = async () => {
     if (recovering() || projectActionBusy()) return;
     recovering.set(true);
@@ -3181,7 +3224,8 @@ export function createConversationUi(
     host,
     useNativeFolderPicker: () => ownTitleBar,
     alive: () => alive,
-    blocked: () => connectionLost() || recovering() || removingProject(),
+    blocked: () =>
+      connectionLost() || recovering() || removingProject() || pickingWorkspaceFolder(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
     openPicker: () =>
@@ -4846,7 +4890,9 @@ export function createConversationUi(
                         recent={recentWorkspaces}
                         open={recentOpen}
                         changed={(open) => recentOpen.set(open)}
-                        disabled={() => pendingSending() || pendingFileBusy()}
+                        disabled={() =>
+                          pendingSending() || pendingFileBusy() || pickingWorkspaceFolder()
+                        }
                         choose={(item) => {
                           recentOpen.set(false);
                           void create(

@@ -19,7 +19,6 @@
 
 import { trimHostWhitespace } from '../../hostText';
 import {
-  Clipboard,
   computed,
   effect,
   fontScale,
@@ -53,7 +52,7 @@ import {
   type SideAnchor,
 } from '../../state/chat';
 import { openChatLink, showToast } from '../../state/hostPool';
-import { hapticSelection } from '../../state/preferences';
+import { createTextCopy } from '../../copyText';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
 import { isFinalBody, type ReplyShare } from './replyShare';
@@ -384,12 +383,9 @@ export function ReplyActions(props: {
       showToast(cause instanceof Error ? cause.message : String(cause));
     }
   };
+  const copy = createTextCopy();
   const copyReply = () =>
-    void withReply(async (bodies) => {
-      hapticSelection();
-      await Clipboard.writeText(bodies.map((row) => row.text).join('\n\n'));
-      showToast(tr('Copied'));
-    });
+    void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
   const quoteReply = () => {
     if (!canQuote()) return;
     const onQuote = props.onQuote;

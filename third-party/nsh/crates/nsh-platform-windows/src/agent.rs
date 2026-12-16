@@ -400,8 +400,10 @@ impl Native for WindowsNative {
     }
 
     fn focused(&self) -> Option<NodeId> {
-        self.in_focused(|s| crate::text_input::focused(s).map(|view| view.id()))
-            .flatten()
+        self.in_focused(|s| {
+            crate::text_input::focused_in(s, s.input_root().id()).map(|view| view.id())
+        })
+        .flatten()
     }
 
     fn paste(&self, content: &nsh_core::PasteEvent) -> Result<(), String> {
@@ -478,7 +480,7 @@ impl Native for WindowsNative {
         // the navigation does. In a focused field it only leaves it, so
         // then once more.
         self.in_focused(|s| {
-            if crate::text_input::focused(s).is_some() {
+            if crate::text_input::focused_in(s, s.input_root().id()).is_some() {
                 synth::press(s, VK_ESCAPE, Modifiers::default());
             }
             synth::press(s, VK_ESCAPE, Modifiers::default());

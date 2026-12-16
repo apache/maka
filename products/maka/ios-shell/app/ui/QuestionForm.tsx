@@ -22,7 +22,7 @@ import { Input } from 'nsh/base';
 import type { InteractionAnswer } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
-import { hapticImpact } from '../state/preferences';
+import { hapticSelection } from '../state/preferences';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
 import { Icon } from './Icon';
@@ -102,8 +102,8 @@ export function QuestionFields(props: {
                       disabled={props.busy}
                       onPress={() => {
                         if (props.busy || props.draft.answers()[index()] === option().label) return;
-                        hapticImpact('light');
                         props.draft.set(index(), option().label);
+                        hapticSelection();
                       }}
                       class="active:bg-row-pressed disabled:opacity-45"
                       style={{

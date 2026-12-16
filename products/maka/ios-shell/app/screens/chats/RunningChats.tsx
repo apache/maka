@@ -33,7 +33,7 @@ export function RunningChats(props: {
   const insets = safeAreaInsets();
   const layout = sheetInsets();
   const open = signal(false);
-  const title = () => tr('Running in loaded chats');
+  const title = () => tr('Running');
   const count = () => formatCount(runningChats().length);
   const first = () => runningChats()[0]?.session.title;
   const close = () => open.set(false);
@@ -86,7 +86,7 @@ export function RunningChats(props: {
               color: token('glass-muted'),
             }}
           >
-            {tr('Running')}
+            {title()}
           </Text>
         </If>
         <Text
