@@ -29,14 +29,15 @@ use maka_workspace_api::computer::{
     BrowserInclude as Include, BrowserRequest as Request, BrowserStep as Step, Tabs, Target,
 };
 
+fn is_observation_independent(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::EvalJs { .. } | Step::Wait { .. } | Step::Observe { .. }
+    )
+}
+
 fn can_continue_after_context_change(request: &Request) -> bool {
-    request.observation.is_none()
-        && request.steps.iter().all(|step| {
-            matches!(
-                step,
-                Step::EvalJs { .. } | Step::Wait { .. } | Step::Observe { .. }
-            )
-        })
+    request.observation.is_none() && request.steps.iter().all(is_observation_independent)
 }
 #[derive(Default)]
 struct Batch {
@@ -73,6 +74,12 @@ impl Batch {
     fn complete(&mut self, value: Value) {
         self.executed += 1;
         self.results.push(value);
+    }
+    fn reset_context(&mut self) {
+        self.watch = None;
+        self.observation = None;
+        self.elements.clear();
+        self.frame = Value::Null;
     }
     fn finish(self, target: Option<String>) -> Value {
         let next = self.executed + usize::from(self.unknown.is_some());
@@ -322,7 +329,7 @@ impl Browsers {
                             observe = true;
                             let switched = old != self.active_tab;
                             if switched {
-                                batch.watch = None;
+                                batch.reset_context();
                             }
                             let should_stop = switched
                                 && !request.steps.is_empty()
@@ -347,7 +354,7 @@ impl Browsers {
                         if let Step::Navigate { url } = step {
                             Box::pin(self.navigate(&id, url, call)).await?;
                             batch.complete(Value::Null);
-                            batch.watch = None;
+                            batch.reset_context();
                             if !request.steps.is_empty()
                                 && !can_continue_after_context_change(&request)
                             {
@@ -436,12 +443,19 @@ impl Browsers {
                                 batch.stop = Some("document_updated");
                                 return Ok(());
                             }
+                            let require_prior = request.observation.is_some()
+                                || !is_observation_independent(&step)
+                                || !request.steps.iter().all(is_observation_independent);
                             if let Some(prior) = &tab.observation {
                                 if prior.document != document {
-                                    batch.stop = Some("document_updated");
-                                    return Ok(());
+                                    if require_prior {
+                                        batch.stop = Some("document_updated");
+                                        return Ok(());
+                                    }
+                                    tab.observation = None;
+                                } else if require_prior {
+                                    watch.view = prior.view.clone();
                                 }
-                                watch.view = prior.view.clone();
                             }
                             if let Some(ref expected) = request.observation
                                 && tab.observation.as_ref().map(|o| &o.id) != Some(expected)
@@ -791,5 +805,21 @@ mod tests {
         )
         .unwrap();
         assert!(!can_continue_after_context_change(&click_later));
+    }
+
+    #[test]
+    fn reset_context_drops_prior_observation_but_keeps_step_results() {
+        let mut batch = Batch::default();
+        batch.complete(json!({"target": "tab-a"}));
+        batch.observation = Some("obs-a".into());
+        batch.elements = vec![json!({"id": "@1", "role": "button", "name": "Old"})];
+        batch.frame = json!({"width": 2, "height": 2});
+        batch.reset_context();
+        let reply = batch.finish(Some("tab-b".into()));
+        assert_eq!(reply["executed"], 1);
+        assert_eq!(reply["results"], json!([{"target": "tab-a"}]));
+        assert_eq!(reply["observation"], Value::Null);
+        assert_eq!(reply["elements"], json!([]));
+        assert_eq!(reply["frame"], Value::Null);
     }
 }
