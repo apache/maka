@@ -1372,7 +1372,7 @@ export function ChatScreen(
     if (match && match !== selectedModel()) {
       closeThinking();
       if (
-        (await ctrl.selectModel(match.selection)) &&
+        (await ctrl.selectModel(match.selection)) === 'changed' &&
         props.active() &&
         selectedModel() &&
         backendKey(selectedModel()!.selection) === id

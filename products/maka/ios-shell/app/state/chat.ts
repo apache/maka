@@ -123,6 +123,8 @@ import {
   type ReadyAttachment,
 } from './attachments';
 
+import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
+
 export { conversationKey };
 
 export const backendKey = (backend: AgentBackendPreference) =>
@@ -890,8 +892,8 @@ export async function sendDraft(
   const snapshot = captureDraft(rootId, sessionId);
   if (!snapshot || getDraft(rootId, sessionId).sending || !hasContent(snapshot)) return false;
   updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
-  const fail = (message: string) => {
-    if (active()) hapticNotification('error');
+  const fail = (message: string, kind: 'error' | 'warning' = 'error') => {
+    if (active()) hapticNotification(kind);
     showToast(message);
     return false;
   };
@@ -915,11 +917,9 @@ export async function sendDraft(
       );
     } catch (cause) {
       console.warn('Could not confirm send result', cause);
-      return fail(
-        cause instanceof MutationNotSubmitted
-          ? tr('Could not send the message.')
-          : unconfirmedSend(),
-      );
+      return cause instanceof MutationNotSubmitted
+        ? fail(tr('Could not send the message.'))
+        : fail(unconfirmedSend(), 'warning');
     }
     if (result.kind === 'rejected') return fail(tr('Could not send the message.'));
     consumeDraft(rootId, sessionId, snapshot);
@@ -1051,7 +1051,7 @@ export function createConversationController(
   };
   const loadingEarlier = () => currentEarlierState()?.kind === 'loading';
   const earlierFailed = () => currentEarlierState()?.kind === 'failed';
-  const modelSelection = signal<{ generation: number; done: Promise<boolean> } | null>(null);
+  const modelSelection = signal<ReturnType<typeof pendingModelSelection> | null>(null);
   const selectingModel = () => {
     const pending = modelSelection();
     return pending?.generation === activeHostInfo(rootId)?.generation ? pending : null;
@@ -2290,7 +2290,9 @@ export function createConversationController(
         if (settle(terminal) && foreground()) hapticNotification('error');
         return false;
       }
-      if (settle(terminal) && foreground()) hapticImpact();
+      // The watch may have settled the optimistic row before the send receipt.
+      settle(terminal);
+      if (foreground()) hapticImpact();
       if (isCurrent(generation)) {
         void loadObserve();
         void loadHistory();
@@ -2639,7 +2641,7 @@ export function createConversationController(
     }
   };
 
-  const selectModel = (backend: AgentBackendPreference) => {
+  const selectModel = async (backend: AgentBackendPreference): Promise<ModelSelectionResult> => {
     const generation = activeHostInfo(rootId)?.generation;
     if (
       disposed ||
@@ -2649,25 +2651,25 @@ export function createConversationController(
       sending() ||
       continueRequestBusy()
     )
-      return;
+      return 'failed';
     const alreadySelected = () => {
       const chosen = selectedBackend();
       return chosen !== null && backendKey(chosen) === backendKey(backend);
     };
-    if (alreadySelected()) return;
-    const done = (async () => {
+    if (alreadySelected()) return 'unchanged';
+    const done = (async (): Promise<ModelSelectionResult> => {
       try {
         if (!observation()) await loadObserve(false);
-        if (disposed || activeHostInfo(rootId)?.generation !== generation) return false;
+        if (!isCurrent(generation)) return 'failed';
         if (!observation()) throw new Error(error() ?? tr('Select model'));
-        if (alreadySelected()) return false;
+        if (alreadySelected()) return 'unchanged';
         const result = await hostMutate<AgentMetadataResult>(
           'agent',
           'selectBackend',
           { sessionId, backend },
           { rootId, generation },
         );
-        if (disposed || activeHostInfo(rootId)?.generation !== generation) return false;
+        if (!isCurrent(generation)) return 'failed';
         if (result.kind !== 'committed')
           throw new Error(tr('Could not change the model.'), { cause: result.kind });
         const current = observation()!;
@@ -2678,18 +2680,20 @@ export function createConversationController(
           });
           void loadObserve();
         }
-        return true;
+        return 'changed';
       } catch (cause) {
-        if (!disposed && activeHostInfo(rootId)?.generation === generation) {
+        if (isCurrent(generation))
           showToast(cause instanceof Error ? cause.message : String(cause));
-        }
-        return false;
-      } finally {
-        if (modelSelection()?.generation === generation) modelSelection.set(null);
+        return 'failed';
       }
     })();
-    modelSelection.set({ generation, done });
-    return done;
+    const pending = pendingModelSelection(generation, done);
+    modelSelection.set(pending);
+    try {
+      return await done;
+    } finally {
+      if (modelSelection() === pending) modelSelection.set(null);
+    }
   };
 
   const queueOperation = signal<{ generation: number; through?: number } | null>(null);

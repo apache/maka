@@ -32,10 +32,10 @@ export function createTextCopy() {
     try {
       const result = await Clipboard.writeText(value);
       if (!alive) return;
-      if (result === 'written') {
+      if (result !== 'failed') {
         hapticSelection();
         showToast(success);
-      } else if (result === 'failed') showToast(tr('Could not copy to the clipboard.'));
+      } else showToast(tr('Could not copy to the clipboard.'));
     } catch (cause) {
       console.warn('Could not copy to clipboard', cause);
       if (alive) showToast(tr('Could not copy to the clipboard.'));

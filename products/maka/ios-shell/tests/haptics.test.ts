@@ -20,6 +20,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHapticFeedback } from '../app/state/haptics.ts';
+import { pendingModelSelection, type ModelSelectionResult } from '../app/state/modelSelection.ts';
+
+test('send and side-question waiters proceed when observation confirms the existing selection', async () => {
+  const { promise, resolve } = Promise.withResolvers<ModelSelectionResult>();
+  const pending = pendingModelSelection(1, promise);
+  resolve('unchanged');
+  assert.equal(await pending.done, true);
+  assert.equal(await pendingModelSelection(1, Promise.resolve('failed')).done, false);
+  assert.equal(await pendingModelSelection(1, Promise.resolve('changed')).done, true);
+});
 
 function recordFeedback(enabled: () => boolean | undefined) {
   const events: string[] = [];
