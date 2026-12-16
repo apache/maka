@@ -87,6 +87,21 @@ export const allInboxItems = computed<InboxItem[]>(() => {
   return out;
 });
 
+export const inboxSnapshot = () => itemsByHost();
+
+export function reliablePendingCount() {
+  for (const { rootId } of savedHosts()) {
+    const status = statusByHost()[rootId];
+    if (
+      !hasAgentEndpoint(activeHostInfo(rootId)) ||
+      status?.sync.kind !== 'ready' ||
+      status.watchError
+    )
+      return;
+  }
+  return totalPendingCount();
+}
+
 export const totalPendingCount = computed<number>(() => allInboxItems().length);
 
 export function pendingCountForHost(rootId: string): number {

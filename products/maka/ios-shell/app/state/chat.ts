@@ -65,6 +65,8 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { watchEnd } from './notificationPolicy';
+import { notifyEnd } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
@@ -1801,6 +1803,11 @@ export function createConversationController(
       sessionId,
       after: isRoom() ? historyThrough : accumulator.replayAfter(historyThrough, observation()),
     };
+    const end = watchEnd(
+      fence?.generation === gen && fence.through != null
+        ? Math.max(fence.through, observation()?.through ?? 0)
+        : undefined,
+    );
     let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
     stopSubscription = watchHost<AgentDeliveryPage>(
       rootId,
@@ -1826,7 +1833,27 @@ export function createConversationController(
         }
         applyWatchItem(page, gen, historyThrough);
         // through can be ahead of the last delivered page during catch-up.
-        if (page.kind === 'events') input.after = page.nextAfter;
+        if (page.kind === 'events') {
+          input.after = page.nextAfter;
+          const latest = end(page.events);
+          if (latest?.fact.kind === 'ended') {
+            void notifyEnd(
+              rootId,
+              sessionId,
+              latest.fact.failed,
+              async () => {
+                const result = await readExecution(latest.runId);
+                return (
+                  result.kind === 'found' &&
+                  result.execution.sessionId === sessionId &&
+                  result.execution.runId === latest.runId &&
+                  result.execution.state.kind === 'failed'
+                );
+              },
+              () => isCurrent(gen),
+            ).catch((cause) => console.warn('Could not verify failed run', cause));
+          }
+        }
         if (page.kind === 'room') input.after = page.through;
       },
       (cause) => console.warn('Could not watch conversation', cause),

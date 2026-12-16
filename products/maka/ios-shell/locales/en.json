@@ -956,5 +956,8 @@
   "No available projects": "No available projects",
   "Maka Bot can’t be edited in bulk.": "Maka Bot can’t be edited in bulk.",
   "Already in this project: {count}": "Already in this project: {count}",
-  "The project directory is unavailable.": "The project directory is unavailable."
+  "The project directory is unavailable.": "The project directory is unavailable.",
+  "Notifications": "Notifications",
+  "Turn completed": "Turn completed",
+  "Turn failed": "Turn failed"
 }

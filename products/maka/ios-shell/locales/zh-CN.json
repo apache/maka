@@ -956,5 +956,8 @@
   "No available projects": "没有可用的项目",
   "Maka Bot can’t be edited in bulk.": "无法批量编辑 Maka Bot。",
   "Already in this project: {count}": "已在此项目中：{count} 项",
-  "The project directory is unavailable.": "项目目录不可用。"
+  "The project directory is unavailable.": "项目目录不可用。",
+  "Notifications": "通知",
+  "Turn completed": "回合已完成",
+  "Turn failed": "回合失败"
 }

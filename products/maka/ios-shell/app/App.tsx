@@ -25,6 +25,7 @@ import {
   createMotion,
   effect,
   keyboardFrame,
+  lifecycle,
   nativeComponent,
   Overlay,
   platform,
@@ -124,6 +125,7 @@ import {
   savedHosts,
   type SessionLink,
 } from './state/hostPool';
+import { startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
@@ -294,6 +296,21 @@ function MainTabShell() {
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
   const inboxNav = createNavStack<InboxRoute>([{ name: 'list' }]);
+  effect(() => {
+    const route =
+      activeTab() === 0
+        ? chatsNav.routes().at(-1)
+        : activeTab() === 1
+          ? inboxNav.routes().at(-1)
+          : undefined;
+    if (lifecycle() !== 'active' || isPairingModalOpen()) return viewingSession();
+    if (route?.name === 'chat')
+      viewingSession({ rootId: route.item.rootId, sessionId: route.item.session.id });
+    else if (route?.name === 'review')
+      viewingSession({ rootId: route.item.rootId, sessionId: route.item.sessionId });
+    else viewingSession();
+  });
+  cleanup(() => viewingSession());
   const modelSettingsRevision = signal(0);
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
@@ -513,6 +530,7 @@ function MainTabShell() {
       if (
         (implicit && savedHosts().length !== 1) ||
         !host ||
+        (link.pairingId !== undefined && link.pairingId !== host.pairingId) ||
         host.mirrored ||
         host.ephemeral ||
         !paired.some((h) => h.rootId === rootId && h.peerId === host.peerId)
@@ -1272,6 +1290,7 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  startNotifications();
 
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>

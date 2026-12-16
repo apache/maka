@@ -956,5 +956,8 @@
   "No available projects": "利用できるプロジェクトはありません",
   "Maka Bot can’t be edited in bulk.": "Maka Bot は一括編集できません。",
   "Already in this project: {count}": "このプロジェクトにあるチャット：{count}件",
-  "The project directory is unavailable.": "プロジェクトのディレクトリを利用できません。"
+  "The project directory is unavailable.": "プロジェクトのディレクトリを利用できません。",
+  "Notifications": "通知",
+  "Turn completed": "ターン完了",
+  "Turn failed": "ターン失敗"
 }

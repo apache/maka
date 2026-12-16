@@ -254,3 +254,112 @@ test('a failed next page keeps the catalog readable and can be retried on its ho
     ['same', 'older'],
   );
 });
+
+test('iOS alerts require opt-in, diff complete inboxes and route only the original pairing', async () => {
+  const nsh = reactive();
+  const host = { rootId: 'root', pairingId: 'aa-bb' };
+  const hosts = nsh.signal([host]);
+  const inbox = nsh.signal({});
+  const shown = [],
+    closed = [],
+    opened = [],
+    badges = [];
+  let asked = 0,
+    press;
+  const lifecycle = nsh.signal('active');
+  const store = load('notifications', {
+    nsh: {
+      ...nsh,
+      lifecycle,
+      Storage: { getItem: async () => null, setItem: async () => {} },
+      Notifications: {
+        on: (_, callback) => {
+          press = callback;
+        },
+        permission: async () => 'default',
+        requestPermission: async () => {
+          asked++;
+          return 'granted';
+        },
+        closeAll: async () => {},
+        close: async (id) => closed.push(id),
+        show: async (note) => {
+          shown.push(note);
+          return true;
+        },
+        setBadge: async (count) => badges.push(count),
+      },
+    },
+    '../locale': { tr: (key) => key },
+    './notificationPolicy': load('notificationPolicy', {}),
+    './hostPool': {
+      savedHosts: hosts,
+      hostById: () => hosts()[0],
+      isBootstrapped: () => true,
+      openNotification: (target) => opened.push(target),
+    },
+    './inbox': { inboxSnapshot: inbox, reliablePendingCount: () => inbox().root?.length },
+  });
+  store.startNotifications();
+  await setImmediate();
+  assert.equal(asked, 0);
+  await store.setNotification('approvals', true);
+  assert.equal(asked, 1);
+  const request = (requestId, kind = 'permissions', sessionId = 'chat') => ({
+    sessionId,
+    summary: { kind, requestId },
+    sessionTitle: 'secret',
+  });
+  const first = request('old');
+  inbox.set({ root: [first] });
+  inbox.set({ root: [first, request('q', 'question')] });
+  await setImmediate();
+  assert.deepEqual(shown, []);
+  assert.equal(badges.at(-1), 2);
+  store.viewingSession({ rootId: 'root', sessionId: 'visible' });
+  const items = [request('a'), request('b'), request('c', 'permissions', 'visible')];
+  inbox.set({ root: items });
+  inbox.set({ root: items.toReversed() });
+  await setImmediate();
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].title, 'Needs approval');
+  assert.doesNotMatch(JSON.stringify(shown), /secret/);
+  press(shown[0]);
+  inbox.set({ root: [] });
+  await setImmediate();
+  assert.deepEqual(closed, [shown[0].id]);
+  await store.setNotification('failed', true);
+  await store.notifyEnd(
+    'root',
+    'chat',
+    true,
+    async () => false,
+    () => true,
+  );
+  await store.notifyEnd(
+    'root',
+    'chat',
+    true,
+    async () => true,
+    () => true,
+  );
+  await setImmediate();
+  assert.deepEqual(
+    shown.map(({ title }) => title),
+    ['Needs approval', 'Turn failed'],
+  );
+  assert.equal(asked, 1);
+  hosts.set([{ ...host, pairingId: 'ee-ff' }]);
+  press(shown[0]);
+  assert.deepEqual(opened, [{ ...host, sessionId: 'chat' }]);
+});
+
+test('iOS turn alerts skip history, replay and unfenced watches', () => {
+  const { watchEnd } = load('notificationPolicy', {});
+  const end = watchEnd(5);
+  const ended = (sequence) => ({ sequence, fact: { kind: 'ended', failed: false } });
+  assert.equal(watchEnd(undefined)([ended(6)]), undefined);
+  assert.equal(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), undefined);
+  assert.deepEqual(end([ended(7), ended(8)]), ended(8));
+  assert.equal(end([ended(8)]), undefined);
+});

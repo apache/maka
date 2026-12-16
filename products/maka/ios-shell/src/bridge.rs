@@ -848,6 +848,7 @@ impl Bridge {
                     "hostName": host.host_name(),
                     "platform": host.platform(),
                     "peerId": host.host_peer_id(),
+                    "pairingId": host.pairing_id(),
                     "endpoints": host.direct_endpoints(),
                     "relays": host.relays().iter().map(|relay| json!({
                         "url": relay.url, "quicPort": relay.quic_port,

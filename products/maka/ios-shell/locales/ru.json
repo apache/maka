@@ -956,5 +956,8 @@
   "No available projects": "Нет доступных проектов",
   "Maka Bot can’t be edited in bulk.": "Массовое редактирование недоступно для Maka Bot.",
   "Already in this project: {count}": "Уже в этом проекте: {count}",
-  "The project directory is unavailable.": "Каталог проекта недоступен."
+  "The project directory is unavailable.": "Каталог проекта недоступен.",
+  "Notifications": "Уведомления",
+  "Turn completed": "Ход завершён",
+  "Turn failed": "Сбой хода"
 }
