@@ -50,6 +50,16 @@ pub struct WslDistroEntry {
     pub is_default: bool,
 }
 
+/// Per-distro WSL Root target and identity carried across local Host reconnects
+/// so an active `--wsl-root` override and Root identity check survive rebuilding
+/// `FleetClient`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WslTargetSnapshot {
+    pub distro: String,
+    pub target_root: Option<String>,
+    pub expected_root_id: Option<RootId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum WslProgress {
@@ -221,6 +231,7 @@ struct WslInner {
     provider: StdMutex<Option<Arc<dyn WslProvider>>>,
     slots: StdMutex<BTreeMap<String, WslSlot>>,
     by_root: StdMutex<BTreeMap<RootId, String>>,
+    restored_targets: StdMutex<BTreeMap<String, WslTargetSnapshot>>,
     reconnect_tx: mpsc::Sender<()>,
     shutdown: CancellationToken,
     monitors: TaskTracker,
@@ -246,6 +257,7 @@ impl WslManager {
                 provider: StdMutex::new(None),
                 slots: StdMutex::new(BTreeMap::new()),
                 by_root: StdMutex::new(BTreeMap::new()),
+                restored_targets: StdMutex::new(BTreeMap::new()),
                 reconnect_tx,
                 shutdown,
                 monitors: TaskTracker::new(),
@@ -310,15 +322,82 @@ impl WslManager {
         (slot.root_id.as_ref() == Some(root_id)).then(|| distro.clone())
     }
 
+    pub(crate) fn snapshot_targets(&self) -> Vec<WslTargetSnapshot> {
+        let mut by_distro = self.inner.restored_targets.lock().unwrap().clone();
+        let slots = self.inner.slots.lock().unwrap();
+        for slot in slots.values() {
+            let target_root = slot.target_root.clone().or_else(|| {
+                slot.in_flight
+                    .as_ref()
+                    .and_then(|f| f.effective_root.clone())
+            });
+            let expected_root_id = slot.root_id.clone();
+            if target_root.is_some() || expected_root_id.is_some() {
+                by_distro.insert(
+                    slot.distro.clone(),
+                    WslTargetSnapshot {
+                        distro: slot.distro.clone(),
+                        target_root,
+                        expected_root_id,
+                    },
+                );
+            }
+        }
+        by_distro.into_values().collect()
+    }
+
+    pub(crate) fn restore_targets(&self, targets: Vec<WslTargetSnapshot>) {
+        let mut restored = self.inner.restored_targets.lock().unwrap();
+        for target in targets {
+            if target.target_root.is_some() || target.expected_root_id.is_some() {
+                restored.insert(target.distro.clone(), target);
+            }
+        }
+    }
+
     pub(crate) async fn activate(
         &self,
         distro: &str,
         override_root: Option<String>,
     ) -> Result<RootInfo> {
-        self.inner
-            .activate(distro, override_root, None)
-            .await
-            .map_err(ActivateError::into_message)
+        let (effective_override, expected_root_id, from_restore) = if override_root.is_some() {
+            // An explicit override (e.g. `maka desktop --root /work/C`) replaces any
+            // restored reconnect target for this distro.
+            self.inner.restored_targets.lock().unwrap().remove(distro);
+            (override_root, None, false)
+        } else if let Some(restored) = self
+            .inner
+            .restored_targets
+            .lock()
+            .unwrap()
+            .get(distro)
+            .cloned()
+        {
+            (restored.target_root, restored.expected_root_id, true)
+        } else {
+            (None, None, false)
+        };
+        let result = self
+            .inner
+            .activate(distro, effective_override, expected_root_id, false)
+            .await;
+        if from_restore {
+            match &result {
+                Ok(_) => {
+                    self.inner.restored_targets.lock().unwrap().remove(distro);
+                }
+                Err(ActivateError::Terminal(err)) if err.contains("re-activate explicitly") => {
+                    // Keep `target_root` so an explicit retry still targets the same override
+                    // path, but clear `expected_root_id` so explicit re-activation can re-bind.
+                    if let Some(entry) = self.inner.restored_targets.lock().unwrap().get_mut(distro)
+                    {
+                        entry.expected_root_id = None;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        result.map_err(ActivateError::into_message)
     }
 
     pub(crate) async fn close_all(&self) {
@@ -492,9 +571,9 @@ impl WslInner {
         distro: &'a str,
         override_root: Option<String>,
         expected_root_id: Option<RootId>,
+        reconnecting: bool,
     ) -> BoxFuture<'a, std::result::Result<RootInfo, ActivateError>> {
         Box::pin(async move {
-            let reconnecting = expected_root_id.is_some();
             if self.shutdown.is_cancelled() {
                 return Err(ActivateError::Terminal("client fleet is closing".into()));
             }
@@ -632,7 +711,7 @@ impl WslInner {
         });
 
         let connect_options = WslConnectOptions {
-            allow_bootstrap: !reconnecting,
+            allow_bootstrap: !reconnecting && expected_root_id.is_none(),
             override_root: effective_root.clone(),
         };
         let connected = match self
@@ -642,7 +721,8 @@ impl WslInner {
         {
             Some(Ok(conn)) => conn,
             Some(Err(err)) => {
-                let is_terminal = reconnecting && err.contains("re-activate explicitly");
+                let is_terminal = (reconnecting || expected_root_id.is_some())
+                    && err.contains("re-activate explicitly");
                 let mut slots = self.slots.lock().unwrap();
                 if let Some(slot) = slots.get_mut(distro)
                     && slot.intent_gen == my_gen
@@ -679,9 +759,21 @@ impl WslInner {
             && &root_id != expected
         {
             close().await;
-            return Err(ActivateError::Terminal(format!(
+            let err = format!(
                 "WSL distribution '{distro}' Root identity changed during reconnect; re-activate explicitly"
-            )));
+            );
+            let mut slots = self.slots.lock().unwrap();
+            if let Some(slot) = slots.get_mut(distro)
+                && slot.intent_gen == my_gen
+            {
+                if !reconnecting && !had_live_active && slot.active.is_none() {
+                    slot.state = WslEnvironmentState::Error;
+                }
+                if !had_live_active {
+                    slot.last_error = Some(err.clone());
+                }
+            }
+            return Err(ActivateError::Terminal(err));
         }
 
         let stop = self.shutdown.child_token();
@@ -822,7 +914,7 @@ impl WslInner {
                 return;
             }
             match self
-                .activate(&distro, None, Some(expected_root_id.clone()))
+                .activate(&distro, None, Some(expected_root_id.clone()), true)
                 .await
             {
                 Ok(_) => {
@@ -1393,5 +1485,168 @@ mod tests {
 
         manager.close_all().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn restored_targets_preserve_override_root_and_enforce_root_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let domain_a = "a".repeat(64);
+        let domain_b = "b".repeat(64);
+        let domain_c = "c".repeat(64);
+        let root_a: RootId = domain_a.parse().unwrap();
+        let root_b: RootId = domain_b.parse().unwrap();
+        let root_c: RootId = domain_c.parse().unwrap();
+
+        struct RecordingProvider {
+            responses: Mutex<Vec<(RootId, Client)>>,
+            seen_options: StdMutex<Vec<WslConnectOptions>>,
+            keep_alive: Mutex<Vec<oneshot::Sender<()>>>,
+        }
+        impl WslProvider for RecordingProvider {
+            fn discover(&self) -> BoxFuture<'_, Result<Vec<WslDistroEntry>>> {
+                Box::pin(async {
+                    Ok(vec![WslDistroEntry {
+                        name: "Ubuntu".into(),
+                        wsl_version: 2,
+                        is_default: true,
+                    }])
+                })
+            }
+            fn connect(
+                &self,
+                _distro: String,
+                options: WslConnectOptions,
+                _on_progress: Arc<dyn Fn(WslProgress) + Send + Sync>,
+            ) -> BoxFuture<'_, Result<WslConnection>> {
+                self.seen_options.lock().unwrap().push(options);
+                Box::pin(async move {
+                    let (root_id, client) = self.responses.lock().await.remove(0);
+                    let (tx, rx) = oneshot::channel();
+                    self.keep_alive.lock().await.push(tx);
+                    Ok(WslConnection {
+                        root_id,
+                        client,
+                        admission: "adm-test".into(),
+                        endpoints: vec!["receipts".into()],
+                        disconnected: rx,
+                        close: Box::new(|| Box::pin(async {})),
+                    })
+                })
+            }
+        }
+
+        // 1. Original Fleet activates Ubuntu with an explicit `--root /work/B` override.
+        let (client_b1, srv_b1) = spawn_dummy_client(dir.path(), "b1", &domain_b).await;
+        let (tx1, _rx1) = mpsc::channel(4);
+        let old_mgr = WslManager::new(tx1, CancellationToken::new());
+        old_mgr.set_provider(Arc::new(RecordingProvider {
+            responses: Mutex::new(vec![(root_b.clone(), client_b1)]),
+            seen_options: StdMutex::new(Vec::new()),
+            keep_alive: Mutex::new(Vec::new()),
+        }));
+        old_mgr.refresh().await.unwrap();
+        let info = old_mgr
+            .activate("Ubuntu", Some("/work/B".into()))
+            .await
+            .unwrap();
+        assert_eq!(info.root_id, root_b);
+
+        let snapshot = old_mgr.snapshot_targets();
+        assert_eq!(
+            snapshot,
+            vec![WslTargetSnapshot {
+                distro: "Ubuntu".into(),
+                target_root: Some("/work/B".into()),
+                expected_root_id: Some(root_b.clone()),
+            }]
+        );
+        old_mgr.close_all().await;
+
+        // 2. Rebuilt Fleet after local Host restart: matching RootId preserves `/work/B` and
+        //    disables implicit bootstrap during reconnect.
+        let (client_b2, srv_b2) = spawn_dummy_client(dir.path(), "b2", &domain_b).await;
+        let matching_provider = Arc::new(RecordingProvider {
+            responses: Mutex::new(vec![(root_b.clone(), client_b2)]),
+            seen_options: StdMutex::new(Vec::new()),
+            keep_alive: Mutex::new(Vec::new()),
+        });
+        let (tx2, _rx2) = mpsc::channel(4);
+        let restored_ok = WslManager::new(tx2, CancellationToken::new());
+        restored_ok.set_provider(matching_provider.clone());
+        restored_ok.restore_targets(snapshot.clone());
+        restored_ok.refresh().await.unwrap();
+        let reconnected = restored_ok.activate("Ubuntu", None).await.unwrap();
+        assert_eq!(reconnected.root_id, root_b);
+        let seen = matching_provider.seen_options.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].override_root.as_deref(), Some("/work/B"));
+        assert!(!seen[0].allow_bootstrap);
+        assert_eq!(restored_ok.snapshot_targets(), snapshot);
+        restored_ok.close_all().await;
+
+        // 3. Rebuilt Fleet where WSL returns a different RootId: reconnect rejects instead of
+        //    silently adopting the wrong Root, then an explicit retry re-binds on `/work/B`.
+        let (client_a1, srv_a1) = spawn_dummy_client(dir.path(), "a1", &domain_a).await;
+        let (client_a2, srv_a2) = spawn_dummy_client(dir.path(), "a2", &domain_a).await;
+        let (client_c1, srv_c1) = spawn_dummy_client(dir.path(), "c1", &domain_c).await;
+        let mismatch_provider = Arc::new(RecordingProvider {
+            responses: Mutex::new(vec![
+                (root_a.clone(), client_a1),
+                (root_a.clone(), client_a2),
+                (root_c.clone(), client_c1),
+            ]),
+            seen_options: StdMutex::new(Vec::new()),
+            keep_alive: Mutex::new(Vec::new()),
+        });
+        let (tx3, _rx3) = mpsc::channel(4);
+        let restored_mismatch = WslManager::new(tx3, CancellationToken::new());
+        restored_mismatch.set_provider(mismatch_provider.clone());
+        restored_mismatch.restore_targets(snapshot);
+        restored_mismatch.refresh().await.unwrap();
+
+        let err = restored_mismatch
+            .activate("Ubuntu", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Root identity changed during reconnect"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            restored_mismatch.environments()[0].state,
+            WslEnvironmentState::Error
+        );
+
+        // Explicit retry still targets `/work/B` but now permits re-establishing identity.
+        let retried = restored_mismatch.activate("Ubuntu", None).await.unwrap();
+        assert_eq!(retried.root_id, root_a);
+
+        // Explicit `--root /work/C` override supersedes any prior target.
+        let switched = restored_mismatch
+            .activate("Ubuntu", Some("/work/C".into()))
+            .await
+            .unwrap();
+        assert_eq!(switched.root_id, root_c);
+
+        let seen = mismatch_provider.seen_options.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].override_root.as_deref(), Some("/work/B"));
+        assert!(!seen[0].allow_bootstrap);
+        assert_eq!(seen[1].override_root.as_deref(), Some("/work/B"));
+        assert!(seen[1].allow_bootstrap);
+        assert_eq!(seen[2].override_root.as_deref(), Some("/work/C"));
+        assert!(seen[2].allow_bootstrap);
+
+        restored_mismatch.close_all().await;
+        srv_b1.abort();
+        srv_b2.abort();
+        srv_a1.abort();
+        srv_a2.abort();
+        srv_c1.abort();
     }
 }

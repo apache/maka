@@ -287,7 +287,8 @@ async function hostEffect() {
   if (
     !names.includes('exec') ||
     !names.includes('wait') ||
-    !names.includes('cua_repl') ||
+    names.includes('Desktop') ||
+    names.includes('Browser') ||
     names.includes('ReadImage') ||
     names.includes('Shell') ||
     names.includes('SendUser') ||

@@ -60,10 +60,6 @@ impl Scope {
         })
     }
 
-    fn same_tab(&self, current: &Self) -> bool {
-        self.owner == current.owner && self.browser == current.browser && self.tab == current.tab
-    }
-
     fn check(&self, current: &Self) -> Result<(), ToolError> {
         if self.owner != current.owner || self.browser != current.browser || self.tab != current.tab
         {
@@ -148,7 +144,6 @@ enum Cleanup {
 }
 
 struct Pending {
-    scope: Scope,
     cancellation: CancellationToken,
     completion: Wait,
     cleanup: Cleanup,
@@ -192,7 +187,6 @@ impl Store {
         let cancelled = cancellation.clone();
         let (started, ready) = oneshot::channel();
         let retained = Arc::downgrade(&self.state);
-        let waiting_scope = scope.clone();
         let active_socket = socket.clone();
         let future = async move {
             let installed = async {
@@ -227,14 +221,7 @@ impl Store {
             let _ = started.send(installed.clone());
             let result = match installed {
                 Ok(()) => {
-                    wait_event(
-                        &active_socket,
-                        &waiting_scope,
-                        &mut events,
-                        timeout,
-                        &cancelled,
-                    )
-                    .await
+                    wait_event(&active_socket, &scope, &mut events, timeout, &cancelled).await
                 }
                 Err(error) => Err(error),
             };
@@ -286,7 +273,6 @@ impl Store {
             state.pending.insert(
                 id,
                 Pending {
-                    scope,
                     cancellation,
                     completion: future.clone(),
                     cleanup: Cleanup::Uninstalled(socket),
@@ -391,29 +377,15 @@ impl Store {
         }
     }
 
-    pub(super) async fn close(
-        &self,
-        scope: Option<&Scope>,
-        current: Option<Cdp>,
-    ) -> Result<(), ToolError> {
+    pub(super) async fn close(&self) -> Result<(), ToolError> {
         let pending = {
             let mut state = self.state.lock().expect("file chooser state poisoned");
-            if scope.is_none() {
-                state.closed = true;
-            }
-            state
-                .selections
-                .retain(|_, selection| scope.is_some_and(|scope| !selection.scope.same_tab(scope)));
+            state.closed = true;
+            state.selections.clear();
             state
                 .pending
-                .values_mut()
-                .filter(|pending| scope.is_none_or(|scope| pending.scope.same_tab(scope)))
+                .values()
                 .map(|pending| {
-                    if let (Cleanup::Ready(socket) | Cleanup::Uninstalled(socket), Some(current)) =
-                        (&mut pending.cleanup, &current)
-                    {
-                        *socket = current.clone();
-                    }
                     pending.cancellation.cancel();
                     pending.completion.clone()
                 })
@@ -683,22 +655,9 @@ impl Browsers {
 }
 
 impl Tab {
-    pub(super) async fn cleanup_filechoosers_current(&mut self) -> Result<(), ToolError> {
-        if let Some(store) = &self.filechoosers {
-            store
-                .close(
-                    None,
-                    self.connection.as_ref().map(TabConnection::socket).cloned(),
-                )
-                .await?;
-            self.filechoosers = None;
-        }
-        Ok(())
-    }
-
     pub(super) async fn cleanup_filechoosers(&mut self) -> Result<(), ToolError> {
         if let Some(store) = &self.filechoosers {
-            store.close(None, None).await?;
+            store.close().await?;
             self.filechoosers = None;
         }
         Ok(())
@@ -891,6 +850,20 @@ impl PreparedUpload {
 }
 
 impl Tab {
+    pub(super) fn check_upload_support(&self) -> Result<(), ToolError> {
+        let extension=self.provider.extension().ok_or_else(||failed("Browser file upload requires a browser-host filesystem placement; configured CDP has none"))?;
+        if !extension
+            .capabilities()
+            .map_err(super::provider::extension_error)?
+            .upload_staging
+        {
+            return Err(failed(
+                "This extension has no established browser-host upload placement",
+            ));
+        }
+        Ok(())
+    }
+
     async fn prepare_file_upload(
         &mut self,
         owner: uuid::Uuid,
@@ -908,16 +881,7 @@ impl Tab {
         let held = store.held(&chooser, self, owner, invocation.turn(), &paths)?;
         provenance_supported(self)?;
         let provider = self.provider.clone();
-        let extension=provider.extension().cloned().ok_or_else(||failed("Browser file upload requires a browser-host filesystem placement; configured CDP has none"))?;
-        if !extension
-            .capabilities()
-            .map_err(super::provider::extension_error)?
-            .upload_staging
-        {
-            return Err(failed(
-                "This extension has no established browser-host upload placement",
-            ));
-        }
+        self.check_upload_support()?;
         // The embedding and worker share the same actual Host authorization
         // object; no local or remote file path is passed through as a grant.
         let authorization = invocation

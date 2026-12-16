@@ -62,7 +62,7 @@ cargo build --release --locked -p maka-cli -p maka-python-runtime
 
 Add `--no-default-features` on headless hosts to also skip the Linux `native-desktop` Computer Use feature (X11 development libraries).
 
-In WSL, `just run` skips the Linux `native-desktop` feature and bridges Computer Use to the Windows desktop by default. Point `MAKA_CUA_WINDOWS_EXECUTABLE` to a matching Windows `maka.exe` when running from source; see [Computer Use](platform/computer-use/README.md).
+Desktop actions currently require macOS. Browser works through CDP or the Chrome extension. See [Computer Use](platform/computer-use/README.md).
 
 ## Repository layout
 

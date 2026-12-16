@@ -30,7 +30,6 @@ mod auxiliary;
 mod checkpoints;
 pub(crate) mod compaction;
 mod completions;
-mod computer_apps;
 mod context;
 mod continuation;
 mod creation;
@@ -218,6 +217,7 @@ impl Runs {
     }
 }
 struct AgentCaller {
+    host_capabilities: HostCapabilities,
     session_id: String,
     incognito: bool,
     permissions: WorkspacePermissions,
@@ -1074,6 +1074,9 @@ impl Owner {
             expected_basis: Some(view.spec.permission_basis),
         };
         Ok(Some(AgentCaller {
+            host_capabilities: caller
+                .host_capabilities
+                .intersect(view.spec.host_capabilities),
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
             permissions,
@@ -1188,8 +1191,17 @@ impl Owner {
         if admission.state().await.closing {
             return Ok(creation::PreparedCreation::Rejected(Rejection::Closed));
         }
+        let caller = self.agent_caller(scope).await?;
+        let mut host_capability_ceiling = if managed.is_some()
+            || is_room
+            || matches!(purpose, creation::Purpose::CrossRoot { .. })
+        {
+            Some(HostCapabilities::default())
+        } else {
+            caller.as_ref().map(|caller| caller.host_capabilities)
+        };
         let (incognito, parent_session_id, mut permissions, tool_ceiling, caller_fence) =
-            match self.agent_caller(scope).await? {
+            match caller {
                 None => {
                     let defaults = self
                         .configuration
@@ -1395,6 +1407,12 @@ impl Owner {
                 .await?
             {
                 Ok(resolved) => {
+                    if let Some(limit) = resolved.host_capability_ceiling {
+                        host_capability_ceiling =
+                            Some(limit.intersect(
+                                host_capability_ceiling.unwrap_or(HostCapabilities::ALL),
+                            ));
+                    }
                     role_permissions = Some(resolved.permissions);
                     role_backend = resolved.backend;
                     Some(resolved.applied)
@@ -1443,6 +1461,24 @@ impl Owner {
         if let Some(role_permissions) = role_permissions {
             permissions.access = role_permissions.clip(permissions.access);
         }
+        let delegated = parent_session_id.is_some()
+            && matches!(
+                purpose,
+                creation::Purpose::Session {
+                    session_create_tool: true
+                }
+            );
+        let host_capabilities = if delegated
+            || matches!(
+                scope.identity,
+                maka_capabilities::call::Identity::Remote { .. }
+            ) {
+            input
+                .host_capabilities
+                .intersect(host_capability_ceiling.unwrap_or(HostCapabilities::ALL))
+        } else {
+            HostCapabilities::default()
+        };
         let native_effective =
             role_permissions.map_or(native_access, |role| role.clip(native_access));
         let native_access_before_external =
@@ -1506,6 +1542,8 @@ impl Owner {
                 labels: input.labels.clone(),
                 workspace: binding,
                 permissions: permissions.clone(),
+                host_capabilities,
+                host_capability_ceiling,
                 native_access_before_external,
                 boundary_revision: 0,
             },
@@ -1518,7 +1556,7 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
-        if input.permissions.is_some()
+        if (input.permissions.is_some() || input.host_capabilities.is_some())
             && !matches!(
                 scope.identity,
                 maka_capabilities::call::Identity::Remote { .. }
@@ -1574,6 +1612,7 @@ impl Owner {
         let invalidate_grants = input.permissions.as_ref().is_some_and(|change| {
             change.settings.access != configuration.permissions.access || change.revoke_grants
         });
+        let managed = self.store.checkpoint_execution().is_some();
         // Live Runs retain their original approval ceiling.
         let enabling_requests = input.permissions.as_ref().is_some_and(|change| {
             change.settings.request_permissions && !configuration.permissions.request_permissions
@@ -1601,7 +1640,9 @@ impl Owner {
             None
         };
         self.prepare_configuration(record, ordered, guard, move |configuration| {
-            if (input.permissions.is_none() && input.pinned.is_none())
+            if (input.permissions.is_none()
+                && input.host_capabilities.is_none()
+                && input.pinned.is_none())
                 || configuration.title != input.title
             {
                 configuration.title_is_manual = true;
@@ -1611,7 +1652,24 @@ impl Owner {
             if let Some(pinned) = input.pinned {
                 configuration.pinned = pinned;
             }
-            if invalidate_grants {
+            if let Some(change) = input.permissions {
+                if change.settings.access != configuration.permissions.access {
+                    configuration.native_access_before_external = None;
+                }
+                configuration.permissions = change.settings;
+            }
+            let previous_effective = configuration.effective_host_capabilities();
+            if let Some(requested) = input.host_capabilities {
+                configuration.host_capabilities = requested;
+            }
+            if managed {
+                configuration.host_capabilities = HostCapabilities::default();
+            } else if let Some(ceiling) = configuration.host_capability_ceiling {
+                configuration.host_capabilities =
+                    configuration.host_capabilities.intersect(ceiling);
+            }
+            let next_effective = configuration.effective_host_capabilities();
+            if invalidate_grants || previous_effective != next_effective {
                 configuration.boundary_revision = configuration
                     .boundary_revision
                     .checked_add(1)
@@ -1621,12 +1679,6 @@ impl Owner {
                             "permission boundary revision exhausted".into(),
                         )
                     })?;
-            }
-            if let Some(change) = input.permissions {
-                if change.settings.access != configuration.permissions.access {
-                    configuration.native_access_before_external = None;
-                }
-                configuration.permissions = change.settings;
             }
             Ok(())
         })

@@ -463,8 +463,8 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
   ];
   if (computerMethods.length && !configuration.computer)
     throw new Error('Computer tools require an explicit native installation');
-  if (computerMethods.some((method) => !['evaluate', 'reset'].includes(method)))
-    throw new Error('Model Computer tools select only evaluate and reset');
+  if (computerMethods.some((method) => !['desktop', 'browser'].includes(method)))
+    throw new Error('Model Computer tools select only desktop and browser');
   if (computerMethods.length)
     host.instances['workspace-computer'] = node('workspace-computer', {
       ...configuration.computer,

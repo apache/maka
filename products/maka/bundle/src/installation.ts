@@ -46,7 +46,9 @@ export function installation(
       description,
       result,
       confirmation: 'preapproved',
-      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes'].includes(service),
+      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes', 'computer'].includes(
+        service,
+      ),
     });
   add(
     'files',
@@ -102,16 +104,16 @@ export function installation(
   );
   add(
     'computer',
-    'evaluate',
-    'cua_repl',
-    'Execute JavaScript in a persistent, session-owned Computer Use REPL, independent of Code Mode. Start with await cua.getState() or let app = await cua.getApp("Notes") (or { windowId: row.id } from cua.listWindows()); discovery and selection methods emit state and API docs automatically (call await cua.rewriteDocumentation() to reprint docs if needed), and observation methods emit state automatically. Emit custom values with nodeRepl.write(value) or nodeRepl.emitImage(image) (exec helpers like text() are not defined here). Variables and targets persist within this Host process (prefer let over const so bindings can be reassigned); no Node, filesystem, or arbitrary network APIs. Cancellation, timeout, or heap exhaustion requires cua_reset and target rebinding.',
+    'desktop',
+    'Desktop',
+    'Observe and control a host window or screen. Pass target as "w<id>", app name, or "screen"; address controls via @id or [x, y] logical pixels (inspect rect is [x, y, w, h]). Steps run in order and stop on window changes. Pass observation to guard clicks. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add(
     'computer',
-    'reset',
-    'cua_reset',
-    'Reset this session’s Computer Use REPL and bindings after admitted actions settle. Does not close user applications. Bind targets again afterward.',
+    'browser',
+    'Browser',
+    'List or attach browser tabs and interact via @id, [x, y] logical pixels (inspect rect is [x, y, w, h]), or eval_js (result in results[i]). Pass tab from reply.target. Steps run in order and stop on navigation. Inspect stop/unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add('questions', 'ask', 'AskUserQuestion', 'Ask the user for decisions needed to continue.');

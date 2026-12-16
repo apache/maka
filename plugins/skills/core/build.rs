@@ -206,7 +206,6 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut source = String::from("const BUNDLED: &[Bundled] = &[\n");
     for (id, relative, resources) in [
-        ("maka-cua", "platform/computer-use/skills/maka-cua", &[][..]),
         (
             "maka-generative-ui",
             "skills/maka-generative-ui",

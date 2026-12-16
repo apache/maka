@@ -1,3 +1,5 @@
+// Modified by Apache Maka (Incubating) from upstream longbridge/nsh; see third-party/nsh/SOURCE.md.
+
 //! Text inputs: Windows' own text box, a windowless RichEdit control
 //! ([`crate::richedit`]), hosted in the input's view at the content box the
 //! core laid out (inside padding and border) and drawn with Direct2D into

@@ -45,6 +45,7 @@ pub(crate) struct ParsedRole {
     pub enabled: bool,
     pub backend: Option<RoleBackend>,
     pub permissions: RolePermissions,
+    pub host_capability_ceiling: Option<HostCapabilities>,
     pub workspace: RoleWorkspace,
     pub skills: Vec<String>,
     pub instruction: String,
@@ -62,6 +63,7 @@ pub(crate) struct ResolvedRoleCreation {
     pub applied: AppliedRole,
     pub backend: Option<BackendPreference>,
     pub permissions: RolePermissions,
+    pub host_capability_ceiling: Option<HostCapabilities>,
 }
 
 fn content_digest(bytes: &[u8]) -> String {
@@ -295,6 +297,24 @@ pub(crate) fn parse_role_markdown(text: &str) -> Result<ParsedRole, String> {
         }
     };
 
+    let host_capability_ceiling = get("host_capability_ceiling")
+        .map(|value| {
+            let fields = value
+                .as_hash()
+                .ok_or("host_capability_ceiling must be a mapping")?;
+            let mut limit = HostCapabilities::default();
+            for (key, value) in fields {
+                let field = match key.as_str() {
+                    Some("desktop") => &mut limit.desktop,
+                    Some("browser") => &mut limit.browser,
+                    _ => return Err("Unknown host capability".to_owned()),
+                };
+                *field = value.as_bool().ok_or("Host capabilities must be boolean")?;
+            }
+            Ok(limit)
+        })
+        .transpose()?;
+
     let workspace = match get("workspace")
         .map(|v| yaml_string(v, "workspace"))
         .transpose()?
@@ -340,6 +360,7 @@ pub(crate) fn parse_role_markdown(text: &str) -> Result<ParsedRole, String> {
         enabled,
         backend,
         permissions,
+        host_capability_ceiling,
         workspace,
         skills,
         instruction: body,
@@ -407,6 +428,12 @@ pub(crate) fn render_role_markdown(role: &ParsedRole) -> String {
         RolePermissions::Inherit => {}
         RolePermissions::ReadOnly => out.push_str("permissions: read_only\n"),
         RolePermissions::WorkspaceWrite => out.push_str("permissions: workspace_write\n"),
+    }
+    if let Some(limit) = role.host_capability_ceiling {
+        out.push_str(&format!(
+            "host_capability_ceiling:\n  desktop: {}\n  browser: {}\n",
+            limit.desktop, limit.browser
+        ));
     }
     match role.workspace {
         RoleWorkspace::Same => {}
@@ -743,6 +770,7 @@ impl Owner {
                         enabled: row.enabled,
                         backend,
                         permissions: RolePermissions::Inherit,
+                        host_capability_ceiling: None,
                         workspace: RoleWorkspace::Same,
                         skills: Vec::new(),
                         instruction: row.instruction,
@@ -1123,6 +1151,7 @@ impl Owner {
                             backend: parsed.backend,
                             backend_display,
                             permissions: parsed.permissions,
+                            host_capability_ceiling: parsed.host_capability_ceiling,
                             workspace: parsed.workspace,
                             skills: parsed.skills,
                             availability,
@@ -1145,6 +1174,7 @@ impl Owner {
                             backend: None,
                             backend_display: None,
                             permissions: RolePermissions::Inherit,
+                            host_capability_ceiling: None,
                             workspace: RoleWorkspace::Same,
                             skills: Vec::new(),
                             availability: RoleAvailability::InvalidFile { message },
@@ -1402,6 +1432,11 @@ impl Owner {
             applied,
             backend: resolved_backend,
             permissions: summary.permissions,
+            host_capability_ceiling: if summary.permissions == RolePermissions::ReadOnly {
+                Some(HostCapabilities::default())
+            } else {
+                summary.host_capability_ceiling
+            },
         }))
     }
 
@@ -1526,10 +1561,8 @@ impl Owner {
 
         // Only enforce backend availability when creating or explicitly changing backend,
         // so renaming or disabling a role whose backend went offline always succeeds.
-        let previous_backend = existing_old
-            .as_ref()
-            .and_then(|f| f.parsed.as_ref().ok())
-            .and_then(|p| p.backend.as_ref());
+        let previous = existing_old.as_ref().and_then(|f| f.parsed.as_ref().ok());
+        let previous_backend = previous.and_then(|p| p.backend.as_ref());
         let backend_changed =
             existing_old.is_none() || previous_backend != normalized_backend.as_ref();
         if backend_changed && let Some(backend) = &normalized_backend {
@@ -1567,6 +1600,9 @@ impl Owner {
             enabled: input.enabled,
             backend: normalized_backend,
             permissions: input.permissions,
+            host_capability_ceiling: input
+                .host_capability_ceiling
+                .or_else(|| previous.and_then(|role| role.host_capability_ceiling)),
             workspace: input.workspace_mode,
             skills,
             instruction: input.instruction.trim().to_owned(),
@@ -1759,6 +1795,7 @@ impl Owner {
                             instruction: input.instruction,
                             backend: input.backend,
                             permissions: input.permissions,
+                            host_capability_ceiling: input.host_capability_ceiling,
                             workspace_mode: input.workspace_mode,
                             skills: input.skills,
                             enabled: input.enabled,

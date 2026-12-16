@@ -659,6 +659,7 @@ enum MockMode {
         tool_called: Arc<AtomicBool>,
         saw_pre_context: Arc<AtomicBool>,
         saw_session_data: Arc<AtomicBool>,
+        computer: bool,
     },
 }
 
@@ -850,6 +851,7 @@ text("pre-cell-ok:{nonce}");
             tool_called,
             saw_pre_context,
             saw_session_data,
+            computer,
         } => {
             let continuation = format!("Continue upgraded session {post_nonce}.");
             let is_continuation = messages
@@ -872,8 +874,30 @@ text("pre-cell-ok:{nonce}");
                             .unwrap_or_default()
                             .contains(pre_nonce)
                 });
-                if has_pre_turn {
-                    saw_pre_context.store(true, Ordering::SeqCst);
+                assert!(has_pre_turn, "pre-upgrade context missing on continuation");
+                saw_pre_context.store(true, Ordering::SeqCst);
+            }
+            let mut nested = String::new();
+            if *computer {
+                let tools = body["tools"].as_array().unwrap();
+                let exec = tools
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "exec")
+                    .expect("upgraded Code Mode session must advertise exec");
+                let inventory = exec["function"]["description"].as_str().unwrap();
+                for name in ["Browser", "Desktop"] {
+                    assert!(
+                        !tools.iter().any(|tool| tool["function"]["name"] == name),
+                        "{name} leaked into top-level tools after upgrade"
+                    );
+                    assert!(
+                        inventory.contains(name),
+                        "exec must list {name} after upgrade"
+                    );
+                }
+                nested.push_str("const tabs = await tools.Browser({steps:[{op:'tabs'}], observe:'none'}); if (tabs.executed!==1 || !Array.isArray(tabs.results[0]) || tabs.frame) throw Error(JSON.stringify(tabs));");
+                if cfg!(all(target_os = "macos", feature = "native-desktop")) {
+                    nested.push_str("const apps = await tools.Desktop({steps:[{op:'apps'}], observe:'none'}); if (apps.executed!==1 || !Array.isArray(apps.results[0]) || apps.frame) throw Error(JSON.stringify(apps));");
                 }
             }
             if let Some(tool_msg) = messages
@@ -900,6 +924,7 @@ text("pre-cell-ok:{nonce}");
             );
             let code = format!(
                 r#"
+{nested}
 const prev = await load("{session_data_key}");
 if (!prev || prev.nonce !== "{pre_nonce}") {{
   throw new Error("Missing or mismatched pre-upgrade SessionData: " + JSON.stringify(prev));
@@ -2576,7 +2601,7 @@ async fn produce_capsule(
                 "title": format!("Compat Primary {nonce}"),
                 "automaticTitle": false,
                 "labels": ["compat"],
-                "tools": ["Read", "Shell", "GoalStatus"],
+                "tools": ["Read", "Shell", "GoalStatus", "Desktop", "Browser"],
                 "workspace": {"kind": "directory", "path": dirs.workspace},
                 "backend": {
                     "kind": "model",
@@ -3331,7 +3356,128 @@ async fn verify_client_journal_upgrade(capsule_dir: &Path, work_dir: &Path) {
     journal.close().await.unwrap();
 }
 
+async fn verify_legacy_computer() -> Result<(), Box<dyn std::error::Error>> {
+    use maka_agent_facts::interaction::{InteractionOutcome, InteractionRequest};
+    use maka_agent_state::{DriverDomain, Store};
+    use maka_event_log::{ROOT_MIGRATIONS, RootStore, content, root::ROOT_DATABASE};
+
+    let tmp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &tmp.path().join("root"),
+        &RootNamespaces {
+            ownership: tmp.path().join("owners"),
+            control: tmp.path().join("control"),
+        },
+    )?);
+    let mut migrations: Vec<_> = ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    migrations.sort_by_key(|m| m.version);
+    let root = RootStore::open(
+        owner.clone(),
+        &migrations[..migrations.partition_point(|m| m.version < 101)],
+    )
+    .await?;
+    root.create_session(
+        "legacy",
+        "legacy",
+        &json!({
+            "tools":["cua_repl","cua_reset"],
+            "permissions":{"access":"danger_full_access","requestPermissions":true}
+        }),
+        1,
+    )
+    .await?;
+    root.shutdown().await?;
+    drop(root);
+    let db = owner.canonical_path().join(ROOT_DATABASE);
+    let operation = Uuid::new_v4().to_string();
+    let request = serde_json::to_vec(
+        &json!({"contract":{"name":"maka.workspace.Computer","version":1},"export":"computer","method":"evaluate","input":{"code":"throw Error('must never run')"}}),
+    )?;
+    {
+        let c = Connection::open(&db)?;
+        content::register_sql_functions(&c)?;
+        let run = Uuid::new_v4().to_string();
+        let spec = content::put(
+            &c,
+            &maka_agent_facts::artifact::content_digest(b"{}"),
+            b"{}",
+        )?;
+        c.execute("INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,1,'{}','legacy',?)",params![run,spec])?;
+        let record = json!({
+            "requestId":"legacy-app",
+            "execution":{"runId":run,"turnId":"turn","sessionId":"legacy"},
+            "createdAt":1,
+            "request":{
+                "kind":"computer_app","toolUseId":"cua_repl",
+                "display":{"name":"Notes","appPath":"/Notes.app"},
+                "target":{"scope":{"platform":"macos","applicationId":"compat.notes"}},
+                "nativeOperationId":"native"
+            },
+            "outcome":null
+        });
+        c.execute("INSERT INTO agent_interaction_requests(request,session,run,created_at,revision,record_json) VALUES('legacy-app','legacy',?,1,1,?)",params![run,record.to_string()])?;
+        c.execute_batch(r#"
+            INSERT INTO agent_interaction_outcomes VALUES('legacy-app','legacy',2,'{"kind":"computer_app_decision","decision":"always","committedAt":4}',1);
+            INSERT INTO agent_interaction_heads VALUES('legacy',2);
+            INSERT INTO agent_computer_grants SELECT request,'{}',session,run,'{}','native','{}','profile',0 FROM agent_interaction_requests;
+            INSERT INTO application_operation_contracts VALUES('digest',CAST('{}' AS BLOB),0);
+        "#)?;
+        c.execute(r#"INSERT INTO application_operations(deployment,namespace,operation,source_revision,request_json,request_encoding,outcome_json,cleanup_json,contract_digest)
+            VALUES('legacy','[]',?,1,?,0,'{"kind":"unresolved"}','{"kind":"unconfirmed"}','digest')"#,params![operation,request])?;
+    }
+    for _ in 0..2 {
+        let root = RootStore::open(owner.clone(), &migrations).await?;
+        let writer = root.data_writer()?;
+        let store = Store::new(writer.clone(), DriverDomain::new(writer)?)?;
+        let history = store.interactions();
+        assert!(history.pending("legacy").await?.records.is_empty());
+        let old = history.read("legacy", "legacy-app").await?.unwrap();
+        assert!(
+            matches!(old.request,InteractionRequest::Historical{summary,..} if summary.contains("compat.notes"))
+        );
+        assert!(
+            matches!(old.outcome,Some(InteractionOutcome::HistoricalDecision{decision,committed_at:4}) if decision=="always")
+        );
+        let c = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let config: String = c.query_row(
+            "SELECT configuration FROM session_control WHERE id='legacy'",
+            [],
+            |r| r.get(0),
+        )?;
+        let config: Value = serde_json::from_str(&config)?;
+        assert_eq!(config["tools"], json!(["Desktop", "Browser"]));
+        assert!(config.get("hostCapabilities").is_none());
+        let eligible: i64 = c.query_row(
+            "SELECT eligible FROM agent_interaction_outcomes WHERE request='legacy-app'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(eligible, 0);
+        let (outcome, cleanup, original): (String, String, Vec<u8>) = c.query_row(
+            "SELECT outcome_json,cleanup_json,request_json FROM application_operations
+             WHERE operation=? AND outcome_content_id IS NULL",
+            [&operation],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(serde_json::from_str::<Value>(&outcome)?["kind"], "unknown");
+        assert_eq!(
+            serde_json::from_str::<Value>(&cleanup)?["kind"],
+            "confirmed"
+        );
+        assert_eq!(original, request);
+        root.shutdown().await?;
+    }
+    Ok(())
+}
+
 async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
+    verify_legacy_computer()
+        .await
+        .expect("cold Computer migration");
     let manifest_raw = fs::read_to_string(capsule_dir.join("capsule-manifest.json"))
         .unwrap_or_else(|e| {
             panic!(
@@ -3373,7 +3519,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let post_nonce = uuid::Uuid::new_v4().simple().to_string();
     let saw_pre_context = Arc::new(AtomicBool::new(false));
     let saw_session_data = Arc::new(AtomicBool::new(false));
+    let computer = manifest.migrations["runtime-rust.sqlite"].contains(&101);
     let server = start_mock_server(MockMode::Verify {
+        computer,
         pre_nonce: manifest.nonce.clone(),
         post_nonce: post_nonce.clone(),
         session_data_key: manifest.session_data_key.clone(),
@@ -3657,7 +3805,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         );
         assert!(
             prefs["decisions"]["recommendTools"].is_boolean()
-                && prefs["decisions"]["recommendSkills"].is_boolean(),
+                && prefs["decisions"]["recommendSkills"].is_boolean()
+                && prefs["decisions"]["computerRisk"]==false,
             "assistantPreferences missing decisions policy after upgrade: {prefs}"
         );
         assert!(
@@ -3988,7 +4137,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "expectedRevision": prefs_after["revision"],
                 "mutation": {
                     "kind": "decisions",
-                    "value": { "recommendTools": false, "recommendSkills": true }
+                    "value": { "recommendTools": false, "recommendSkills": true, "computerRisk": true }
                 }
             }),
             Attachments::new(),
@@ -4005,7 +4154,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .await;
         assert_eq!(
             prefs_decisions["decisions"],
-            json!({ "recommendTools": false, "recommendSkills": true }),
+            json!({ "recommendTools": false, "recommendSkills": true, "computerRisk": true }),
             "{prefs_decisions}"
         );
 
@@ -4408,6 +4557,32 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         )
         .await;
         assert_eq!(original, json!([]), "later pin changed historical Run admission");
+
+        let session=&observed["session"];
+        let expected_default = if session["permissions"]["access"] == "read_only" {
+            json!({"desktop":false,"browser":false})
+        } else {
+            json!({"desktop":true,"browser":true})
+        };
+        assert_eq!(session["hostCapabilities"], expected_default);
+        if computer && session["permissions"]["access"] != "read_only" {
+            let disabled=call(&client,"agent","metadata",json!({
+                "sessionId":manifest.primary_session_id,"expectedRevision":session["revision"],
+                "title":session["title"],"labels":session["labels"],
+                "hostCapabilities":{"desktop":false,"browser":true}
+            }), Attachments::new()).await;
+            assert_eq!(disabled["kind"],"committed","{disabled}");
+            assert_eq!(disabled["session"]["hostCapabilities"],json!({"desktop":false,"browser":true}));
+            assert_eq!(disabled["session"]["permissions"],session["permissions"]);
+            let reenabled=call(&client,"agent","metadata",json!({
+                "sessionId":manifest.primary_session_id,"expectedRevision":disabled["session"]["revision"],
+                "title":session["title"],"labels":session["labels"],
+                "hostCapabilities":{"desktop":true,"browser":true}
+            }), Attachments::new()).await;
+            assert_eq!(reenabled["kind"],"committed","{reenabled}");
+            assert_eq!(reenabled["session"]["hostCapabilities"],json!({"desktop":true,"browser":true}));
+            assert_eq!(reenabled["session"]["permissions"],session["permissions"]);
+        }
 
         let followup = call(
             &client,

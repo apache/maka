@@ -60,11 +60,11 @@ export function createComputerFrames(props: {
     }),
   );
   const binding = computed(() => props.stage.snapshot()?.bindingId ?? null);
-  // Owner/visibility changes revoke all pixels. Target changes revoke only that target.
+  // Owner, visibility, and binding changes revoke cached pixels; finished/hidden toggles keep
+  // the current binding's tail frames so collapsing/expanding the capsule never flashes blank.
   effect(() => {
     props.source();
     props.visible();
-    props.stage.hidden();
     binding();
     frames.set(new Map());
     errors.set(new Map());
@@ -92,8 +92,17 @@ export function createComputerFrames(props: {
     };
     const targetIds = targets.map((target) => target.id);
     const revisions = new Map(targets.map((target) => [target.id, target.revision]));
-    const selectedTargetId = props.stage.selected();
+    const finished = props.stage.finished();
+    const selectedTargetId = finished ? null : untracked(() => props.stage.selected());
     if (!source || !visible || !bindingId || targetIds.length === 0) return;
+    if (
+      finished &&
+      targets.every((target) => {
+        const cached = untracked(() => frames().get(target.id));
+        return cached && cached.bindingId === bindingId && cached.revision === target.revision;
+      })
+    )
+      return;
     const sessionId = source.sessionId;
     let current = true;
     let stream: UiSubscription<Notice> | null = null;
@@ -106,6 +115,7 @@ export function createComputerFrames(props: {
       const frame = frames().get(target.id);
       return (
         current &&
+        props.stage.live() &&
         !!reader &&
         !!frame &&
         frame === reader.frame &&
@@ -151,7 +161,7 @@ export function createComputerFrames(props: {
       if (result.kind === 'partial') throw new Error(result.message);
     };
     const presentationBinding = { canPresent, present };
-    presentation = presentationBinding;
+    if (!finished) presentation = presentationBinding;
     const close = () => {
       const owned = stream;
       stream = null;
@@ -243,12 +253,14 @@ export function createComputerFrames(props: {
         return;
       }
       stream = opened;
+      const stills: Promise<void>[] = [];
       for (;;) {
         const notice = await opened.next();
         if (!current) return;
         if (notice === null) {
+          if (finished) await Promise.all(stills);
+          else frames.set(new Map());
           current = false;
-          frames.set(new Map());
           close();
           return;
         }
@@ -259,13 +271,22 @@ export function createComputerFrames(props: {
         )
           throw new Error('Computer frame notification owner mismatch');
         let reader = readers.get(notice.targetId);
-        if (!reader) {
+        if (reader) {
+          if (reader.feedId !== notice.feedId) throw new Error('Computer frame feed changed');
+          if (finished) continue;
+        } else {
           reader = { last: 0, newest: 0, busy: false, feedId: notice.feedId };
           readers.set(notice.targetId, reader);
         }
-        if (reader.feedId !== notice.feedId) throw new Error('Computer frame feed changed');
         reader.newest = Math.max(reader.newest, notice.sequence);
-        if (!reader.busy && reader.newest > reader.last) void read(notice.targetId, reader);
+        if (finished) {
+          stills.push(read(notice.targetId, reader));
+          if (stills.length === targetIds.length) {
+            await Promise.all(stills);
+            close();
+            return;
+          }
+        } else if (!reader.busy && reader.newest > reader.last) void read(notice.targetId, reader);
       }
     })().catch((reason) => {
       close();
