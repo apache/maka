@@ -23,8 +23,7 @@ use maka_agent_facts::interaction::InteractionAnswer;
 use maka_agent_facts::interaction::InteractionRecord;
 use maka_agent_facts::interaction::InteractionRequest;
 use maka_agent_facts::interaction::{
-    ComputerAppDecision, ComputerAppPlatform, ComputerAppRisk, GrantCapability, GrantScope,
-    PermissionDecision, PermissionScope, SystemPermissionGrant,
+    GrantCapability, GrantScope, PermissionDecision, PermissionScope, SystemPermissionGrant,
 };
 
 pub(super) fn request(snapshot: &InteractionRecord) -> Result<Callback, crate::Error> {
@@ -121,55 +120,6 @@ pub(super) fn request(snapshot: &InteractionRecord) -> Result<Callback, crate::E
                 choice("reject_once", "Reject", RejectOnce),
             ];
         }
-        InteractionRequest::ComputerApp {
-            tool_use_id,
-            target,
-            display,
-            allow_always,
-            ..
-        } => {
-            let GrantScope::ComputerApp {
-                platform,
-                application_id,
-            } = &target.scope
-            else {
-                return Err(
-                    "Computer application permission requires an application target".into(),
-                );
-            };
-            let risk = match display.risk {
-                Some(ComputerAppRisk::Low) => "Low",
-                Some(ComputerAppRisk::High) => "High",
-                None => "Unknown; risk information is unavailable for this application.",
-            };
-            let identity_label = match platform {
-                ComputerAppPlatform::Macos => "Bundle ID",
-                ComputerAppPlatform::Windows => "Executable path",
-            };
-            let mut description = format!(
-                "Application: {}\nPath: {}\n{identity_label}: {}\nRisk: {}",
-                display.name, display.app_path, application_id, risk
-            );
-            if let Some(warning) = &display.warning {
-                description.push('\n');
-                description.push_str(warning);
-            }
-            offer.title = format!("Allow computer access to {}", display.name);
-            offer.description = Some(description);
-            offer.tool_id = Some(tool_use_id.clone());
-            offer.options = vec![
-                choice("allow_once", "Allow once", AllowOnce),
-                choice("allow_session", "Allow for this session", AllowAlways),
-            ];
-            if *allow_always {
-                offer
-                    .options
-                    .push(choice("allow_always", "Always allow", AllowAlways));
-            }
-            offer
-                .options
-                .push(choice("reject_once", "Deny", RejectOnce));
-        }
         InteractionRequest::SystemPermission {
             tool_use_id,
             application,
@@ -258,26 +208,6 @@ pub(super) fn answer(
                 },
             };
             InteractionAnswer::ClientCapability { decision }
-        }
-        InteractionRequest::ComputerApp { allow_always, .. } => {
-            let decision = match response {
-                None => {
-                    return Ok(InteractionAnswer::ComputerAppCancel {});
-                }
-                Some(selected) => match selected.as_str() {
-                    "allow_once" => ComputerAppDecision::Once,
-                    "allow_session" => ComputerAppDecision::Session,
-                    "allow_always" if *allow_always => ComputerAppDecision::Always,
-                    "reject_once" => ComputerAppDecision::Deny,
-                    _ => {
-                        return Err(
-                            "Client selected an unoffered computer application permission option"
-                                .into(),
-                        );
-                    }
-                },
-            };
-            InteractionAnswer::ComputerApp { decision }
         }
         InteractionRequest::SystemPermission { .. } => match response {
             None => InteractionAnswer::SystemPermissionCancel {},

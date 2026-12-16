@@ -503,8 +503,6 @@ export const configurations = {
         required: ['access', 'requestPermissions'],
       },
       AgentWorkspaceAccess: {
-        description:
-          'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
         type: 'string',
         enum: ['read_only', 'workspace_write', 'danger_full_access'],
       },
@@ -629,7 +627,7 @@ export const configurations = {
             const: 'image',
           },
           {
-            description: 'Session-owned Computer REPL output, retained with its original receipt.',
+            description: 'Session-owned Computer output, retained with its original receipt.',
             type: 'string',
             const: 'computer',
           },

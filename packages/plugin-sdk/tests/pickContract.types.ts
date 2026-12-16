@@ -117,7 +117,6 @@ export const largeAgentSubset = pickContract(contracts.agent, [
   'codeReferences',
   'compact',
   'compactionPrompt',
-  'computerApps',
   'context',
   'continuationAvailability',
   'continueRun',

@@ -22,7 +22,6 @@
 pub mod artifacts;
 pub mod cells;
 pub mod cold_archive;
-pub mod computer;
 pub mod cross_root;
 pub mod diagnostics;
 mod ephemeral_prompts;
@@ -32,6 +31,7 @@ pub mod external_steering;
 pub mod fold;
 pub mod interactions;
 pub mod memory;
+mod migrate_v101;
 mod migrate_v90;
 mod migrate_v96;
 mod namespace;
@@ -629,6 +629,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: Some(maka_event_log::content::register_sql_functions),
         data: Some(cold_archive::backfill_archived_catalog_activity),
     },
+    maka_event_log::migration::Migration::sql(
+        101,
+        "retire computer approvals and migrate tool selections",
+        include_str!("../migrations/0101_computer_capabilities.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(migrate_v101::migrate),
 ];
 
 fn v87_session_is_quiescent(

@@ -313,12 +313,14 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     );
 
     let updated = DecisionPolicy {
         recommend_tools: false,
-        recommend_skills: true,
+        recommend_skills: false,
+        computer_risk: true,
     };
     assert!(matches!(
         store.set_decisions(99, updated).await.unwrap(),
@@ -340,14 +342,32 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
     );
     reopened.close().await.unwrap();
 
-    // Simulate a pre-0009 database lacking $.policy.decisions and migration 9.
+    let db = database(&owner);
+    db.execute(
+        "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions.computerRisk') WHERE singleton = 1",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM _sqlx_migrations WHERE version = 15", [])
+        .unwrap();
+    drop(db);
+    let upgraded = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        upgraded.runtime_policy().await.unwrap().policy.decisions,
+        DecisionPolicy {
+            computer_risk: false,
+            ..updated
+        }
+    );
+    upgraded.close().await.unwrap();
+
     let db = database(&owner);
     db.execute(
         "UPDATE runtime_policy SET document = json_remove(document, '$.policy.decisions') WHERE singleton = 1",
         [],
     )
     .unwrap();
-    db.execute("DELETE FROM _sqlx_migrations WHERE version = 9", [])
+    db.execute("DELETE FROM _sqlx_migrations WHERE version IN (9, 15)", [])
         .unwrap();
     drop(db);
 
@@ -357,6 +377,7 @@ async fn decisions_policy_defaults_commits_and_migrates_legacy_documents() {
         DecisionPolicy {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     );
 }

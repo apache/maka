@@ -31,8 +31,6 @@ enum Step {
 }
 
 // Children before parents so PRAGMA foreign_keys = ON holds throughout.
-// Shared run-history cleanup executed for every removed Run, including Runs
-// that retain a minimal stub for profile-scoped computer grants/revocations.
 const RUN_HISTORY_RELEASES: &[Step] = &[
     Step::Run(
         "INSERT OR IGNORE INTO pending_content_releases(content_id)
@@ -88,11 +86,6 @@ const RUN_HISTORY_RELEASES: &[Step] = &[
     Step::Run("DELETE FROM agent_history_snapshot_adoptions WHERE run=?1"),
     Step::Run("DELETE FROM agent_artifact_run_bindings WHERE run=?1"),
     Step::Run("DELETE FROM agent_model_items WHERE run=?1"),
-    Step::Run("DELETE FROM agent_computer_native_turn_fences WHERE run=?1"),
-    Step::Run("DELETE FROM agent_computer_native_bindings WHERE run=?1"),
-    Step::Run("DELETE FROM agent_computer_activities WHERE run=?1"),
-    Step::Run("DELETE FROM agent_computer_stops WHERE run=?1"),
-    Step::Run("DELETE FROM agent_computer_authorizations WHERE run=?1"),
     Step::Run("DELETE FROM agent_attempt_ids WHERE run=?1"),
     Step::Run("DELETE FROM agent_request_specs WHERE run=?1"),
     Step::Run("DELETE FROM agent_attempts WHERE run=?1"),
@@ -104,22 +97,12 @@ const RUN_HISTORY_RELEASES: &[Step] = &[
     Step::Run("DELETE FROM agent_operation_pins WHERE run=?1"),
     Step::Run("DELETE FROM agent_answer_parts WHERE run=?1"),
     Step::Run("DELETE FROM agent_facts WHERE run=?1"),
-];
-
-// Full Run release when no profile-scoped computer grant or revocation depends
-// on this Run's canonical computer facts, interactions, or run metadata.
-const RUN_FULL_TAIL: &[Step] = &[
     Step::Run(
         "INSERT OR IGNORE INTO pending_content_releases(content_id)
          SELECT content_id FROM agent_content_pins WHERE run=?1
          UNION SELECT spec_content_id FROM agent_run_specs WHERE run=?1",
     ),
-    Step::Run("DELETE FROM agent_computer_subjects WHERE run=?1"),
     Step::Run("DELETE FROM agent_computer_facts WHERE run=?1"),
-    Step::Run(
-        "DELETE FROM agent_computer_grants
-         WHERE request IN(SELECT request FROM agent_interaction_requests WHERE run=?1)",
-    ),
     Step::Run(
         "DELETE FROM agent_interaction_grants
          WHERE request IN(SELECT request FROM agent_interaction_requests WHERE run=?1)",
@@ -136,34 +119,6 @@ const RUN_FULL_TAIL: &[Step] = &[
     Step::Run("DELETE FROM agent_content_pins WHERE run=?1"),
     Step::Run("DELETE FROM agent_runs WHERE run=?1"),
     Step::Run("DELETE FROM agent_run_specs WHERE run=?1"),
-];
-
-// Profile-scoped computer grants and revocations outlive the Session that
-// created them, and computer::rebuild / interactions::rebuild replay their
-// canonical backing facts, outcomes, subjects, pins, and run metadata.
-const RUN_PROFILE_COMPUTER_TAIL: &[Step] = &[
-    Step::Run("UPDATE agent_run_specs SET original_user_run=NULL WHERE run=?1"),
-    Step::Run(
-        "DELETE FROM agent_computer_grants WHERE scope<>'profile'
-         AND request IN(SELECT request FROM agent_interaction_requests WHERE run=?1)",
-    ),
-    Step::Run(
-        "DELETE FROM agent_interaction_grants
-         WHERE request IN(SELECT request FROM agent_interaction_requests WHERE run=?1)",
-    ),
-    Step::Run(
-        "DELETE FROM agent_interaction_pending
-         WHERE request IN(SELECT request FROM agent_interaction_requests WHERE run=?1)",
-    ),
-    Step::Run(
-        "DELETE FROM agent_interaction_outcomes
-         WHERE request IN(SELECT request FROM agent_interaction_requests WHERE run=?1)
-         AND NOT EXISTS(SELECT 1 FROM agent_computer_grants g WHERE g.request=agent_interaction_outcomes.request)",
-    ),
-    Step::Run(
-        "DELETE FROM agent_interaction_requests WHERE run=?1
-         AND NOT EXISTS(SELECT 1 FROM agent_computer_grants g WHERE g.request=agent_interaction_requests.request)",
-    ),
 ];
 
 const SESSION_RELEASES: &[Step] = &[
@@ -301,29 +256,13 @@ impl Statement for Release {
             return Err(invalid("only a removed Session releases its history"));
         }
         let changed = match self.run.as_deref() {
-            Some(run) => {
-                let preserve_profile_computer: bool = c
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM agent_computer_grants WHERE run=?1 AND scope='profile')
-                         OR EXISTS(
-                           SELECT 1 FROM agent_computer_facts
-                           WHERE run=?1 AND json_extract(fact_json,'$.kind')='profile_grant_revoked'
-                         )",
-                    )?
-                    .query_row([run], |row| row.get(0))?;
-                let tail = if preserve_profile_computer {
-                    RUN_PROFILE_COMPUTER_TAIL
-                } else {
-                    RUN_FULL_TAIL
-                };
-                execute_steps(
-                    c,
-                    RUN_HISTORY_RELEASES,
-                    Some(run),
-                    &self.owner,
-                    &self.session,
-                )? + execute_steps(c, tail, Some(run), &self.owner, &self.session)?
-            }
+            Some(run) => execute_steps(
+                c,
+                RUN_HISTORY_RELEASES,
+                Some(run),
+                &self.owner,
+                &self.session,
+            )?,
             None => execute_steps(c, SESSION_RELEASES, None, &self.owner, &self.session)?,
         };
         Ok(Prepared {

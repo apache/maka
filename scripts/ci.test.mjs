@@ -133,7 +133,6 @@ test('an embedded product Markdown change selects its actual runtime consumers',
     'skills/maka-generative-ui/SKILL.md',
     'skills/maka-plugin-authoring/SKILL.md',
     'skills/maka-theme/SKILL.md',
-    'platform/computer-use/skills/computer.md',
   ]) {
     assert.equal(documentation(path), false);
     const plan = createPlan({

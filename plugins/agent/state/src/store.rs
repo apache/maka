@@ -679,9 +679,6 @@ impl Store {
     pub fn cells(&self) -> crate::cells::CellsStore {
         crate::cells::CellsStore::new(self.data.clone())
     }
-    pub fn computer(&self) -> crate::computer::ComputerStore {
-        crate::computer::ComputerStore::new(self.data.clone())
-    }
     pub fn usage(&self) -> crate::usage::UsageStore {
         crate::usage::UsageStore::new(self.data.clone())
     }

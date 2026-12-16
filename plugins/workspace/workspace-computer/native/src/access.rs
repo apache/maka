@@ -28,18 +28,6 @@ use maka_agent_facts::{
 use maka_sandbox::workspace::PermissionBasis;
 use sha2::{Digest, Sha256};
 
-/// Native targets and browser leases currently carry identity/consent, not an
-/// enforced process sandbox compatible with an inherited filesystem floor.
-pub(super) fn resource_boundary(floor: &maka_sandbox::Sandbox) -> Result<(), ToolError> {
-    if matches!(floor, maka_sandbox::Sandbox::Disabled) {
-        Ok(())
-    } else {
-        Err(failed(
-            "IsolationUnavailable: desktop and browser resources cannot prove compatibility with the caller's sandbox floor",
-        ))
-    }
-}
-
 pub(super) async fn current(
     owner: &Computer,
     call: &Call,
@@ -51,6 +39,14 @@ pub(super) async fn current(
     let configuration = call.authority.current().await?;
     if configuration.permissions.access == WorkspaceAccess::ReadOnly {
         return Err(failed("Explore mode does not allow Computer Use"));
+    }
+    let enabled = match tool {
+        "Desktop" => configuration.host_capabilities.desktop,
+        "Browser" => configuration.host_capabilities.browser,
+        _ => false,
+    };
+    if !enabled {
+        return Err(failed(format!("{tool} is disabled")));
     }
     if configuration
         .tools
@@ -64,83 +60,15 @@ pub(super) async fn current(
     Ok((configuration, call.authority.language()))
 }
 
-pub(super) async fn granted(
-    owner: &Computer,
-    call: &Call,
-    basis: PermissionBasis,
-) -> Result<(), ToolError> {
-    granted_target(owner, call, basis, &api::target()).await
-}
-pub(super) async fn audio_granted(
-    owner: &Computer,
-    call: &Call,
-    basis: PermissionBasis,
-) -> Result<(), ToolError> {
-    granted_target(owner, call, basis, &api::audio_target()).await
-}
-
-/// Cancelling authorization never discards the original native effect future.
-pub(super) async fn settle<F, Fut>(
-    owner: &Computer,
-    call: &Call,
-    basis: PermissionBasis,
-    targets: &[GrantTarget],
-    action: F,
-) -> Result<Value, ToolError>
-where
-    F: FnOnce(CancellationToken) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, ToolError>>,
-{
-    let mut changes = call.authority.changes().map_err(failed)?;
-    for target in targets {
-        granted_target(owner, call, basis, target).await?;
-    }
-    let monitor = async {
-        loop {
-            changes.borrow_and_update();
-            for target in targets {
-                granted_target(owner, call, basis, target).await?;
-            }
-            changes.changed().await.map_err(failed)?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), ToolError>(())
-    };
-    let child = call.scope.cancellation.child_token();
-    let effect = action(child.clone());
-    tokio::pin!(effect);
-    let reason = tokio::select! {
-        biased;
-        result = &mut effect => return result,
-        () = call.scope.cancellation.cancelled() => failed("Computer Run stopped"),
-        () = owner.stopping.cancelled() => failed("Computer owner closed"),
-        result = monitor => result.err().unwrap_or_else(|| failed("Computer grant monitor closed")),
-    };
-    child.cancel();
-    match effect.await {
-        Err(
-            error @ (ToolError::Persistence(_)
-            | ToolError::CleanupUnconfirmed(_)
-            | ToolError::OutcomeUnknown(_)
-            | ToolError::OperationUnknown { .. }
-            | ToolError::OperationCleanupUnconfirmed { .. }),
-        ) => Err(error),
-        _ => Err(reason),
-    }
-}
-
 pub(super) async fn browser_decision(
     owner: &Computer,
     call: &Call,
     basis: PermissionBasis,
     target: &GrantTarget,
 ) -> Result<Option<Decision>, ToolError> {
-    let (configuration, _) = current(owner, call, "cua_repl").await?;
+    let (configuration, _) = current(owner, call, "Browser").await?;
     if configuration.permission_basis() != basis {
         return Err(failed("Browser permission boundary changed"));
-    }
-    if configuration.permissions.access == WorkspaceAccess::DangerFullAccess {
-        return Ok(Some(Decision::Allow));
     }
     Ok(call
         .authority
@@ -156,12 +84,9 @@ pub(super) async fn granted_target(
     basis: PermissionBasis,
     target: &GrantTarget,
 ) -> Result<(), ToolError> {
-    let (configuration, _) = current(owner, call, "cua_repl").await?;
+    let (configuration, _) = current(owner, call, "Browser").await?;
     if configuration.permission_basis() != basis {
         return Err(failed("Computer Use permission boundary changed"));
-    }
-    if configuration.permissions.access == WorkspaceAccess::DangerFullAccess {
-        return Ok(());
     }
     let grant = call.authority.client_grant(target).await?;
     if grant.is_none_or(|grant| grant.basis != Some(basis)) {
@@ -173,50 +98,13 @@ pub(super) async fn granted_target(
     Ok(())
 }
 
-pub(super) async fn approve(
-    owner: &Computer,
-    call: &Call,
-    configuration: &ResolvedConfiguration,
-    cancellation: &CancellationToken,
-) -> Result<(), ToolError> {
-    approve_target(
-        owner,
-        call,
-        configuration,
-        cancellation,
-        api::target(),
-        None,
-    )
-    .await
-}
-pub(super) async fn approve_audio(
-    owner: &Computer,
-    call: &Call,
-    configuration: &ResolvedConfiguration,
-    cancellation: &CancellationToken,
-    cell: &maka_code_runtime::CellContext,
-) -> Result<(), ToolError> {
-    approve_target(
-        owner,
-        call,
-        configuration,
-        cancellation,
-        api::audio_target(),
-        Some(cell),
-    )
-    .await
-}
 pub(super) async fn approve_target(
     owner: &Computer,
     call: &Call,
     configuration: &ResolvedConfiguration,
     cancellation: &CancellationToken,
     target: GrantTarget,
-    cell: Option<&maka_code_runtime::CellContext>,
 ) -> Result<(), ToolError> {
-    if configuration.permissions.access == WorkspaceAccess::DangerFullAccess {
-        return granted_target(owner, call, configuration.permission_basis(), &target).await;
-    }
     let authority = call.authority.as_ref();
     if authority
         .client_grant(&target)
@@ -258,7 +146,6 @@ pub(super) async fn approve_target(
             .establish(&record)
             .await
             .map_err(|_| "Computer approval publication unavailable")?;
-        let _timeout = cell.map(maka_code_runtime::CellContext::suspend_timeout);
         maka_agent_authority::interaction_wait::wait(authority, &record, cancellation).await
     }
     .await;
@@ -299,9 +186,4 @@ fn capability_name(target: &GrantTarget) -> &'static str {
         BrowserHistory => "Browser history",
         _ => "Computer Use",
     }
-}
-#[derive(Clone, Copy)]
-pub(super) enum ComputerLane {
-    Native,
-    Other,
 }

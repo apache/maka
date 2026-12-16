@@ -190,6 +190,9 @@ pub struct DecisionsPreferencePatch {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "bool")]
     pub recommend_skills: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "bool")]
+    pub computer_risk: Option<bool>,
 }
 
 fn nullable<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -372,6 +375,14 @@ impl NonSensitivePreferencesPatch {
                     recommend_tools,
                 );
             }
+            if let Some(computer_risk) = decisions.computer_risk {
+                update_field(
+                    &mut changes,
+                    "decisions.computerRisk",
+                    &mut next.decisions.computer_risk,
+                    computer_risk,
+                );
+            }
             if let Some(recommend_skills) = decisions.recommend_skills {
                 update_field(
                     &mut changes,
@@ -397,6 +408,34 @@ mod tests {
     use super::*;
     use crate::configuration::policy::{ProxyProtocol, ShellPreference};
     use crate::execution::SandboxMode;
+
+    #[test]
+    fn computer_risk_opt_in_is_independent_of_recommendations() {
+        let mut policy = RuntimePolicy::default();
+        policy.decisions.recommend_tools = false;
+        policy.decisions.recommend_skills = false;
+        let patch: NonSensitivePreferencesPatch = serde_json::from_value(json!({
+            "decisions": { "computerRisk": true }
+        }))
+        .unwrap();
+        let (updated, changes) = patch.apply(&policy).unwrap();
+        assert_eq!(
+            updated.decisions,
+            DecisionPolicy {
+                recommend_tools: false,
+                recommend_skills: false,
+                computer_risk: true,
+            }
+        );
+        assert_eq!(
+            changes,
+            [PreferenceChange {
+                field: "decisions.computerRisk",
+                before: json!(false),
+                after: json!(true)
+            }]
+        );
+    }
 
     #[test]
     fn projection_excludes_sensitive_fields_and_patch_rejects_them() {

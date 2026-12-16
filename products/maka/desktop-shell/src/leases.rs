@@ -557,9 +557,8 @@ pub(crate) fn register(host: &HostChannel) {
         );
     });
 
-    let grant_host = host.clone();
     host.handle("desktopLeases.grant", move |call| {
-        handle_grant(call, generation, &grant_host);
+        handle_grant(call, generation);
     });
     host.handle("desktopLeases.revoke", handle_revoke);
     host.handle("desktopLeases.revokeOwner", handle_revoke_owner);
@@ -586,7 +585,7 @@ fn capability_supported(capability: PrivilegedCapability) -> bool {
     }
 }
 
-fn handle_grant(call: HostCall, generation: u64, host: &HostChannel) {
+fn handle_grant(call: HostCall, generation: u64) {
     if call.sender().is_closed() {
         call.reject("the engine is closing");
         return;
@@ -614,7 +613,7 @@ fn handle_grant(call: HostCall, generation: u64, host: &HostChannel) {
             if let Some(old) = superseded {
                 dispatch_revoked(&[old], RevokeReason::Superseded, &hooks);
             }
-            let _ = host.send(
+            let _ = call.sender().send(
                 "desktopLeases.changed",
                 json!({
                     "kind": "granted",
@@ -1015,5 +1014,28 @@ mod tests {
             assert!(!capability_supported(PrivilegedCapability::KeyMapping));
             assert!(!capability_supported(PrivilegedCapability::MenuBarItems));
         }
+    }
+
+    #[test]
+    fn register_does_not_leak_host_channel_reference_cycle() {
+        let host1 = HostChannel::default();
+        let sentinel = Arc::new(());
+        let weak = Arc::downgrade(&sentinel);
+        host1.handle("desktopLeases.testSentinel", move |call| {
+            let _keep = &sentinel;
+            call.resolve(JsonValue::Null);
+        });
+        register(&host1);
+
+        // Re-registering on a replacement HostChannel (as happens on Host
+        // reconnect) replaces WORKBENCH_EVENT_HOOK; once `host1` is dropped,
+        // its handlers must drop with it rather than leaking via a cycle.
+        let host2 = HostChannel::default();
+        register(&host2);
+        drop(host1);
+        assert!(
+            weak.upgrade().is_none(),
+            "old HostChannel handlers must be released after reconnect"
+        );
     }
 }

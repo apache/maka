@@ -611,6 +611,9 @@ async fn prepare_roles<'a>(
             continue;
         }
         let save = RoleSave {
+            host_capability_ceiling: current
+                .as_ref()
+                .and_then(|d| d.summary.host_capability_ceiling),
             slug,
             location: RoleLocation::UserMaka,
             session_id: None,
@@ -719,6 +722,7 @@ impl RoleUndo {
                         instruction: previous.instruction,
                         backend: previous.summary.backend,
                         permissions: previous.summary.permissions,
+                        host_capability_ceiling: previous.summary.host_capability_ceiling,
                         workspace_mode: previous.summary.workspace,
                         skills: previous.summary.skills,
                         enabled: previous.summary.enabled,

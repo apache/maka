@@ -37,7 +37,6 @@ pub(super) struct Access {
     owner: Arc<Computer>,
     call: Call,
     basis: PermissionBasis,
-    cell: maka_code_runtime::CellContext,
     producer: CancellationToken,
     attachment: Arc<Attachment>,
     preparation: PreparationScope,
@@ -45,7 +44,6 @@ pub(super) struct Access {
 
 #[derive(Clone)]
 pub(super) struct PreparationScope {
-    pub epoch: Arc<sessions::Epoch>,
     pub operation: String,
     /// Cancelled when the actual original native future becomes terminal.
     /// Retained already-written replies have separate settlement custody.
@@ -59,9 +57,7 @@ impl Access {
         owner: Arc<Computer>,
         call: Call,
         basis: PermissionBasis,
-        cell: maka_code_runtime::CellContext,
         producer: CancellationToken,
-        gate: Arc<admission::Gate>,
         preparation: PreparationScope,
     ) -> Arc<Self> {
         let invocation = &call.authority.call().execution;
@@ -70,15 +66,13 @@ impl Access {
             session: invocation.session_id.clone(),
             turn: invocation.turn_id.clone(),
             basis,
-            gate,
             authority: call.authority.clone(),
-            floor: call.scope.sandbox_floor().clone(),
+            network: ceiling(call.scope.sandbox_floor()),
         });
         Arc::new(Self {
             owner,
             call,
             basis,
-            cell,
             producer,
             attachment,
             preparation,
@@ -94,19 +88,17 @@ impl Access {
         access: &BrowserAccess,
         cancellation: &CancellationToken,
     ) -> Result<(ResolvedConfiguration, Option<GrantTarget>), ToolError> {
-        self.attachment.resource_boundary()?;
         if cancellation.is_cancelled() || self.producer.is_cancelled() {
             return Err(failed("Browser authorization cancelled"));
         }
-        access::granted(&self.owner, &self.call, self.basis).await?;
-        let (configuration, _) = access::current(&self.owner, &self.call, "cua_repl").await?;
+        let (configuration, _) = access::current(&self.owner, &self.call, "Browser").await?;
         if configuration.permission_basis() != self.basis {
             return Err(failed("Browser permission boundary changed"));
         }
         let Some(origin) = access.origin()? else {
             return Ok((configuration, None));
         };
-        network_allowed(&configuration, &origin).await?;
+        network_allowed(&self.attachment.network, &origin)?;
         if cancellation.is_cancelled() || self.producer.is_cancelled() {
             return Err(failed("Browser authorization cancelled"));
         }
@@ -116,7 +108,6 @@ impl Access {
         &self,
         preparation: &BrowserSessionPreparation,
         cancellation: &CancellationToken,
-        record: bool,
     ) -> Result<(), ToolError> {
         if self.preparation.active.is_cancelled() {
             return Err(failed("Browser session preparation operation has finished"));
@@ -125,8 +116,6 @@ impl Access {
             return Err(failed("Browser session preparation cancelled"));
         }
         let invocation = &self.call.authority.call().execution;
-        // This is the actual per-command native/journal operation captured by
-        // evaluate, distinct from the enclosing tool invocation's operation.
         let operation = self.preparation.operation.as_str();
         preparation.check_scope(
             &invocation.turn_id,
@@ -136,8 +125,7 @@ impl Access {
         )?;
         // Check the original execution/tool ceiling as well as the retained
         // attachment's current turn/global grant. Neither proves tab ownership.
-        access::granted(&self.owner, &self.call, self.basis).await?;
-        let (configuration, _) = access::current(&self.owner, &self.call, "cua_repl").await?;
+        let (configuration, _) = access::current(&self.owner, &self.call, "Browser").await?;
         if configuration.permission_basis() != self.basis {
             return Err(failed("Browser permission boundary changed"));
         }
@@ -146,15 +134,6 @@ impl Access {
             .await?;
         if self.preparation.active.is_cancelled() {
             return Err(failed("Browser session preparation operation has finished"));
-        }
-        if record {
-            // Register potential cleanup responsibility before the native
-            // future is polled; this receipt is not a claim/effect-success proof.
-            self.preparation.epoch.record_browser_preparation(
-                self.basis,
-                invocation,
-                self.attachment.gate.clone(),
-            )?;
         }
         Ok(())
     }
@@ -169,9 +148,8 @@ impl Access {
                 "Browser history requires its exact session-history purpose",
             ));
         }
-        self.session_preparation(request, cancellation, false)
-            .await?;
-        let (configuration, _) = access::current(&self.owner, &self.call, "cua_repl").await?;
+        self.session_preparation(request, cancellation).await?;
+        let (configuration, _) = access::current(&self.owner, &self.call, "Browser").await?;
         if configuration.permission_basis() != self.basis {
             return Err(failed("Browser history permission boundary changed"));
         }
@@ -201,7 +179,7 @@ impl Access {
         }
         .origin()?
         .ok_or_else(|| failed("Browser download requires an HTTP(S) download origin"))?;
-        network_allowed(&configuration, &destination).await?;
+        network_allowed(&self.attachment.network, &destination)?;
         if cancellation.is_cancelled() || self.producer.is_cancelled() {
             return Err(failed("Browser authorization cancelled"));
         }
@@ -278,7 +256,6 @@ impl Access {
                 &configuration,
                 cancellation,
                 target.clone(),
-                Some(&self.cell),
             )
             .await?;
         }
@@ -312,7 +289,7 @@ impl BrowserAuthorization for Access {
         let access = self.clone();
         Box::pin(async move {
             access
-                .session_preparation(&preparation, &cancellation, true)
+                .session_preparation(&preparation, &cancellation)
                 .await
         })
     }
@@ -325,7 +302,7 @@ impl BrowserAuthorization for Access {
         let access = self.clone();
         Box::pin(async move {
             access
-                .session_preparation(&preparation, &cancellation, false)
+                .session_preparation(&preparation, &cancellation)
                 .await
         })
     }
@@ -346,7 +323,6 @@ impl BrowserAuthorization for Access {
                     &configuration,
                     &child,
                     history_target(&request),
-                    Some(&access.cell),
                 )
                 .await?;
                 access.history_current(&request, &child).await?;
@@ -439,7 +415,6 @@ impl BrowserAuthorization for Access {
                         &configuration,
                         &child,
                         target,
-                        Some(&access.cell),
                     )
                     .await?;
                     // A prompt can span a workspace-policy edit or permission CAS.
@@ -463,8 +438,6 @@ impl BrowserAuthorization for Access {
                 result = &mut authorization => result,
                 () = access.producer.cancelled() => {
                     child.cancel();
-                    // The canonical request must be withdrawn before its old
-                    // VM's accepted operation can settle. Keep the same future.
                     authorization.await
                 },
             }
@@ -526,43 +499,13 @@ impl BrowserAuthorization for Access {
     }
 }
 
-pub(super) async fn workspace_network(
-    configuration: &ResolvedConfiguration,
-) -> Result<Network, ToolError> {
-    if configuration.permissions.access == WorkspaceAccess::DangerFullAccess {
-        return Ok(Network::Allowed);
+pub(super) fn ceiling(floor: &Sandbox) -> Network {
+    match floor {
+        Sandbox::Managed { network, .. } | Sandbox::External { network } => network.clone(),
+        Sandbox::Disabled => Network::Allowed,
     }
-    let workspace = configuration.workspace.clone();
-    tokio::task::spawn_blocking(move || {
-        let (path, _directory, identity) =
-            maka_fs_tools::directory::capture_directory(std::path::Path::new(&workspace.path))
-                .map_err(failed)?;
-        if maka_fs_tools::workspace::project::host_path(&path).map_err(failed)? != workspace.path {
-            return Err(failed("Browser workspace path changed"));
-        }
-        if let Some(binding) = &workspace.worktree
-            && binding.directory() != std::path::Path::new(&workspace.path)
-        {
-            return Err(failed("Browser workspace binding mismatch"));
-        }
-        let (_, policy) =
-            maka_fs_tools::workspace::permissions::resolve(maka_sandbox::Mode::ReadOnly, &path)
-                .map_err(failed)?;
-        maka_fs_tools::directory::open(&path, &identity).map_err(failed)?;
-        let network = match policy {
-            Sandbox::Managed { network, .. } | Sandbox::External { network } => network,
-            Sandbox::Disabled => Network::Allowed,
-        };
-        Ok::<_, ToolError>(network)
-    })
-    .await
-    .map_err(failed)?
 }
-
-pub(super) async fn network_allowed(
-    configuration: &ResolvedConfiguration,
-    origin: &str,
-) -> Result<(), ToolError> {
+pub(super) fn network_allowed(network: &Network, origin: &str) -> Result<(), ToolError> {
     let url = url::Url::parse(origin).map_err(failed)?;
     let destination = Destination::new(
         url.host_str()
@@ -571,7 +514,7 @@ pub(super) async fn network_allowed(
             .ok_or_else(|| failed("Browser URL has no network port"))?,
     )
     .map_err(failed)?;
-    if !workspace_network(configuration).await?.allows(&destination) {
+    if !network.allows(&destination) {
         return Err(failed(
             "Workspace network policy does not allow this browser site",
         ));
@@ -583,18 +526,14 @@ pub(super) async fn network_allowed(
 /// This is Maka admission policy, not an extra permission prompt in the original bridge.
 #[derive(Clone)]
 pub(super) struct Attachment {
-    floor: Sandbox,
+    pub(super) network: Network,
     pub(super) authority: Arc<dyn maka_agent_authority::computer::ComputerAccess>,
     owner: std::sync::Weak<Computer>,
     session: String,
     turn: String,
     basis: PermissionBasis,
-    gate: Arc<admission::Gate>,
 }
 impl Attachment {
-    pub(super) fn resource_boundary(&self) -> Result<(), ToolError> {
-        access::resource_boundary(&self.floor)
-    }
     pub(super) fn session(&self) -> &str {
         &self.session
     }
@@ -615,8 +554,6 @@ impl Attachment {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<Arc<Computer>, ToolError> {
-        self.resource_boundary()?;
-        self.gate.check_open()?;
         let owner = self
             .owner
             .upgrade()
@@ -631,7 +568,6 @@ impl Attachment {
         &self,
         owner: &Computer,
     ) -> Result<ResolvedConfiguration, ToolError> {
-        self.resource_boundary()?;
         if owner.stopping.is_cancelled() {
             return Err(failed("Computer Host service is closed"));
         }
@@ -645,18 +581,14 @@ impl Attachment {
         if configuration
             .tools
             .as_ref()
-            .is_some_and(|tools| !tools.iter().any(|tool| tool == "cua_repl"))
+            .is_some_and(|tools| !tools.iter().any(|tool| tool == "Browser"))
         {
             return Err(failed(
                 "Computer Use tool is outside the current Session ceiling",
             ));
         }
-        if configuration.permissions.access == WorkspaceAccess::DangerFullAccess {
-            return Ok(configuration);
-        }
-        let grant = self.authority.client_grant(&api::target()).await?;
-        if grant.is_none_or(|grant| grant.basis != Some(self.basis)) {
-            return Err(failed("Computer Use Session grant is missing or revoked"));
+        if !configuration.host_capabilities.browser {
+            return Err(failed("Browser disabled"));
         }
         Ok(configuration)
     }
@@ -668,15 +600,14 @@ impl Attachment {
     ) -> Result<(), ToolError> {
         binding.check_scope(&self.turn, &self.execution_correlation())?;
         let owner = self.alive(cancellation)?;
-        self.gate.check_open()?;
-        let configuration = self.current_global(&owner).await?;
-        if workspace_network(&configuration).await? != Network::Allowed {
+        self.current_global(&owner).await?;
+        if self.network != Network::Allowed {
             return Err(failed(
                 "Workspace network policy cannot admit native session preparation",
             ));
         }
         self.alive(cancellation)?;
-        self.gate.check_open()
+        Ok(())
     }
 
     pub(super) async fn session_preparation_current(
@@ -687,19 +618,18 @@ impl Attachment {
     ) -> Result<(), ToolError> {
         preparation.check_scope(&self.turn, &self.execution_correlation(), operation)?;
         let owner = self.alive(cancellation)?;
-        self.gate.check_open()?;
-        let configuration = self.current_global(&owner).await?;
+        self.current_global(&owner).await?;
         // Fixed native helpers can use the current/replacement document's
         // favicon/session network. A prior URL cannot confine those effects.
         // Keep the existing workspace identity and second network ceiling;
         // a restricted ceiling cannot admit this unbounded native helper.
-        if workspace_network(&configuration).await? != Network::Allowed {
+        if self.network != Network::Allowed {
             return Err(failed(
                 "Workspace network policy cannot admit native session preparation",
             ));
         }
         self.alive(cancellation)?;
-        self.gate.check_open()
+        Ok(())
     }
 
     pub(super) async fn current(
@@ -708,9 +638,7 @@ impl Attachment {
         origin: &str,
     ) -> Result<ResolvedConfiguration, ToolError> {
         let configuration = self.current_global(owner).await?;
-        if configuration.permissions.access == WorkspaceAccess::DangerFullAccess {
-            return Ok(configuration);
-        }
+        network_allowed(&self.network, origin)?;
         if self
             .authority
             .client_grant(&target(origin.to_owned()))
@@ -751,10 +679,6 @@ impl BrowserAttachmentAuthorization for Attachment {
                 return Err(failed("Browser clipboard requires an HTTP(S) origin"));
             }
             let origin = url.origin().ascii_serialization();
-            let configuration = attachment.current(&owner, &origin).await?;
-            network_allowed(&configuration, &origin).await?;
-            // Filesystem policy observation can await. Re-read the actual Turn,
-            // binding and grants before the bridge's final document fence.
             attachment.current(&owner, &origin).await?;
             attachment.alive(&cancellation)?;
             Ok(())

@@ -1444,7 +1444,7 @@ pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError
     Ok(())
 }
 
-pub(super) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
+pub(crate) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
     replay_queue_events(
         c,
         session,

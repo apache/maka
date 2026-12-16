@@ -770,16 +770,18 @@ impl RunCells {
             .children
             .get(&operation)
             .ok_or_else(|| persistence("Cell child not recorded"))?;
-        let classified_error = crate::tools::workspace_operation_is_error(&reply);
+        let recovered = crate::tools::recovered_operation(&reply);
         let (recorded, material) = maka_agent_state::operation::prepare_reply(reply)
             .await
             .map_err(persistence)?;
         let observed_same = child.reference.as_ref() == Some(&recorded.reference)
             && child.reply.as_ref() == Some(&recorded);
-        let host_result = match classified_error {
-            Some(is_error) if child.provider_result.is_none() => {
-                let blob = maka_agent_state::operation::recovered_cell_return(&recorded, is_error)
-                    .map_err(persistence)?;
+        let host_result = match recovered {
+            Some((is_error, projection)) if child.provider_result.is_none() => {
+                let blob = maka_agent_state::operation::recovered_cell_return(
+                    &recorded, is_error, projection,
+                )
+                .map_err(persistence)?;
                 Some((is_error, blob))
             }
             _ => None,
@@ -2248,7 +2250,7 @@ impl NativeCellPort {
         let PreparedChildReturn {
             blob,
             value,
-            tool_provider_images,
+            projected_images,
             is_error,
             observed,
             material,
@@ -2322,20 +2324,20 @@ impl NativeCellPort {
         match value {
             ToolOutput::Operation(reply) => operation_output_with_images(
                 *reply,
-                tool_provider_images.map(OperationImageProjection::Prepared),
+                projected_images.map(OperationImageProjection::Prepared),
             ),
             value => Ok(ChildToolOutput::from(value)),
         }
     }
 }
 
-pub(super) enum ToolProviderImageProjection {
+pub(super) enum ProjectedImages {
     Ready(Vec<maka_agent_facts::tool_output::ImageOutput>),
     Failed,
 }
 
 pub(super) enum OperationImageProjection {
-    Prepared(ToolProviderImageProjection),
+    Prepared(ProjectedImages),
     Stored(maka_agent_facts::tool_output::OperationProjection),
 }
 
@@ -2345,9 +2347,9 @@ fn is_tool_provider_call(reply: &OperationReply) -> bool {
         && reply.reference.method == "callTool"
 }
 
-fn extract_tool_provider_images(
+fn extract_projected_images(
     projection: &maka_agent_facts::tool_output::DurableToolProjection,
-) -> Option<ToolProviderImageProjection> {
+) -> Option<ProjectedImages> {
     use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
     match projection {
         DurableToolProjection::Content { parts } => {
@@ -2358,9 +2360,9 @@ fn extract_tool_provider_images(
                     _ => None,
                 })
                 .collect();
-            Some(ToolProviderImageProjection::Ready(images))
+            Some(ProjectedImages::Ready(images))
         }
-        DurableToolProjection::Failure => Some(ToolProviderImageProjection::Failed),
+        DurableToolProjection::Failure => Some(ProjectedImages::Failed),
         _ => None,
     }
 }
@@ -2368,7 +2370,7 @@ fn extract_tool_provider_images(
 pub(super) struct PreparedChildReturn {
     pub(super) blob: ContentBlob,
     value: ToolOutput,
-    tool_provider_images: Option<ToolProviderImageProjection>,
+    projected_images: Option<ProjectedImages>,
     pub(super) is_error: bool,
     pub(super) observed: Option<maka_agent_facts::operation::RecordedOperationReply>,
     pub(super) material: Option<ContentBlob>,
@@ -2404,13 +2406,14 @@ pub(super) fn prepare_child_return(
         })
         .collect();
     let is_error = normalized.is_error;
-    let (blob, value, tool_provider_images, observed, material) = match normalized.output {
+    let (blob, value, projected_images, observed, material) = match normalized.output {
         ToolOutput::Operation(reply) => {
-            let tool_provider_images = if is_tool_provider_call(&reply) {
-                extract_tool_provider_images(&normalized.projection)
-            } else {
-                None
-            };
+            let projected_images =
+                if is_tool_provider_call(&reply) || crate::tools::computer::is_call(&reply) {
+                    extract_projected_images(&normalized.projection)
+                } else {
+                    None
+                };
             let (recorded, material) =
                 maka_agent_state::operation::record_reply((*reply).clone()).map_err(persistence)?;
             let blob = ContentBlob::json(&ToolReturn {
@@ -2428,7 +2431,7 @@ pub(super) fn prepare_child_return(
             (
                 blob,
                 ToolOutput::Operation(reply),
-                tool_provider_images,
+                projected_images,
                 Some(recorded),
                 material,
             )
@@ -2450,7 +2453,7 @@ pub(super) fn prepare_child_return(
     Ok(PreparedChildReturn {
         blob,
         value,
-        tool_provider_images,
+        projected_images,
         is_error,
         observed,
         material,
@@ -2590,6 +2593,28 @@ pub(super) fn operation_output_with_images(
             observation: Box::new(reply),
         });
     }
+    if crate::tools::computer::is_call(&reply) {
+        let images = match projection {
+            Some(OperationImageProjection::Prepared(images)) => Some(images),
+            Some(OperationImageProjection::Stored(
+                maka_agent_facts::tool_output::OperationProjection::Inline { projection },
+            )) => extract_projected_images(&projection),
+            Some(OperationImageProjection::Stored(_)) => None,
+            None => None,
+        };
+        return match images {
+            Some(ProjectedImages::Ready(images)) => {
+                let [image] = images
+                    .try_into()
+                    .map_err(|_| persistence("Expected one Computer frame"))?;
+                Ok(ChildToolOutput::computer_frame(Box::new(reply), image))
+            }
+            None => Ok(ChildToolOutput::from(ToolOutput::Operation(Box::new(
+                reply,
+            )))),
+            _ => Err(persistence("Invalid Computer frame projection")),
+        };
+    }
     if is_tool_provider_call(&reply) {
         let resolved_images = match projection {
             Some(OperationImageProjection::Prepared(images)) => Some(images),
@@ -2609,7 +2634,7 @@ pub(super) fn operation_output_with_images(
                 );
                 if has_images {
                     let resolved = stored.resolve(&reply).map_err(persistence)?;
-                    extract_tool_provider_images(&resolved)
+                    extract_projected_images(&resolved)
                 } else {
                     None
                 }
@@ -2637,7 +2662,7 @@ pub(super) fn operation_output_with_images(
                     Err(ToolError::Failed(message))
                 } else if !out.images.is_empty() {
                     match resolved_images {
-                        Some(ToolProviderImageProjection::Ready(images)) => {
+                        Some(ProjectedImages::Ready(images)) => {
                             if images.len() != out.images.len() {
                                 return Err(ToolError::Failed(
                                     "plugin tool returned invalid image output".into(),
@@ -2670,7 +2695,7 @@ pub(super) fn operation_output_with_images(
                                 images,
                             })
                         }
-                        Some(ToolProviderImageProjection::Failed) => Err(ToolError::Failed(
+                        Some(ProjectedImages::Failed) => Err(ToolError::Failed(
                             "plugin tool returned invalid image output".into(),
                         )),
                         None => Err(ToolError::OutcomeUnknown(

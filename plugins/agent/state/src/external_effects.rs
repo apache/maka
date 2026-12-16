@@ -38,8 +38,7 @@ pub struct MissingReturn {
 mod sql;
 pub(crate) use sql::{
     MissingReturns, PersistedExternalEffect, ReadDescriptor, ReadEffect, ReadReturn, load_run,
-    native_source_pending, persist, read_descriptor, read_descriptor_with_definition_ref,
-    read_original, replay, verify_native_source,
+    persist, read_descriptor, read_descriptor_with_definition_ref, read_original, replay,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

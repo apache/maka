@@ -2705,7 +2705,7 @@ impl Engine {
                 live.work.remove(&WorkKey::Dispatch(key.clone()));
                 match result {
                     Ok(DispatchOutcome::Original(reply)) => {
-                        let classified_error = ports.classify_recovered_operation(&reply);
+                        let recovered = ports.classify_recovered_operation(&reply);
                         let (recorded, content) =
                             maka_agent_state::operation::prepare_reply(reply).await?;
                         let existing = view.tools.get(&tool_key(&key));
@@ -2720,11 +2720,11 @@ impl Engine {
                             },
                         ];
                         let mut blobs: Vec<ContentBlob> = content.into_iter().collect();
-                        if let Some(is_error) = classified_error
+                        if let Some((is_error, projection)) = recovered
                             && existing.is_none_or(|tool| tool.host_returned.is_none())
                         {
                             let blob = maka_agent_state::operation::recovered_host_return(
-                                &recorded, is_error,
+                                &recorded, is_error, projection,
                             )?;
                             facts.push(Fact::HostToolResultRecorded {
                                 tool: key.clone(),
@@ -2811,7 +2811,7 @@ impl Engine {
                 };
                 match result {
                     Ok(reply) => {
-                        let classified_error = ports.classify_recovered_operation(&reply);
+                        let recovered = ports.classify_recovered_operation(&reply);
                         let (recorded, content) =
                             maka_agent_state::operation::prepare_reply(reply).await?;
                         let existing = view.tools.get(&tool_key(&key));
@@ -2819,14 +2819,14 @@ impl Engine {
                             tool.original.as_ref() == Some(&recorded.reference)
                                 && tool.receipt.as_ref() == Some(&recorded.receipt)
                         });
-                        let host_result = match classified_error {
-                            Some(is_error)
+                        let host_result = match recovered {
+                            Some((is_error, projection))
                                 if existing.is_none_or(|tool| tool.host_returned.is_none()) =>
                             {
                                 Some((
                                     is_error,
                                     maka_agent_state::operation::recovered_host_return(
-                                        &recorded, is_error,
+                                        &recorded, is_error, projection,
                                     )?,
                                 ))
                             }

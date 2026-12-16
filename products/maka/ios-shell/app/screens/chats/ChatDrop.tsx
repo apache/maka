@@ -76,7 +76,15 @@ export function DropSheet(props: { review: DropReview; computer: string; title: 
         <Each of={props.review.entries} key={(entry) => entry.key}>
           {(entry) => (
             <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, alignItems: 'center', minHeight: 44 }}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                  alignItems: 'center',
+                  minHeight: 44,
+                }}
+              >
                 <AttachmentGlyph mimeType={entry().info.mimeType} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={{ ...type.body, color: token('foreground') }}>
