@@ -1044,6 +1044,9 @@ impl DriverPorts for NativeDriver {
         }
         .boxed()
     }
+    fn external_activation(&self) -> Option<&str> {
+        Some(&self.owner.revision.activation)
+    }
     fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
         match &self.backend {
             NativeBackend::Executor(executor) => Some(executor.clone()),

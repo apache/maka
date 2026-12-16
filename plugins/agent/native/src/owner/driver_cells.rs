@@ -28,7 +28,7 @@ use futures_util::future::BoxFuture;
 use maka_agent_engine::{
     RunError,
     cleanup::Evidence,
-    ports::{CellObservation, CellPorts},
+    ports::{CellObservation, CellPorts, HistoricalCellPort},
 };
 use maka_agent_facts::{
     artifact::{PublishedArtifact, ToolReturn},
@@ -50,7 +50,7 @@ use maka_agent_state::{
     Change, ContentBlob, Head, artifacts::ArtifactStore, cells::CellsStore, fold::tool_key,
 };
 use maka_capabilities::call::Identity;
-use maka_host_runtime::application::NativeRequest;
+use maka_host_runtime::application::{NativeRequest, NativeServices};
 use maka_plugin_core::operation::{OperationCleanup, OperationReply, Receipt};
 use maka_tools::{
     CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput, CodeCells, CodeExecutor,
@@ -943,14 +943,13 @@ impl RunCells {
             )
             .await
             .map_err(persistence)?;
-        let selected = selection
-            .selected_service(&self.owner.services, &self.owner.tool_basis, &child.name)
+        let Some(selected) = self
+            .owner
+            .child_service(&selection, &canonical, child)
             .map_err(ToolError::OutcomeUnknown)?
-            .ok_or_else(|| {
-                ToolError::OutcomeUnknown(
-                    "Cell child has no original selected native service".into(),
-                )
-            })?;
+        else {
+            return Ok(None);
+        };
         let operation_id = child_operation(cell, operation);
         let request = Arc::new(
             selected
@@ -970,20 +969,18 @@ impl RunCells {
             .map_err(persistence)?
             .push(request.clone());
         let result = async {
-            let id = crate::tools::operation_uuid(execution, &operation_id);
-            let intent = request
-                .lookup_intent(id)
-                .map_err(persistence)?
-                .await
-                .map_err(persistence)?
-                .ok_or_else(|| {
-                    ToolError::OutcomeUnknown("Original Cell CallerIntent is unavailable".into())
-                })?;
-            if intent.reference.operation != id
-                || child
-                    .reference
-                    .as_ref()
-                    .is_some_and(|reference| reference != &intent.reference)
+            let Some(intent) = child_intent(&request, execution, &operation_id).await? else {
+                if unbound_external_child(&canonical, child) {
+                    return Ok(None);
+                }
+                return Err(ToolError::OutcomeUnknown(
+                    "Original Cell CallerIntent is unavailable".into(),
+                ));
+            };
+            if child
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference != &intent.reference)
                 || child
                     .reply
                     .as_ref()
@@ -1461,34 +1458,11 @@ impl RunCells {
                 .clone()?;
             return Ok(true);
         }
-        let Some(vm) = &canonical.vm else {
+        let Some(binding) =
+            original_vm_binding(&self.cells, &self.access.execution().session_id, canonical)
+                .await?
+        else {
             return Ok(false);
-        };
-        let bytes = self
-            .cells
-            .content(
-                &self.access.execution().session_id,
-                canonical.id,
-                vm.descriptor.clone(),
-            )
-            .await
-            .map_err(persistence)?;
-        let descriptor: Value = match tokio::task::spawn_blocking(move || {
-            serde_json::from_slice(&bytes)
-        })
-        .await
-        .map_err(persistence)?
-        {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(cell=%canonical.id,%error,"Original Cell VM descriptor cannot be decoded");
-                return Ok(false);
-            }
-        };
-        let binding = maka_code_runtime::VmBinding {
-            runtime: vm.runtime.clone(),
-            version: vm.version,
-            descriptor,
         };
         match self.executor.observe_binding(&binding).await {
             maka_code_runtime::RuntimeVmObservation::Gone(proof) => {
@@ -2811,6 +2785,187 @@ fn uncertain(error: &ToolError) -> bool {
             | ToolError::CleanupUnconfirmed(_)
             | ToolError::OperationCleanupUnconfirmed { .. }
     )
+}
+
+async fn original_vm_binding(
+    cells: &CellsStore,
+    session: &str,
+    cell: &CellView,
+) -> Result<Option<maka_code_runtime::VmBinding>, ToolError> {
+    let Some(vm) = &cell.vm else {
+        return Ok(None);
+    };
+    let bytes = cells
+        .content(session, cell.id, vm.descriptor.clone())
+        .await
+        .map_err(persistence)?;
+    let descriptor = match tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes))
+        .await
+        .map_err(persistence)?
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(cell=%cell.id,%error,"Original Cell VM descriptor cannot be decoded");
+            return Ok(None);
+        }
+    };
+    Ok(Some(maka_code_runtime::VmBinding {
+        runtime: vm.runtime.clone(),
+        version: vm.version,
+        descriptor,
+    }))
+}
+
+fn unbound_external_child(cell: &CellView, child: &CellChild) -> bool {
+    matches!(cell.owner, CellOwner::External { .. })
+        && child.reference.is_none()
+        && child.reply.is_none()
+        && child.local_result.is_none()
+        && child.provider_result.is_none()
+}
+
+async fn child_intent(
+    request: &NativeRequest,
+    execution: &ExecutionIdentity,
+    operation_id: &str,
+) -> Result<Option<maka_event_log::applications::intents::CallerIntent>, ToolError> {
+    let id = crate::tools::operation_uuid(execution, operation_id);
+    let intent = request
+        .lookup_intent(id)
+        .map_err(persistence)?
+        .await
+        .map_err(persistence)?;
+    if intent
+        .as_ref()
+        .is_some_and(|intent| intent.reference.operation != id)
+    {
+        return Err(ToolError::OutcomeUnknown(
+            "Cell CallerIntent differs from its original operation".into(),
+        ));
+    }
+    Ok(intent)
+}
+
+impl Owner {
+    fn child_service(
+        &self,
+        selection: &crate::tools::SelectionSnapshot,
+        cell: &CellView,
+        child: &CellChild,
+    ) -> Result<Option<(crate::tools::SelectedTool, NativeServices)>, String> {
+        let selected = selection.selected_service(&self.services, &self.tool_basis, &child.name)?;
+        if selected.is_some() {
+            return Ok(selected);
+        }
+        if unbound_external_child(cell, child)
+            && !selection.direct_only.contains(&child.name)
+            && !selection.internal_bindings.contains_key(&child.name)
+            && let Some(current) = self
+                .tools
+                .as_catalog()
+                .nested_prepared_definition(&child.name, child.semantics)
+            && selection.definitions.iter().any(|original| {
+                original.name == child.name && super::driver::same_tool_contract(original, current)
+            })
+        {
+            return Ok(None);
+        }
+        Err("Cell child has no original selected native service".into())
+    }
+
+    async fn confirm_child_gaps(&self, view: &RunView, cell: &CellView) -> Result<bool, RunError> {
+        if cell.children.is_empty() {
+            return Ok(true);
+        }
+        let selection = self
+            .selection_snapshot(&self.durable, view.run, &view.spec.tool_selection)
+            .await?;
+        let execution = ExecutionIdentity {
+            session_id: view.spec.session_id.clone(),
+            turn_id: view.spec.turn_id.clone(),
+            run_id: view.run,
+        };
+        for (&operation, child) in &cell.children {
+            if child.known() && child.physical_cleanup_confirmed() {
+                continue;
+            }
+            if !child.admitted || !unbound_external_child(cell, child) {
+                return Ok(false);
+            }
+            let services = match self.child_service(&selection, cell, child) {
+                Ok(Some((_, services))) => services,
+                Ok(None) => continue,
+                Err(diagnostic) => {
+                    tracing::warn!(cell=%cell.id, %operation, %diagnostic, "Original Cell child cannot be verified");
+                    return Ok(false);
+                }
+            };
+            let operation_id = child_operation(cell.id, operation);
+            let request = services
+                .request(
+                    Identity::Agent {
+                        execution: execution.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                    self.stop.child_token(),
+                )
+                .map_err(ToolError::Failed)?;
+            let intent = child_intent(&request, &execution, &operation_id).await;
+            request
+                .finish()
+                .await
+                .map_err(ToolError::CleanupUnconfirmed)?;
+            if intent?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl HistoricalCellPort for Owner {
+    fn observe_interruption<'a>(
+        &'a self,
+        view: &'a RunView,
+        cell: &'a CellView,
+    ) -> BoxFuture<'a, Result<Option<CellInterruption>, RunError>> {
+        Box::pin(async move {
+            if view.spec.owner != self.run_owner() {
+                return Ok(None);
+            }
+            let Some(binding) =
+                original_vm_binding(&self.durable.cells(), &view.spec.session_id, cell).await?
+            else {
+                return Ok(None);
+            };
+            if binding.runtime != maka_code_runtime::JAVASCRIPT_VM {
+                return Ok(None);
+            }
+            let proof = match maka_code_runtime::observe_binding(&binding).await {
+                maka_code_runtime::RuntimeVmObservation::Gone(proof) => proof,
+                maka_code_runtime::RuntimeVmObservation::Alive => return Ok(None),
+                maka_code_runtime::RuntimeVmObservation::Unobservable { diagnostic } => {
+                    tracing::warn!(cell=%cell.id, %diagnostic, "Original Cell VM lifetime is unobservable");
+                    return Ok(None);
+                }
+            };
+            let Some(process) = proof.process() else {
+                return Ok(None);
+            };
+            if !self.confirm_child_gaps(view, cell).await? {
+                return Ok(None);
+            }
+            Ok(Some(CellInterruption {
+                cell: cell.id,
+                diagnostic: format!(
+                    "Original VM process is confirmed gone: {:?}",
+                    process.identity()
+                ),
+                children: cell.children.clone(),
+                prior_output: None,
+            }))
+        })
+    }
 }
 
 impl CellPorts for RunCells {

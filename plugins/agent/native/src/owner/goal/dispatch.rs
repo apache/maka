@@ -286,7 +286,7 @@ impl Owner {
             if let Some(terminal) = view.terminal.clone() {
                 let failure = if terminal == Terminal::Failed {
                     // A new iteration follows the same settlement rules as any follow-up.
-                    if view.blocks_followup() {
+                    if self.followup_blocked(&view).await? {
                         return Ok(());
                     }
                     Some(self.iteration_failure(&view).await?)

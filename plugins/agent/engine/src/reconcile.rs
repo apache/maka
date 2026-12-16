@@ -498,6 +498,10 @@ fn outcome(tool: &maka_agent_state::fold::Tool) -> Option<AcceptedResult> {
     }
 }
 impl Live {
+    fn cell_unobserved(&self, id: CellId) -> bool {
+        !self.cells_observed.contains(&id) && !self.work.contains(&WorkKey::Cell(id))
+    }
+
     pub(crate) fn tool_busy(&self, key: &ToolKey) -> bool {
         self.work.contains(&WorkKey::Tool(key.clone()))
             || self.work.contains(&WorkKey::Dispatch(key.clone()))
@@ -551,24 +555,57 @@ impl Live {
         })
     }
 }
+fn cell_acknowledged(view: &RunView, reason: &BlockerKind) -> bool {
+    view.cancelled_by_risk
+        || view.blockers.values().any(|b| {
+            b.decision
+                .as_ref()
+                .is_some_and(|d| matches!(d.scope, RiskActionScope::RunCancellation))
+                || (&b.reason == reason && b.decision.is_some())
+        })
+}
+
+pub(crate) fn after_recovery_failure(view: &RunView, live: &Live, fenced: bool) -> Action {
+    for cell in view.cells.values() {
+        if !matches!(cell.owner, CellOwner::External { run, .. } if run == view.run) {
+            continue;
+        }
+        if !fenced
+            && matches!(
+                cell.status,
+                CellStatus::Completed {
+                    accepted: false,
+                    ..
+                }
+            )
+            && !cell.has_unsettled_effects()
+        {
+            return Action::AcceptCellFinal(cell.id);
+        }
+        if matches!(cell.status, CellStatus::Running)
+            && live.cell_unobserved(cell.id)
+            && !(fenced
+                && cell_acknowledged(
+                    view,
+                    &BlockerKind::CodeCellRecoveryUnavailable {
+                        cell: cell.id.to_string(),
+                    },
+                ))
+        {
+            return Action::ObserveCell(cell.id);
+        }
+    }
+    Action::Terminate(Terminal::Failed)
+}
+
 fn cell_action(view: &RunView, live: &Live, fenced: bool) -> Option<Action> {
     for cell in view.cells.values() {
         let running = matches!(cell.status, CellStatus::Running);
         let reason = BlockerKind::CodeCellRecoveryUnavailable {
             cell: cell.id.as_uuid().to_string(),
         };
-        let acknowledged = view.cancelled_by_risk
-            || view.blockers.values().any(|b| {
-                b.decision
-                    .as_ref()
-                    .is_some_and(|d| matches!(d.scope, RiskActionScope::RunCancellation))
-                    || (b.reason == reason && b.decision.is_some())
-            });
-        if running
-            && !(fenced && acknowledged)
-            && !live.cells_observed.contains(&cell.id)
-            && !live.work.contains(&WorkKey::Cell(cell.id))
-        {
+        let acknowledged = cell_acknowledged(view, &reason);
+        if running && !(fenced && acknowledged) && live.cell_unobserved(cell.id) {
             return Some(Action::ObserveCell(cell.id));
         }
         if running && live.work.contains(&WorkKey::Cell(cell.id)) {
@@ -900,6 +937,11 @@ fn fence_state(view: &RunView, now: UnixMillis, complete_at_budget: bool) -> (bo
         view.stopped || view.cancelled_by_risk || deadline || (exhausted && !complete_at_budget);
     let fenced = interrupted_fence || finish;
     (finish, interrupted_fence, fenced)
+}
+
+pub(crate) fn interruption_fenced(view: &RunView, at: UnixMillis) -> bool {
+    let (_, interrupted, _) = fence_state(view, at, false);
+    interrupted
 }
 
 /// Additional plain tool acceptances eligible to batch behind `first` in the
