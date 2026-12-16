@@ -92,7 +92,7 @@ use objc2::{
 };
 use objc2_foundation::{NSArray, NSSet, NSString};
 use objc2_ui_kit::{
-    UIFocusEnvironment, UIFocusSystem, UIFocusUpdateContext, UIKey, UIKeyCommand,
+    UIButton, UIFocusEnvironment, UIFocusSystem, UIFocusUpdateContext, UIKey, UIKeyCommand,
     UIKeyModifierFlags, UIPress, UITouch, UIView, UIWindow,
 };
 
@@ -1008,7 +1008,7 @@ fn is_stop(view: &UIView) -> bool {
     if let Some(view) = view.downcast_ref::<NshView>() {
         return view.is_focus_stop() && view.canBecomeFirstResponder();
     }
-    if view.downcast_ref::<Field>().is_some() || view.downcast_ref::<Area>().is_some() {
+    if is_editor(view) {
         // A disabled field or a read-only area decides natively.
         return view.canBecomeFirstResponder();
     }
@@ -1081,9 +1081,21 @@ pub(crate) fn adopt_focus(context: &UIFocusUpdateContext) {
         }
         return;
     };
-    let accepted = if let Some(view) = next.downcast_ref::<NshView>() {
+    // UIKit focus can move between accessory buttons while the editor
+    // remains first responder. Only keyboard traversal should make a button
+    // take it. ref.focus() already moved it before requesting this update.
+    let view = next.downcast_ref::<NshView>();
+    if context.focusHeading().is_empty()
+        && (view.is_some_and(NshView::takes_presses) || next.downcast_ref::<UIButton>().is_some())
+        && previous
+            .as_deref()
+            .is_none_or(|old| !old.isFirstResponder() || is_editor(old))
+    {
+        return;
+    }
+    let accepted = if let Some(view) = view {
         view.is_focus_stop() && view.becomeFirstResponder()
-    } else if next.downcast_ref::<Field>().is_some() || next.downcast_ref::<Area>().is_some() {
+    } else if is_editor(&next) {
         next.becomeFirstResponder()
     } else {
         false
@@ -1097,12 +1109,14 @@ pub(crate) fn adopt_focus(context: &UIFocusUpdateContext) {
     }
 }
 
+fn is_editor(view: &UIView) -> bool {
+    view.downcast_ref::<Field>().is_some() || view.downcast_ref::<Area>().is_some()
+}
+
 /// A view whose keys this surface owns: its focusable views and the editor
 /// views of its inputs.
 fn is_ours(view: &UIView) -> bool {
-    view.downcast_ref::<NshView>().is_some()
-        || view.downcast_ref::<Field>().is_some()
-        || view.downcast_ref::<Area>().is_some()
+    view.downcast_ref::<NshView>().is_some() || is_editor(view)
 }
 
 /// Return or Space pressed the focused control: its `onPressDown`,
