@@ -5812,6 +5812,18 @@ export function Conversation(props: ConversationProps) {
   let indexedBotView: 'unknown' | 'bot' | 'ordinary' | null = null;
   let indexedWorkspace: string | undefined;
 
+  const commitAssetIndexBatch = (fn: () => void, forcePublish = false) => {
+    const prevList = assetIndex.list();
+    try {
+      assetIndex.batch(fn);
+    } finally {
+      const nextList = assetIndex.list();
+      if (forcePublish || nextList !== prevList) {
+        inspectorLinks.set(nextList);
+      }
+    }
+  };
+
   const clearStreamingFlushTimer = () => {
     if (streamingFlushTimer !== undefined) {
       clearTimeout(streamingFlushTimer);
@@ -6111,13 +6123,13 @@ export function Conversation(props: ConversationProps) {
         if (existingCov && !isMoreCompleteCoverage(existingCov, summary)) {
           continue;
         }
-        indexedRowCoverage.set(row.key, summary);
         assetIndex.upsertSource(
           sourceKey,
           summary,
           () => extractRowAssets(row, botChat, workspacePath, cov),
           { force: existingCov !== undefined },
         );
+        indexedRowCoverage.set(row.key, summary);
       }
     });
     if (deferredAny) scheduleStreamingFlush();
@@ -6138,11 +6150,10 @@ export function Conversation(props: ConversationProps) {
       ready.push(candidate);
     }
     if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
-    if (
-      ready.length > 0 &&
-      upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true })
-    ) {
-      inspectorLinks.set(assetIndex.list());
+    if (ready.length > 0) {
+      commitAssetIndexBatch(() => {
+        upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true });
+      });
     }
   };
 
@@ -6168,7 +6179,7 @@ export function Conversation(props: ConversationProps) {
     }
     if (deferredAny) scheduleStreamingFlush();
     const affectedBotTurns = new Set<string>();
-    const changed = assetIndex.batch(() => {
+    commitAssetIndexBatch(() => {
       if (readyRows.length > 0) {
         upsertRowsIntoAssetIndex(readyRows, botChat, ws, { affectedBotTurns });
       }
@@ -6182,9 +6193,6 @@ export function Conversation(props: ConversationProps) {
         }
       }
     });
-    if (changed) {
-      inspectorLinks.set(assetIndex.list());
-    }
   };
 
   const syncWindowIntoAssetIndex = (fullReset: boolean) => {
@@ -6224,7 +6232,7 @@ export function Conversation(props: ConversationProps) {
     if (hasPendingStreaming && streamingFlushTimer === undefined) {
       scheduleStreamingFlush();
     }
-    const changed = assetIndex.batch(() => {
+    commitAssetIndexBatch(() => {
       upsertRowsIntoAssetIndex(known.ordered, botChat, ws);
       if (readyFromDeferred.length > 0) {
         upsertRowsIntoAssetIndex(readyFromDeferred, botChat, ws, { flushStreaming: true });
@@ -6232,10 +6240,7 @@ export function Conversation(props: ConversationProps) {
       if (fullReset || view === 'bot') {
         syncBotAssets(known, ws, fullReset);
       }
-    });
-    if (fullReset || changed) {
-      inspectorLinks.set(assetIndex.list());
-    }
+    }, fullReset);
   };
 
   effect(() => {
@@ -6276,9 +6281,9 @@ export function Conversation(props: ConversationProps) {
     void bot.turns();
     void olderScanComplete();
     untracked(() => {
-      if (syncBotAssets(historyRows(), workspace() || undefined)) {
-        inspectorLinks.set(assetIndex.list());
-      }
+      commitAssetIndexBatch(() => {
+        syncBotAssets(historyRows(), workspace() || undefined);
+      });
     });
   });
 
@@ -6331,7 +6336,7 @@ export function Conversation(props: ConversationProps) {
           }
           if (pageReady.length > 0) {
             const affectedBotTurns = new Set<string>();
-            const changed = assetIndex.batch(() => {
+            commitAssetIndexBatch(() => {
               upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
               if (view === 'bot' && affectedBotTurns.size > 0) {
                 const known = historyRows();
@@ -6344,9 +6349,6 @@ export function Conversation(props: ConversationProps) {
                 }
               }
             });
-            if (changed) {
-              inspectorLinks.set(assetIndex.list());
-            }
           }
         }
         if (page.before === null) break;
@@ -6356,16 +6358,16 @@ export function Conversation(props: ConversationProps) {
       const leftovers = [...pendingScanRows.values()];
       pendingScanRows.clear();
       const known = historyRows();
-      let changed = false;
       if (leftovers.length > 0) {
-        if (upsertRowsIntoAssetIndex(leftovers, botChat, ws)) changed = true;
+        commitAssetIndexBatch(() => {
+          upsertRowsIntoAssetIndex(leftovers, botChat, ws);
+        });
       }
       olderScanComplete.set(true);
-      if (view === 'bot' && syncBotAssets(known, ws)) {
-        changed = true;
-      }
-      if (changed) {
-        inspectorLinks.set(assetIndex.list());
+      if (view === 'bot') {
+        commitAssetIndexBatch(() => {
+          syncBotAssets(known, ws);
+        });
       }
     })().catch((reason) => {
       if (!current || isObservationCancelled(reason)) return;

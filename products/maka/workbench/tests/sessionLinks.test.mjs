@@ -1850,3 +1850,166 @@ test('floating jump resolution succeeds when fallback is captured before synchro
   });
   assert.deepEqual(resolvedAfterClose, { kind: 'unavailable' });
 });
+
+test('SessionAssetIndex incrementally merges repeated asset across 500 8-row batches in O(N) matching full rebuild', () => {
+  const index = new SessionAssetIndex();
+  const allMentions = [];
+  let anchorReads = 0;
+  const pages = 500;
+  const pageSize = 8;
+  const total = pages * pageSize;
+
+  for (let p = 0; p < pages; p++) {
+    index.batch(() => {
+      for (let j = 0; j < pageSize; j++) {
+        const i = p * pageSize + j + 1;
+        const baseAnchor = makeAnchor({
+          entryKey: `row-${i}`,
+          sourceKey: `row:${i}`,
+          at: i * 10,
+          order: i,
+        });
+        const trackedAnchor = new Proxy(baseAnchor, {
+          get(target, prop, receiver) {
+            if (prop === 'at') anchorReads += 1;
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        const mention = extractDocumentAssetMentions(
+          [
+            {
+              target: 'docs/report.pdf',
+              label: i % 17 === 0 ? `Quarterly Report ${i}` : 'docs/report.pdf',
+              kind: 'File',
+            },
+          ],
+          {
+            actor: i % 3 === 0 ? 'user' : 'assistant',
+            anchor: trackedAnchor,
+            resolveTargetSessionId: () => 's1',
+          },
+        )[0];
+        allMentions.push(mention);
+        index.upsertSource(`row:${i}`, { id: i }, () => [mention]);
+      }
+    });
+  }
+
+  assert.equal(index.size(), 1);
+  // Pure additive path across 500 independent 8-row batches must stay O(N), not O(N^2) (~1M+ reads).
+  assert.ok(
+    anchorReads < total * 12,
+    `expected linear anchor reads across paginated batches, got ${anchorReads} for ${total} mentions`,
+  );
+
+  const rebuilt = aggregateSessionAssetMentions(allMentions);
+  assert.deepEqual(index.list(), rebuilt);
+  assert.equal(index.list()[0].occurrenceCount, total);
+  assert.equal(index.list()[0].firstAnchor.entryKey, 'row-1');
+  assert.equal(index.list()[0].latestAnchor.entryKey, `row-${total}`);
+
+  const replacement = extractDocumentAssetMentions(
+    [{ target: 'docs/other.pdf', label: 'Other', kind: 'File' }],
+    {
+      actor: 'user',
+      anchor: makeAnchor({ entryKey: 'row-1', sourceKey: 'row:1', at: 10, order: 1 }),
+      resolveTargetSessionId: () => 's1',
+    },
+  );
+  index.upsertSource('row:1', { id: 'replaced' }, () => replacement, { force: true });
+  const expectedAfterReplace = aggregateSessionAssetMentions([
+    ...allMentions.slice(1),
+    ...replacement,
+  ]);
+  assert.deepEqual(index.list(), expectedAfterReplace);
+});
+
+test('upsertSource leaves prior index state intact on extractor error and partial batch failures still publish consistent snapshots', () => {
+  const index = new SessionAssetIndex();
+  const initialMentions = extractDocumentAssetMentions(
+    [{ target: 'docs/original.pdf', label: 'Original', kind: 'File' }],
+    {
+      actor: 'user',
+      anchor: makeAnchor({ entryKey: 'row-1', sourceKey: 'row:1', at: 100, order: 1 }),
+      resolveTargetSessionId: () => 's1',
+    },
+  );
+  index.upsertSource('row:1', { v: 1 }, () => initialMentions);
+  const beforeError = index.list();
+  assert.equal(beforeError.length, 1);
+  assert.equal(beforeError[0].label, 'Original');
+
+  assert.throws(
+    () =>
+      index.upsertSource(
+        'row:1',
+        { v: 2 },
+        () => {
+          throw new Error('boom during re-extract');
+        },
+        { force: true },
+      ),
+    /boom during re-extract/,
+  );
+
+  assert.equal(index.list(), beforeError);
+  assert.equal(index.size(), 1);
+  assert.equal(index.removeSource('row:1'), true);
+  assert.equal(index.size(), 0);
+  assert.equal(index.storedSize(), 0);
+
+  const coverage = new Map();
+  let publishedSnapshot = index.list();
+  const commitBatch = (fn) => {
+    const prev = index.list();
+    try {
+      index.batch(fn);
+    } finally {
+      const next = index.list();
+      if (next !== prev) publishedSnapshot = next;
+    }
+  };
+
+  const goodRow = {
+    key: 'r-ok',
+    role: 'assistant',
+    field: 'body',
+    text: '[OK](docs/ok.pdf)',
+    metadataThrough: 10,
+  };
+  const badRow = {
+    key: 'r-bad',
+    role: 'assistant',
+    field: 'body',
+    text: '[Bad](docs/bad.pdf)',
+    metadataThrough: 11,
+  };
+
+  assert.throws(
+    () =>
+      commitBatch(() => {
+        const okSummary = toRowCoverageSummary(goodRow);
+        index.upsertSource('row:r-ok', okSummary, () =>
+          extractDocumentAssetMentions([{ target: 'docs/ok.pdf', label: 'OK', kind: 'File' }], {
+            actor: 'assistant',
+            anchor: makeAnchor({ entryKey: 'r-ok', sourceKey: 'r-ok', at: 200, order: 1 }),
+            resolveTargetSessionId: () => 's1',
+          }),
+        );
+        coverage.set(goodRow.key, okSummary);
+
+        const badSummary = toRowCoverageSummary(badRow);
+        index.upsertSource('row:r-bad', badSummary, () => {
+          throw new Error('parse failed');
+        });
+        coverage.set(badRow.key, badSummary);
+      }),
+    /parse failed/,
+  );
+
+  assert.equal(publishedSnapshot, index.list());
+  assert.equal(publishedSnapshot.length, 1);
+  assert.equal(publishedSnapshot[0].label, 'OK');
+  assert.equal(coverage.has('r-ok'), true);
+  assert.equal(coverage.has('r-bad'), false);
+});

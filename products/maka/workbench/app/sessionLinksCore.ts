@@ -1137,51 +1137,100 @@ function isDescriptiveLabel(label: string, mention: SessionAssetMention): boolea
   return true;
 }
 
-function materializeAsset(occurrences: readonly SessionAssetMention[]): SessionLink {
-  let first = occurrences[0]!;
-  let latest = occurrences[0]!;
-  let bestKind = occurrences[0]!.kind;
-  let bestLabel = occurrences[0]!.label;
-  let bestLabelDescriptive = isDescriptiveLabel(bestLabel, occurrences[0]!);
-  let bestLabelAt = occurrences[0]!.anchor;
-  let historyAttachment = occurrences[0]!.historyAttachment;
-  const actorSet = new Set<SessionAssetActor>();
+type AssetAccumulator = {
+  first: SessionAssetMention;
+  latest: SessionAssetMention;
+  bestKind: SessionAssetKind;
+  bestLabel: string;
+  bestLabelDescriptive: boolean;
+  bestLabelAt: SessionAssetAnchor;
+  historyAttachment: SessionAssetHistoryAttachment | undefined;
+  historyAttachmentAt: SessionAssetAnchor | null;
+  actorMask: number;
+  occurrenceCount: number;
+};
 
-  for (const item of occurrences) {
-    actorSet.add(item.actor);
-    if (compareAnchors(item.anchor, first.anchor) < 0) first = item;
-    if (compareAnchors(item.anchor, latest.anchor) >= 0) latest = item;
-    if (KIND_PRIORITY[item.kind] > KIND_PRIORITY[bestKind]) bestKind = item.kind;
-    if (item.historyAttachment) historyAttachment = item.historyAttachment;
-    const descriptive = isDescriptiveLabel(item.label, item);
-    if (
-      (descriptive && !bestLabelDescriptive) ||
-      (descriptive === bestLabelDescriptive && compareAnchors(item.anchor, bestLabelAt) >= 0)
-    ) {
-      bestLabel = item.label;
-      bestLabelDescriptive = descriptive;
-      bestLabelAt = item.anchor;
-    }
-  }
+function actorBit(actor: SessionAssetActor): number {
+  if (actor === 'user') return 1;
+  if (actor === 'assistant') return 2;
+  return 4;
+}
 
-  const actors = ACTOR_ORDER.filter((actor) => actorSet.has(actor));
+function createAssetAccumulator(firstItem: SessionAssetMention): AssetAccumulator {
   return {
-    key: latest.key,
-    target: latest.target,
-    openTarget: latest.openTarget,
-    copyTarget: latest.copyTarget,
-    label: bestLabel,
-    kind: bestKind,
-    targetSessionId: latest.targetSessionId,
-    sessionId: latest.targetSessionId,
-    at: latest.anchor.at,
-    occurrenceCount: occurrences.length,
-    firstAnchor: first.anchor,
-    latestAnchor: latest.anchor,
-    anchorSessionId: latest.anchor.anchorSessionId,
-    actors,
-    ...(historyAttachment ? { historyAttachment } : {}),
+    first: firstItem,
+    latest: firstItem,
+    bestKind: firstItem.kind,
+    bestLabel: firstItem.label,
+    bestLabelDescriptive: isDescriptiveLabel(firstItem.label, firstItem),
+    bestLabelAt: firstItem.anchor,
+    historyAttachment: firstItem.historyAttachment,
+    historyAttachmentAt: firstItem.historyAttachment ? firstItem.anchor : null,
+    actorMask: actorBit(firstItem.actor),
+    occurrenceCount: 1,
   };
+}
+
+function mergeMentionIntoAccumulator(acc: AssetAccumulator, item: SessionAssetMention): void {
+  acc.occurrenceCount += 1;
+  acc.actorMask |= actorBit(item.actor);
+  if (compareAnchors(item.anchor, acc.first.anchor) < 0) acc.first = item;
+  if (compareAnchors(item.anchor, acc.latest.anchor) >= 0) acc.latest = item;
+  if (KIND_PRIORITY[item.kind] > KIND_PRIORITY[acc.bestKind]) acc.bestKind = item.kind;
+  if (
+    item.historyAttachment &&
+    (acc.historyAttachmentAt === null || compareAnchors(item.anchor, acc.historyAttachmentAt) >= 0)
+  ) {
+    acc.historyAttachment = item.historyAttachment;
+    acc.historyAttachmentAt = item.anchor;
+  }
+  const descriptive = isDescriptiveLabel(item.label, item);
+  if (
+    (descriptive && !acc.bestLabelDescriptive) ||
+    (descriptive === acc.bestLabelDescriptive && compareAnchors(item.anchor, acc.bestLabelAt) >= 0)
+  ) {
+    acc.bestLabel = item.label;
+    acc.bestLabelDescriptive = descriptive;
+    acc.bestLabelAt = item.anchor;
+  }
+}
+
+function mergeMentionsIntoAccumulator(
+  acc: AssetAccumulator | null,
+  mentions: readonly SessionAssetMention[],
+): AssetAccumulator | null {
+  let next = acc;
+  for (let i = 0; i < mentions.length; i++) {
+    const item = mentions[i]!;
+    if (!next) next = createAssetAccumulator(item);
+    else mergeMentionIntoAccumulator(next, item);
+  }
+  return next;
+}
+
+function accumulatorToSessionLink(acc: AssetAccumulator): SessionLink {
+  const actors = ACTOR_ORDER.filter((actor) => (acc.actorMask & actorBit(actor)) !== 0);
+  return {
+    key: acc.latest.key,
+    target: acc.latest.target,
+    openTarget: acc.latest.openTarget,
+    copyTarget: acc.latest.copyTarget,
+    label: acc.bestLabel,
+    kind: acc.bestKind,
+    targetSessionId: acc.latest.targetSessionId,
+    sessionId: acc.latest.targetSessionId,
+    at: acc.latest.anchor.at,
+    occurrenceCount: acc.occurrenceCount,
+    firstAnchor: acc.first.anchor,
+    latestAnchor: acc.latest.anchor,
+    anchorSessionId: acc.latest.anchor.anchorSessionId,
+    actors,
+    ...(acc.historyAttachment ? { historyAttachment: acc.historyAttachment } : {}),
+  };
+}
+
+function materializeAsset(occurrences: readonly SessionAssetMention[]): SessionLink {
+  return accumulatorToSessionLink(mergeMentionsIntoAccumulator(null, occurrences)!);
 }
 
 function sameAnchor(a: SessionAssetAnchor, b: SessionAssetAnchor): boolean {
@@ -1300,6 +1349,8 @@ export function recentLinks(
 
 type AssetRecord = {
   bySource: Map<string, SessionAssetMention[]>;
+  acc: AssetAccumulator | null;
+  needsRebuild: boolean;
   asset: SessionLink | null;
 };
 
@@ -1374,42 +1425,54 @@ export class SessionAssetIndex {
       }
     }
 
+    // Extract and group before mutating index state so throwing extractors leave prior entries intact.
+    const mentions = extract();
+    const grouped = new Map<string, SessionAssetMention[]>();
+    for (const mention of mentions) {
+      let bucket = grouped.get(mention.key);
+      if (!bucket) {
+        bucket = [];
+        grouped.set(mention.key, bucket);
+      }
+      bucket.push(mention);
+    }
+
     const touched = new Set<string>();
     if (existing) {
       for (const assetKey of existing.assetKeys) {
         const record = this.#assets.get(assetKey);
         if (!record) continue;
         record.bySource.delete(sourceKey);
+        record.acc = null;
+        record.needsRebuild = true;
         touched.add(assetKey);
       }
       this.#sources.delete(sourceKey);
     }
 
-    const mentions = extract();
-    if (mentions.length === 0) {
+    if (grouped.size === 0) {
       this.#emptyRefs.add(ref);
     } else {
-      const grouped = new Map<string, SessionAssetMention[]>();
-      for (const mention of mentions) {
-        let bucket = grouped.get(mention.key);
-        if (!bucket) {
-          bucket = [];
-          grouped.set(mention.key, bucket);
-        }
-        bucket.push(mention);
-      }
-
       const assetKeys = new Set<string>();
       for (const [assetKey, list] of grouped) {
         let record = this.#assets.get(assetKey);
         if (!record) {
           record = {
             bySource: new Map<string, SessionAssetMention[]>([[sourceKey, list]]),
+            acc: mergeMentionsIntoAccumulator(null, list),
+            needsRebuild: false,
             asset: null,
           };
           this.#assets.set(assetKey, record);
         } else {
+          const hadSource = record.bySource.has(sourceKey);
           record.bySource.set(sourceKey, list);
+          if (hadSource || record.needsRebuild) {
+            record.acc = null;
+            record.needsRebuild = true;
+          } else {
+            record.acc = mergeMentionsIntoAccumulator(record.acc, list);
+          }
         }
         assetKeys.add(assetKey);
         touched.add(assetKey);
@@ -1430,7 +1493,11 @@ export class SessionAssetIndex {
     if (!existing) return false;
     this.#sources.delete(sourceKey);
     for (const assetKey of existing.assetKeys) {
-      this.#assets.get(assetKey)?.bySource.delete(sourceKey);
+      const record = this.#assets.get(assetKey);
+      if (!record) continue;
+      record.bySource.delete(sourceKey);
+      record.acc = null;
+      record.needsRebuild = true;
     }
     if (this.#batchDepth > 0) {
       for (const assetKey of existing.assetKeys) this.#batchDirtyAssets.add(assetKey);
@@ -1455,16 +1522,15 @@ export class SessionAssetIndex {
   }
 
   #materializeRecord(record: AssetRecord): boolean {
-    const nextAsset =
-      record.bySource.size === 1
-        ? materializeAsset(record.bySource.values().next().value!)
-        : (() => {
-            const all: SessionAssetMention[] = [];
-            for (const list of record.bySource.values()) {
-              for (const item of list) all.push(item);
-            }
-            return materializeAsset(all);
-          })();
+    if (record.needsRebuild || record.acc === null) {
+      let acc: AssetAccumulator | null = null;
+      for (const list of record.bySource.values()) {
+        acc = mergeMentionsIntoAccumulator(acc, list);
+      }
+      record.acc = acc;
+      record.needsRebuild = false;
+    }
+    const nextAsset = accumulatorToSessionLink(record.acc!);
     if (record.asset !== null && sameSessionLink(record.asset, nextAsset)) {
       return false;
     }
