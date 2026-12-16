@@ -160,6 +160,12 @@ const glyphs = {
     { tag: 'line', x1: 12, y1: 9.5, x2: 12, y2: 13.8 },
     { tag: 'circle', cx: 12, cy: 16.5, r: 0.7 },
   ],
+  expand: [{ tag: 'path', d: 'M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7' }],
+  wrap: [{ tag: 'path', d: 'M3 5h18M3 11h14a4 4 0 0 1 0 8h-6m3-3-3 3 3 3M3 17h3' }],
+  horizontal: [{ tag: 'path', d: 'M3 12h18M8 7l-5 5 5 5M16 7l5 5-5 5' }],
+  lineNumbers: [
+    { tag: 'path', d: 'M10 6h11M10 12h11M10 18h11M3 5l2-1v5M3 15a1.5 1.5 0 1 1 3 0c0 1-3 2-3 4h3' },
+  ],
   copy: [
     { tag: 'rect', x: 9, y: 9, width: 11, height: 11, rx: 2 },
     { tag: 'path', d: 'M5.5 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v.5' },

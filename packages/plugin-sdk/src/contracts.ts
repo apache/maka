@@ -55239,6 +55239,15 @@ export const contracts: {
                   pendingFire: {
                     type: ['string', 'null'],
                   },
+                  scriptState: true,
+                  lastDedupeKey: {
+                    type: ['string', 'null'],
+                  },
+                  consecutiveErrors: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                 },
                 additionalProperties: false,
                 required: ['revision', 'task', 'timezone', 'misfire', 'approved'],
@@ -74079,6 +74088,15 @@ export const contracts: {
                   },
                   pendingFire: {
                     type: ['string', 'null'],
+                  },
+                  scriptState: true,
+                  lastDedupeKey: {
+                    type: ['string', 'null'],
+                  },
+                  consecutiveErrors: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
                   },
                 },
                 additionalProperties: false,

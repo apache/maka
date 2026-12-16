@@ -77,6 +77,7 @@ export type WorkspaceBrowserFleet = {
   automationsActive?(): boolean;
   openOfflineMirror(root: RootInfo): void;
   searchAcrossComputers?(): void;
+  confirmRemoteSessionRemoval?(ref: ScopedSessionRef, current: () => boolean): Promise<boolean>;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;
   markReadTargets?(
     targets: readonly FleetMarkReadTarget[],

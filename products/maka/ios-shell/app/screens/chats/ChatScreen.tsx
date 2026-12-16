@@ -44,6 +44,7 @@ import {
   untracked,
 } from 'nsh';
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
+import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { InputAccessoryView } from 'nsh/mobile';
 import {
   approvalControls,
@@ -1039,7 +1040,14 @@ export function ChatScreen(
     if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
+  effect(() => {
+    if (!codeBlockOpen()) return;
+    inputRef?.blur();
+    composerSheet.set(null);
+  });
+
   const openPreview = (request: Parameters<typeof attachmentPreview.open>[0]) => {
+    if (codeBlockOpen()) return;
     inputRef?.blur();
     composerSheet.set(null);
     void attachmentPreview.open(request);
@@ -1501,6 +1509,7 @@ export function ChatScreen(
     !isPairingModalOpen() &&
     network().online &&
     composerAvailable() &&
+    !codeBlockOpen() &&
     !attachmentPreview.state() &&
     !replyImage() &&
     !detailsOpen() &&
@@ -1647,7 +1656,7 @@ export function ChatScreen(
     !pending && !ctrl.isRoom() && hostOnline() ? liveFence()?.generation : undefined;
   const replyImage = signal<readonly HistoryRow[] | null>(null);
   const previewImage = (rows: readonly HistoryRow[]) => {
-    if (replyImage()) return;
+    if (codeBlockOpen() || replyImage()) return;
     if (!withinPreviewBudget(rows)) {
       showToast(tr('This reply is too large for one image.'));
       return;
@@ -1681,6 +1690,7 @@ export function ChatScreen(
       !queueEditor() &&
       moving() === null &&
       !composerSheet() &&
+      !codeBlockOpen() &&
       !attachmentPreview.state() &&
       !replyImage() &&
       !picker() &&
@@ -3565,7 +3575,7 @@ export function ChatScreen(
                     }}
                   />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <TextView
+                    <Markdown
                       markdown={ctrl.livePreview().body}
                       options={{
                         streaming: true,
@@ -3575,8 +3585,6 @@ export function ChatScreen(
                         ...CHAT_STREAM_PRESET,
                         active: isRunning(),
                       }}
-                      classes={{ codeBlockHeader: 'px-3 text-foreground' }}
-                      codeBlockActions={[{ id: 'copy', label: tr('Copy') }]}
                       selectable
                       styles={{
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },

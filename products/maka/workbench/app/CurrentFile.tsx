@@ -112,7 +112,7 @@ import {
   type DocxFileView,
 } from './viewers/DocxDocumentView';
 import { isCsvFileName } from './viewers/csvParser';
-import { buildStageFileQuote, extractEditorSelection } from './stageFileQuote';
+import { buildStageFileQuote, extractEditorSelection, workbookQuoteSource } from './stageFileQuote';
 import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
 import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
 import {
@@ -131,6 +131,11 @@ import {
   type SpreadsheetPreviewReady,
   SpreadsheetView,
 } from './viewers/SpreadsheetView';
+import {
+  createWorkbookQuestion,
+  WorkbookQuestionGuard,
+  type WorkbookDelivery,
+} from './viewers/WorkbookAsk';
 import {
   isAttachmentFilePath,
   isExternalFilePath,
@@ -171,6 +176,7 @@ export type CurrentFileModel = {
   target: WorkspaceFileTarget;
   readOnly: boolean;
   externalPath?: string;
+  workbookQuestion?: ReturnType<typeof createWorkbookQuestion>;
   anchor(): WorkspaceFileAnchor | undefined;
   setAnchor(anchor?: WorkspaceFileAnchor): void;
   state(): FileState;
@@ -188,6 +194,7 @@ export type CurrentFileModel = {
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
   loadSpreadsheetPage?: (request: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>;
+  verifySpreadsheet(version: string): Promise<boolean>;
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
@@ -217,6 +224,7 @@ type Watching = {
   stream: WatchSubscription | null;
   ready: boolean;
   changes: number;
+  checking?: boolean;
 };
 type Reading = { stream: FileSubscription | null };
 
@@ -299,6 +307,52 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       previous: captured(state()),
     });
   };
+  const verifySpreadsheet = async (version: string, retry = true): Promise<boolean> => {
+    const file = state();
+    if (
+      !alive ||
+      !active ||
+      stale() ||
+      file.kind !== 'spreadsheet' ||
+      file.preview.version !== version
+    )
+      return false;
+    const changes = watching?.changes;
+    const result = await host.query('agent', 'readFileRange', {
+      sessionId: target.sessionId,
+      path: target.path,
+      offset: 0,
+      limit: 1,
+      expectedVersion: version,
+    });
+    if (!alive || !active || file !== state() || stale()) return false;
+    if (result.kind === 'ready' && result.version === version) {
+      if (changes === watching?.changes) return true;
+      return retry && verifySpreadsheet(version, false);
+    }
+    stale.set(true);
+    return false;
+  };
+  const checkWorkbookChange = async (watch: Watching) => {
+    if (watch.checking) return;
+    watch.checking = true;
+    try {
+      while (ownsWatch(watch) && !stale()) {
+        const file = state();
+        if (file.kind !== 'spreadsheet') break;
+        const changes = watch.changes;
+        try {
+          await verifySpreadsheet(file.preview.version, false);
+        } catch (reason) {
+          if (ownsWatch(watch) && state() === file)
+            console.warn('Could not verify workbook version', reason);
+        }
+        if (changes === watch.changes) break;
+      }
+    } finally {
+      watch.checking = false;
+    }
+  };
   const read = (watch: Watching | null) => {
     if (watch ? !ownsWatch(watch) || !watch.ready : !alive || !active) return;
     const previous = reading;
@@ -378,8 +432,9 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
           revision.set(revision() + 1);
         }
         buffer.set(null);
-        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        stale.set(result.kind === 'changed');
         state.set(result);
+        if (watch && watch.changes !== changes) void checkWorkbookChange(watch);
         return;
       }
       if (isMedia) {
@@ -542,7 +597,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
               read(watch);
             } else {
               watch.changes += 1;
-              stale.set(true);
+              if (isSpreadsheet) void checkWorkbookChange(watch);
+              else stale.set(true);
             }
           }
         } catch (reason) {
@@ -586,6 +642,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const suspend = () => {
     if (!active) return;
     active = false;
+    model.workbookQuestion?.detach();
     if (alive) void model.save();
     stop();
     const previous = captured(state());
@@ -597,6 +654,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     target,
     readOnly,
     externalPath,
+    workbookQuestion: isSpreadsheet ? createWorkbookQuestion() : undefined,
+    verifySpreadsheet,
     anchor,
     reveal: localDesktop
       ? () => host.revealWorkspaceFile(target.sessionId, target.path as DiskFileReadPath)
@@ -692,6 +751,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
 }
 
 export function CurrentFile(props: {
+  selectionAsk?: WorkbookDelivery;
   model: CurrentFileModel;
   openImageViewer: OpenImageViewer;
   navigation?: FileCodeNavigation;
@@ -699,6 +759,7 @@ export function CurrentFile(props: {
   onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
+  const question = model.workbookQuestion;
   const view = () => model.buffer()?.view ?? captured(model.state());
   const textCapture = computed(
     () => {
@@ -897,6 +958,7 @@ export function CurrentFile(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      {question ? <WorkbookQuestionGuard question={question} /> : undefined}
       <If when={nonTextTopBar()}>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
@@ -1060,6 +1122,15 @@ export function CurrentFile(props: {
                 </If>
                 <CapturedFileStatus model={model} />
                 <SpreadsheetView
+                  ask={{
+                    question: question ?? createWorkbookQuestion(),
+                    delivery: props.selectionAsk,
+                    get source() {
+                      return workbookQuoteSource(model.target, tr('Attachment'));
+                    },
+                    verify: model.verifySpreadsheet,
+                    current: () => model.state().kind === 'spreadsheet' && !model.stale(),
+                  }}
                   initial={() => (value() as SpreadsheetReadyFile).preview}
                   loadPage={(request) =>
                     model.loadSpreadsheetPage
@@ -1093,7 +1164,7 @@ export function CurrentFile(props: {
                         }}
                       >
                         <If when={askEnabled()}>
-                          <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                          <AskFileAction fileLabel hasSelection={false} onPress={askWholeFile} />
                         </If>
                         <RevealFile model={model} />
                         <OpenExternalFile model={model} />
@@ -1259,7 +1330,7 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
   );
 }
 
-function AskFileAction(props: { hasSelection: boolean; onPress(): void }) {
+function AskFileAction(props: { fileLabel?: boolean; hasSelection: boolean; onPress(): void }) {
   const tooltipText = () =>
     props.hasSelection ? tr('Ask about selection') : tr('Ask about this file');
   return (
@@ -1278,7 +1349,9 @@ function AskFileAction(props: { hasSelection: boolean; onPress(): void }) {
       focusStyle={controlFocusStyle()}
     >
       <Icon name="snippet" size={14} color={C.secondary} />
-      <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Ask')}</Text>
+      <Text style={{ ...captionTextStyle, color: C.text }}>
+        {props.fileLabel ? tr('Ask about this file') : tr('Ask')}
+      </Text>
     </Button>
   );
 }

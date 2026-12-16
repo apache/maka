@@ -18,7 +18,8 @@
  */
 
 import { computed, Scroll, signal, Text, token, View } from 'nsh';
-import { ContextMenu, MenuButton, TextView, type MenuButtonItem } from 'nsh/base';
+import { ContextMenu, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { Markdown } from '../../CodeBlockModal';
 import {
   roomAvatarColor,
   roomAvatarInitial,
@@ -375,7 +376,7 @@ export function RoomTranscriptItem(props: {
                     <If
                       when={!sender()}
                       else={
-                        <TextView
+                        <Markdown
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}

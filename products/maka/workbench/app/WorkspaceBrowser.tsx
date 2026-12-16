@@ -629,6 +629,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       });
   };
   const runRemoteSessionAction = async (target: PendingRemoteAction, action: SessionAction) => {
+    if (action.kind === 'remove' && props.fleet?.confirmRemoteSessionRemoval) {
+      const current = () =>
+        alive && remoteActions() === target && isFleetRootConnected(target.ref.rootId);
+      if (!(await props.fleet.confirmRemoteSessionRemoval(target.ref, current)) || !current())
+        return;
+    }
     const result = await performSessionAction(
       async (method, input) =>
         unwrapControlReceipt(method, (await target.host.control(method, input)).reply),
