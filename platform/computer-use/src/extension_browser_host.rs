@@ -19,18 +19,14 @@
 
 //! Maka browser extension-host bootstrap, before CLI logging or async startup.
 
-/// Select the exact installed extension-host origin or internal handoff helper
-/// before CLI logging or async startup. User-facing `maka browser ...` commands
-/// are parsed by the CLI so `--help` and flag ordering work normally.
+/// Select the installed extension-host entrypoint before CLI logging or async
+/// startup. Explicit \`maka browser ...\` commands are parsed by the CLI.
 pub fn bootstrap() -> Option<std::process::ExitCode> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("browser")) {
         return None;
     }
     #[cfg(feature = "native-desktop")]
     {
-        if let Some(exit) = crate::host_handoff::bootstrap() {
-            return Some(exit);
-        }
         cua_driver_core::browser::extension_process::bootstrap_installed()
     }
     #[cfg(not(feature = "native-desktop"))]
@@ -48,13 +44,10 @@ pub fn bootstrap() -> Option<std::process::ExitCode> {
     }
 }
 
-/// Run an explicit `maka browser ...` setup command parsed by the CLI.
+/// Run an explicit \`maka browser ...\` setup command parsed by the CLI.
 pub async fn run_setup(arguments: Vec<std::ffi::OsString>) -> std::process::ExitCode {
     #[cfg(feature = "native-desktop")]
     {
-        if arguments.get(1).and_then(|arg| arg.to_str()) == Some("restore") {
-            return crate::host_handoff::run_restore().await;
-        }
         match tokio::task::spawn_blocking(move || {
             cua_driver_core::browser::extension_process::bootstrap_setup(&arguments)
         })

@@ -19,7 +19,6 @@
 
 use crate::protocol::*;
 use base64::Engine;
-use cua_driver_core::browser::JsonStringLiteral;
 use maka_agent_facts::language::Language;
 use maka_agent_facts::tools::ToolError;
 use maka_capabilities::computer::BrowserConnection;
@@ -29,13 +28,10 @@ use std::{collections::HashMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 mod ax;
 mod clipboard;
-mod cursor;
 mod dialogs;
 mod downloads;
-mod extension;
 mod filechooser;
 mod frames;
-mod host_handoff;
 mod origin;
 mod owned_input;
 mod ownership;
@@ -111,12 +107,13 @@ impl<'a> BrowserCall<'a> {
 #[derive(Clone, Deserialize)]
 struct TabInfo {
     id: String,
-    #[serde(deserialize_with = "JsonStringLiteral::deserialize_raw")]
-    title: JsonStringLiteral,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
     url: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: String,
-    #[serde(rename = "webSocketDebuggerUrl")]
+    #[serde(rename = "webSocketDebuggerUrl", default)]
     websocket: Option<String>,
     #[serde(skip)]
     extension: Option<cua_driver_core::browser::ExtensionTabInfo>,
@@ -136,19 +133,13 @@ struct Tab {
     connection: Option<TabConnection>,
     origin_proof: Option<origin::DocumentOrigin>,
     navigation_admission: Option<origin::NavigationAdmission>,
-    extension_claim: Option<cua_driver_core::browser::ExtensionPhysicalClaim>,
-    extension_wire: Option<cua_driver_core::browser::ExtensionWireContext>,
-    extension_host_operation: Option<extension::BoundHostOperation>,
     // Actual acknowledged provenance/order, never a metadata-derived grant.
-    extension_acquisition: Option<extension::Acquisition>,
-    fixed_presentation: Option<extension::FixedPresentationScope>,
     frame: Option<String>,
     refs: HashMap<u64, ElementRef>,
     frames: frames::Frames,
     ax: ax::Projection,
 
     navigation: Option<Navigation>,
-    cursor_world: Option<(String, u64)>,
     cursor_epoch: crate::desktop::NativeEpochId,
     cursor_owner: uuid::Uuid,
     cursor_host: std::sync::Arc<tokio::sync::Mutex<Host>>,
@@ -158,7 +149,7 @@ struct Tab {
     dialogs: Option<dialogs::Controller>,
     downloads: Option<downloads::Controller>,
     filechoosers: Option<filechooser::Store>,
-    dialog_host: Option<std::sync::Arc<dyn crate::BrowserHostEffects>>,
+    upload_staging: Vec<tempfile::TempDir>,
 
     clipboard_store: std::sync::Arc<crate::browser_clipboard::Store>,
     clipboard_authorization: Option<std::sync::Arc<dyn crate::BrowserAttachmentAuthorization>>,
@@ -199,15 +190,11 @@ struct ReadBudget {
 #[derive(Clone, Copy)]
 enum ReadEffect {
     Observation,
-    ExtensionPreparation,
 }
 impl ReadEffect {
     fn interrupted(self, message: &str) -> ToolError {
         match self {
             Self::Observation => failed(message),
-            Self::ExtensionPreparation => unknown(format!(
-                "{message}; driver preparation may still be pending"
-            )),
         }
     }
 }
@@ -265,72 +252,14 @@ enum Navigation {
 struct Cdp {
     connection: std::sync::Arc<cua_driver_core::browser::cdp_ws::CdpConnection>,
     dialogs: Option<dialogs::Link>,
-    extension_context: Option<cua_driver_core::browser::ExtensionWireContext>,
-    preparation: extension::PreparationTransport,
 }
-
-// Preserve the Host's typed pre-dispatch refusal/uncertainty through existing
-// anyhow CDP plumbing. This is not a transport reply or text classifier.
-#[derive(Debug)]
-struct CdpPreparationFailure(ToolError);
-impl std::fmt::Display for CdpPreparationFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, formatter)
-    }
-}
-impl std::error::Error for CdpPreparationFailure {}
 
 impl Cdp {
-    fn with_effect_scope(&self, scope: std::sync::Arc<dyn crate::BrowserEffectScope>) -> Self {
-        let mut socket = self.clone();
-        socket.preparation = self.preparation.with_effect_scope(scope);
-        socket
-    }
-
-    fn spawn_host_effect(
-        &self,
-        host: &std::sync::Arc<dyn crate::BrowserHostEffects>,
-        factory: impl FnOnce(Cdp) -> crate::HostEffectFuture + Send + 'static,
-        rejected: Box<dyn FnOnce(ToolError) + Send>,
-    ) -> Result<(), ToolError> {
-        if matches!(
-            self.preparation,
-            extension::PreparationTransport::NotRequired
-        ) {
-            // Generic CDP and metadata-only adapters retain their existing
-            // effect path. No artificial driver preparation scope is needed.
-            host.spawn_guarded(factory(self.clone()), rejected)
-        } else {
-            let socket = self.clone();
-            host.spawn_scoped_guarded(
-                Box::new(move |scope| factory(socket.with_effect_scope(scope))),
-                rejected,
-            )
-        }
-    }
-
-    /// This marker is created only before this physical CDP call is submitted.
-    /// An older effect may still be unknown; this is not its settlement proof.
-    fn is_pre_dispatch_guard_failure(error: &anyhow::Error) -> bool {
-        error.is::<CdpPreparationFailure>()
-    }
-
     fn failure(error: anyhow::Error) -> ToolError {
-        if let Some(preparation) = error.downcast_ref::<CdpPreparationFailure>() {
-            return preparation.0.clone();
-        }
-        use cua_driver_core::browser::{
-            CdpFailureDisposition,
-            cdp_ws::{CdpReplyError, ExtensionCdpRefusal},
-        };
+        use cua_driver_core::browser::{CdpFailureDisposition, cdp_ws::CdpReplyError};
         let disposition = error
             .downcast_ref::<CdpReplyError>()
-            .map(CdpReplyError::disposition)
-            .or_else(|| {
-                error
-                    .downcast_ref::<ExtensionCdpRefusal>()
-                    .map(ExtensionCdpRefusal::disposition)
-            });
+            .map(CdpReplyError::disposition);
         let message = error.to_string();
         // A matched driver invocation error can follow Chrome's timeout while
         // the Chrome effect continues. Only trusted local producer disposition
@@ -374,8 +303,6 @@ impl Cdp {
         Ok(Self {
             connection: std::sync::Arc::new(connection),
             dialogs: None,
-            extension_context: None,
-            preparation: extension::PreparationTransport::NotRequired,
         })
     }
     async fn raw_call(
@@ -384,19 +311,7 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> anyhow::Result<Value> {
-        let _preparation = self
-            .preparation
-            .before_request()
-            .await
-            .map_err(|error| anyhow::Error::new(CdpPreparationFailure(error)))?;
-        match &self.extension_context {
-            Some(context) => {
-                self.connection
-                    .call_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => self.connection.call(session, method, params).await,
-        }
+        self.connection.call(session, method, params).await
     }
     async fn raw_observation(
         &self,
@@ -404,23 +319,9 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> anyhow::Result<Value> {
-        let _preparation = self
-            .preparation
-            .before_request()
+        self.connection
+            .call_observation(session, method, params)
             .await
-            .map_err(|error| anyhow::Error::new(CdpPreparationFailure(error)))?;
-        match &self.extension_context {
-            Some(context) => {
-                self.connection
-                    .call_observation_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => {
-                self.connection
-                    .call_observation(session, method, params)
-                    .await
-            }
-        }
     }
     async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
         self.request_in(None, method, params).await
@@ -450,15 +351,7 @@ impl Cdp {
             dialogs.synchronize().await;
             dialogs.state.check_method(method)?;
         }
-        let _preparation = self.preparation.before_request().await?;
-        let result = match &self.extension_context {
-            Some(context) => {
-                self.connection
-                    .call_with_extension_context(context, session, method, params)
-                    .await
-            }
-            None => self.connection.call(session, method, params).await,
-        };
+        let result = self.connection.call(session, method, params).await;
         if let Some(dialogs) = &self.dialogs {
             dialogs.synchronize().await;
         }
@@ -481,28 +374,12 @@ impl Cdp {
         read: cua_driver_core::browser::cdp_ws::CdpMetadataRead,
         params: Value,
     ) -> Result<String, ToolError> {
-        let call = async {
-            let _preparation = self
-                .preparation
-                .before_request()
-                .await
-                .map_err(|error| anyhow::Error::new(CdpPreparationFailure(error)))?;
-            match &self.extension_context {
-                Some(context) => {
-                    self.connection
-                        .call_metadata_observation_with_extension_context(
-                            context, session, read, params,
-                        )
-                        .await
-                }
-                None => {
-                    self.connection
-                        .call_metadata_observation(session, read, params)
-                        .await
-                }
-            }
-        };
-        self.observe_reply(read.as_str(), call).await
+        self.observe_reply(
+            read.as_str(),
+            self.connection
+                .call_metadata_observation(session, read, params),
+        )
+        .await
     }
 
     async fn observe_reply<T>(
@@ -588,16 +465,15 @@ async fn inventory(provider: &BrowserConnection) -> Result<(String, Vec<TabInfo>
 }
 fn tab_info(provider: &Provider, tab: &TabInfo) -> Value {
     if let Some(extension) = &tab.extension {
-        return extension::tab_info(extension);
+        return provider::extension_tab_json(extension);
     }
-    json!({"id":provider.public_tab_id(&tab.id),"providerTabId":tab.id,"browserId":provider.id(),"titleJson":tab.title,"url":tab.url})
+    json!({"id":provider.public_tab_id(&tab.id),"providerTabId":tab.id,"browserId":provider.id(),"title":tab.title,"url":tab.url})
 }
 fn tab_matches(provider: &Provider, tab: &TabInfo, id: &str) -> bool {
     id == tab.id
         || id == provider.public_tab_id(&tab.id)
         || (provider.extension().is_some()
-            && cua_driver_core::browser::parse_browser_tab_id(id)
-                .is_some_and(|raw| raw.to_string() == tab.id))
+            && id.parse::<u64>().is_ok_and(|raw| raw.to_string() == tab.id))
 }
 impl Browsers {
     pub(crate) fn new(driver: std::sync::Arc<tokio::sync::Mutex<crate::Driver>>) -> Self {
@@ -657,7 +533,6 @@ impl Browsers {
         let browser = BrowserIdentity::of(provider, &generation)?;
         let host = self.host().await;
         let host = host.lock().await;
-        host.known(&browser)?;
         Ok((
             generation,
             tabs.into_iter()
@@ -666,32 +541,9 @@ impl Browsers {
         ))
     }
 
-    async fn use_tab(
-        &self,
-        identity: &TabIdentity,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-        cancellation: &CancellationToken,
-    ) -> Result<(), ToolError> {
-        let provider = self
-            .host()
-            .await
-            .lock()
-            .await
-            .tabs
-            .get(identity)
-            .map(|lease| lease.creator.provider.clone());
-        if let Some(provider) = provider {
-            self.ensure_provider_handoff(&provider, cancellation)
-                .await?;
-        }
-        self.host()
-            .await
-            .lock()
-            .await
-            .use_tab(identity, self.owner, turn, execution)
+    async fn use_tab(&self, identity: &TabIdentity) -> Result<(), ToolError> {
+        self.host().await.lock().await.use_tab(identity, self.owner)
     }
-
     pub(crate) fn configure(
         &mut self,
         connections: Vec<BrowserConnection>,
@@ -718,36 +570,25 @@ impl Browsers {
             cancellation,
             language,
         } = call;
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
-        // Check actual acquisition history before use_tab can update
-        // the logical lease's recorded turn.
-        self.check_download_tab_lease(
-            handle,
-            invocation.turn(),
-            invocation.execution_correlation(),
-        )
-        .await?;
         let identity = self
             .targets
             .get(handle)
             .ok_or_else(|| failed("stale_tab: bind it again"))?
             .identity()?;
-        self.use_tab(&identity, turn, execution, cancellation)
-            .await?;
+        self.use_tab(&identity).await?;
         let tab = self
             .targets
             .get_mut(handle)
             .expect("checked browser handle");
-        tab.last_turn = turn.to_owned();
-        tab.last_execution = execution.clone();
+        tab.last_turn = invocation.turn().to_owned();
+        tab.last_execution = invocation.execution_correlation().clone();
         tab.authorize_download_path(invocation, cancellation, language)
             .await?;
         self.host()
             .await
             .lock()
             .await
-            .download_metadata
+            .downloads
             .path(self.owner, &identity.browser, scope, download_id)
             .await
     }
@@ -764,27 +605,6 @@ impl Browsers {
         } = call;
         let mut matches = Vec::new();
         for provider in self.providers(browser)? {
-            if provider.extension().is_some() && matches!(&reference, TabReference::Id(_)) {
-                let (generation, tabs) = self.extension_session_metadata(&provider, call).await?;
-                if let Some(tab) = tabs.into_iter().find(|tab| match &reference {
-                    TabReference::Id(id) => tab_matches(&provider, tab, id),
-                    _ => false,
-                }) {
-                    matches.push((provider.clone(), generation, tab, true));
-                    continue;
-                }
-                // A real known acquisition missing from the filtered
-                // session view is unavailable, never globally reselected.
-                if let TabReference::Id(id) = &reference
-                    && self
-                        .extension_has_acquisition(&provider, &generation, id)
-                        .await?
-                {
-                    return Err(failed(
-                        "tab_unavailable: known tab is not in this session's visible metadata",
-                    ));
-                }
-            }
             let (generation, tabs) = provider.inventory().await?;
             for tab in tabs {
                 let selected = match &reference {
@@ -804,18 +624,7 @@ impl Browsers {
                 crate::language::i18n_catalog::browser::tab_selection_ambiguous(language),
             ));
         }
-        let (provider, generation, tab, session_metadata) = matches.pop().unwrap();
-        if provider.extension().is_some()
-            && !session_metadata
-            && !self
-                .extension_has_acquisition(&provider, &generation, &tab.id)
-                .await?
-        {
-            let bound = self
-                .claim_user_tab(provider.id(), &tab.id, invocation, cancellation, language)
-                .await?;
-            return Ok(bound);
-        }
+        let (provider, generation, tab, _session_metadata) = matches.pop().unwrap();
         self.bind(
             TabSource {
                 provider,
@@ -868,56 +677,56 @@ impl Browsers {
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
     ) -> Result<Value, ToolError> {
-        self.ensure_provider_handoff(&provider, cancellation)
-            .await?;
-        if provider.extension().is_some() {
+        if let Provider::Extension { connection, .. } = &provider {
+            let created = connection
+                .create_tab(url.as_deref(), invocation.browser_group_title())
+                .await
+                .map_err(provider::extension_error)?;
+            let generation = connection.identity().generation.clone();
+            let info = provider::extension_tab(created);
+            let identity = BrowserIdentity::of(&provider, &generation)?.tab(&info.id);
+            self.host().await.lock().await.created(
+                identity,
+                self.owner,
+                provider.clone(),
+                generation.clone(),
+            );
             return self
-                .create_extension(provider, url, invocation, cancellation, language)
+                .bind(
+                    TabSource {
+                        provider,
+                        generation,
+                        info,
+                    },
+                    invocation,
+                    cancellation,
+                    language,
+                )
                 .await;
         }
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
         let (generation, _) = provider.inventory().await?;
         let identity = BrowserIdentity::of(&provider, &generation)?;
         check_input(cancellation)?;
         let browser = Cdp::connect(&generation, provider.cdp()?).await?;
         let host = self.host().await;
         let mut host = host.lock().await;
-        host.known(&identity)?;
         check_input(cancellation)?;
         let created = browser
             .request(
                 "Target.createTarget",
                 json!({"url":"about:blank","background":true}),
             )
-            .await;
-        let id = match created {
-            Ok(value) => match value["targetId"].as_str() {
-                Some(id) => id.to_owned(),
-                None => {
-                    host.creation_unknown(
-                        identity, self.owner, turn, execution, provider, generation,
-                    );
-                    return Err(unknown("browser did not return a target ID"));
-                }
-            },
-            Err(error) => {
-                if matches!(error, ToolError::OutcomeUnknown(_)) {
-                    host.creation_unknown(
-                        identity, self.owner, turn, execution, provider, generation,
-                    );
-                }
-                return Err(error);
-            }
-        };
+            .await?;
+        let id = created["targetId"]
+            .as_str()
+            .ok_or_else(|| unknown("browser did not return a target ID"))?
+            .to_owned();
         host.created(
             identity.tab(&id),
             self.owner,
-            turn,
-            execution,
             provider.clone(),
             generation.clone(),
-        )?;
+        );
         drop(host);
         let (current, tabs) = provider.inventory().await?;
         if current != generation {
@@ -957,22 +766,17 @@ impl Browsers {
         &mut self,
         source: TabSource,
         invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
+        _cancellation: &tokio_util::sync::CancellationToken,
         _language: Language,
     ) -> Result<Value, ToolError> {
-        let turn = invocation.turn();
-        let execution = invocation.execution_correlation();
         let TabSource {
             provider,
             generation,
             info,
         } = source;
-        self.ensure_provider_handoff(&provider, cancellation)
-            .await?;
         let identity = BrowserIdentity::of(&provider, &generation)?.tab(&info.id);
 
-        self.use_tab(&identity, turn, execution, cancellation)
-            .await?;
+        self.use_tab(&identity).await?;
         if self
             .clipboards
             .get(provider.id())
@@ -996,8 +800,8 @@ impl Browsers {
             tab.provider = provider;
             tab.generation = generation;
             tab.info = info;
-            tab.last_turn = turn.to_owned();
-            tab.last_execution = execution.clone();
+            tab.last_turn = invocation.turn().to_owned();
+            tab.last_execution = invocation.execution_correlation().clone();
         } else {
             let cursor_host = self.host().await;
             self.targets.insert(
@@ -1010,28 +814,22 @@ impl Browsers {
                     observation: None,
                     origin_proof: None,
                     navigation_admission: None,
-                    extension_claim: None,
-                    extension_wire: None,
-                    extension_host_operation: None,
-                    extension_acquisition: None,
-                    fixed_presentation: None,
                     frame: None,
                     refs: HashMap::new(),
                     ax: ax::Projection::default(),
                     frames: frames::Frames::default(),
 
                     navigation: None,
-                    cursor_world: None,
                     cursor_epoch: self.epoch,
                     cursor_owner: self.owner,
                     cursor_host,
                     cursor_spec: self.cursor_spec.clone(),
-                    last_turn: turn.to_owned(),
-                    last_execution: execution.clone(),
+                    last_turn: invocation.turn().to_owned(),
+                    last_execution: invocation.execution_correlation().clone(),
                     dialogs: None,
                     downloads: None,
                     filechoosers: None,
-                    dialog_host: invocation.browser_host_effects(),
+                    upload_staging: Vec::new(),
 
                     clipboard_store,
                     clipboard_authorization: invocation
@@ -1055,13 +853,7 @@ impl Browsers {
             .get(handle)
             .ok_or_else(|| failed("Tab is not attached"))?;
         let identity = tab.identity()?;
-        self.use_tab(
-            &identity,
-            call.invocation.turn(),
-            call.invocation.execution_correlation(),
-            call.cancellation,
-        )
-        .await?;
+        self.use_tab(&identity).await?;
         let tab = self.targets.get_mut(handle).unwrap();
         tab.last_turn = call.invocation.turn().to_owned();
         tab.last_execution = call.invocation.execution_correlation().clone();
@@ -1087,83 +879,54 @@ impl Browsers {
     }
     pub(crate) async fn retire_epoch(
         &mut self,
-        cursor: &crate::cursor::Spec,
+        _cursor: &crate::cursor::Spec,
     ) -> Result<(), ToolError> {
-        self.host().await.lock().await.check_owned_inputs(
-            self.owner,
-            None,
-            None,
-            Some(self.epoch),
-        )?;
-        self.drain_extension_controls(None, None, Some(self.epoch))
-            .await?;
-        for tab in self.targets.values() {
-            tab.begin_disconnect();
-        }
-        let mut failures = Vec::new();
-        if let Err(error) = self.remove_cursors(cursor).await {
-            failures.push(error.to_string());
-        }
-        let handles: Vec<_> = self.targets.keys().cloned().collect();
-        for handle in handles {
-            match self.targets.get_mut(&handle).unwrap().disconnect().await {
-                Ok(()) => {
-                    self.targets.remove(&handle);
-                }
-                Err(error) => failures.push(error.to_string()),
+        self.preview.clear();
+        let mut first_error = None;
+        for (_, mut tab) in self.targets.drain() {
+            if let Err(err) = tab.disconnect().await {
+                first_error.get_or_insert(err);
             }
         }
-        if failures.is_empty() {
-            for backend in self.clipboards.values() {
-                backend.store.clear().await;
-            }
-            self.clipboards.clear();
-            self.connections.clear();
-            Ok(())
-        } else {
-            Err(ToolError::CleanupUnconfirmed(failures.join("; ")))
+        self.active_tab = None;
+        if let Some(err) = first_error {
+            return Err(err);
         }
+        Ok(())
     }
 
     pub(crate) async fn close(&mut self, cursor: &crate::cursor::Spec) -> Result<(), ToolError> {
-        self.host()
-            .await
+        let retire = self.retire_epoch(cursor).await;
+        let host = self.host().await;
+        let dl_close = host.lock().await.downloads.close_owner(self.owner).await;
+        let to_close = host.lock().await.take_agent_created(self.owner);
+        for (id, provider, generation) in to_close {
+            match &provider {
+                Provider::Cdp(cdp) => {
+                    if let Ok(browser) = Cdp::connect(&generation, cdp).await {
+                        let _ = browser
+                            .request("Target.closeTarget", json!({"targetId": id.tab}))
+                            .await;
+                    }
+                }
+                Provider::Extension { connection, .. } => {
+                    if let Ok(tab_id) = id.tab.parse::<u64>() {
+                        let _ = connection.close_tab(tab_id).await;
+                    }
+                }
+            }
+        }
+        self.extension_providers.clear();
+        self.extension_errors.clear();
+        self.driver
             .lock()
             .await
-            .check_owned_inputs(self.owner, None, None, None)?;
-        self.drain_extension_controls(None, None, None).await?;
-        let mut failures = Vec::new();
-        if let Err(error) = self.retire_epoch(cursor).await {
-            failures.push(error.to_string());
-        }
-        let host = self.host().await;
-        extension::drain_extension_cleanup(&host, self.owner, None, None, None, None).await?;
-        let mut host = host.lock().await;
-        let cursor_result = host.finalize_cursors(self.owner, cursor).await;
-        let tabs_result = host.finish(self.owner, None, None).await;
-        if let Err(error) = cursor_result {
-            failures.push(error.to_string());
-        }
-        if let Err(error) = tabs_result {
-            failures.push(error.to_string());
-        }
-        if failures.is_empty() {
-            host.extension.retain(|(owner, _), _| *owner != self.owner);
-            drop(host);
-            self.extension_providers.clear();
-            self.extension_errors.clear();
-            self.driver
-                .lock()
-                .await
-                .extension_browsers
-                .close_owner(self.owner)
-                .await;
-            self.release_handoff_user().await?;
-            self.host().await.lock().await.handoffs.remove(&self.owner);
-            Ok(())
-        } else {
-            Err(ToolError::CleanupUnconfirmed(failures.join("; ")))
-        }
+            .extension_browsers
+            .close_owner(self.owner)
+            .await;
+        retire?;
+        dl_close?;
+        Ok(())
     }
 }
 impl Default for Browsers {
@@ -1181,9 +944,6 @@ impl Tab {
         if let Some(downloads) = &self.downloads {
             downloads.begin_close();
         }
-        if let Some(dialogs) = &self.dialogs {
-            dialogs.host_effects(None);
-        }
     }
 
     async fn disconnect(&mut self) -> Result<(), ToolError> {
@@ -1192,18 +952,15 @@ impl Tab {
 
         self.cleanup_downloads().await?;
         self.cleanup_filechoosers().await?;
+        self.upload_staging.clear();
         if let Some(dialogs) = self.dialogs.as_mut() {
             dialogs.close().await?;
         }
         self.dialogs = None;
-        self.dialog_host = None;
         self.clipboard_authorization = None;
         self.connection = None;
         self.origin_proof = None;
         self.navigation_admission = None;
-        self.extension_claim = None;
-        self.extension_wire = None;
-        self.extension_host_operation = None;
         Ok(())
     }
 
@@ -1217,18 +974,7 @@ impl Tab {
     }
 
     fn read_effect(&self) -> Result<ReadEffect, ToolError> {
-        Ok(match self.provider.extension() {
-            Some(extension)
-                if extension
-                    .capabilities()
-                    .map_err(provider::extension_error)?
-                    .attachment_preparation
-                    == cua_driver_core::browser::ExtensionAttachmentPreparation::FullPreparation =>
-            {
-                ReadEffect::ExtensionPreparation
-            }
-            _ => ReadEffect::Observation,
-        })
+        Ok(ReadEffect::Observation)
     }
 
     async fn authorize(
@@ -1238,33 +984,8 @@ impl Tab {
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
     ) -> Result<(), ToolError> {
-        self.authorize_with_intent(
-            navigation,
-            invocation,
-            cancellation,
-            language,
-            extension::ClaimIntent::Implicit,
-        )
-        .await
-    }
-
-    async fn authorize_with_intent(
-        &mut self,
-        navigation: Option<&str>,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-        claim_intent: extension::ClaimIntent,
-    ) -> Result<(), ToolError> {
-        self.authorize_with_budget(
-            navigation,
-            invocation,
-            cancellation,
-            language,
-            claim_intent,
-            &mut None,
-        )
-        .await
+        self.authorize_with_budget(navigation, invocation, cancellation, language, &mut None)
+            .await
     }
 
     async fn authorize_with_budget(
@@ -1273,7 +994,6 @@ impl Tab {
         invocation: &crate::InvocationContext<'_>,
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
-        claim_intent: extension::ClaimIntent,
         budget: &mut Option<ReadBudget>,
     ) -> Result<(), ToolError> {
         let effect = if budget.is_some() {
@@ -1293,14 +1013,8 @@ impl Tab {
             validate_url(url)?;
             // Establish only the existing transport before consent, so a same-URL
             // document replacement during consent cannot evade the source fence.
-            self.prepare_origin_transport_with_budget(
-                invocation,
-                cancellation,
-                language,
-                claim_intent,
-                budget,
-            )
-            .await?;
+            self.prepare_metadata_with_budget(invocation, cancellation, language, budget)
+                .await?;
             let document = self.document();
             let source =
                 read_step_for(budget, cancellation, effect, self.document_identity()).await?;
@@ -1339,14 +1053,8 @@ impl Tab {
         // An adapter may run its fixed session machinery while acquiring the
         // transport. That has a separate current Host admission and is never
         // authorized by a prior URL's site consent.
-        self.prepare_origin_transport_with_budget(
-            invocation,
-            cancellation,
-            language,
-            claim_intent,
-            budget,
-        )
-        .await?;
+        self.prepare_metadata_with_budget(invocation, cancellation, language, budget)
+            .await?;
         let document = self.document();
         let proof = read_step_for(budget, cancellation, effect, self.document_origin()).await?;
         let access = proof.access();
@@ -1369,65 +1077,10 @@ impl Tab {
         }
         read_step_for(budget, cancellation, effect, proof.check_current(self)).await?;
         check_input(cancellation)?;
-        if self.provider.extension().is_some() {
-            let wire = cua_driver_core::browser::ExtensionWireContext::new(
-                self.cursor_owner.to_string(),
-                invocation.turn(),
-            )
-            .map_err(failed)?;
-            if let Some(socket) = self.connection.as_mut().map(TabConnection::socket_mut) {
-                socket.extension_context = Some(wire.clone());
-            }
-            self.extension_wire = Some(wire);
-        }
-        let before_services_frame = if self.connection.is_some() {
-            Some(read_step_for(budget, cancellation, effect, self.frame()).await?)
-        } else {
-            None
-        };
-        let services = read_step_for(
-            budget,
-            cancellation,
-            effect,
-            invocation.prepare_browser_services(access, cancellation),
-        )
-        .await?;
-        check_input(cancellation)?;
-        read_step_for(
-            budget,
-            cancellation,
-            effect,
-            self.refresh_info(BrowserCall::new(invocation, cancellation, language)),
-        )
-        .await?;
-        if self.document() != document {
-            return Err(failed(
-                "document changed during browser attachment preparation",
-            ));
-        }
-        if let Some(frame) = before_services_frame
-            && read_step_for(budget, cancellation, effect, self.frame()).await? != frame
-        {
-            return Err(failed(
-                "document changed during browser attachment preparation",
-            ));
-        }
-        self.clipboard_authorization = services.attachment;
-        self.dialog_host = services.effects;
-        self.attachment_settlement = services.settlement;
-        if let Some(controller) = &self.dialogs {
-            controller.host_effects(self.dialog_host.clone());
-        }
-        if self.provider.extension().is_some() {
-            self.prepare_extension_with_budget(
-                invocation,
-                cancellation,
-                language,
-                claim_intent,
-                budget,
-            )
-            .await?;
-        }
+        self.clipboard_authorization = invocation
+            .browser_authorization()
+            .and_then(|auth| auth.attachment());
+        self.attachment_settlement = invocation.operation_settlement();
         Ok(())
     }
 
@@ -1478,11 +1131,6 @@ impl Tab {
         cancellation: &CancellationToken,
         language: Language,
     ) -> Result<(), ToolError> {
-        if self.provider.extension().is_some() && self.extension_acquisition.is_some() {
-            return self
-                .authorize_extension_download_path(invocation, cancellation)
-                .await;
-        }
         self.refresh_info(BrowserCall::new(invocation, cancellation, language))
             .await?;
         let source = self
@@ -1560,24 +1208,6 @@ impl Tab {
     }
 
     async fn refresh_info(&mut self, call: BrowserCall<'_>) -> Result<(), ToolError> {
-        if let Some(extension) = self.provider.extension() {
-            if extension.is_closed() || extension.identity().generation != self.generation {
-                return Err(failed("stale_tab: extension browser generation changed"));
-            }
-            let pending = self.session_metadata(call).await?;
-            let observed = pending.resolve(&self.info.id).await?;
-            if observed
-                .url
-                .as_deref()
-                .is_some_and(extension::is_internal_url)
-            {
-                return Err(failed(
-                    "tab_unavailable: raw tab is not in this session's visible metadata",
-                ));
-            }
-            self.info = provider::extension_tab(observed);
-            return Ok(());
-        }
         let (generation, tabs) = self.provider.inventory().await?;
         if generation != self.generation || !tabs.iter().any(|tab| tab.id == self.info.id) {
             self.disconnect().await?;
@@ -1620,31 +1250,17 @@ impl Tab {
                 Cdp::connect(websocket, provider).await?
             }
             Provider::Extension { connection, .. } => {
-                let claim = self.extension_claim.as_ref().ok_or_else(|| {
-                    failed("extension metadata requires its admitted physical claim")
-                })?;
+                let tab_id = self
+                    .info
+                    .id
+                    .parse::<u64>()
+                    .map_err(|_| failed("invalid extension tab id"))?;
                 Cdp {
                     connection: connection
-                        .open_cdp_channel(claim)
+                        .attach_cdp(tab_id)
                         .await
                         .map_err(provider::extension_error)?,
                     dialogs: None,
-                    extension_context: Some(self.extension_wire.clone().ok_or_else(|| {
-                        failed("extension CDP requires its admitted session/turn context")
-                    })?),
-                    preparation: match connection
-                        .capabilities()
-                        .map_err(provider::extension_error)?
-                        .attachment_preparation
-                    {
-                        cua_driver_core::browser::ExtensionAttachmentPreparation::MetadataOnly => {
-                            extension::PreparationTransport::NotRequired
-                        }
-                        cua_driver_core::browser::ExtensionAttachmentPreparation::FullPreparation
-                        | cua_driver_core::browser::ExtensionAttachmentPreparation::Unknown => {
-                            extension::PreparationTransport::Unadmitted
-                        }
-                    },
                 }
             }
         };
@@ -1674,7 +1290,6 @@ impl Tab {
                     .map(TabConnection::socket_mut)
                     .expect("connected metadata channel");
                 let controller = dialogs::Controller::start(socket.clone());
-                controller.host_effects(self.dialog_host.clone());
                 socket.dialogs = Some(controller.link.clone());
                 self.dialogs = Some(controller);
                 self.frames = frames::Frames::default();
@@ -1764,18 +1379,6 @@ fn validate_url(url: &str) -> Result<(), ToolError> {
         ));
     }
     Ok(())
-}
-fn normalized_url(url: &str) -> Result<String, ToolError> {
-    let url = convenience_url(url);
-    reqwest::Url::parse(&url).map_err(failed)?;
-    Ok(url)
-}
-fn convenience_url(url: &str) -> String {
-    if reqwest::Url::parse(url).is_ok() {
-        url.to_owned()
-    } else {
-        format!("https://{url}")
-    }
 }
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())

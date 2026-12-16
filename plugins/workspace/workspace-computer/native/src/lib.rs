@@ -21,7 +21,6 @@
 mod access;
 mod browser_access;
 mod browser_files;
-mod browser_popup;
 mod effects;
 mod safety;
 
@@ -57,7 +56,6 @@ struct Computer {
     resources: Arc<Resources>,
     stopping: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
-    popup_provenance: Option<Arc<browser_popup::Provenance>>,
     previews: preview::Feeds,
 }
 struct Service(Arc<Computer>);
@@ -105,7 +103,6 @@ impl Computer {
             .ok_or("computer_requires_persistence")?;
         let owner = Arc::new(Self {
             store: persistence.store().clone(),
-            popup_provenance: Some(Arc::new(browser_popup::Provenance::capture(&context)?)),
             configuration,
             sessions,
             previews: Default::default(),
@@ -209,18 +206,29 @@ impl Computer {
                     call.clone(),
                     basis,
                     cancel.clone(),
-                    browser_access::PreparationScope {
-                        operation: operation.clone(),
-                        active: active.clone(),
-                        input_resources: Some(context.resource_capturer()),
-                    },
+                    Some(context.resource_capturer()),
                 );
-                let effects = Arc::new(effects::Effects {
-                    owner: Arc::downgrade(self),
-                    native: Arc::downgrade(&run.native),
-                    attachment: access.popup_attachment(),
-                });
-                let scope = cua::InvocationContext::new(
+                let group_title = if request
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, api::BrowserStep::Open { .. }))
+                {
+                    self.store
+                        .get_session::<Value>(&invocation.session_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|record| {
+                            record.configuration["title"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|title| !title.is_empty())
+                                .map(str::to_owned)
+                        })
+                } else {
+                    None
+                };
+                let mut scope = cua::InvocationContext::new(
                     &invocation.session_id,
                     &invocation.turn_id,
                     cua::ExecutionCorrelation::new(invocation.run_id.to_string())
@@ -228,23 +236,12 @@ impl Computer {
                 )
                 .with_operation_id(operation)
                 .with_browser_authorization(access)
-                .with_browser_preparation_policy(cua::BrowserPreparationPolicy {
-                    popup_enabled: self.configuration.browser_preparation.popup,
-                    headers: self
-                        .configuration
-                        .browser_preparation
-                        .request_headers
-                        .iter()
-                        .map(|h| cua::BrowserPreparationHeader {
-                            name: h.name.clone(),
-                            value: h.value.clone(),
-                        })
-                        .collect(),
-                })
-                .with_browser_host_effects(effects)
                 .with_browser_asset_files(run.files.clone())
                 .with_operation_settlement(Arc::new(effects::Pending(self.tasks.clone())))
                 .with_safety(safety);
+                if let Some(title) = group_title {
+                    scope = scope.with_browser_group_title(title);
+                }
                 native
                     .browser(
                         request,

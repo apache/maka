@@ -29,10 +29,6 @@ pub mod desktop;
 mod driver;
 mod execution;
 pub mod extension_browser_host;
-#[cfg(feature = "native-desktop")]
-mod host_handoff;
-#[cfg(feature = "native-desktop")]
-mod identity;
 pub use execution::ExecutionCorrelation;
 mod invocation;
 mod language;
@@ -44,11 +40,8 @@ pub use desktop::NativeEpochId;
 pub use driver::Driver;
 pub use invocation::{
     AuthorizationFuture, BrowserAccess, BrowserAttachmentAuthorization, BrowserAttachmentOrigin,
-    BrowserAuthorization, BrowserDocument, BrowserEffectScope, BrowserHostEffects,
-    BrowserLeaseChildRequest, BrowserPreparationBinding, BrowserPreparationHeader,
-    BrowserPreparationPolicy, BrowserPreparationTarget, BrowserSessionPreparation,
-    CheckedSettlementFuture, HostEffectFactory, HostEffectFuture, HostUncertaintyFuture,
-    InvocationContext, OperationSettlement, SettlementFuture,
+    BrowserAuthorization, BrowserDocument, CheckedSettlementFuture, InvocationContext,
+    OperationSettlement, SettlementFuture,
 };
 
 mod safety;

@@ -47,9 +47,21 @@ impl Tab {
             let object = resolved["object"]["objectId"]
                 .as_str()
                 .ok_or_else(|| failed("Element detached"))?;
-            let reply=cdp_value(self.frame_observation(session,"Runtime.callFunctionOn",json!({
+            let mut reply=cdp_value(self.frame_observation(session,"Runtime.callFunctionOn",json!({
                 "objectId":object,"functionDeclaration":include_str!("steps/target.js"),"arguments":[{"value":point}],"returnByValue":true
             })).await?)?;
+            if reply["value"].is_null() {
+                let _ = self
+                    .frame_observation(
+                        session,
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"backendNodeId": backend}),
+                    )
+                    .await;
+                reply = cdp_value(self.frame_observation(session,"Runtime.callFunctionOn",json!({
+                    "objectId":object,"functionDeclaration":include_str!("steps/target.js"),"arguments":[{"value":point}],"returnByValue":true
+                })).await?)?;
+            }
             point = Some(
                 serde_json::from_value::<[f64; 2]>(reply["value"].clone())
                     .map_err(|_| failed("Element detached, disabled or obscured"))?,
@@ -102,7 +114,10 @@ impl Batch {
 
                     let result = async {
                         let mut began = tokio::time::Instant::now();
+                        let total = steps.len();
                         for (index, step) in steps.into_iter().enumerate() {
+                            let is_final_click =
+                                index + 1 == total && matches!(step, Step::Click { .. });
                             check_input(&input.cancel)?;
                             if index > 0 {
                                 input.watch.pace(began, &input.cancel).await?;
@@ -129,6 +144,9 @@ impl Batch {
                                 return Err(unknown(message));
                             }
                             result?;
+                            if is_final_click {
+                                input.watch.wait_for_navigation(&input.cancel).await?;
+                            }
                             completed.send(Value::Null).map_err(failed)?;
                         }
                         Ok(())
@@ -163,6 +181,7 @@ struct Input {
     watch: Watch,
     held: HashMap<String, (Held, u32)>,
     pointer: Option<([f64; 2], Button, Held)>,
+    #[allow(dead_code)]
     cursor: crate::cursor::Spec,
     language: Language,
     resources: Resources,
@@ -317,11 +336,6 @@ impl Input {
     }
 
     async fn move_to(&mut self, point: [f64; 2]) -> Result<(), ToolError> {
-        if self.cursor.enabled {
-            self.page
-                .draw_cursor(&self.cursor, Some(point), self.language)
-                .await?;
-        }
         self.guard().await?;
         let (button, buttons) = if let Some((p, button, held)) = &mut self.pointer {
             self.sequence.mouse_position(*held, point);

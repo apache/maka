@@ -63,10 +63,6 @@ struct Identity {
 impl Identity {
     fn window(id: u32) -> Result<Self> {
         let w = describe_window(id).context("Window closed")?;
-        ensure!(
-            w.pid != std::process::id() as i32 && !w.app_name.eq_ignore_ascii_case("maka"),
-            "Maka controls are protected"
-        );
         Ok(Self {
             target: FrameTarget::Window(id),
             pid: w.pid,
@@ -278,13 +274,36 @@ impl Desktop {
         let FrameTarget::Window(window) = id.target else {
             return vec![];
         };
-        let tree = walk_tree_budgeted(
+        let mut tree = walk_tree_budgeted(
             id.pid,
             Some(window),
             None,
             DEFAULT_MAX_DEPTH,
             WalkBudget::new(450, 800),
         );
+        // macOS XPC file dialogs (Open and Save Panel Service) render controls in an
+        // out-of-process window overlapping the host app's empty sheet shell.
+        if tree.nodes.is_empty()
+            && let Some(xpc) = windows::all_windows().into_iter().find(|w| {
+                w.pid != id.pid
+                    && w.app_name
+                        .eq_ignore_ascii_case("Open and Save Panel Service")
+                    && w.bounds.width > 0.
+                    && w.bounds.height > 0.
+                    && w.bounds.x < g.bounds.x + g.bounds.width
+                    && w.bounds.x + w.bounds.width > g.bounds.x
+                    && w.bounds.y < g.bounds.y + g.bounds.height
+                    && w.bounds.y + w.bounds.height > g.bounds.y
+            })
+        {
+            tree = walk_tree_budgeted(
+                xpc.pid,
+                Some(xpc.window_id),
+                None,
+                DEFAULT_MAX_DEPTH,
+                WalkBudget::new(450, 800),
+            );
+        }
         let snapshot = AxSnapshot::from_nodes(&tree.nodes);
         let mut elements = Vec::new();
         let mut readonly_text = 0usize;
@@ -440,7 +459,23 @@ fn targets(step: &Step) -> Vec<&Target> {
         _ => Vec::new(),
     }
 }
-fn evidence(step: &Step, id: &Identity, point: Option<[f64; 2]>) -> Result<Evidence> {
+fn action_element<'a>(step: &Step, hits: &[Hit<'a>]) -> Option<&'a RetainedElement> {
+    match step {
+        Step::Click {
+            button: Button::Left,
+            count: None | Some(1),
+            ..
+        }
+        | Step::Type { .. } => hits.first()?.element,
+        _ => None,
+    }
+}
+fn evidence(
+    step: &Step,
+    id: &Identity,
+    point: Option<[f64; 2]>,
+    element: Option<&RetainedElement>,
+) -> Result<Evidence> {
     let (action, keys) = match step {
         Step::Move { .. } => ("move", String::new()),
         Step::Press { keys, .. } => ("press", keys.clone()),
@@ -456,14 +491,17 @@ fn evidence(step: &Step, id: &Identity, point: Option<[f64; 2]>) -> Result<Evide
     let window = if matches!(id.target, FrameTarget::Display(_)) {
         let w = windows::visible_windows()
             .into_iter()
-            .find(|w| match point {
-                Some([x, y]) => {
-                    x >= w.bounds.x
-                        && y >= w.bounds.y
-                        && x < w.bounds.x + w.bounds.width
-                        && y < w.bounds.y + w.bounds.height
-                }
-                None => w.layer == 0,
+            .find(|w| {
+                w.layer == 0
+                    && match point {
+                        Some([x, y]) => {
+                            x >= w.bounds.x
+                                && y >= w.bounds.y
+                                && x < w.bounds.x + w.bounds.width
+                                && y < w.bounds.y + w.bounds.height
+                        }
+                        None => true,
+                    }
             })
             .context("No screen input target")?;
         actual = Identity::window(w.window_id)?;
@@ -486,19 +524,23 @@ fn evidence(step: &Step, id: &Identity, point: Option<[f64; 2]>) -> Result<Evide
         name: String::new(),
         secure,
     };
-    // SAFETY: both copy helpers transfer one AX reference, released after reading.
+    // SAFETY: the snapshot owns the borrowed element. Only AX copy results need releasing.
     unsafe {
-        let ptr = match point {
-            Some([x, y]) => ax::element_at_screen_position(pid, x, y),
-            None => ax::focused_element_of_pid(pid),
-        };
-        if let Some(ptr) = ptr {
+        let mut read = |ptr| {
             e.role = ax::copy_string_attr(ptr, "AXRole").unwrap_or_default();
             e.secure |=
                 ax::copy_string_attr(ptr, "AXSubrole").as_deref() == Some("AXSecureTextField");
             e.name = ax::copy_string_attr(ptr, "AXTitle")
                 .or_else(|| ax::copy_string_attr(ptr, "AXDescription"))
                 .unwrap_or_default();
+        };
+        if let Some(element) = element {
+            read(element.as_ptr() as ax::AXUIElementRef);
+        } else if let Some(ptr) = match point {
+            Some([x, y]) => ax::element_at_screen_position(pid, x, y),
+            None => ax::focused_element_of_pid(pid),
+        } {
+            read(ptr);
             core_foundation::base::CFRelease(ptr.cast());
         }
     }
@@ -531,14 +573,12 @@ fn dispatch(
     center: [f64; 2],
 ) -> Result<()> {
     let hit = hits.first();
+    let element = action_element(step, hits);
     match step {
         Step::Move { .. } => batch.move_to(hit.unwrap().point),
         Step::Click { button, count, .. } => {
             let hit = hit.unwrap();
-            if *button == Button::Left
-                && count.unwrap_or(1) == 1
-                && let Some(el) = hit.element
-            {
+            if let Some(el) = element {
                 return batch.element(el, ElementAction::Press);
             }
             use platform_macos::input::desktop::Button as B;
@@ -558,7 +598,7 @@ fn dispatch(
             submit,
             ..
         } => {
-            if let Some(el) = hit.and_then(|h| h.element)
+            if let Some(el) = element
                 && *clear
             {
                 batch.element(el, ElementAction::SetValue(text.clone()))?;
@@ -567,7 +607,7 @@ fn dispatch(
                 }
             } else {
                 if let Some(hit) = hit {
-                    if let Some(el) = hit.element {
+                    if let Some(el) = element {
                         batch.element(el, ElementAction::Focus)?
                     } else {
                         batch.click(hit.point, platform_macos::input::desktop::Button::Left, 1)?
@@ -862,7 +902,7 @@ impl Desktop {
                         let screen = point.map(|p| now.screen_point(p)).transpose()?;
                         let evidence = if !matches!(step, Step::Wait { .. } | Step::Release { .. })
                         {
-                            let mut ev = evidence(step, &id, screen)?;
+                            let mut ev = evidence(step, &id, screen, action_element(step, &hits))?;
                             if ev.anchor.is_none() {
                                 ev.anchor = Some(now.screen_point(center)?);
                             }

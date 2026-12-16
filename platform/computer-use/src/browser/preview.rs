@@ -68,23 +68,12 @@ impl BrowserCapture {
             access: self.proof.access(),
         }
     }
-    fn socket(&self, scope: Option<Arc<dyn crate::BrowserEffectScope>>) -> Result<Cdp, ToolError> {
-        match &self.socket.preparation {
-            extension::PreparationTransport::NotRequired => Ok(self.socket.clone()),
-            _ => Ok(self.socket.with_effect_scope(scope.ok_or_else(|| {
-                failed("browser presentation requires its current Host preparation scope")
-            })?)),
-        }
-    }
     async fn verify(&self, socket: &Cdp) -> Result<(), ToolError> {
         if let Some(extension) = self.provider.extension() {
             if extension.is_closed() || extension.identity().generation != self.document.generation
             {
                 return Err(failed("preview browser generation changed"));
             }
-            // The transport checks the live physical claim and preparation
-            // binding before and after consulting the current Host authority.
-            let _admitted = socket.preparation.before_request().await?;
         } else {
             let (generation, tabs) = self.provider.inventory().await?;
             if generation != self.document.generation
@@ -105,7 +94,7 @@ impl Capture for BrowserCapture {
     ) -> PresentationFuture {
         let capture = self.clone();
         Box::pin(async move {
-            let socket = capture.socket(authority.browser_effect_scope())?;
+            let socket = capture.socket.clone();
             let checkpoint = || async {
                 check_input(&stop)?;
                 capture.verify(&socket).await?;
@@ -298,7 +287,6 @@ impl Capture for BrowserCapture {
                 && self.document == other.document
                 && self.proof == other.proof
                 && self.execution == other.execution
-                && self.socket.extension_context == other.socket.extension_context
         })
     }
     fn authorize(
@@ -308,7 +296,7 @@ impl Capture for BrowserCapture {
     ) -> crate::AuthorizationFuture {
         let capture = self.clone();
         Box::pin(async move {
-            let socket = capture.socket(authority.browser_effect_scope())?;
+            let socket = capture.socket.clone();
             check_input(&stop)?;
             authority.authorize(capture.subject(), stop.clone()).await?;
             capture.verify(&socket).await?;
@@ -322,7 +310,7 @@ impl Capture for BrowserCapture {
     ) -> CaptureFuture {
         let capture = self.clone();
         Box::pin(async move {
-            let socket = capture.socket(authority.browser_effect_scope())?;
+            let socket = capture.socket.clone();
             check_input(&stop)?;
             authority.authorize(capture.subject(), stop.clone()).await?;
             capture.verify(&socket).await?;

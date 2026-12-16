@@ -17,317 +17,179 @@
  * under the License.
  */
 
-//! ChatGPT extension download metadata and its URL-first completion association.
+//! Lightweight Chrome extension download observer backed by ExtensionBrowserProvider events.
 
 use super::*;
 use cua_driver_core::browser::{
-    ExtensionBrowserProvider, ExtensionDownloadMetadata, ExtensionDownloadStatus,
-    ExtensionProviderEvent,
+    ExtensionBrowserProvider, ExtensionDownloadInfo, ExtensionProviderEvent,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 #[derive(Default)]
-struct MetadataState {
-    filenames: HashMap<String, String>,
-    watches: HashMap<uuid::Uuid, Arc<CompletionState>>,
-    disconnected: Option<ToolError>,
+struct State {
+    downloads: HashMap<u64, ExtensionDownloadInfo>,
+    disconnected: Option<String>,
 }
 
-/// Filename observations are global provider metadata, never file capabilities.
 #[derive(Clone)]
 pub(in crate::browser) struct Metadata {
     scope: uuid::Uuid,
-    state: Arc<Mutex<MetadataState>>,
-    commands: mpsc::UnboundedSender<ObserverCommand>,
-}
-
-enum ObserverCommand {
-    Barrier(oneshot::Sender<()>),
-    Refresh,
+    provider: Arc<ExtensionBrowserProvider>,
+    state: Arc<Mutex<State>>,
+    changed: Arc<Notify>,
 }
 
 pub(super) struct MetadataOwner {
     metadata: Metadata,
     worker: JoinHandle<()>,
-    closed: bool,
-}
-
-struct CompletionInner {
-    first_id: Option<String>,
-    result: Option<Result<ExtensionDownloadMetadata, ToolError>>,
-}
-
-struct CompletionState {
-    url: String,
-    inner: Mutex<CompletionInner>,
-    changed: Notify,
-    timeout: Duration,
-    deadline: tokio::time::Instant,
-}
-
-/// This is the original URL-first extension-ID association, not a tab ownership proof.
-pub(super) struct Completion {
-    id: uuid::Uuid,
-    metadata: Metadata,
-    state: Arc<CompletionState>,
-}
-
-impl CompletionState {
-    fn observe(&self, download: &ExtensionDownloadMetadata) {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("download completion lock poisoned");
-        if inner.result.is_some() {
-            return;
-        }
-        match inner.first_id.as_deref() {
-            None => {
-                if download.status == ExtensionDownloadStatus::Started && download.url == self.url {
-                    inner.first_id = Some(download.id.clone());
-                    self.changed.notify_waiters();
-                }
-            }
-            Some(id) if id == download.id => {
-                inner.result = match download.status {
-                    ExtensionDownloadStatus::Started | ExtensionDownloadStatus::InProgress => None,
-                    ExtensionDownloadStatus::Complete => Some(Ok(download.clone())),
-                    ExtensionDownloadStatus::Failed => {
-                        Some(Err(failed(format!("Download {} failed.", download.id))))
-                    }
-                    ExtensionDownloadStatus::Canceled => Some(Err(failed(format!(
-                        "Download {} was canceled.",
-                        download.id
-                    )))),
-                };
-                if inner.result.is_some() {
-                    self.changed.notify_waiters();
-                }
-            }
-            Some(_) => {}
-        }
-    }
-
-    fn fail(&self, error: ToolError) {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("download completion lock poisoned");
-        if inner.result.is_none() {
-            inner.result = Some(Err(error));
-            self.changed.notify_waiters();
-        }
-    }
 }
 
 impl Metadata {
-    pub(in crate::browser) fn scope(&self) -> String {
+    pub(super) fn scope(&self) -> String {
         self.scope.to_string()
     }
 
-    fn observe(&self, event: ExtensionProviderEvent) {
-        match event {
-            ExtensionProviderEvent::DownloadChanged { download } => {
-                let watches = {
-                    let mut state = self.state.lock().expect("download metadata lock poisoned");
-                    // Cache before notifying completion, including empty extension filenames.
-                    state
-                        .filenames
-                        .insert(download.id.clone(), download.filename.clone());
-                    state.watches.values().cloned().collect::<Vec<_>>()
-                };
-                for watch in watches {
-                    watch.observe(&download);
-                }
-            }
-            ExtensionProviderEvent::GenerationClosed { reason } => {
-                self.fail_current(
-                    unknown(format!(
-                        "Extension download metadata disconnected: {reason}"
-                    )),
-                    true,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    fn next_deadline(&self) -> Option<tokio::time::Instant> {
-        let watches = self
-            .state
-            .lock()
-            .expect("download metadata lock poisoned")
-            .watches
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        watches
-            .into_iter()
-            .filter_map(|watch| {
-                let inner = watch
-                    .inner
-                    .lock()
-                    .expect("download completion lock poisoned");
-                (inner.result.is_none() && inner.first_id.is_none()).then_some(watch.deadline)
-            })
-            .min()
-    }
-
-    fn expire(&self) {
-        let watches = self
-            .state
-            .lock()
-            .expect("download metadata lock poisoned")
-            .watches
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let now = tokio::time::Instant::now();
-        for watch in watches {
-            let mut inner = watch
-                .inner
-                .lock()
-                .expect("download completion lock poisoned");
-            if inner.result.is_none() && inner.first_id.is_none() && now >= watch.deadline {
-                inner.result = Some(Err(failed(format!(
-                    "Timed out after {}ms waiting for download.",
-                    watch.timeout.as_millis()
-                ))));
-                watch.changed.notify_waiters();
+    pub(super) async fn synchronize(&self) -> Result<(), ToolError> {
+        if let Ok(list) = self.provider.list_downloads().await {
+            let mut state = self.state.lock().unwrap();
+            for item in list {
+                state.downloads.insert(item.id, item);
             }
         }
+        Ok(())
     }
 
-    fn fail_current(&self, error: ToolError, disconnected: bool) {
-        let watches = {
-            let mut state = self.state.lock().expect("download metadata lock poisoned");
-            if disconnected {
-                state.disconnected = Some(error.clone());
-            }
-            state.watches.values().cloned().collect::<Vec<_>>()
-        };
-        for watch in watches {
-            watch.fail(error.clone());
-        }
-    }
-
-    pub(super) fn path(&self, extension_id: &str) -> Option<String> {
+    pub(super) fn path(&self, id: &str) -> Option<String> {
+        let num = id.parse::<u64>().ok()?;
         self.state
             .lock()
-            .expect("download metadata lock poisoned")
-            .filenames
-            .get(extension_id)
-            .cloned()
+            .unwrap()
+            .downloads
+            .get(&num)
+            .and_then(|d| d.filename.clone())
     }
 
-    pub(super) async fn synchronize(&self) -> Result<(), ToolError> {
-        let (reply, response) = oneshot::channel();
-        self.commands
-            .send(ObserverCommand::Barrier(reply))
-            .map_err(|_| unknown("Extension download metadata observer stopped"))?;
-        response
-            .await
-            .map_err(|_| unknown("Extension download metadata barrier was lost"))
-    }
-
-    pub(super) fn completion(
+    pub(super) async fn wait_for_url(
         &self,
-        url: String,
+        url: &str,
         timeout: Duration,
-    ) -> Result<Completion, ToolError> {
-        let state = Arc::new(CompletionState {
-            url,
-            inner: Mutex::new(CompletionInner {
-                first_id: None,
-                result: None,
-            }),
-            changed: Notify::new(),
-            timeout,
-            deadline: tokio::time::Instant::now() + timeout,
-        });
-        let id = uuid::Uuid::new_v4();
-        let mut metadata = self.state.lock().expect("download metadata lock poisoned");
-        if let Some(error) = &metadata.disconnected {
-            return Err(error.clone());
+        stop: &CancellationToken,
+    ) -> Result<ExtensionDownloadInfo, ToolError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let _ = self.synchronize().await;
+            {
+                let state = self.state.lock().unwrap();
+                if let Some(reason) = &state.disconnected {
+                    return Err(failed(reason));
+                }
+                if let Some(found) = state.downloads.values().find(|d| {
+                    let matches =
+                        d.url.as_deref() == Some(url) || d.final_url.as_deref() == Some(url);
+                    matches && matches!(d.state.as_deref(), Some("complete" | "interrupted"))
+                }) {
+                    if found.state.as_deref() == Some("interrupted") {
+                        return Err(failed(format!(
+                            "Download interrupted: {}",
+                            found.error.as_deref().unwrap_or("unknown")
+                        )));
+                    }
+                    return Ok(found.clone());
+                }
+            }
+            if stop.is_cancelled() {
+                return Err(failed("Download cancelled"));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(failed(
+                    "Timed out waiting for extension download to complete",
+                ));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(250));
+            tokio::select! {
+                _ = stop.cancelled() => return Err(failed("Download cancelled")),
+                _ = self.changed.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
         }
-        metadata.watches.insert(id, state.clone());
-        drop(metadata);
-        self.commands
-            .send(ObserverCommand::Refresh)
-            .map_err(|_| unknown("Extension download metadata observer stopped"))?;
-        Ok(Completion {
-            id,
-            metadata: self.clone(),
-            state,
-        })
     }
 }
 
 impl MetadataOwner {
-    pub(super) fn start(provider: &ExtensionBrowserProvider) -> Self {
-        let (commands, mut waiting) = mpsc::unbounded_channel::<ObserverCommand>();
-        let mut events = provider.subscribe_events();
-        let metadata = Metadata {
-            scope: uuid::Uuid::new_v4(),
-            state: Arc::default(),
-            commands,
-        };
-        let observed = metadata.clone();
+    pub(super) fn start(provider: Arc<ExtensionBrowserProvider>) -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let changed = Arc::new(Notify::new());
+        let mut rx = provider.subscribe_events();
+        let st = state.clone();
+        let ch = changed.clone();
         let worker = tokio::spawn(async move {
             loop {
-                let deadline = observed.next_deadline();
-                let expiry = async {
-                    match deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    barrier=waiting.recv()=> {
-                        let reply = match barrier {
-                            None => break,
-                            Some(ObserverCommand::Refresh) => continue,
-                            Some(ObserverCommand::Barrier(reply)) => reply,
-                        };
-                        let queued = events.len();
-                        for _ in 0..queued {
-                            match events.try_recv() {
-                                Ok(event) => observed.observe(event),
-                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                                    observed.fail_current(unknown("Extension download metadata events were lost"), false);
-                                }
-                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                                    observed.fail_current(unknown("Extension download metadata observer stopped"), true);
-                                    break;
-                                }
+                match rx.recv().await {
+                    Ok(ExtensionProviderEvent::DownloadChanged(payload)) => {
+                        if let Some(dl) = payload.get("download").and_then(|v| {
+                            serde_json::from_value::<ExtensionDownloadInfo>(v.clone()).ok()
+                        }) {
+                            st.lock().unwrap().downloads.insert(dl.id, dl);
+                        } else if let Some(delta) = payload.get("delta")
+                            && let Some(id) = delta.get("id").and_then(Value::as_u64)
+                        {
+                            let mut guard = st.lock().unwrap();
+                            let entry =
+                                guard.downloads.entry(id).or_insert(ExtensionDownloadInfo {
+                                    id,
+                                    url: None,
+                                    final_url: None,
+                                    filename: None,
+                                    mime: None,
+                                    state: None,
+                                    error: None,
+                                    total_bytes: None,
+                                    bytes_received: None,
+                                    start_time: None,
+                                    end_time: None,
+                                });
+                            if let Some(s) = delta.pointer("/state/current").and_then(Value::as_str)
+                            {
+                                entry.state = Some(s.to_owned());
+                            }
+                            if let Some(f) =
+                                delta.pointer("/filename/current").and_then(Value::as_str)
+                            {
+                                entry.filename = Some(f.to_owned());
+                            }
+                            if let Some(e) = delta.pointer("/error/current").and_then(Value::as_str)
+                            {
+                                entry.error = Some(e.to_owned());
                             }
                         }
-                        let _ = reply.send(());
+                        ch.notify_waiters();
                     }
-                    ()=expiry=>observed.expire(),
-                    event=events.recv()=>match event {
-                        Ok(event) => observed.observe(event),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            observed.fail_current(unknown("Extension download metadata events were lost"), false);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    },
+                    Ok(ExtensionProviderEvent::Disconnected { reason }) => {
+                        st.lock().unwrap().disconnected = Some(reason);
+                        ch.notify_waiters();
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        st.lock().unwrap().disconnected = Some("extension disconnected".into());
+                        ch.notify_waiters();
+                        break;
+                    }
+                    _ => {}
                 }
             }
-            observed.fail_current(
-                unknown("Extension download metadata observer stopped"),
-                true,
-            );
         });
         Self {
-            metadata,
+            metadata: Metadata {
+                scope: uuid::Uuid::new_v4(),
+                provider,
+                state,
+                changed,
+            },
             worker,
-            closed: false,
         }
     }
 
@@ -336,79 +198,34 @@ impl MetadataOwner {
     }
 
     pub(super) async fn close(&mut self) -> Result<(), ToolError> {
-        if self.closed {
-            return Ok(());
-        }
-        self.metadata
-            .fail_current(unknown("Extension download metadata observer closed"), true);
         self.worker.abort();
-        match (&mut self.worker).await {
-            Ok(()) => {}
-            Err(error) if error.is_cancelled() => {}
-            Err(error) => {
-                return Err(cleanup(format!(
-                    "Extension download metadata observer did not stop: {error}"
-                )));
-            }
-        }
-        self.closed = true;
         Ok(())
     }
 }
 
-impl Drop for MetadataOwner {
-    fn drop(&mut self) {
-        self.worker.abort();
+pub(super) struct Completion {
+    metadata: Metadata,
+    url: String,
+    timeout: Duration,
+}
+
+impl Metadata {
+    pub(super) fn completion(&self, url: String, timeout: Duration) -> Completion {
+        Completion {
+            metadata: self.clone(),
+            url,
+            timeout,
+        }
     }
 }
 
 impl Completion {
     pub(super) async fn wait(
         &self,
-        cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<ExtensionDownloadMetadata, ToolError> {
-        let deadline = self.state.deadline;
-        loop {
-            let changed = self.state.changed.notified();
-            let started = {
-                let inner = self
-                    .state
-                    .inner
-                    .lock()
-                    .expect("download completion lock poisoned");
-                if let Some(result) = &inner.result {
-                    return result.clone();
-                }
-                inner.first_id.is_some()
-            };
-            // The original completion timeout ends at the first matching Started.
-            // There is no replacement whole-download deadline after that point.
-            if started {
-                tokio::select! {
-                    biased;
-                    ()=cancellation.cancelled()=>return Err(unknown("Download wait cancelled after the response was released; do not replay")),
-                    ()=changed=>{},
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    ()=cancellation.cancelled()=>return Err(unknown("Download wait cancelled after the response was released; do not replay")),
-                    ()=changed=>{},
-                    ()=tokio::time::sleep_until(deadline)=>return Err(failed(format!("Timed out after {}ms waiting for download.", self.state.timeout.as_millis()))),
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Completion {
-    fn drop(&mut self) {
+        stop: &CancellationToken,
+    ) -> Result<ExtensionDownloadInfo, ToolError> {
         self.metadata
-            .state
-            .lock()
-            .expect("download metadata lock poisoned")
-            .watches
-            .remove(&self.id);
-        let _ = self.metadata.commands.send(ObserverCommand::Refresh);
+            .wait_for_url(&self.url, self.timeout, stop)
+            .await
     }
 }

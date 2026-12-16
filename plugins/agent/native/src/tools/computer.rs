@@ -80,19 +80,11 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
     let steps = input["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let target = summarize_target(method, input);
 
-    // Treat [open, observe] as a single "open" intent in the collapsed card title.
-    let single_step = match steps {
-        [only] => Some(only),
-        [first, second] if first["op"] == "open" && second["op"] == "observe" => Some(first),
-        _ => None,
-    };
-
-    if let Some(step) = single_step {
+    type VerbFn = fn(maka_agent_facts::language::BuiltinLocale) -> &'static str;
+    let classify_step = |step: &Value, fallback_target: Option<&str>| -> (VerbFn, Option<String>) {
         let op = step["op"].as_str().unwrap_or("");
-        let (verb, detail): (
-            fn(maka_agent_facts::language::BuiltinLocale) -> &'static str,
-            Option<String>,
-        ) = match (is_browser, op) {
+        let fallback = || fallback_target.map(str::to_owned);
+        match (is_browser, op) {
             (false, "windows") => (t::list_windows, None),
             (false, "apps") => (t::list_apps, None),
             (false, "open") => (
@@ -102,26 +94,35 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
             ),
-            (false, "observe") => (t::observe_desktop, target),
-            (true, "observe") => (t::observe_page, target),
-            (_, "inspect") => (t::inspect_region, target),
+            (false, "observe") => (t::observe_desktop, fallback()),
+            (true, "observe") => (t::observe_page, fallback()),
+            (_, "inspect") => (t::inspect_region, fallback()),
             (_, "move") => (
                 t::move_pointer,
-                target.or_else(|| format_step_target(&step["target"])),
+                format_step_target(&step["target"]).or_else(fallback),
             ),
             (_, "click") => (
                 t::click,
-                target.or_else(|| format_step_target(&step["target"])),
+                format_step_target(&step["target"]).or_else(fallback),
             ),
             (_, "type") => (
                 t::type_text,
-                target.or_else(|| format_step_target(&step["target"])),
+                format_step_target(&step["target"]).or_else(fallback),
             ),
-            (_, "press") => (t::press_key, format_step_target(&step["keys"]).or(target)),
-            (_, "hold") => (t::hold, format_step_target(&step["target"]).or(target)),
-            (_, "release") => (t::release, format_step_target(&step["target"]).or(target)),
-            (_, "scroll") => (t::scroll, target),
-            (_, "drag") => (t::drag, target),
+            (_, "press") => (
+                t::press_key,
+                format_step_target(&step["keys"]).or_else(fallback),
+            ),
+            (_, "hold") => (
+                t::hold,
+                format_step_target(&step["target"]).or_else(fallback),
+            ),
+            (_, "release") => (
+                t::release,
+                format_step_target(&step["target"]).or_else(fallback),
+            ),
+            (_, "scroll") => (t::scroll, fallback()),
+            (_, "drag") => (t::drag, fallback()),
             (true, "tabs") => match step["action"].as_str() {
                 Some("attach") => (
                     t::attach_tab,
@@ -136,7 +137,7 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .or(target),
+                        .or_else(fallback),
                 ),
                 _ => (t::list_tabs, None),
             },
@@ -154,20 +155,13 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
                     .filter(|s| !s.is_empty())
                     .map(summarize_url),
             ),
-            (true, "eval_js") => (t::run_page_script, target),
-            (true, "upload") => (t::upload_file, target),
-            (true, "download") => (t::download_file, target),
-            (true, _) => (t::browser, target),
-            (false, _) => (t::desktop, target),
-        };
-        return maka_agent_facts::display::Text::for_locales(|locale| {
-            let action = verb(locale);
-            match &detail {
-                Some(d) => t::with_target(locale, action, d),
-                None => action.to_owned(),
-            }
-        });
-    }
+            (true, "eval_js") => (t::run_page_script, fallback()),
+            (true, "upload") => (t::upload_file, fallback()),
+            (true, "download") => (t::download_file, fallback()),
+            (true, _) => (t::browser, fallback()),
+            (false, _) => (t::desktop, fallback()),
+        }
+    };
 
     if steps.is_empty() {
         return maka_agent_facts::display::Text::for_locales(|locale| {
@@ -183,19 +177,55 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
         });
     }
 
-    let count = steps.len().to_string();
+    // Drop trailing observe/wait noise when summarizing action batches so cards
+    // show the actual intent (e.g., "Click @12 → Type → Press Return · w70").
+    let meaningful: Vec<&Value> = steps
+        .iter()
+        .filter(|s| !matches!(s["op"].as_str(), Some("observe" | "wait")))
+        .collect();
+    let display_steps: Vec<&Value> = if meaningful.is_empty() {
+        vec![&steps[0]]
+    } else {
+        meaningful
+    };
+
+    if display_steps.len() == 1 {
+        let (verb, detail) = classify_step(display_steps[0], target.as_deref());
+        return maka_agent_facts::display::Text::for_locales(|locale| {
+            let action = verb(locale);
+            match &detail {
+                Some(d) => t::with_target(locale, action, d),
+                None => action.to_owned(),
+            }
+        });
+    }
+
+    const MAX_SHOWN: usize = 3;
+    let shown: Vec<(VerbFn, Option<String>)> = display_steps
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|step| classify_step(step, None))
+        .collect();
+    let extra = display_steps.len().saturating_sub(MAX_SHOWN);
     maka_agent_facts::display::Text::for_locales(|locale| {
-        let action = if is_browser {
-            t::browser(locale)
-        } else {
-            t::desktop(locale)
-        };
-        let step_label = t::computer_steps(locale, &count);
-        let detail = match &target {
-            Some(d) => format!("{d} · {step_label}"),
-            None => step_label,
-        };
-        t::with_target(locale, action, &detail)
+        let mut parts: Vec<String> = shown
+            .iter()
+            .map(|(verb, detail)| {
+                let action = verb(locale);
+                match detail {
+                    Some(d) => format!("{action} {d}"),
+                    None => action.to_owned(),
+                }
+            })
+            .collect();
+        if extra > 0 {
+            parts.push(format!("+{extra}"));
+        }
+        let chain = parts.join(" → ");
+        match &target {
+            Some(d) => t::with_target(locale, &chain, d),
+            None => chain,
+        }
     })
 }
 
