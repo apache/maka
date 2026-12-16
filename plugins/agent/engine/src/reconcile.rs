@@ -567,8 +567,22 @@ fn cell_acknowledged(view: &RunView, reason: &BlockerKind) -> bool {
 
 pub(crate) fn after_recovery_failure(view: &RunView, live: &Live, fenced: bool) -> Action {
     for cell in view.cells.values() {
-        if matches!(cell.owner, CellOwner::External { run, .. } if run == view.run)
-            && matches!(cell.status, CellStatus::Running)
+        if !matches!(cell.owner, CellOwner::External { run, .. } if run == view.run) {
+            continue;
+        }
+        if !fenced
+            && matches!(
+                cell.status,
+                CellStatus::Completed {
+                    accepted: false,
+                    ..
+                }
+            )
+            && !cell.has_unsettled_effects()
+        {
+            return Action::AcceptCellFinal(cell.id);
+        }
+        if matches!(cell.status, CellStatus::Running)
             && live.cell_unobserved(cell.id)
             && !(fenced
                 && cell_acknowledged(

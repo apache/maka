@@ -39,7 +39,6 @@ maka-agent-facts.workspace = true
 maka-agent-ports.workspace = true
 maka-agent-state.workspace = true
 maka-capabilities.workspace = true
-maka-code-runtime.workspace = true
 base64 = "0.23.1"
 maka-event-log.workspace = true
 maka-model.workspace = true

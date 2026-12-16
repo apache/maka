@@ -123,7 +123,12 @@ impl Owner {
             return Ok(view.blocks_followup());
         }
         Engine::new(self.durable.clone())
-            .blocks_followup(view, &self.revision.activation, UnixMillis(now() as i64))
+            .blocks_followup(
+                view,
+                self,
+                &self.revision.activation,
+                UnixMillis(now() as i64),
+            )
             .await
             .map_err(|error| error.to_string())
     }

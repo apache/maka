@@ -36,15 +36,15 @@ impl Engine {
         &self,
         view: &RunView,
         cell: &CellView,
+        history: Option<&dyn HistoricalCellPort>,
     ) -> Result<Option<(Fact, ContentBlob)>, RunError> {
         if !matches!(&view.spec.backend, BackendSpec::Executor { selection, .. } if selection.executor == "external")
             || view.spec.origin != RunOrigin::Local
             || !matches!(cell.owner, CellOwner::External { run, key } if run == view.run
                 && view.external.as_ref().is_some_and(|task| task.task == key.task && task.live_workspace))
             || !matches!(cell.status, CellStatus::Running)
-            || (cell.vm.is_some() && view.terminal != Some(Terminal::Failed))
             || cell.vm_uncertainty.is_some()
-            || !cell.children.is_empty()
+            || (cell.vm.is_some() && history.is_none())
             || !cell.notifications.is_empty()
             || !self
                 .store
@@ -53,45 +53,23 @@ impl Engine {
         {
             return Ok(None);
         }
-        let diagnostic = if let Some(vm) = &cell.vm {
-            if vm.runtime != maka_code_runtime::JAVASCRIPT_VM {
-                return Ok(None);
-            }
-            let bytes = self
-                .store
-                .cells()
-                .content(&view.spec.session_id, cell.id, vm.descriptor.clone())
-                .await?;
-            let binding = maka_code_runtime::VmBinding {
-                runtime: vm.runtime.clone(),
-                version: vm.version,
-                descriptor: serde_json::from_slice(&bytes).map_err(StoreError::from)?,
-            };
-            match maka_code_runtime::observe_binding(&binding).await {
-                maka_code_runtime::RuntimeVmObservation::Gone(proof) => {
-                    let Some(process) = proof.process() else {
-                        return Ok(None);
-                    };
-                    format!(
-                        "Original VM process is confirmed gone: {:?}",
-                        process.identity()
-                    )
-                }
-                maka_code_runtime::RuntimeVmObservation::Alive => return Ok(None),
-                maka_code_runtime::RuntimeVmObservation::Unobservable { diagnostic } => {
-                    tracing::warn!(cell=%cell.id, %diagnostic, "Original Cell VM lifetime is unobservable");
+        let report = match (&cell.vm, history) {
+            (None, _) if cell.children.is_empty() => ContentBlob::json(&CellInterruption {
+                cell: cell.id,
+                diagnostic: "Host exited before releasing the external script".into(),
+                children: BTreeMap::new(),
+                prior_output: None,
+            })?,
+            (Some(_), Some(history)) if view.terminal == Some(Terminal::Failed) => {
+                let Some(report) = history.observe_interruption(view, cell).await? else {
                     return Ok(None);
-                }
+                };
+                tokio::task::spawn_blocking(move || ContentBlob::json(&report))
+                    .await
+                    .map_err(|error| RunError::Internal(error.to_string()))??
             }
-        } else {
-            "Host exited before releasing the external script".into()
+            _ => return Ok(None),
         };
-        let report = ContentBlob::json(&CellInterruption {
-            cell: cell.id,
-            diagnostic,
-            children: BTreeMap::new(),
-            prior_output: None,
-        })?;
         Ok(Some((
             Fact::Cell {
                 event: CellEvent::Interrupted {
@@ -107,6 +85,7 @@ impl Engine {
         &self,
         view: &RunView,
         activation: &str,
+        history: Option<&dyn HistoricalCellPort>,
     ) -> Result<Option<LostReturns>, RunError> {
         let Some(task) = view.external.as_ref().filter(|task| {
             task.live_workspace
@@ -168,7 +147,8 @@ impl Engine {
         for cell in view.cells.values() {
             match cell.status {
                 CellStatus::Running => {
-                    let Some((event, report)) = self.interrupted_host_cell(view, cell).await?
+                    let Some((event, report)) =
+                        self.interrupted_host_cell(view, cell, history).await?
                     else {
                         return Ok(None);
                     };
@@ -208,7 +188,7 @@ impl Engine {
         let Some(LostReturns {
             mut facts,
             contents,
-        }) = self.lost_returns(view, activation).await?
+        }) = self.lost_returns(view, activation, None).await?
         else {
             return Ok(None);
         };
@@ -234,6 +214,7 @@ impl Engine {
     pub async fn blocks_followup(
         &self,
         initial: &RunView,
+        history: &dyn HistoricalCellPort,
         activation: &str,
         at: UnixMillis,
     ) -> Result<bool, RunError> {
@@ -243,7 +224,8 @@ impl Engine {
             if view.terminal.is_none() {
                 return Ok(true);
             }
-            let Some(LostReturns { facts, contents }) = self.lost_returns(view, activation).await?
+            let Some(LostReturns { facts, contents }) =
+                self.lost_returns(view, activation, Some(history)).await?
             else {
                 return Ok(true);
             };

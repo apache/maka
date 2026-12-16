@@ -68,7 +68,10 @@ impl Engine {
         work: &mut Work,
         cell: CellId,
     ) -> Result<(), RunError> {
-        if let Some((fact, report)) = self.interrupted_host_cell(view, &view.cells[&cell]).await? {
+        if let Some((fact, report)) = self
+            .interrupted_host_cell(view, &view.cells[&cell], None)
+            .await?
+        {
             self.publish(Some(claim), view, vec![fact], vec![report], ports.now())
                 .await?;
             return Ok(());

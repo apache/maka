@@ -4775,16 +4775,40 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Startup {
-    ChildBeforeIntent,
-    LocalBeforeResult,
+enum ChildGap {
+    Service,
+    Local,
     MissingService,
-    FailedBound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    AdmittedChild(ChildGap),
+    MixedPair,
+    FailedBound(Option<ChildGap>),
     AdmittedOnly,
     Active,
     Stopped,
     Failed,
     FailedThenCleaned,
+}
+
+impl Startup {
+    fn child_gap(self) -> Option<ChildGap> {
+        match self {
+            Self::AdmittedChild(gap) => Some(gap),
+            Self::MixedPair => Some(ChildGap::Service),
+            Self::FailedBound(gap) => gap,
+            _ => None,
+        }
+    }
+
+    fn historical(self) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::FailedThenCleaned | Self::FailedBound(_)
+        )
+    }
 }
 
 fn failed_bridge(cell: maka_agent_facts::cells::CellId, at: UnixMillis) -> Vec<Change> {
@@ -4844,10 +4868,9 @@ async fn append_bridge_fixture(
         let cell = first.id;
         let operation = Uuid::new_v4();
         let mut contents = Vec::new();
-        let changes = if startup == Startup::FailedBound {
-            failed_bridge(cell, at)
-        } else {
-            let (name, semantics, input) = if startup == Startup::LocalBeforeResult {
+        let mut changes = Vec::new();
+        if let Some(gap) = startup.child_gap() {
+            let (name, semantics, input) = if gap == ChildGap::Local {
                 let original = first.children.values().next().unwrap();
                 assert_eq!(original.name, "todo_read");
                 assert!(original.known_success());
@@ -4890,9 +4913,9 @@ async fn append_bridge_fixture(
                     .unwrap()
                     .iter()
                     .any(|s| s["selection"]["name"] == name),
-                startup != Startup::LocalBeforeResult
+                gap != ChildGap::Local
             );
-            [
+            let events = [
                 CellEvent::ChildPrepared {
                     cell,
                     operation,
@@ -4907,11 +4930,37 @@ async fn append_bridge_fixture(
                     display: Default::default(),
                 },
                 CellEvent::ChildAdmitted { cell, operation },
-            ]
-            .into_iter()
-            .map(|event| Change::new(Fact::Cell { event }, at))
-            .collect()
-        };
+            ];
+            changes.extend(
+                events
+                    .into_iter()
+                    .map(|event| Change::new(Fact::Cell { event }, at)),
+            );
+        }
+        if startup == Startup::MixedPair {
+            use maka_agent_facts::cells::{CellObservation, SessionPublication};
+            let second = view.cells.values().nth(1).unwrap().id;
+            let result = ContentBlob::json(&CellObservation::Completed {
+                cell_id: second,
+                content: vec![],
+                result: json!({"ok":true, "value":42, "toolCalls":[]}),
+            })
+            .unwrap();
+            let value = ContentBlob::json(&42).unwrap();
+            let event = CellEvent::Completed {
+                cell: second,
+                result: result.reference().clone(),
+                publication: SessionPublication {
+                    values: [("answer".into(), value.reference().clone())].into(),
+                    loaded_tools: Some(["todo_read".into()].into()),
+                },
+            };
+            changes.push(Change::new(Fact::Cell { event }, at));
+            contents.extend([result, value]);
+        }
+        if startup.historical() {
+            changes.extend(failed_bridge(cell, at));
+        }
         let claim = state.claim(run).await.unwrap();
         state
             .append(&claim, (&view).into(), changes, contents)
@@ -4919,7 +4968,7 @@ async fn append_bridge_fixture(
             .unwrap();
         drop(claim);
         drop(state);
-        if startup == Startup::MissingService {
+        if startup.child_gap() == Some(ChildGap::MissingService) {
             let loaded = store
                 .load_application_at(&deployment)
                 .await
@@ -5103,7 +5152,7 @@ fn check_bound_cells(
         .collect();
     assert_eq!(bound.len(), if pair { 2 } else { 1 });
     let child = events("child_admitted").next_back();
-    if pair && startup == Startup::ChildBeforeIntent {
+    if pair && startup.child_gap().is_some() {
         assert_eq!(child.unwrap()["cell"], *bound.keys().next().unwrap());
     }
     for (cell, descriptor) in bound {
@@ -5119,12 +5168,41 @@ fn check_bound_cells(
                 .count(),
             1
         );
+        if startup == Startup::MixedPair && child.unwrap()["cell"] != cell {
+            let one = |kind| {
+                let mut matching = events(kind);
+                let event = matching.next().unwrap();
+                assert_eq!(event["cell"], cell);
+                assert!(matching.next().is_none(), "duplicate {kind}");
+                event
+            };
+            let draft = one("completed");
+            let accepted = one("result_accepted");
+            let value = one("session_value_published");
+            let tools = one("loaded_tools_published");
+            assert_eq!(value["key"], "answer");
+            assert_eq!(value["value"], draft["publication"]["values"]["answer"]);
+            assert_eq!(read(&value["value"]), b"42");
+            assert_eq!(tools["names"], json!(["todo_read"]));
+            let interrupted = facts
+                .iter()
+                .position(|f| f["event"]["kind"] == "interrupted")
+                .unwrap();
+            for event in [accepted, value, tools] {
+                assert!(
+                    facts[interrupted + 1..end.min(lost)]
+                        .iter()
+                        .any(|f| f["event"] == *event)
+                );
+            }
+            continue;
+        }
         let closed = facts
             .iter()
             .position(|f| f["event"]["cell"] == cell && f["event"]["kind"] == "interrupted")
             .unwrap();
         assert!(closed < lost);
-        assert_eq!(closed < end, startup != Startup::FailedBound);
+        assert_eq!(closed < end, !startup.historical());
         let report: CellInterruption =
             serde_json::from_slice(&read(&facts[closed]["event"]["report"])).unwrap();
         assert_eq!(report.cell.to_string(), cell);
@@ -5148,10 +5226,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
     let unbound = matches!(label, "ACP-original" | "C");
     let automatic = startup == Startup::AdmittedOnly;
     let pair = matches!(label, "ACP-pair" | "ACP-nested-pair");
-    let historical = matches!(
-        startup,
-        Startup::Failed | Startup::FailedThenCleaned | Startup::FailedBound
-    );
+    let historical = startup.historical();
     let runtime = if codex { "codex" } else { "antigravity" };
     let work = async {
         let (mut anchor, bootstrap) = rig.start().await?;
@@ -5194,12 +5269,9 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let child_gap = matches!(
-            startup,
-            Startup::ChildBeforeIntent | Startup::LocalBeforeResult | Startup::MissingService
-        );
+        let child_gap = startup.child_gap().is_some();
         let child = matches!(label, "ACP-nested" | "ACP-nested-pair") || child_gap;
-        if unbound || child_gap || startup == Startup::FailedBound {
+        if unbound || child_gap || historical {
             append_bridge_fixture(&rig, &run, startup, deployment).await?;
         }
         let before = rig.inspect(&session, &run).await?;
@@ -5283,7 +5355,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
         )
         .await?;
         bridge_cut(&rig, &run, BridgeCut::CleanupConfirmed).await?;
-        if startup == Startup::MissingService {
+        if startup.child_gap() == Some(ChildGap::MissingService) {
             let rejected = mutate(
                 &recovery,
                 "agent",
@@ -5337,12 +5409,15 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
             assert!(text.contains(original["cell_id"].as_str().unwrap()));
         }
         if child {
-            let name = if startup == Startup::LocalBeforeResult {
+            let name = if startup.child_gap() == Some(ChildGap::Local) {
                 "todo_read"
             } else {
                 "Shell"
             };
             assert!(text.contains(name), "{text}");
+        }
+        if startup == Startup::MixedPair {
+            assert!(text.contains("cell_completed"), "{text}");
         }
         if automatic {
             assert_eq!(next["thread"], original["thread"]);
@@ -5424,7 +5499,8 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
         }
         assert_eq!(
             facts.iter().any(|f| f["kind"] == "cell"
-                && f["event"]["kind"] == "interrupted"
+                && (f["event"]["kind"] == "interrupted"
+                    || (startup == Startup::MixedPair && f["event"]["kind"] == "completed"))
                 && f["event"]["cell"] == facts[lost]["event"]["cell"]),
             !automatic
         );
@@ -5436,7 +5512,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
             .collect();
         assert_eq!(jobs, [label, label_next]);
         assert!(!events.iter().any(|e| e["kind"] == "failure"), "{events:?}");
-        if pair || startup == Startup::LocalBeforeResult || startup == Startup::FailedBound {
+        if !unbound && (pair || child_gap || historical) {
             let path = rig.sandbox.root.join("runtime-rust.sqlite");
             tokio::task::spawn_blocking(move || {
                 check_bound_cells(&path, &facts, lost, end, startup, pair)
@@ -5474,7 +5550,7 @@ async fn lost_bridge_with_admitted_child() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_bridge_after_child_admission_before_caller_intent() {
-    lost_bridge_case("ACP-bound", Startup::ChildBeforeIntent).await;
+    lost_bridge_case("ACP-bound", Startup::AdmittedChild(ChildGap::Service)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5495,7 +5571,7 @@ async fn lost_bridge_repairs_failed_run_after_late_cleanup() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_bridge_observes_both_bound_cells_before_failure() {
-    lost_bridge_case("ACP-pair", Startup::ChildBeforeIntent).await;
+    lost_bridge_case("ACP-pair", Startup::AdmittedChild(ChildGap::Service)).await;
 }
 
 #[cfg(unix)]
@@ -5506,15 +5582,43 @@ async fn lost_bridge_with_concurrent_exec_and_nested_shell() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_bridge_retains_unknown_local_child() {
-    lost_bridge_case("ACP-local", Startup::LocalBeforeResult).await;
+    lost_bridge_case("ACP-local", Startup::AdmittedChild(ChildGap::Local)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_bridge_rejects_missing_native_service() {
-    lost_bridge_case("ACP-bound", Startup::MissingService).await;
+    lost_bridge_case(
+        "ACP-bound",
+        Startup::AdmittedChild(ChildGap::MissingService),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_bridge_repairs_failed_bound_cell() {
-    lost_bridge_case("ACP-bound", Startup::FailedBound).await;
+    lost_bridge_case("ACP-bound", Startup::FailedBound(None)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_accepts_completed_peer_before_recovery_failure() {
+    lost_bridge_case("ACP-pair", Startup::MixedPair).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_run_with_local_child() {
+    lost_bridge_case("ACP-local", Startup::FailedBound(Some(ChildGap::Local))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_run_before_caller_intent() {
+    lost_bridge_case("ACP-bound", Startup::FailedBound(Some(ChildGap::Service))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_rejects_service_drift_in_failed_run() {
+    lost_bridge_case(
+        "ACP-bound",
+        Startup::FailedBound(Some(ChildGap::MissingService)),
+    )
+    .await;
 }

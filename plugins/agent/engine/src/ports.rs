@@ -397,3 +397,11 @@ pub trait CellPorts: Send + Sync {
         cell: &'a maka_agent_facts::cells::CellView,
     ) -> BoxFuture<'a, Result<CellObservation, RunError>>;
 }
+
+pub trait HistoricalCellPort: Send + Sync {
+    fn observe_interruption<'a>(
+        &'a self,
+        view: &'a RunView,
+        cell: &'a maka_agent_facts::cells::CellView,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_facts::cells::CellInterruption>, RunError>>;
+}
