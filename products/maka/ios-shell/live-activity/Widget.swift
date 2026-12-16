@@ -27,7 +27,7 @@ struct MakaLiveWidget: Widget {
         ActivityConfiguration(for: MakaActivity.self) { context in
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
-                    MakaSignature()
+                    MakaSignature(phase: ActivityPhase(context.state))
                     if context.state.finished {
                         Text("No active sessions").font(.headline).privacySensitive()
                     } else if historicalWaiting(context) {
@@ -52,7 +52,7 @@ struct MakaLiveWidget: Widget {
             .widgetURL(URL(string: "maka://activity"))
         } dynamicIsland: { context in
             DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { MakaSignature() }
+                DynamicIslandExpandedRegion(.leading) { MakaSignature(phase: ActivityPhase(context.state)) }
                 DynamicIslandExpandedRegion(.trailing) {
                     ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
                         .frame(width: 32, height: 32).privacySensitive()
@@ -116,27 +116,75 @@ private func counts(_ state: MakaActivity.ContentState) -> String {
     String(format: NSLocalizedString("Running: %lld · Waiting: %lld", comment: ""), Int64(state.running), Int64(state.waiting))
 }
 
+private enum ActivityPhase: Hashable {
+    case running, waiting, finished
+
+    init(_ state: MakaActivity.ContentState) {
+        self = state.finished ? .finished : state.waiting > 0 ? .waiting : .running
+    }
+}
+
 private struct MakaSignature: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isLuminanceReduced) private var reducedLuminance
+    let phase: ActivityPhase
+
     var body: some View {
         HStack(spacing: 5) {
-            MakaMark().stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            if #available(iOS 17.0, *), !reduceMotion, !reducedLuminance {
+                ZStack {
+                    ForEach(0..<5) { index in
+                        MakaMarkStroke(index: index)
+                            .stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                            .id(phase)
+                            .transition(strokeTransition(index))
+                    }
+                }
                 .frame(width: 16, height: 16)
+            } else {
+                MakaMark().stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                    .frame(width: 16, height: 16)
+                    .transition(.identity)
+            }
             Text("Maka").font(.headline)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func strokeTransition(_ index: Int) -> AnyTransition {
+        let offsets: [(CGFloat, CGFloat)] = [(0, -3), (-2, 1), (2, 1), (-1, -1), (1, -1)]
+        let delays: [Double] = [0.18, 0, 0.03, 0.06, 0.09]
+        let (x, y) = offsets[index]
+        return .asymmetric(
+            insertion: .offset(x: x, y: y).combined(with: .opacity)
+                .animation(.easeOut(duration: 0.32).delay(delays[index])),
+            removal: .identity
+        )
+    }
+}
+
+private let makaMarkStrokes: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+    (6.1, 1.3, 9.9, 1.3), (1.35, 14.35, 8, 3.55), (8, 3.55, 14.65, 14.35),
+    (4.95, 8.5, 8, 13.6), (8, 13.6, 11.05, 8.5),
+]
+
+private struct MakaMarkStroke: Shape {
+    let index: Int
+
+    func path(in rect: CGRect) -> Path {
+        let (x1, y1, x2, y2) = makaMarkStrokes[index]
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + rect.width * x1 / 16, y: rect.minY + rect.height * y1 / 16))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * x2 / 16, y: rect.minY + rect.height * y2 / 16))
+        return path
     }
 }
 
 private struct MakaMark: Shape {
     func path(in rect: CGRect) -> Path {
-        let strokes: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-            (6.1, 1.3, 9.9, 1.3), (1.35, 14.35, 8, 3.55), (8, 3.55, 14.65, 14.35),
-            (4.95, 8.5, 8, 13.6), (8, 13.6, 11.05, 8.5),
-        ]
         var path = Path()
-        for (x1, y1, x2, y2) in strokes {
-            path.move(to: CGPoint(x: rect.minX + rect.width * x1 / 16, y: rect.minY + rect.height * y1 / 16))
-            path.addLine(to: CGPoint(x: rect.minX + rect.width * x2 / 16, y: rect.minY + rect.height * y2 / 16))
+        for index in makaMarkStrokes.indices {
+            path.addPath(MakaMarkStroke(index: index).path(in: rect))
         }
         return path
     }
