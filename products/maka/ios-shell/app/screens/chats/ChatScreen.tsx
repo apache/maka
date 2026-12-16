@@ -1041,6 +1041,12 @@ export function ChatScreen(
     if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
+  effect(() => {
+    if (!codeBlockOpen()) return;
+    inputRef?.blur();
+    composerSheet.set(null);
+  });
+
   const openPreview = (request: Parameters<typeof attachmentPreview.open>[0]) => {
     if (codeBlockOpen()) return;
     inputRef?.blur();

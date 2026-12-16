@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { announce, cleanup, Clipboard, reduceMotion, signal, Text, token, View } from 'nsh';
+import {
+  announce,
+  cleanup,
+  Clipboard,
+  Keyboard,
+  reduceMotion,
+  signal,
+  Text,
+  token,
+  View,
+} from 'nsh';
 import {
   Dialog,
   Editor,
@@ -57,6 +67,7 @@ async function copyCode(code: string): Promise<CopyResult | undefined> {
 function codeAction({ id, code }: TextViewCodeActionEvent) {
   if (codeBlockOpen()) return;
   if (id === 'expand') {
+    Keyboard.dismiss();
     hapticSelection();
     reading.set(codeBlockReader(code));
   } else if (id === 'copyCode') {
@@ -72,10 +83,12 @@ export function Markdown(props: TextViewProps) {
     <TextView
       {...props}
       classes={{ codeBlockHeader: 'px-3 py-3 text-foreground' }}
-      codeBlockActions={[
-        { id: 'expand', label: tr('Expand code block') },
-        { id: 'copyCode', label: tr('Copy code block') },
-      ]}
+      codeBlockActions={
+        props.codeBlockActions ?? [
+          { id: 'expand', label: tr('Expand code block') },
+          { id: 'copyCode', label: tr('Copy code block') },
+        ]
+      }
       onCodeBlockAction={codeAction}
       renderCodeBlockAction={({ id }) => (
         <View
@@ -89,10 +102,10 @@ export function Markdown(props: TextViewProps) {
   );
 }
 
-const close = () => reading.set(null);
+export const closeCodeBlock = () => reading.set(null);
 
 export function CodeBlockModal() {
-  cleanup(close);
+  cleanup(closeCodeBlock);
   return (
     <If when={reading()}>
       {(block) => (
@@ -102,7 +115,7 @@ export function CodeBlockModal() {
           animation={reduceMotion() ? 'none' : 'fade'}
           accessibilityLabel={tr('Code block')}
           onOpenChange={({ open }) => {
-            if (!open) close();
+            if (!open) closeCodeBlock();
           }}
           style={{ flex: 1, backgroundColor: token('surface') }}
         >
@@ -180,7 +193,7 @@ function ReaderBody(props: { block: Reader }) {
         <View style={{ flex: 1 }} />
         <Button
           accessibilityLabel={tr('Done')}
-          onPress={close}
+          onPress={closeCodeBlock}
           activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
           style={{ ...button, ...glassSurfaceStyle(22, { interactive: true }) }}
         >

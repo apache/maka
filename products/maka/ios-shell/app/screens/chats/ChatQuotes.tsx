@@ -297,6 +297,7 @@ export function MessageBody(props: {
           when={props.row.first.role === 'user'}
           else={
             <Markdown
+              codeBlockActions={props.selecting ? [] : undefined}
               ref={(view) => document.set(view)}
               onHeadingsChange={({ headings }) =>
                 outline.set(headings.length >= 2 ? headings : undefined)
