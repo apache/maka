@@ -270,6 +270,27 @@ github:
         policies:
           - name: "v*-incubating"
             type: tag
+    ios-release:
+      required_reviewers:
+        - id: M4n5ter
+          type: User
+        - id: Astro-Han
+          type: User
+        - id: me2seeks
+          type: User
+        - id: jackwener
+          type: User
+        - id: MicroGery
+          type: User
+        - id: YayoiNanoka
+          type: User
+      wait_timer: 0
+      prevent_self_review: true
+      deployment_branch_policy:
+        protected_branches: false
+        policies:
+          - name: main
+            type: branch
     nightly:
       required_reviewers: []
       wait_timer: 0

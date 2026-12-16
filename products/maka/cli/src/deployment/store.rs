@@ -436,7 +436,7 @@ pub(super) async fn change(
             // A revoked or replaced deployment cannot inherit an automatic
             // update grant. Retain the row so cleanup retries know a
             // scheduler may still exist.
-            transaction.execute("UPDATE deployment_update_policy SET configuration = json_set(configuration, '$.policy', 'manual', '$.nextCheckMs', 0, '$.lastError', NULL) WHERE singleton = 1", [])?;
+            transaction.execute("UPDATE deployment_update_policy SET configuration = json_set(json_remove(configuration, '$.intent'), '$.policy', 'manual', '$.nextCheckMs', 0, '$.lastError', NULL) WHERE singleton = 1", [])?;
             transaction.commit().map_err(StoreError::CommitUnknown)?;
             Ok(target)
         })

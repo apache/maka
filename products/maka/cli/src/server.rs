@@ -18,6 +18,7 @@
  */
 
 mod membership;
+mod update;
 
 pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
 
@@ -316,7 +317,7 @@ pub(super) struct CreateInvite {
     max_uses: u32,
     #[arg(long)]
     label: Option<String>,
-    /// Let a device enrolled with this invite revoke devices.
+    /// Let this device revoke devices and update and restart the standalone Server.
     #[arg(long)]
     control: bool,
     #[command(flatten)]
@@ -864,6 +865,7 @@ impl ServerUp {
 
         let cancel = CancellationToken::new();
         let _signals = crate::signals::watch(cancel.clone())?;
+        let (updates, handoff) = update::configure(&self).await?;
         let host = match self.root {
             Some(path) => Some(crate::serve::open_owner(&path, None).await?),
             None => None,
@@ -909,6 +911,8 @@ impl ServerUp {
             limits: Default::default(),
             web_origins: self.web_origin,
             web_limits,
+            version: maka_updater::BuildInfo::current().version,
+            updates,
             web_ui: self.web.then(embedded_web_assets),
             allow_insecure_http: self.allow_insecure_http,
         })
@@ -950,7 +954,7 @@ impl ServerUp {
             Ok(host) => host,
             Err(error) => return Err::<(), HostError>(error).and(server.shutdown().await),
         };
-        let control = run_server(server, &cancel);
+        let control = run_server(server, &cancel, handoff);
         let Some(owner) = host else {
             return control.await;
         };
@@ -990,12 +994,32 @@ pub(crate) fn embedded_web_assets() -> &'static [WebAsset] {
     ASSETS.as_slice()
 }
 
-async fn run_server(mut server: MakaServer, cancel: &CancellationToken) -> Result<(), HostError> {
-    let result = tokio::select! {
-        () = cancel.cancelled() => Ok(()),
-        result = server.join() => result,
+async fn run_server(
+    mut server: MakaServer,
+    cancel: &CancellationToken,
+    mut handoff: tokio::sync::mpsc::Receiver<update::Handoff>,
+) -> Result<(), HostError> {
+    let result = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Ok(None),
+            result = server.join() => break result.map(|()| None),
+            Some(request) = handoff.recv() => {
+                if let Some(command) = request.install().await {
+                    break Ok(Some(command));
+                }
+            }
+        }
     };
-    result.and(server.shutdown().await)
+    let shutdown = server.shutdown().await;
+    let command = result?;
+    shutdown?;
+    if let Some(command) = command
+        && !cancel.is_cancelled()
+    {
+        update::restart(command).await?;
+    }
+    Ok(())
 }
 
 fn adjacent(mut address: SocketAddr) -> Result<SocketAddr, HostError> {

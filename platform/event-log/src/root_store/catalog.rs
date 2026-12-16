@@ -322,6 +322,26 @@ impl RootStore {
             .pop())
     }
 
+    pub async fn get_sessions<T: DeserializeOwned + Send + 'static>(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, SessionRecord<T>>, StoreError> {
+        self.require_open()?;
+        if ids.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        for id in &ids {
+            crate::sessions::validate_id(id)?;
+        }
+        Ok(self
+            .log
+            .root_catalog_records(ids, None)
+            .await?
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect())
+    }
+
     pub async fn session_is_available(&self, id: &str) -> Result<bool, StoreError> {
         self.require_open()?;
         crate::sessions::validate_id(id)?;

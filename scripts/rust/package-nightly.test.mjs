@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -34,6 +34,7 @@ import {
   releaseBuildEnv,
   renderInnoSetupScript,
   renderInstallScript,
+  signMacReleaseArtifacts,
   tarballIntegrity,
   windowsTarExecutable,
 } from './package-nightly.mjs';
@@ -489,4 +490,121 @@ test('renderInstallScript emits valid shell for nightly and release channels and
   });
   const invoked = execFileSync('cat', [join(fakeHome, 'maka-invoked.txt')], { encoding: 'utf8' });
   assert.equal(invoked.trim(), 'install-cli-path');
+});
+
+test('signMacReleaseArtifacts rejects non-Developer-ID identities and partial notarization credentials', async () => {
+  await assert.rejects(
+    () =>
+      signMacReleaseArtifacts({
+        directory: tmpdir(),
+        version: '0.4.0',
+        channel: 'release',
+        platform: 'darwin',
+        env: { MAKA_CODESIGN_IDENTITY: '-' },
+      }),
+    /Developer ID/,
+  );
+  await assert.rejects(
+    () =>
+      signMacReleaseArtifacts({
+        directory: tmpdir(),
+        version: '0.4.0',
+        channel: 'release',
+        platform: 'darwin',
+        requireNotarization: true,
+        env: {
+          MAKA_CODESIGN_IDENTITY: 'Developer ID Application: Apache Software Foundation (TEST)',
+          APPLE_API_KEY: '/tmp/key.p8',
+        },
+      }),
+    /Notarization requires all three/,
+  );
+});
+
+test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atomically replaces the macOS archive', {
+  skip: process.platform !== 'darwin' && 'macOS tar/signing flow',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-sign-macos-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const srcStage = join(dir, 'src');
+  const outDir = join(dir, 'dist');
+  await mkdir(join(srcStage, 'Maka.app/Contents/MacOS'), { recursive: true });
+  await mkdir(outDir, { recursive: true });
+  const makaBin = join(srcStage, 'Maka.app/Contents/MacOS/maka');
+  await writeFile(makaBin, 'unsigned');
+  await chmod(makaBin, 0o755);
+  const tarPath = join(outDir, 'Maka-0.4.0-macos-arm64.tar.gz');
+  const dmgPath = join(outDir, 'Maka-0.4.0-macos-arm64.dmg');
+  await writeFile(dmgPath, 'unsigned-dmg');
+  execFileSync('/usr/bin/tar', ['-czf', tarPath, '-C', srcStage, 'Maka.app']);
+
+  const calls = [];
+  const result = await signMacReleaseArtifacts({
+    directory: outDir,
+    version: '0.4.0',
+    channel: 'release',
+    requireNotarization: true,
+    env: {
+      MAKA_CODESIGN_IDENTITY: 'Developer ID Application: Apache Software Foundation (TEST)',
+      APPLE_API_KEY: '/tmp/AuthKey.p8',
+      APPLE_API_KEY_ID: 'KEY123',
+      APPLE_API_ISSUER: 'ISSUER123',
+    },
+    signBundle: async (appPath, opts) => {
+      calls.push(['sign', opts.identity, opts.executables]);
+      await writeFile(join(appPath, 'Contents/MacOS/maka'), 'signed-only');
+      await chmod(join(appPath, 'Contents/MacOS/maka'), 0o755);
+    },
+    createDmg: async (_appPath, stagedDmgPath, volumeName) => {
+      calls.push(['dmg', volumeName]);
+      await writeFile(stagedDmgPath, 'unsigned-rebuilt-dmg');
+    },
+    signDmg: async (stagedDmgPath, identity) => {
+      calls.push(['signDmg', identity, stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg')]);
+      await writeFile(stagedDmgPath, 'signed-dmg-bytes');
+    },
+    notarize: (stagedDmgPath, appPath) => {
+      calls.push([
+        'notarize',
+        stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg'),
+        appPath.endsWith('Maka.app'),
+      ]);
+      // Simulate stapler writing offline tickets to both DMG and Maka.app.
+      execFileSync('/bin/sh', [
+        '-c',
+        'printf "stapled-dmg" > "$1" && printf "stapled-ticket" > "$2/Contents/CodeResources.ticket"',
+        '--',
+        stagedDmgPath,
+        appPath,
+      ]);
+      return true;
+    },
+  });
+
+  assert.equal(result.notarized, true);
+  assert.deepEqual(calls, [
+    [
+      'sign',
+      'Developer ID Application: Apache Software Foundation (TEST)',
+      ['maka', 'maka-python-worker'],
+    ],
+    ['dmg', 'Maka 0.4.0'],
+    ['signDmg', 'Developer ID Application: Apache Software Foundation (TEST)', true],
+    ['notarize', true, true],
+  ]);
+
+  assert.equal(await readFile(result.installerPath, 'utf8'), 'stapled-dmg');
+  const verifyDir = join(dir, 'verify');
+  await mkdir(verifyDir, { recursive: true });
+  execFileSync('/usr/bin/tar', ['-xzf', result.archivePath, '-C', verifyDir]);
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/MacOS/maka'), 'utf8'),
+    'signed-only',
+  );
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/CodeResources.ticket'), 'utf8'),
+    'stapled-ticket',
+  );
+  assert.equal((await stat(join(verifyDir, 'Maka.app'))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(verifyDir, 'Maka.app/Contents/MacOS/maka'))).mode & 0o777, 0o755);
 });

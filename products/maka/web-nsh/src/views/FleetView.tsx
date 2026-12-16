@@ -18,6 +18,8 @@
  */
 
 import { cleanup, signal, Text, View } from 'nsh';
+import { ServerUpdates } from '../../../workbench/app/ServerUpdates';
+import { HostUpdates } from '../../../workbench/app/HostUpdates';
 import { tr } from '../../../workbench/app/locale';
 import {
   SettingsBody,
@@ -29,9 +31,15 @@ import {
   SettingsSection,
   SettingsSegmented,
 } from '../../../workbench/app/SettingsPage';
-import { C, captionTextStyle, fontSizes, fontWeights } from '../../../workbench/app/ui';
-import type { IssuedInvite, ServerDeviceEntry, ServerHostEntry } from '../lib/api';
+import { C, fontSizes, fontWeights } from '../../../workbench/app/ui';
+import {
+  ApiError,
+  type IssuedInvite,
+  type ServerDeviceEntry,
+  type ServerHostEntry,
+} from '../lib/api';
 import { buildServerInviteLink } from '../lib/crypto';
+import { HostOfflineError } from '../lib/webRpc';
 import { copyBrowserText } from '../webBridge';
 import { webHostRuntime } from '../webHost';
 
@@ -55,6 +63,12 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const isAdmin = () => whoami()?.role === 'admin';
   const busy = signal(false);
   const error = signal('');
+  const updateTarget = signal<{
+    authRevision: number;
+    rootId: string;
+    peerId: string;
+    name: string;
+  } | null>(null);
 
   // Invite creation state
   const inviteFormOpen = signal(false);
@@ -163,6 +177,28 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
 
   return (
     <SettingsBody accessibilityLabel={tr('Fleet')}>
+      <Each
+        of={whoami()?.server ? [webHostRuntime.authRevision()] : []}
+        key={(revision) => revision}
+      >
+        {() => {
+          const api = webHostRuntime.apiClient()!;
+          return (
+            <ServerUpdates
+              send={(request) => api.serverUpdate(request)}
+              classify={(cause, request) => {
+                if (cause instanceof TypeError) return 'disconnected';
+                if (cause instanceof ApiError) {
+                  if ([404, 405].includes(cause.status)) return 'unsupported';
+                  if (request.kind === 'status' && [502, 503, 504].includes(cause.status))
+                    return 'disconnected';
+                }
+                return 'failed';
+              }}
+            />
+          );
+        }}
+      </Each>
       <If when={Boolean(error())}>
         <SettingsProblem message={error()} retry={() => void refresh()} />
       </If>
@@ -250,7 +286,15 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
             {(host) => {
               const name = () => host().displayName || host().rootId.slice(0, 12);
               const description = () => {
-                if (host().online) return tr('Online');
+                if (host().online) {
+                  const prefix = 'maka-version:';
+                  const version = host()
+                    .capabilities.find((cap) => cap.startsWith(prefix))
+                    ?.slice(prefix.length);
+                  return version
+                    ? `${tr('Online')} · ${tr('Version {version}', { version })}`
+                    : tr('Online');
+                }
                 if (host().lastHeartbeatAtMs !== null) {
                   return `${tr('Offline')} · ${tr('Last seen {time}', { time: formatRelativeAgo(host().lastHeartbeatAtMs!) })}`;
                 }
@@ -273,6 +317,20 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
                   }
                   trailing={
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <If when={host().online && host().capabilities.includes('host-update')}>
+                        <SettingsButton
+                          label={tr('Updates')}
+                          accessibilityLabel={tr('Update {name}', { name: name() })}
+                          onPress={() =>
+                            updateTarget.set({
+                              authRevision: webHostRuntime.authRevision(),
+                              rootId: host().rootId,
+                              peerId: host().peerId,
+                              name: name(),
+                            })
+                          }
+                        />
+                      </If>
                       <SettingsButton
                         label={tr('Open')}
                         onPress={() => props.onOpenComputer(host().rootId)}
@@ -337,6 +395,20 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
         </If>
       </SettingsSection>
 
+      <If when={updateTarget()}>
+        {(target) => (
+          <HostUpdates
+            name={target().name}
+            rootId={target().rootId}
+            send={(request) => webHostRuntime.hostUpdate(target(), request)}
+            disconnected={(cause) =>
+              cause instanceof TypeError ||
+              (cause instanceof HostOfflineError && cause.code !== 'host_revoked')
+            }
+            close={() => updateTarget.set(null)}
+          />
+        )}
+      </If>
       <If when={pendingRevoke() !== null}>
         <SettingsConfirm
           title={tr('Revoke {name}?', { name: pendingRevoke()?.name ?? '' })}
