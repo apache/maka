@@ -788,7 +788,7 @@ impl ModalController {
         true
     }
 
-    fn install_zoom(&self, enabled: bool) {
+    fn install_zoom(&self, enabled: bool, sheet: bool) {
         if !self.respondsToSelector(sel!(setPreferredTransition:)) {
             return;
         }
@@ -799,6 +799,27 @@ impl ModalController {
             return;
         }
         self.ivars().closing_alignment.set(None);
+        // Leave the sheet's detent and dismissal gestures to UIKit.
+        let options = (!sheet).then(|| self.full_screen_zoom_options());
+        let weak = Weak::from(self);
+        let provider = RcBlock::new(
+            move |_: NonNull<objc2_ui_kit::UIZoomTransitionSourceViewProviderContext>| {
+                weak.load()
+                    .and_then(|c| c.zoom_source())
+                    .map_or(std::ptr::null_mut(), Retained::autorelease_return)
+            },
+        );
+        // SAFETY: UIKit receives an autoreleased live view or nil, never a borrowed pointer.
+        let transition = unsafe {
+            objc2_ui_kit::UIViewControllerTransition::zoomWithOptions_sourceViewProvider(
+                options.as_deref(),
+                &provider,
+            )
+        };
+        self.setPreferredTransition(Some(&transition));
+    }
+
+    fn full_screen_zoom_options(&self) -> Retained<objc2_ui_kit::UIZoomTransitionOptions> {
         let options = objc2_ui_kit::UIZoomTransitionOptions::new();
         let weak = Weak::from(self);
         let alignment = RcBlock::new(
@@ -826,22 +847,7 @@ impl ModalController {
             },
         );
         options.setInteractiveDismissShouldBegin(Some(&should_begin));
-        let weak = Weak::from(self);
-        let provider = RcBlock::new(
-            move |_: NonNull<objc2_ui_kit::UIZoomTransitionSourceViewProviderContext>| {
-                weak.load()
-                    .and_then(|c| c.zoom_source())
-                    .map_or(std::ptr::null_mut(), Retained::autorelease_return)
-            },
-        );
-        // SAFETY: UIKit receives an autoreleased live view or nil, never a borrowed pointer.
-        let transition = unsafe {
-            objc2_ui_kit::UIViewControllerTransition::zoomWithOptions_sourceViewProvider(
-                Some(&options),
-                &provider,
-            )
-        };
-        self.setPreferredTransition(Some(&transition));
+        options
     }
 
     /// Applies the close flags (also while presented).
@@ -3560,7 +3566,7 @@ impl ModalHost {
             ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
             _ => UIModalTransitionStyle::CoverVertical,
         });
-        controller.install_zoom(!sheet && !at_once && c.animation != ModalAnimation::None);
+        controller.install_zoom(!at_once && c.animation != ModalAnimation::None, sheet);
         if let Some(view) = controller.view() {
             let color = if sheet {
                 UIColor::systemBackgroundColor()
