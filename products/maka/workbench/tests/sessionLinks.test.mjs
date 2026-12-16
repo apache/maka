@@ -23,6 +23,8 @@ import {
   accessibleLinkNames,
   aggregateSessionAssetMentions,
   attachmentProbeTarget,
+  buildTurnWindowBounds,
+  compareAnchors,
   documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
@@ -34,7 +36,9 @@ import {
   isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
   normalizeAssetTarget,
+  preferBotTurnFallback,
   preferMoreCompleteRow,
+  preferNewerStreamingRow,
   resolveBotTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
@@ -1298,6 +1302,171 @@ test('normalizeAssetTarget rejects invalid percent encodings and encoded control
   assert.ok(mkLineCol);
   assert.equal(mkLineCol.openTarget, 'makefile#L10C2');
   assert.equal(mkLineCol.copyTarget, 'makefile:10:2');
+});
+
+test('compareAnchors satisfies strict weak ordering across all 24 permutations of mixed historyOrder anchors and matches full rebuild', () => {
+  const anchors = [
+    makeAnchor({
+      entryKey: 'row-a',
+      sourceKey: 'row:a',
+      at: 1000,
+      order: 1,
+      historyOrder: { path: [10], itemIndex: 0 },
+    }),
+    makeAnchor({
+      entryKey: 'row-b',
+      sourceKey: 'row:b',
+      at: 1000,
+      order: 5,
+      historyOrder: { path: [2], itemIndex: 0 },
+    }),
+    makeAnchor({
+      entryKey: 'bot/turn-c',
+      sourceKey: 'bot:c:1:0',
+      sourceKind: 'bot',
+      at: 1000,
+      order: 3,
+    }),
+    makeAnchor({
+      entryKey: 'bot/turn-d',
+      sourceKey: 'bot:d:1:0',
+      sourceKind: 'bot',
+      at: 1000,
+      order: 2,
+    }),
+  ];
+
+  for (const a of anchors) {
+    assert.equal(compareAnchors(a, a), 0);
+    for (const b of anchors) {
+      assert.equal(Math.sign(compareAnchors(a, b)) + Math.sign(compareAnchors(b, a)), 0);
+      for (const c of anchors) {
+        if (compareAnchors(a, b) <= 0 && compareAnchors(b, c) <= 0) {
+          assert.ok(compareAnchors(a, c) <= 0);
+        }
+      }
+    }
+  }
+
+  const entries = anchors.map((anchor, idx) => ({
+    sourceKey: anchor.sourceKey,
+    mentions: extractDocumentAssetMentions(
+      [{ target: `https://perm-${idx}.example.com`, label: `Perm ${idx}`, kind: 'Web page' }],
+      { actor: 'assistant', anchor, resolveTargetSessionId: () => 's1' },
+    ),
+  }));
+  const expected = aggregateSessionAssetMentions(
+    entries.flatMap((entry) => entry.mentions),
+    { maxAssets: 3 },
+  );
+
+  function permute(arr) {
+    if (arr.length <= 1) return [arr];
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      const rest = [...arr.slice(0, i), ...arr.slice(i + 1)];
+      for (const tail of permute(rest)) out.push([arr[i], ...tail]);
+    }
+    return out;
+  }
+
+  const allPerms = permute(entries);
+  assert.equal(allPerms.length, 24);
+  for (const perm of allPerms) {
+    const idx = new SessionAssetIndex({ maxAssets: 3 });
+    for (const item of perm) {
+      idx.upsertSource(item.sourceKey, { key: item.sourceKey }, () => item.mentions);
+    }
+    assert.deepEqual(idx.list(), expected);
+  }
+});
+
+test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStreamingRow prevents regression, and preferBotTurnFallback favors body then higher through', () => {
+  const bounds = buildTurnWindowBounds([undefined, 't1', 't1', 't2', 't3']);
+  assert.equal(bounds.length, 5);
+  assert.equal(bounds.firstDefinedIdx, 1);
+  assert.equal(bounds.lastDefinedIdx, 4);
+  assert.deepEqual(bounds.turns.get('t1'), { first: 1, last: 2 });
+
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 't1',
+      olderScanComplete: false,
+      windowBefore: { offset: 1 },
+      windowAfter: { offset: 9 },
+      knownHasTurn: true,
+      turnBounds: bounds,
+    }),
+    false,
+  );
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 't2',
+      olderScanComplete: false,
+      windowBefore: { offset: 1 },
+      windowAfter: { offset: 9 },
+      knownHasTurn: true,
+      turnBounds: bounds,
+    }),
+    true,
+  );
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 't3',
+      olderScanComplete: false,
+      windowBefore: null,
+      windowAfter: { offset: 9 },
+      knownHasTurn: true,
+      turnBounds: bounds,
+    }),
+    false,
+  );
+
+  const newerPending = { metadataThrough: 200, totalBytes: 512, text: 'newer' };
+  const staleWindow = { metadataThrough: 150, totalBytes: 100, text: 'older' };
+  assert.equal(preferNewerStreamingRow(newerPending, staleWindow), newerPending);
+  assert.equal(preferNewerStreamingRow(staleWindow, newerPending), newerPending);
+
+  const thinkingNew = {
+    position: { kind: 'committed', sequence: 10, index: 0 },
+    through: 900,
+    field: 'thinking',
+  };
+  const bodyOld = {
+    position: { kind: 'committed', sequence: 10, index: 1 },
+    through: 400,
+    field: 'body',
+  };
+  const bodyNew = {
+    position: { kind: 'committed', sequence: 10, index: 1 },
+    through: 700,
+    field: 'body',
+  };
+  assert.equal(preferBotTurnFallback(thinkingNew, bodyOld), bodyOld);
+  assert.equal(preferBotTurnFallback(bodyOld, thinkingNew), bodyOld);
+  assert.equal(preferBotTurnFallback(bodyOld, bodyNew), bodyNew);
+  assert.equal(preferBotTurnFallback(bodyNew, bodyOld), bodyNew);
+
+  const resolved = resolveBotTurnJumpTarget({
+    anchor: makeAnchor({
+      entryKey: 'bot/t10',
+      turnId: 't10',
+      sourceKind: 'bot',
+      position: bodyOld.position,
+      positionField: 'body',
+      through: bodyOld.through,
+    }),
+    loadedEntryKeys: [],
+    hasLandmark: false,
+    turnFallback: bodyNew,
+    defaultThrough: 100,
+  });
+  assert.deepEqual(resolved, {
+    kind: 'fallback',
+    turnId: 't10',
+    entryKey: 'bot/t10',
+    fallback: bodyNew,
+  });
 });
 
 test('skipAmbiguousAttachments defers direct attachments while keeping explicit worker and web links', () => {

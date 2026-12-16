@@ -99,6 +99,7 @@ import type { JSX, ListRef, ReadonlyListSource, ViewRef } from 'nsh';
 import { MenuItem, TextView } from 'nsh/base';
 import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
+  buildTurnWindowBounds,
   documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
@@ -107,12 +108,15 @@ import {
   isBotTurnReportsReady,
   isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
+  preferBotTurnFallback,
   preferMoreCompleteRow,
+  preferNewerStreamingRow,
   resolveBotTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
   type SessionAssetAnchor,
   type SessionLink,
+  type TurnWindowBounds,
 } from '../../../../products/maka/workbench/app/sessionLinks';
 import { keymap, platform, reduceMotion, Storage } from 'nsh';
 import { AnimatedValue } from 'nsh';
@@ -5886,16 +5890,27 @@ export function Conversation(props: ConversationProps) {
     field: string,
   ) => {
     if (turnKey === undefined || !position) return;
-    const existing = turnFallbackPositions.get(turnKey);
     const normalizedField: HistoryField = field === 'thinking' ? 'thinking' : 'body';
-    if (!existing || (existing.field !== 'body' && normalizedField === 'body')) {
-      turnFallbackPositions.set(turnKey, { position, through, field: normalizedField });
-    }
+    turnFallbackPositions.set(
+      turnKey,
+      preferBotTurnFallback(turnFallbackPositions.get(turnKey), {
+        position,
+        through,
+        field: normalizedField,
+      }),
+    );
   };
+
+  const isWorkerReportOrigin = (origin: Row['origin']): boolean =>
+    origin != null &&
+    (origin.kind === 'session' ||
+      origin.kind === 'session_completion' ||
+      origin.kind === 'discovery_report' ||
+      origin.kind === 'bot_worker');
 
   const isRetainedObservedRow = (row: Row, botChat: boolean): boolean =>
     isScanEligibleHistoryRow(row, { botChat }) ||
-    (row.role === 'user' && row.field === 'body' && row.origin != null);
+    (row.role === 'user' && row.field === 'body' && isWorkerReportOrigin(row.origin));
 
   const recordObservedRow = (row: Row, botChat: boolean) => {
     const turnKey = historyTurnKey(row);
@@ -5948,7 +5963,7 @@ export function Conversation(props: ConversationProps) {
     scanDone: boolean;
     windowBefore: unknown | null | undefined;
     windowAfter: unknown | null | undefined;
-    knownOrderedTurns: readonly (string | undefined)[] | null;
+    turnBounds: TurnWindowBounds | null;
   };
 
   const buildBotWindowCoverage = (known: HistoryRows): BotWindowCoverage => {
@@ -5959,8 +5974,10 @@ export function Conversation(props: ConversationProps) {
       scanDone,
       windowBefore: win?.before,
       windowAfter: win?.after,
-      knownOrderedTurns:
-        scanDone || wholeWindow ? null : known.ordered.map((r) => historyTurnKey(r)),
+      turnBounds:
+        scanDone || wholeWindow
+          ? null
+          : buildTurnWindowBounds(known.ordered.map((r) => historyTurnKey(r))),
     };
   };
 
@@ -6000,7 +6017,7 @@ export function Conversation(props: ConversationProps) {
       windowBefore: coverage.windowBefore,
       windowAfter: coverage.windowAfter,
       knownHasTurn: known.byTurn.has(turn),
-      knownOrderedTurns: coverage.knownOrderedTurns,
+      turnBounds: coverage.turnBounds,
     });
     const sig = botTurnReportSignature(reports, reportsReady);
     const forceTurn = forceAll || botTurnReportState.get(turn) !== sig;
@@ -6086,6 +6103,13 @@ export function Conversation(props: ConversationProps) {
     return changed;
   };
 
+  const stageDeferredStreamingRow = (row: Row) => {
+    deferredStreamingRows.set(
+      row.key,
+      preferNewerStreamingRow(deferredStreamingRows.get(row.key), row),
+    );
+  };
+
   const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
     if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
     const known = historyRows();
@@ -6093,11 +6117,11 @@ export function Conversation(props: ConversationProps) {
     const botChat = botView() !== 'ordinary';
     const ws = workspace() || undefined;
     const ready: Row[] = [];
-    for (const [key, row] of [...deferredStreamingRows.entries()]) {
-      const latest = known.byKey.get(key) ?? row;
-      if (onlyTurnNotEqual !== undefined && latest.turnId === onlyTurnNotEqual) continue;
+    for (const [key, pending] of [...deferredStreamingRows.entries()]) {
+      const candidate = resolvePreferredRow(pending, known, older);
+      if (onlyTurnNotEqual !== undefined && candidate.turnId === onlyTurnNotEqual) continue;
       deferredStreamingRows.delete(key);
-      const best = recordObservedRow(resolvePreferredRow(latest, known, older), botChat);
+      const best = recordObservedRow(candidate, botChat);
       ready.push(best);
     }
     if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
@@ -6134,7 +6158,7 @@ export function Conversation(props: ConversationProps) {
         continue;
       }
       if (!options?.flushStreaming && isActiveStreamingRow(row, activeTurn)) {
-        deferredStreamingRows.set(row.key, row);
+        stageDeferredStreamingRow(row);
         deferredAny = true;
         continue;
       }
@@ -6162,7 +6186,7 @@ export function Conversation(props: ConversationProps) {
     for (const row of changedRows) {
       if (isActiveStreamingRow(row, activeTurn)) {
         if (isScanEligibleHistoryRow(row, { botChat })) {
-          deferredStreamingRows.set(row.key, row);
+          stageDeferredStreamingRow(row);
           deferredAny = true;
         }
         continue;
@@ -6175,7 +6199,7 @@ export function Conversation(props: ConversationProps) {
     if (view === 'bot') {
       const affectedTurns = new Set<string>();
       for (const row of changedRows) {
-        if (row.role === 'user' && row.field === 'body' && row.origin != null) {
+        if (row.role === 'user' && row.field === 'body' && isWorkerReportOrigin(row.origin)) {
           const turn = historyTurnKey(row);
           if (turn !== undefined) affectedTurns.add(turn);
         }
@@ -6218,7 +6242,7 @@ export function Conversation(props: ConversationProps) {
     for (const row of known.ordered) {
       if (isActiveStreamingRow(row, activeTurn)) {
         if (isScanEligibleHistoryRow(row, { botChat })) {
-          deferredStreamingRows.set(row.key, row);
+          stageDeferredStreamingRow(row);
         }
         continue;
       }

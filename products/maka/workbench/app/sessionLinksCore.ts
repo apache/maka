@@ -659,48 +659,70 @@ export function preferMoreCompleteRow<
   return current;
 }
 
+export function preferNewerStreamingRow<
+  T extends { metadataThrough?: number | null; totalBytes?: number },
+>(existing: T | undefined, candidate: T): T {
+  if (!existing) return candidate;
+  const curThrough = existing.metadataThrough ?? -1;
+  const nextThrough = candidate.metadataThrough ?? -1;
+  if (curThrough !== nextThrough) return nextThrough > curThrough ? candidate : existing;
+  const curBytes = existing.totalBytes ?? -1;
+  const nextBytes = candidate.totalBytes ?? -1;
+  if (curBytes !== nextBytes) return nextBytes > curBytes ? candidate : existing;
+  return candidate;
+}
+
+export type TurnWindowBounds = {
+  length: number;
+  firstDefinedIdx: number;
+  lastDefinedIdx: number;
+  turns: Map<string, { first: number; last: number }>;
+};
+
+export function buildTurnWindowBounds(
+  orderedTurns: readonly (string | undefined)[],
+): TurnWindowBounds {
+  const turns = new Map<string, { first: number; last: number }>();
+  let firstDefinedIdx = -1;
+  let lastDefinedIdx = -1;
+  for (let i = 0; i < orderedTurns.length; i++) {
+    const t = orderedTurns[i];
+    if (t === undefined) continue;
+    if (firstDefinedIdx === -1) firstDefinedIdx = i;
+    lastDefinedIdx = i;
+    const existing = turns.get(t);
+    if (!existing) turns.set(t, { first: i, last: i });
+    else existing.last = i;
+  }
+  return { length: orderedTurns.length, firstDefinedIdx, lastDefinedIdx, turns };
+}
+
 export function isBotTurnReportsReady(options: {
   turn: string;
   olderScanComplete: boolean;
   windowBefore: unknown | null | undefined;
   windowAfter: unknown | null | undefined;
   knownHasTurn: boolean;
+  turnBounds?: TurnWindowBounds | null;
   knownOrderedTurns?: readonly (string | undefined)[] | null;
 }): boolean {
   if (options.olderScanComplete) return true;
   if (options.windowBefore === null && options.windowAfter === null) return true;
-  if (!options.knownHasTurn || !options.knownOrderedTurns) return false;
-  let firstIdx = -1;
-  let lastIdx = -1;
-  for (let i = 0; i < options.knownOrderedTurns.length; i++) {
-    if (options.knownOrderedTurns[i] === options.turn) {
-      if (firstIdx === -1) firstIdx = i;
-      lastIdx = i;
-    }
-  }
-  if (firstIdx === -1) return false;
-  let startCovered = options.windowBefore === null;
-  if (!startCovered) {
-    for (let i = 0; i < firstIdx; i++) {
-      const t = options.knownOrderedTurns[i];
-      if (t !== undefined && t !== options.turn) {
-        startCovered = true;
-        break;
-      }
-    }
-  }
+  if (!options.knownHasTurn) return false;
+  const bounds =
+    options.turnBounds ??
+    (options.knownOrderedTurns ? buildTurnWindowBounds(options.knownOrderedTurns) : null);
+  if (!bounds) return false;
+  const span = bounds.turns.get(options.turn);
+  if (!span) return false;
+  const startCovered =
+    options.windowBefore === null ||
+    (bounds.firstDefinedIdx !== -1 && bounds.firstDefinedIdx < span.first);
   if (!startCovered) return false;
-  let endCovered = options.windowAfter === null;
-  if (!endCovered) {
-    for (let i = lastIdx + 1; i < options.knownOrderedTurns.length; i++) {
-      const t = options.knownOrderedTurns[i];
-      if (t !== undefined && t !== options.turn) {
-        endCovered = true;
-        break;
-      }
-    }
-  }
-  return endCovered;
+  return (
+    options.windowAfter === null ||
+    (bounds.lastDefinedIdx !== -1 && bounds.lastDefinedIdx > span.last)
+  );
 }
 
 export type BotTurnFallbackPosition = {
@@ -708,6 +730,17 @@ export type BotTurnFallbackPosition = {
   through: number;
   field: 'body' | 'thinking';
 };
+
+export function preferBotTurnFallback(
+  current: BotTurnFallbackPosition | undefined,
+  candidate: BotTurnFallbackPosition,
+): BotTurnFallbackPosition {
+  if (!current) return candidate;
+  if (current.field !== candidate.field) {
+    return candidate.field === 'body' ? candidate : current;
+  }
+  return candidate.through > current.through ? candidate : current;
+}
 
 export type BotTurnJumpResolution =
   | { kind: 'loaded'; entryKey: string }
@@ -737,11 +770,9 @@ export function resolveBotTurnJumpTarget(options: {
         field: options.anchor.positionField ?? 'body',
       }
     : undefined;
-  const fallback: BotTurnFallbackPosition | undefined =
-    options.turnFallback &&
-    (anchorFallback === undefined ||
-      (anchorFallback.field !== 'body' && options.turnFallback.field === 'body'))
-      ? options.turnFallback
+  const fallback =
+    anchorFallback && options.turnFallback
+      ? preferBotTurnFallback(anchorFallback, options.turnFallback)
       : (anchorFallback ?? options.turnFallback);
   if (fallback) {
     return { kind: 'fallback', turnId, entryKey: options.anchor.entryKey, fallback };
@@ -877,12 +908,23 @@ export function extractArtifactAttachmentMentions(
   return mentions;
 }
 
-function compareAnchors(a: SessionAssetAnchor, b: SessionAssetAnchor): number {
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function compareAnchors(a: SessionAssetAnchor, b: SessionAssetAnchor): number {
   if (a.at !== b.at) return a.at - b.at;
+  const aHasHistoryOrder = a.historyOrder !== undefined ? 1 : 0;
+  const bHasHistoryOrder = b.historyOrder !== undefined ? 1 : 0;
+  if (aHasHistoryOrder !== bHasHistoryOrder) return aHasHistoryOrder - bHasHistoryOrder;
   if (a.historyOrder && b.historyOrder) {
     const ordered = compareHistoryOrder(a.historyOrder, b.historyOrder);
     if (ordered !== 0) return ordered;
   }
+  const entryCmp = compareStrings(a.entryKey, b.entryKey);
+  if (entryCmp !== 0) return entryCmp;
+  const sourceCmp = compareStrings(a.sourceKey, b.sourceKey);
+  if (sourceCmp !== 0) return sourceCmp;
   return a.order - b.order;
 }
 
