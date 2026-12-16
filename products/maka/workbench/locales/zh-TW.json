@@ -4577,6 +4577,7 @@
   "Ask about this file": "就這個檔案提問",
   "Discard the unsent question?": "捨棄尚未提交的問題嗎？",
   "Select cells again to use your unsent question.": "重新選取儲存格，繼續編輯未提交的問題。",
+  "Unsaved preview values": "未儲存的預覽值",
   "Preview values": "預覽值",
   "Some cells may be shortened.": "部分儲存格的預覽值可能已截短。",
   "Selection exceeds 4,000 bytes. Select fewer cells.": "引用超過 4,000 位元組，請縮小選取範圍。",

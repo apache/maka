@@ -17,8 +17,10 @@
  * under the License.
  */
 
+import { createHash } from 'crypto';
 import {
   type Bounds,
+  untracked,
   Clipboard,
   cleanup,
   computed,
@@ -114,7 +116,7 @@ import {
   type DocxFileView,
 } from './viewers/DocxDocumentView';
 import { isCsvFileName } from './viewers/csvParser';
-import { buildStageFileQuote, extractEditorSelection, workbookQuoteSource } from './stageFileQuote';
+import { buildStageFileQuote, extractEditorSelection, tableQuoteSource } from './stageFileQuote';
 import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
 import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
 import {
@@ -134,10 +136,12 @@ import {
   SpreadsheetView,
 } from './viewers/SpreadsheetView';
 import {
-  createWorkbookQuestion,
-  WorkbookQuestionGuard,
-  type WorkbookDelivery,
-} from './viewers/WorkbookAsk';
+  createTableQuestion,
+  TableQuestionGuard,
+  type TableDelivery,
+  type TableAskController,
+  type TableAsk,
+} from './viewers/TableAsk';
 import {
   isAttachmentFilePath,
   isExternalFilePath,
@@ -177,7 +181,7 @@ export type CurrentFileModel = FileActions & {
   target: WorkspaceFileTarget;
   readOnly: boolean;
   externalPath?: string;
-  workbookQuestion?: ReturnType<typeof createWorkbookQuestion>;
+  tableQuestion?: ReturnType<typeof createTableQuestion>;
   anchor(): WorkspaceFileAnchor | undefined;
   setAnchor(anchor?: WorkspaceFileAnchor): void;
   state(): FileState;
@@ -193,7 +197,7 @@ export type CurrentFileModel = FileActions & {
   activate(): void;
   suspend(): void;
   loadSpreadsheetPage?: (request: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>;
-  verifySpreadsheet(version: string): Promise<boolean>;
+  verifyTable(version: string): Promise<boolean>;
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
@@ -263,6 +267,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const nonWorkspace = !isWorkspacePath(target.path);
   const isDocx = isDocxFileName(target.title);
   const isSpreadsheet = isSpreadsheetFileName(target.title);
+  const isCsv = isCsvFileName(target.title);
   const isPdf = isPdfFileName(target.title);
   const isMedia = isMediaFileName(target.title);
   const readOnly = nonWorkspace || isDocx || isMedia;
@@ -306,45 +311,53 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       previous: captured(state()),
     });
   };
-  const verifySpreadsheet = async (version: string, retry = true): Promise<boolean> => {
-    const file = state();
-    if (
-      !alive ||
-      !active ||
-      stale() ||
-      file.kind !== 'spreadsheet' ||
-      file.preview.version !== version
-    )
-      return false;
-    const changes = watching?.changes;
-    const result = await host.query('agent', 'readFileRange', {
+  const probeVersion = (expectedVersion?: string) =>
+    host.query('agent', 'readFileRange', {
       sessionId: target.sessionId,
       path: target.path,
       offset: 0,
       limit: 1,
-      expectedVersion: version,
+      expectedVersion,
     });
-    if (!alive || !active || file !== state() || stale()) return false;
-    if (result.kind === 'ready' && result.version === version) {
+  const matchesCapture = (file: TextFile, rangeVersion: string) =>
+    file.version ===
+    'sha256:' +
+      createHash('sha256')
+        .update(rangeVersion + file.digest)
+        .digest('hex');
+  const verifyTable = async (version: string, retry = true): Promise<boolean> => {
+    const file = state();
+    if (!alive || !active || stale()) return false;
+    if (file.kind === 'text') {
+      if (file.version !== version || saving()) return false;
+    } else if (file.kind !== 'spreadsheet' || file.preview.version !== version) return false;
+    const diskText = file.kind === 'text' && !isAttachment;
+    const changes = watching?.changes;
+    const result = await probeVersion(diskText ? undefined : version);
+    if (!alive || !active || file !== state() || stale() || saving()) return false;
+    if (
+      result.kind === 'ready' &&
+      (diskText ? matchesCapture(file, result.version) : result.version === version)
+    ) {
       if (changes === watching?.changes) return true;
-      return retry && verifySpreadsheet(version, false);
+      return retry && verifyTable(version, false);
     }
     stale.set(true);
     return false;
   };
-  const checkWorkbookChange = async (watch: Watching) => {
+  const checkTableChange = async (watch: Watching) => {
     if (watch.checking) return;
     watch.checking = true;
     try {
       while (ownsWatch(watch) && !stale()) {
         const file = state();
-        if (file.kind !== 'spreadsheet') break;
+        if (file.kind !== 'spreadsheet' && file.kind !== 'text') break;
         const changes = watch.changes;
         try {
-          await verifySpreadsheet(file.preview.version, false);
+          await verifyTable(file.kind === 'text' ? file.version : file.preview.version, false);
         } catch (reason) {
           if (ownsWatch(watch) && state() === file)
-            console.warn('Could not verify workbook version', reason);
+            console.warn('Could not verify table version', reason);
         }
         if (changes === watch.changes) break;
       }
@@ -433,7 +446,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         buffer.set(null);
         stale.set(result.kind === 'changed');
         state.set(result);
-        if (watch && watch.changes !== changes) void checkWorkbookChange(watch);
+        if (watch && watch.changes !== changes) void checkTableChange(watch);
         return;
       }
       if (isMedia) {
@@ -523,6 +536,14 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         const result = await opened.readFile();
         await close(request);
         if (!ownsRead(request, watch)) return;
+        let changed = result.kind === 'changed';
+        if (externalPath && isCsv && result.kind === 'text') {
+          const probe = await probeVersion().catch((reason) => {
+            console.warn('Could not verify external CSV version', reason);
+          });
+          if (!ownsRead(request, watch)) return;
+          changed = probe?.kind !== 'ready' || !matchesCapture(result, probe.version);
+        }
         const previous = captured(state());
         const b = buffer();
         if (!dirty() && !saving()) {
@@ -537,8 +558,10 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         } else if (b && !saving() && (result.kind !== 'text' || result.version !== b.version)) {
           saveError.set(message('File changed on disk.'));
         }
-        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        const checkTable = isCsv && result.kind === 'text';
+        stale.set(changed || (!checkTable && !!watch && watch.changes !== changes));
         state.set(result);
+        if (checkTable && watch && watch.changes !== changes) void checkTableChange(watch);
       } finally {
         await close(request);
       }
@@ -596,7 +619,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
               read(watch);
             } else {
               watch.changes += 1;
-              if (isSpreadsheet) void checkWorkbookChange(watch);
+              if (isSpreadsheet || (isCsv && state().kind === 'text')) void checkTableChange(watch);
               else stale.set(true);
             }
           }
@@ -627,6 +650,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       );
       const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
       if (result.kind === 'conflict') {
+        if (isCsv) stale.set(true);
         saveError.set(message('File changed on disk.'));
         return false;
       }
@@ -641,7 +665,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const suspend = () => {
     if (!active) return;
     active = false;
-    model.workbookQuestion?.detach();
+    model.tableQuestion?.detach();
     if (alive) void model.save();
     stop();
     const previous = captured(state());
@@ -652,8 +676,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     target,
     readOnly,
     externalPath,
-    workbookQuestion: isSpreadsheet ? createWorkbookQuestion() : undefined,
-    verifySpreadsheet,
+    tableQuestion: isSpreadsheet || isCsv ? createTableQuestion() : undefined,
+    verifyTable,
     anchor,
     ...diskFileActions(host, platform.idiom, target.sessionId, target.path),
     loadSpreadsheetPage: isSpreadsheet
@@ -743,7 +767,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
 }
 
 export function CurrentFile(props: {
-  selectionAsk?: WorkbookDelivery;
+  selectionAsk?: TableDelivery;
   model: CurrentFileModel;
   openImageViewer: OpenImageViewer;
   navigation?: FileCodeNavigation;
@@ -751,7 +775,22 @@ export function CurrentFile(props: {
   onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
-  const question = model.workbookQuestion;
+  const question = model.tableQuestion;
+  const tableAsk: TableAsk | undefined = question && {
+    question,
+    delivery: props.selectionAsk,
+    get source() {
+      return tableQuoteSource(model.target, tr('Attachment'));
+    },
+    verify: model.verifyTable,
+    current: () => {
+      const state = model.state();
+      if (model.stale()) return false;
+      if (state.kind === 'spreadsheet') return true;
+      const buffer = model.buffer();
+      return state.kind === 'text' && (!buffer || buffer.version === state.version);
+    },
+  };
   const view = () => model.buffer()?.view ?? captured(model.state());
   const textCapture = computed(
     () => {
@@ -950,7 +989,7 @@ export function CurrentFile(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
-      {question ? <WorkbookQuestionGuard question={question} /> : undefined}
+      {question ? <TableQuestionGuard question={question} /> : undefined}
       <If when={nonTextTopBar()}>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
@@ -1082,6 +1121,7 @@ export function CurrentFile(props: {
                 copied={copied}
                 navigation={props.navigation}
                 canAsk={askEnabled}
+                tableAsk={tableAsk}
                 onAsk={props.onAsk}
               />
             );
@@ -1114,15 +1154,7 @@ export function CurrentFile(props: {
                 </If>
                 <CapturedFileStatus model={model} />
                 <SpreadsheetView
-                  ask={{
-                    question: question ?? createWorkbookQuestion(),
-                    delivery: props.selectionAsk,
-                    get source() {
-                      return workbookQuoteSource(model.target, tr('Attachment'));
-                    },
-                    verify: model.verifySpreadsheet,
-                    current: () => model.state().kind === 'spreadsheet' && !model.stale(),
-                  }}
+                  ask={tableAsk!}
                   initial={() => (value() as SpreadsheetReadyFile).preview}
                   loadPage={(request) =>
                     model.loadSpreadsheetPage
@@ -1318,6 +1350,7 @@ function AskFileAction(props: { fileLabel?: boolean; hasSelection: boolean; onPr
         ...controlStyle(),
         minHeight: 28,
         paddingHorizontal: 8,
+        paddingVertical: platform.idiom === 'terminal' ? controlStyle().paddingVertical : 4,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
@@ -1345,6 +1378,7 @@ function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean })
 }
 
 function SourceEditorView(props: {
+  tableAsk?: TableAsk;
   model: CurrentFileModel;
   view: () => Extract<FileView, { kind: 'text' }>;
   copyAction: () => (() => void) | undefined;
@@ -1356,12 +1390,17 @@ function SourceEditorView(props: {
   const model = props.model;
   const fileMenu = signal(false);
   const tabular = isCsvFileName(model.target.title);
+  const csvAsk = signal<TableAskController | null>(null);
   const tableView = signal(
     tabular &&
-      !model.target.rawSource &&
-      !model.anchor() &&
-      props.view().bytes <= AUTO_TABLE_CSV_BYTES,
+      (model.tableQuestion?.editing() ||
+        (!model.target.rawSource && !model.anchor() && props.view().bytes <= AUTO_TABLE_CSV_BYTES)),
   );
+  const leaveTable = (next: () => void) => {
+    const ask = csvAsk();
+    if (ask) ask.leave(next);
+    else next();
+  };
   const markdown = /\.(?:md|markdown|mdown|mkd)$/i.test(model.target.title);
   const formatted = signal(
     markdown &&
@@ -1473,8 +1512,8 @@ function SourceEditorView(props: {
     flashTimer = setTimeout(() => flashRange.set(null), 2200);
   };
 
-  let appliedAnchor: WorkspaceFileAnchor | undefined;
-  let pendingAnchor: WorkspaceFileAnchor | undefined = model.anchor();
+  let appliedAnchor = model.tableQuestion?.editing() ? model.anchor() : undefined;
+  let pendingAnchor: WorkspaceFileAnchor | undefined = appliedAnchor ? undefined : model.anchor();
 
   const consumePendingAnchor = () => {
     const anchor = pendingAnchor;
@@ -1494,9 +1533,13 @@ function SourceEditorView(props: {
     }
     if (currentAnchor === appliedAnchor) return;
     pendingAnchor = currentAnchor;
-    formatted.set(false);
-    tableView.set(false);
-    setTimeout(() => consumePendingAnchor(), 0);
+    untracked(() =>
+      leaveTable(() => {
+        formatted.set(false);
+        tableView.set(false);
+        setTimeout(() => consumePendingAnchor(), 0);
+      }),
+    );
   });
 
   const extractExcerpt = (startLine: number, endLine: number): string => {
@@ -1510,20 +1553,21 @@ function SourceEditorView(props: {
   };
 
   const showTableView = (next: boolean) => {
-    if (next) {
-      finding.set(false);
-    }
-    tableView.set(next);
+    if (!next) return leaveTable(() => tableView.set(false));
+    finding.set(false);
+    selections.set([]);
+    tableView.set(true);
   };
 
-  const openFind = async () => {
-    formatted.set(false);
-    tableView.set(false);
-    const raw = editorRef ? await editorRef.selectedText() : '';
-    const selected = raw.trim();
-    if (selected && !selected.includes('\n')) findQuery.set(selected);
-    finding.set(true);
-  };
+  const openFind = () =>
+    leaveTable(async () => {
+      formatted.set(false);
+      tableView.set(false);
+      const raw = editorRef ? await editorRef.selectedText() : '';
+      const selected = raw.trim();
+      if (selected && !selected.includes('\n')) findQuery.set(selected);
+      finding.set(true);
+    });
 
   const closeFind = () => {
     finding.set(false);
@@ -1599,6 +1643,28 @@ function SourceEditorView(props: {
     readError() ||
     (model.stale() ? tr('The workspace may have changed. Refresh for current contents.') : '');
 
+  const fileAsk = () => (
+    <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
+      <AskFileAction
+        fileLabel={tabular && activeSelection() === null}
+        hasSelection={activeSelection() !== null}
+        onPress={() => {
+          if (!props.onAsk) return;
+          props.onAsk(
+            buildStageFileQuote({
+              fileRef: model.externalPath ?? model.target.title,
+              title: model.target.title,
+              isAttachment: isAttachmentFilePath(model.target.path),
+              selection: activeSelection(),
+              fileLabel: tr('File'),
+              attachmentLabel: tr('Attachment'),
+            }),
+          );
+        }}
+      />
+    </If>
+  );
+
   return (
     <View
       ref={(node) => {
@@ -1609,43 +1675,38 @@ function SourceEditorView(props: {
       style={{ flex: 1, minHeight: 0, gap: 6 }}
     >
       <View
-        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
+        style={{
+          flexDirection: 'row',
+          flexWrap: tabular ? 'wrap' : 'nowrap',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          gap: 4,
+        }}
       >
-        <ExternalPathLabel path={model.externalPath} />
         <If when={tabular}>
-          <ViewSegmentGroup>
-            <ViewSegment
-              label={tr('Table')}
-              selected={tableView()}
-              onPress={() => showTableView(true)}
-            />
-            <ViewSegment
-              label={tr('fileViewer.source')}
-              selected={!tableView()}
-              onPress={() => showTableView(false)}
-            />
-          </ViewSegmentGroup>
+          <View style={{ flexGrow: model.externalPath ? 0 : 1, flexDirection: 'row' }}>
+            <ViewSegmentGroup>
+              <ViewSegment
+                label={tr('Table')}
+                selected={tableView()}
+                onPress={() => showTableView(true)}
+              />
+              <ViewSegment
+                label={tr('fileViewer.source')}
+                selected={!tableView()}
+                onPress={() => showTableView(false)}
+              />
+            </ViewSegmentGroup>
+          </View>
         </If>
-        <If when={tabular && !model.externalPath}>
-          <View style={{ flex: 1, minWidth: 0 }} />
-        </If>
-        <If when={Boolean(props.onAsk && (props.canAsk ? props.canAsk() : true))}>
-          <AskFileAction
-            hasSelection={activeSelection() !== null}
-            onPress={() => {
-              if (!props.onAsk) return;
-              props.onAsk(
-                buildStageFileQuote({
-                  fileRef: model.externalPath ?? model.target.title,
-                  title: model.target.title,
-                  isAttachment: isAttachmentFilePath(model.target.path),
-                  selection: activeSelection(),
-                  fileLabel: tr('File'),
-                  attachmentLabel: tr('Attachment'),
-                }),
-              );
-            }}
-          />
+        <ExternalPathLabel path={model.externalPath} />
+        <If when={csvAsk()} else={fileAsk()}>
+          {(ask) => (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              {ask().toolbar()}
+              {fileAsk()}
+            </View>
+          )}
         </If>
         <If when={model.state().kind === 'text'}>
           <RevealFile model={model} />
@@ -1963,9 +2024,15 @@ function SourceEditorView(props: {
       </Each>
       <If when={tableView()}>
         <CsvTableView
-          fileName={model.target.title}
+          model={model}
           view={props.view}
-          editedText={() => model.buffer()?.text ?? null}
+          ask={props.tableAsk!}
+          register={(ask) => {
+            csvAsk.set(ask);
+            return () => {
+              if (csvAsk() === ask) csvAsk.set(null);
+            };
+          }}
           onOpenSource={() => showTableView(false)}
         />
       </If>

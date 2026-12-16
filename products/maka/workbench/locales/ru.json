@@ -4577,6 +4577,7 @@
   "Ask about this file": "Спросить об этом файле",
   "Discard the unsent question?": "Удалить неотправленный вопрос?",
   "Select cells again to use your unsent question.": "Снова выделите ячейки, чтобы продолжить работу над вопросом.",
+  "Unsaved preview values": "Несохранённые значения предпросмотра",
   "Preview values": "Значения из предпросмотра",
   "Some cells may be shortened.": "Содержимое некоторых ячеек могло быть сокращено.",
   "Selection exceeds 4,000 bytes. Select fewer cells.": "Выделено больше 4000 байт. Выберите меньше ячеек.",

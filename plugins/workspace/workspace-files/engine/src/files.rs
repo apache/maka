@@ -371,21 +371,8 @@ impl Directory {
         }
 
         let digest = content_digest(&bytes);
-        let std_time = |value: Option<std::time::SystemTime>| {
-            value
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| (d.as_secs(), d.subsec_nanos()))
-        };
-        let version = content_digest(
-            &serde_json::to_vec(&(
-                target_path.to_string_lossy(),
-                before.len(),
-                std_time(before.created().ok()),
-                std_time(before.modified().ok()),
-                &digest,
-            ))
-            .map_err(io::Error::other)?,
-        );
+        let range_version = capture::external_file_version(&target_path, &before)?;
+        let version = preview::captured_version(&range_version, &digest);
         if expected_version.is_some_and(|expected| expected != version) {
             return Ok(FileCapture::Changed);
         }

@@ -17,12 +17,14 @@
  * under the License.
  */
 
+import { createHash } from 'crypto';
 import type { CapturedFile } from 'maka/host';
-import { mount, signal, Text, View } from 'nsh';
+import { cleanup, mount, signal, Text, View } from 'nsh';
 import { formatMessage } from '../../../../../packages/plugin-sdk/src/index.js';
-import { createCurrentFile, CurrentFile, type CurrentFileModel } from '../../app/CurrentFile';
+import { createCurrentFile, CurrentFile } from '../../app/CurrentFile';
 import type { Host } from '../../app/host';
 import { registerWorkbenchLocaleRuntime } from '../../app/locale';
+import { createResources } from '../../app/stage/resources';
 import { createStringLineSource } from '../../app/viewers/csvParser';
 import type { WorkspaceFileAnchor } from '../../app/workspaceFileState';
 import en from '../../locales/en.json' with { type: 'json' };
@@ -79,21 +81,23 @@ function makeCsvModel(
     rawSource?: boolean;
     bytesOverride?: number;
     captured?: CapturedFile;
+    external?: 'available' | 'probeFailed' | 'swapped';
   },
 ) {
-  const version = signal(1);
-  const initialRows = opts?.captured ?? makeCapturedFile(initialText);
-  const initialBytes = opts?.bytesOverride ?? initialText.length;
-  const state = signal<ReturnType<CurrentFileModel['state']>>({
-    kind: 'text',
-    bytes: initialBytes,
-    rows: initialRows,
-    digest: 'sha256:v1',
-    version: '1',
-  });
+  let version = 1;
+  let notify: ((event: { kind: 'changed' } | null) => void) | undefined;
+  let release: (() => void) | undefined;
+  const checks = signal(0);
+  const digest = (data: string) => 'sha256:' + createHash('sha256').update(data).digest('hex');
+  const range = () => digest('range-' + version);
+  const content = () => digest('content-' + version);
+  const fileVersion = () =>
+    digest((opts?.external === 'swapped' ? digest('other') : range()) + content());
+  let rows = opts?.captured ?? makeCapturedFile(initialText);
+  let bytes = opts?.bytesOverride ?? initialText.length;
   const target = {
     sessionId: 'session-csv',
-    path: { bytesBase64: 'c2FsZXMuY3N2' },
+    path: opts?.external ? { absolute: '/tmp/private/' + title } : { bytesBase64: 'c2FsZXMuY3N2' },
     parent: null,
     title,
     anchor: opts?.anchor,
@@ -101,36 +105,100 @@ function makeCsvModel(
   };
   const host = {
     localFolderPicker: false,
+    session: (sessionId: string) => ({ sessionId, pendingTerminals: async () => [] }),
+    async subscribe() {
+      let ready = false;
+      return {
+        async next() {
+          if (ready)
+            return new Promise((resolve) => {
+              notify = resolve;
+            });
+          ready = true;
+          return { kind: 'ready' };
+        },
+        async close() {
+          notify?.(null);
+        },
+      };
+    },
+    async query(_service: string, method: string, input: { expectedVersion?: string }) {
+      if (method !== 'readFileRange') throw new Error(method);
+      if (opts?.external === 'probeFailed') throw new Error('Range unavailable');
+      checks.set(checks() + 1);
+      const current = range();
+      return !input.expectedVersion || input.expectedVersion === current
+        ? { kind: 'ready', version: current }
+        : { kind: 'version_mismatch', currentVersion: current };
+    },
+    async saveFile(input: { expectedVersion: string }, text: string) {
+      if (title === 'closing.csv')
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      const conflict = input.expectedVersion !== fileVersion();
+      if (!conflict) {
+        version += 1;
+        rows = makeCapturedFile(text);
+        bytes = text.length;
+      }
+      const value = conflict ? { kind: 'conflict' } : { kind: 'saved', version: fileVersion() };
+      const outcome = { kind: 'returned', result: { kind: 'success', value } };
+      return { reply: { receipt: { kind: 'recorded', outcome } } };
+    },
+    async readFile() {
+      return {
+        async readFile() {
+          return {
+            kind: 'text',
+            bytes,
+            rows,
+            digest: content(),
+            version: fileVersion(),
+          };
+        },
+        async close() {},
+      };
+    },
   } as unknown as Host;
-  const base = createCurrentFile(host, target);
-  const model: CurrentFileModel = {
-    ...base,
-    state,
-  };
+  const model = createCurrentFile(host, target);
   const reload = (nextText: string) => {
-    const nextVersion = version() + 1;
-    version.set(nextVersion);
-    state.set({
-      kind: 'text',
-      bytes: nextText.length,
-      rows: makeCapturedFile(nextText),
-      digest: `sha256:v${nextVersion}`,
-      version: String(nextVersion),
-    });
+    version += 1;
+    rows = makeCapturedFile(nextText);
+    bytes = nextText.length;
+    model.refresh();
   };
-  return { model, reload };
+  return {
+    model,
+    host,
+    target,
+    checks,
+    hint: () => notify?.({ kind: 'changed' }),
+    finish: () => release?.(),
+    reload,
+    replace: () => {
+      version += 1;
+    },
+  };
 }
 
 const wideHeader = Array.from({ length: 205 }, (_, i) => `C${i + 1}`).join(',');
 const wideRow = Array.from({ length: 205 }, (_, i) => String(i + 1)).join(',');
 
 mount(() => {
-  const scenario = signal<'csv' | 'anchored' | 'raw' | 'empty' | 'wide' | 'oversize' | 'paged'>(
-    'csv',
-  );
+  const receipt = signal('idle');
   let reloadCount = 0;
 
   const csvFixture = makeCsvModel('sales.csv', 'Region,Revenue\nAPAC,1250\nEU,980\n');
+  const closing = makeCsvModel('closing.csv', 'Region,Revenue\nAPAC,1250\n');
+  const stage = createResources(closing.host, {
+    sessions: () => [closing.target.sessionId],
+    blocked: () => false,
+    directory: () => '/tmp',
+    report: (reason) => {
+      throw reason;
+    },
+  });
   const anchoredFixture = makeCsvModel('anchored.csv', 'Region,Revenue\nAPAC,1250\nEU,980\n', {
     anchor: { line: 1 },
   });
@@ -148,9 +216,46 @@ mount(() => {
     bytesOverride: pagedData.bytes,
   });
 
+  const tsvFixture = makeCsvModel(
+    'amounts.tsv',
+    'Name\tAmount\tAmount\n"two\nlines"\t001\t002\nshort\t003\n',
+  );
+  const fixtures = {
+    csv: csvFixture,
+    external: makeCsvModel('external.csv', 'Key,Value\nItem,10\n', { external: 'available' }),
+    swapped: makeCsvModel('swapped.csv', 'Key,Value\nOther,10\n', { external: 'swapped' }),
+    unverified: makeCsvModel('external.csv', 'Key,Value\nPreview,20\n', {
+      external: 'probeFailed',
+    }),
+    anchored: anchoredFixture,
+    raw: rawFixture,
+    empty: emptyFixture,
+    wide: wideFixture,
+    oversize: oversizeFixture,
+    paged: pagedFixture,
+    tsv: tsvFixture,
+  };
+  const scenario = signal<keyof typeof fixtures>('csv');
+
   return (
     <View style={{ flex: 1, padding: 8, gap: 6 }}>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+        <View role="button" accessibilityLabel="Sibling" onPress={csvFixture.hint}>
+          <Text>Sibling {csvFixture.checks()}</Text>
+        </View>
+        <View role="button" accessibilityLabel="Replace CSV" onPress={csvFixture.replace}>
+          <Text>Replace CSV</Text>
+        </View>
+        <View role="button" accessibilityLabel="Swap" onPress={() => scenario.set('swapped')}>
+          <Text>Swap</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Open closing"
+          onPress={() => stage.openFileRaw(closing.target)}
+        >
+          <Text>Open closing</Text>
+        </View>
         <View
           role="button"
           accessibilityLabel="Reload CSV"
@@ -199,29 +304,97 @@ mount(() => {
         >
           <Text>Open Paged CSV</Text>
         </View>
+        <View
+          role="button"
+          accessibilityLabel="Open external"
+          onPress={() => scenario.set('external')}
+        >
+          <Text>Open external</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Replace external"
+          onPress={fixtures.external.replace}
+        >
+          <Text>Replace external</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Open unverified"
+          onPress={() => scenario.set('unverified')}
+        >
+          <Text>Open unverified</Text>
+        </View>
+        <View role="button" accessibilityLabel="Open TSV" onPress={() => scenario.set('tsv')}>
+          <Text>Open TSV</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Edit CSV"
+          onPress={() => csvFixture.model.edit('Region,Revenue\nUnsaved,0007\nEU,980\n')}
+        >
+          <Text>Edit CSV</Text>
+        </View>
       </View>
-
-      <If when={scenario() === 'csv'}>
-        <CurrentFile model={csvFixture.model} openImageViewer={() => {}} />
-      </If>
-      <If when={scenario() === 'anchored'}>
-        <CurrentFile model={anchoredFixture.model} openImageViewer={() => {}} />
-      </If>
-      <If when={scenario() === 'raw'}>
-        <CurrentFile model={rawFixture.model} openImageViewer={() => {}} />
-      </If>
-      <If when={scenario() === 'empty'}>
-        <CurrentFile model={emptyFixture.model} openImageViewer={() => {}} />
-      </If>
-      <If when={scenario() === 'wide'}>
-        <CurrentFile model={wideFixture.model} openImageViewer={() => {}} />
-      </If>
-      <If when={scenario() === 'oversize'}>
-        <CurrentFile model={oversizeFixture.model} openImageViewer={() => {}} />
-      </If>
-      <If when={scenario() === 'paged'}>
-        <CurrentFile model={pagedFixture.model} openImageViewer={() => {}} />
-      </If>
+      <Text>{receipt()}</Text>
+      <Each of={stage.shown() ? [] : [scenario()]} key={(name) => name}>
+        {(name) => {
+          const model = fixtures[name()].model;
+          model.activate();
+          cleanup(model.dispose);
+          return (
+            <CurrentFile
+              model={model}
+              openImageViewer={() => {}}
+              onAsk={(quote) => {
+                receipt.set([quote.label, quote.text].join(' / '));
+                return true;
+              }}
+              selectionAsk={{
+                mode: () => 'send',
+                deliver(quote, text, mode) {
+                  receipt.set([mode, text, ...quote.text.split('\n')].join(' / '));
+                  return true;
+                },
+              }}
+            />
+          );
+        }}
+      </Each>
+      <Each of={stage.tabs()} key={(tab) => tab.instance}>
+        {(entry) => {
+          const tab = entry();
+          if (tab.kind !== 'file') return null;
+          return (
+            <View style={{ flex: 1 }}>
+              <View
+                role="button"
+                accessibilityLabel="Modify"
+                onPress={() => tab.model.edit('Region,Revenue\nEdited,10\n')}
+              >
+                <Text>Modify</Text>
+              </View>
+              <View
+                role="button"
+                accessibilityLabel="Close"
+                onPress={() => void stage.closeTab(tab)}
+              >
+                <Text>Close</Text>
+              </View>
+              <If when={tab.model.saving()}>
+                <View role="button" accessibilityLabel="Finish" onPress={closing.finish}>
+                  <Text>Finish</Text>
+                </View>
+              </If>
+              <CurrentFile
+                model={tab.model}
+                openImageViewer={() => {}}
+                selectionAsk={{ mode: () => 'send', deliver: () => true }}
+              />
+            </View>
+          );
+        }}
+      </Each>
     </View>
   );
 });

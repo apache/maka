@@ -304,7 +304,7 @@ function App() {
       >
         <Text>{`state:${summary()}`}</Text>
         <Text>{`handoff:${handoffSummary()}`}</Text>
-        <If when={activeFileModel()?.workbookQuestion}>
+        <If when={activeFileModel()?.tableQuestion}>
           <Button
             onPress={async () => {
               let latest = false;

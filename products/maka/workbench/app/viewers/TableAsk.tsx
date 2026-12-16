@@ -37,7 +37,7 @@ import { tr } from '../locale';
 import { reportClipboardError, writeClipboardText } from '../MessageCopy';
 import { hasOpenModalSurface } from '../ModalDialog';
 import { SettingsConfirm } from '../SettingsPage';
-import { buildWorkbookQuote, workbookRange, type WorkbookRange } from '../stageFileQuote';
+import { buildTableQuote, workbookRange, type TableRange } from '../stageFileQuote';
 import { errorText, renderText } from '../text';
 import {
   ActionButton,
@@ -49,15 +49,16 @@ import {
   radius,
   textTooltip,
 } from '../ui';
+import type { CsvPage } from './CsvTableView';
 import type { SpreadsheetPreviewReady } from './SpreadsheetView';
 
-export type WorkbookDelivery = {
+export type TableDelivery = {
   mode(): SelectionAskMode;
   deliver(quote: QuoteRef, text: string, action: 'insert' | 'send'): boolean;
   viewChat?: () => void;
 };
 
-export function createWorkbookQuestion() {
+export function createTableQuestion() {
   const text = signal('');
   const pending = signal<{ discard(): void } | null>(null);
   const snapshot = signal<Snapshot | null>(null);
@@ -96,13 +97,9 @@ export function createWorkbookQuestion() {
     },
   };
 }
-type WorkbookQuestion = ReturnType<typeof createWorkbookQuestion>;
+type TableQuestion = ReturnType<typeof createTableQuestion>;
 
-export function workbookLeaveDialog(
-  title: string,
-  text: string,
-  finish: (discard: boolean) => void,
-) {
+export function tableLeaveDialog(title: string, text: string, finish: (discard: boolean) => void) {
   return (
     <SettingsConfirm
       title={tr('Discard the unsent question?')}
@@ -117,7 +114,7 @@ export function workbookLeaveDialog(
   );
 }
 
-export function WorkbookQuestionGuard(props: { question: WorkbookQuestion }) {
+export function TableQuestionGuard(props: { question: TableQuestion }) {
   const q = props.question;
   const discard = () => {
     const next = q.pending();
@@ -161,30 +158,36 @@ export function WorkbookQuestionGuard(props: { question: WorkbookQuestion }) {
   );
 }
 
-export type WorkbookAsk = {
-  delivery?: WorkbookDelivery;
+export type TableAsk = {
+  delivery?: TableDelivery;
   source: string;
   verify(version: string): Promise<boolean>;
-  question: WorkbookQuestion;
+  question: TableQuestion;
   current(): boolean;
 };
 
 type Point = { x: number; y: number };
+type TablePage = SpreadsheetPreviewReady | CsvPage;
+
 type Snapshot = {
-  range: WorkbookRange;
+  range: TableRange;
   quote: QuoteRef;
   truncated: boolean;
-  page: SpreadsheetPreviewReady;
+  page: TablePage;
 };
 
-export function createWorkbookAsk(options: {
-  ask: WorkbookAsk;
+export type TableAskController = ReturnType<typeof createTableAsk>;
+
+type Workbook = {
   active(): SpreadsheetPreviewReady;
   pages(): Iterable<SpreadsheetPreviewReady>;
   loading(): boolean;
   failed(): boolean;
-}) {
-  const { ask, active } = options;
+};
+
+export function createTableAsk(ask: TableAsk, source: Workbook | { csv(): CsvPage }) {
+  const workbook = 'csv' in source ? null : source;
+  const active = 'csv' in source ? source.csv : source.active;
   const q = ask.question;
   const tableSelection = signal<DataTableSelection | null>(null);
   const order = signal<number[] | null>(null);
@@ -199,8 +202,8 @@ export function createWorkbookAsk(options: {
   const mode = () => ask.delivery?.mode() ?? 'unavailable';
   const canOpen = () =>
     ask.current() &&
-    !options.failed() &&
-    !options.loading() &&
+    !workbook?.failed() &&
+    !workbook?.loading() &&
     !snapshot() &&
     mode() !== 'unavailable';
   let table: DataTableRef | undefined;
@@ -209,10 +212,14 @@ export function createWorkbookAsk(options: {
   const normalize = (s: DataTableSelection | null) =>
     s ? workbookRange(s, active().headers, order()) : null;
   const range = computed(() => normalize(tableSelection()));
+  const dock = () => {
+    if (pointer?.release) pointer = undefined;
+    point.set(null);
+  };
   const resetSelection = () => {
     table?.select(null);
     tableSelection.set(null);
-    point.set(null);
+    dock();
     error.set('');
   };
   const close = () => {
@@ -229,14 +236,21 @@ export function createWorkbookAsk(options: {
     q.generation();
     resetSelection();
   });
-  const matches = (s: Snapshot) =>
-    s.page.activeSheet === active().activeSheet && s.page.version === active().version;
+  const matches = (s: Snapshot) => {
+    const page = active();
+    return 'parsed' in page
+      ? page === s.page
+      : 'activeSheet' in s.page &&
+          s.page.activeSheet === page.activeSheet &&
+          s.page.version === page.version;
+  };
   effect(() => {
     const s = snapshot();
     if (!ask.current() || (s && !matches(s))) {
+      q.verification.set(null);
       close();
       resetSelection();
-    } else if (!s && options.failed()) resetSelection();
+    } else if (!s && workbook?.failed()) resetSelection();
   });
   const classes = computed(() => {
     const cells: { row: number; column: number; class: string }[] = [];
@@ -253,22 +267,27 @@ export function createWorkbookAsk(options: {
     if (!mounted || !canOpen() || !table || !range()) return;
     const grid = table;
     const selected = tableSelection();
+    const page = active();
     const selection = await grid.selection();
-    if (!mounted || table !== grid || selected !== tableSelection() || !canOpen()) return;
+    if (
+      !mounted ||
+      table !== grid ||
+      selected !== tableSelection() ||
+      !canOpen() ||
+      page !== active()
+    )
+      return;
     const cells = normalize(selection);
     if (!cells || cells.address !== range()?.address) {
       resetSelection();
       return;
     }
-    const page = active();
-    const result = buildWorkbookQuote(
-      cells,
-      page,
-      options.pages(),
-      ask.source,
-      tr('Preview values'),
-      tr('Some cells may be shortened.'),
-    );
+    const warning = tr('Some cells may be shortened.');
+    const preview =
+      'parsed' in page && page.dirty ? tr('Unsaved preview values') : tr('Preview values');
+    const data =
+      'csv' in source ? source.csv().parsed : { active: source.active(), cached: source.pages() };
+    const result = buildTableQuote(cells, data, ask.source, preview, warning);
     if (result.kind !== 'ready') {
       error.set(
         result.kind === 'tooLarge'
@@ -310,7 +329,7 @@ export function createWorkbookAsk(options: {
     q.verification.set(verification);
     let verified;
     try {
-      verified = await ask.verify(s.page.version);
+      verified = await ask.verify('parsed' in s.page ? s.page.input.version : s.page.version);
       if (q.verification() !== verification) return;
     } catch (reason) {
       if (current() && q.verification() === verification)
@@ -339,7 +358,7 @@ export function createWorkbookAsk(options: {
   };
   const label = () =>
     tr('Ask about {source}', {
-      source: [ask.source, active().activeSheet, range()?.address].join(' · '),
+      source: [ask.source, ...pageLabels(active()), range()?.address].join(' · '),
     });
   const shortAddress = () => {
     const a = range()?.address ?? '';
@@ -353,6 +372,7 @@ export function createWorkbookAsk(options: {
       order.set(null);
       tableSelection.set(null);
       point.set(null);
+      error.set('');
     },
     select(s: DataTableSelection | null) {
       if (pointer && s?.row != null && s.column != null) pointer.selected = true;
@@ -394,11 +414,9 @@ export function createWorkbookAsk(options: {
       if (w === width() && h === height()) return;
       width.set(w);
       height.set(h);
-      point.set(null);
+      dock();
     },
-    dock() {
-      point.set(null);
-    },
+    dock,
     leave(next: () => void) {
       q.leave(() => {
         if (!mounted) return;
@@ -460,7 +478,7 @@ export function createWorkbookAsk(options: {
             }}
           >
             <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
-              <WorkbookEditor
+              <TableEditor
                 snapshot={snapshot()!}
                 question={q}
                 source={ask.source}
@@ -478,10 +496,15 @@ export function createWorkbookAsk(options: {
   };
 }
 
-function WorkbookEditor(props: {
+function pageLabels(page: TablePage) {
+  if ('activeSheet' in page) return [page.activeSheet];
+  return page.dirty ? [tr('Unsaved preview values')] : [];
+}
+
+function TableEditor(props: {
   snapshot: Snapshot;
   source: string;
-  question: WorkbookQuestion;
+  question: TableQuestion;
   mode: () => SelectionAskMode;
   checking(): boolean;
   error: () => string;
@@ -527,7 +550,7 @@ function WorkbookEditor(props: {
             textOverflow: 'ellipsis',
           }}
         >
-          {[tr('Quoted'), s.range.address, s.page.activeSheet, props.source].join(' · ')}
+          {[tr('Quoted'), s.range.address, ...pageLabels(s.page), props.source].join(' · ')}
         </Text>
         <ActionButton
           tone="quiet"
