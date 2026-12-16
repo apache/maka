@@ -203,6 +203,7 @@ export function createChatSelection(
       if (!result) return;
       const { succeeded, unchanged, failed, errors, remaining } = result;
       selected.set(remaining);
+      if (!failed.size && !unchanged) return;
       const title = tr('Completed: {done} of {total}', {
         done: formatCount(succeeded),
         total: formatCount(snapshot.size),
@@ -286,11 +287,13 @@ function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
         style={{ flex: 1, minHeight: 0 }}
         contentStyle={{ paddingBottom: layout.bottomPadding() }}
       >
-        <GroupFooter
-          text={tr('This changes the workspace for the selected chats ({count}).', {
-            count: formatCount(props.selection.count()),
-          })}
-        />
+        <If when={!error() && !!projects()?.length && props.selection.count() > 0}>
+          <GroupFooter
+            text={tr('This changes {count} chats’ workspace.', {
+              count: formatCount(props.selection.count()),
+            })}
+          />
+        </If>
         <If when={error()}>
           <BannerNotice tone="warning" title={error()} />
         </If>

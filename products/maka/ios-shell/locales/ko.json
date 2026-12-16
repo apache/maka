@@ -956,10 +956,9 @@
   "Some chats changed or are unavailable. Review your selection.": "일부 대화가 변경되었거나 사용할 수 없습니다. 선택 항목을 확인하세요.",
   "Select only top-level chats on one computer. Rooms can’t be moved.": "같은 컴퓨터의 최상위 대화만 선택하세요. 룸은 이동할 수 없습니다.",
   "Completed: {done} of {total}": "{total}개 중 {done}개 완료",
-  "This changes the workspace for the selected chats ({count}).": "선택한 대화 {count}개의 워크스페이스가 변경됩니다.",
+  "This changes {count} chats’ workspace.": "선택한 대화 {count}개의 워크스페이스가 변경됩니다.",
   "No available projects": "사용 가능한 프로젝트 없음",
   "Maka Bot can’t be edited in bulk.": "Maka Bot은 일괄 편집할 수 없습니다.",
-  "Only the group changes. The workspace stays the same.": "그룹만 변경되며 워크스페이스는 그대로 유지됩니다.",
   "Already in this project: {count}": "이미 이 프로젝트에 있는 대화: {count}개",
   "The project directory is unavailable.": "프로젝트 디렉터리를 사용할 수 없습니다."
 }

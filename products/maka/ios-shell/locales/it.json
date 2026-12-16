@@ -956,10 +956,9 @@
   "Some chats changed or are unavailable. Review your selection.": "Alcune chat sono cambiate o non sono disponibili. Controlla la selezione.",
   "Select only top-level chats on one computer. Rooms can’t be moved.": "Seleziona solo le chat principali di un unico computer. Non puoi spostare le stanze.",
   "Completed: {done} of {total}": "Completate: {done} di {total}",
-  "This changes the workspace for the selected chats ({count}).": "Verrà modificata l’area di lavoro delle chat selezionate ({count}).",
+  "This changes {count} chats’ workspace.": "Verrà modificata l’area di lavoro delle chat selezionate ({count}).",
   "No available projects": "Nessun progetto disponibile",
   "Maka Bot can’t be edited in bulk.": "Non puoi modificare Maka Bot in blocco.",
-  "Only the group changes. The workspace stays the same.": "Cambia solo il gruppo. L’area di lavoro resta la stessa.",
   "Already in this project: {count}": "Già in questo progetto: {count}",
   "The project directory is unavailable.": "La cartella del progetto non è disponibile."
 }

@@ -198,7 +198,6 @@ export function MoveToGroupSheet(props: {
             </If>
           </View>
         }
-        footer={<GroupFooter text={tr('Only the group changes. The workspace stays the same.')} />}
       >
         {(group, index) => (
           <View

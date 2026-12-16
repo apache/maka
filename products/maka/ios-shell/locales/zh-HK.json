@@ -138,7 +138,6 @@
   "Turn speech into editable message text on this device.": "在此裝置上將語音轉換成可編輯的訊息文字。",
   "Move to Project": "移至項目",
   "No available projects": "沒有可用的項目",
-  "Only the group changes. The workspace stays the same.": "只會變更分組，工作區維持不變。",
   "Already in this project: {count}": "已在此項目中：{count} 項",
   "The project directory is unavailable.": "項目目錄無法使用。"
 }
