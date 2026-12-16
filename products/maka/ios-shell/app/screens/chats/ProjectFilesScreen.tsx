@@ -30,7 +30,7 @@ import {
   parseUnifiedDiffFiles,
   type ParsedDiffFile,
 } from '../../state/chat';
-import { hostById, showToast } from '../../state/hostPool';
+import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { listHostFiles, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -289,34 +289,18 @@ export function ProjectFilesScreen(props: {
             <If
               when={diffFiles().length > 0}
               else={
-                <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
-                  <EmptyState
-                    icon="diff"
-                    tint="muted"
-                    title={diffLoading() ? tr('Loading changes…') : tr('No uncommitted changes')}
-                    subtitle={
-                      diffLoading()
-                        ? tr('Reading git workspace diff from {name}.', {
-                            name: hostById(rootId)?.hostName ?? props.item.hostName,
-                          })
-                        : tr(
-                            'Modified, added, or deleted files in this workspace will appear here.',
-                          )
-                    }
-                  />
-                </View>
+                <If when={!diffError() && !diffTruncated()}>
+                  <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                    <EmptyState
+                      icon="diff"
+                      tint="muted"
+                      title={diffLoading() ? tr('Loading changes…') : tr('No uncommitted changes')}
+                    />
+                  </View>
+                </If>
               }
             >
-              <InsetGroup
-                header={tr('Modified files')}
-                footer={
-                  canQuote
-                    ? tr(
-                        'Tap any file to inspect its single-column diff and quote lines into chat.',
-                      )
-                    : undefined
-                }
-              >
+              <InsetGroup header={tr('Modified files')}>
                 <Each of={diffFiles()} key={(f) => f.path}>
                   {(file, index) => {
                     const b = () => statusBadgeProps(file().status);
@@ -416,16 +400,20 @@ export function ProjectFilesScreen(props: {
             <If
               when={dirEntries().length > 0}
               else={
-                <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
-                  <EmptyState
-                    icon="folder"
-                    tint="muted"
-                    title={dirLoading() ? tr('Loading files…') : tr('Folder is empty')}
-                    subtitle={
-                      currentDir() || rootPath || tr('No workspace path configured for this chat.')
-                    }
-                  />
-                </View>
+                <If when={!dirError()}>
+                  <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
+                    <EmptyState
+                      icon="folder"
+                      tint="muted"
+                      title={dirLoading() ? tr('Loading files…') : tr('Folder is empty')}
+                      subtitle={
+                        currentDir()
+                          ? currentDirName()
+                          : rootPath || tr('No workspace path configured for this chat.')
+                      }
+                    />
+                  </View>
+                </If>
               }
             >
               <InsetGroup
@@ -435,7 +423,7 @@ export function ProjectFilesScreen(props: {
                     ? undefined
                     : limitReached()
                       ? tr('Quote limit reached ({count})', { count: quoteLimit })
-                      : tr('Tap a folder to browse or tap a file to quote it into chat.')
+                      : tr('Tap a file to quote it in chat.')
                 }
               >
                 <Each of={dirEntries()} key={(e) => e.path}>

@@ -29,6 +29,7 @@ import {
   loadMoreSessions,
   loadingMoreSessions,
   scopedCatalogPartial,
+  scopedSessionLoad,
   showingArchivedSessions,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -84,6 +85,7 @@ export function ProjectFilter(props: { projects: Projects }) {
   const projects = props.projects;
   const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
   const partial = computed(() => scopedCatalogPartial() || hasMoreSessions());
+  const loading = () => loadingMoreSessions() || scopedSessionLoad().loading;
   const layout = sheetInsets();
   const close = () => projects.open.set(false);
   return (
@@ -164,7 +166,7 @@ export function ProjectFilter(props: { projects: Projects }) {
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{ paddingBottom: layout.bottomPadding() }}
         >
-          <InsetGroup elevated footer={partial() ? tr('Showing partial results') : undefined}>
+          <InsetGroup elevated>
             <GroupRow
               title={tr('All projects')}
               selected={!projects.selectionKey()}
@@ -208,11 +210,16 @@ export function ProjectFilter(props: { projects: Projects }) {
               )}
             </Each>
           </InsetGroup>
-          <If when={loadingMoreSessions() || projects.groups().length === 0}>
+          <If
+            when={
+              loading() ||
+              (!partial() && !scopedSessionLoad().failed && projects.groups().length === 0)
+            }
+          >
             <Text
               style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
             >
-              {loadingMoreSessions() ? tr('Loading…') : tr('No projects in loaded chats')}
+              {loading() ? tr('Loading…') : tr('No projects')}
             </Text>
           </If>
           <If when={canLoadMoreSessions()}>

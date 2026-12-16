@@ -1200,10 +1200,10 @@ function MirrorPage(props: {
         transcriptTitle() ||
         findScopedSession(props.ref.rootId, props.ref.sessionId)?.session.title ||
         hostById(props.ref.rootId)?.hostName ||
-        tr('Offline mirror')
+        tr('Offline chats')
       );
     }
-    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline mirror');
+    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline chats');
     return tr('Search across computers');
   };
   return (

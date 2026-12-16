@@ -160,7 +160,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
             >
               <View
                 role="button"
-                accessibilityLabel={tr('Verification code')}
+                accessibilityLabel={[tr('Copy'), tr('Verification code')].join(' · ')}
                 onPress={() => {
                   const code = ticket()?.sasCode;
                   if (!code) return;
@@ -189,9 +189,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
                 </Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                   <Icon name="copy" color={token('primary')} size={13} />
-                  <Text style={{ ...type.caption, color: token('primary') }}>
-                    {tr('Tap to copy')}
-                  </Text>
+                  <Text style={{ ...type.caption, color: token('primary') }}>{tr('Copy')}</Text>
                 </View>
               </View>
             </InsetGroup>
@@ -207,12 +205,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
             </InsetGroup>
 
             {/* Editable iPhone Label */}
-            <InsetGroup
-              header={tr('This iPhone')}
-              footer={tr(
-                'A friendly label to help identify this iPhone in your computer settings.',
-              )}
-            >
+            <InsetGroup header={tr('This iPhone')}>
               <Input
                 accessibilityLabel={tr('Device name')}
                 value={currentDeviceLabel()}
