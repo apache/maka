@@ -37,6 +37,7 @@ import {
   radius,
   stateLayer,
   textTooltip,
+  fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
 import type { OutlineHeading } from './markdownCodec';
 import {
@@ -779,7 +780,7 @@ export function NotesDocList(props: NotesDocListProps) {
             >
               <If when={facets().statuses.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Status')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -810,7 +811,13 @@ export function NotesDocList(props: NotesDocListProps) {
                             >
                               {formatNoteStatusLabel(opt().value)}
                             </Text>
-                            <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                            <Text
+                              style={{
+                                fontSize: fontSizes.caption,
+                                lineHeight: 16,
+                                color: C.muted,
+                              }}
+                            >
                               {opt().count}
                             </Text>
                           </Button>
@@ -823,7 +830,7 @@ export function NotesDocList(props: NotesDocListProps) {
 
               <If when={facets().priorities.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Priority')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -854,7 +861,13 @@ export function NotesDocList(props: NotesDocListProps) {
                             >
                               {formatPriorityLabel(opt().value)}
                             </Text>
-                            <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                            <Text
+                              style={{
+                                fontSize: fontSizes.caption,
+                                lineHeight: 16,
+                                color: C.muted,
+                              }}
+                            >
                               {opt().count}
                             </Text>
                           </Button>
@@ -867,7 +880,7 @@ export function NotesDocList(props: NotesDocListProps) {
 
               <If when={facets().tags.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Tags')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -1306,8 +1319,8 @@ export function NotesDocList(props: NotesDocListProps) {
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  fontSize: 10,
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
                                   color: C.secondary,
                                   flexShrink: 0,
                                 },
@@ -1321,8 +1334,8 @@ export function NotesDocList(props: NotesDocListProps) {
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  fontSize: 10,
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
                                   color: rowMeta().isHighPriority ? C.accentText : C.muted,
                                   fontWeight: rowMeta().isHighPriority
                                     ? fontWeights.medium
@@ -1339,8 +1352,8 @@ export function NotesDocList(props: NotesDocListProps) {
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  fontSize: 10,
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
                                   color: C.muted,
                                   flex: 1,
                                   minWidth: 0,

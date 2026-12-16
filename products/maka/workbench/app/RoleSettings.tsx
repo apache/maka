@@ -580,7 +580,7 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text },
+                    { ...captionTextStyle, color: C.text },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >

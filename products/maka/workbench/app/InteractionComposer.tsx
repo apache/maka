@@ -19,7 +19,15 @@
 
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
-import { actionFocusStyle, Button, lineWidth, radius, textTooltip, fontWeights } from './ui';
+import {
+  actionFocusStyle,
+  Button,
+  fontSizes,
+  fontWeights,
+  lineWidth,
+  radius,
+  textTooltip,
+} from './ui';
 import {
   createText,
   UiError,
@@ -954,8 +962,8 @@ export function InteractionComposer({
               >
                 <Text
                   style={{
-                    fontSize: 12,
-                    lineHeight: 13,
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
                     color: C.muted,
                     fontWeight: fontWeights.medium,
                   }}
@@ -1399,8 +1407,8 @@ export function InteractionComposer({
                             >
                               <Text
                                 style={{
-                                  fontSize: 11,
-                                  lineHeight: 12,
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
                                   fontWeight: fontWeights.medium,
                                   color: selected() ? C.onAccent : C.muted,
                                 }}
@@ -1561,8 +1569,8 @@ export function InteractionComposer({
               >
                 <Text
                   style={{
-                    fontSize: 11,
-                    lineHeight: 12,
+                    fontSize: fontSizes.caption,
+                    lineHeight: 16,
                     fontWeight: fontWeights.medium,
                     color: otherSelected() ? C.onAccent : C.muted,
                   }}
