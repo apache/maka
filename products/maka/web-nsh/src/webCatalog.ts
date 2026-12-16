@@ -253,17 +253,9 @@ export function buildWebUiCatalog() {
         },
         contributions: {
           workspace: { kind: 'view', contract: 'maka.workspace.preview' },
-          terminals: {
-            kind: 'stage',
-            title: text('Terminal'),
-            icon: 'terminal',
-            order: 20,
-            singleton: true,
-            launchpad: true,
-          },
           'agent-terminals': {
             kind: 'stage',
-            title: text('Agent terminals'),
+            title: text('Agent commands'),
             icon: 'app',
             order: 30,
             singleton: true,

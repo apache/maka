@@ -32,7 +32,7 @@ use alacritty_terminal::{
     vte::ansi::{self, Handler},
 };
 use maka_plugin_core::terminal::{
-    TerminalCursor,
+    MouseTracking, TerminalCursor, TerminalInputModes, TerminalSize,
     display::{self, Color, Display, Metadata, Row, Run, Style},
 };
 
@@ -97,6 +97,150 @@ fn viewport_range(
     Ok((offset, (screen_rows - count) as i32 - offset as i32))
 }
 
+pub use alacritty_terminal::term::cell::Flags as CellFlags;
+
+#[derive(Clone, Copy)]
+pub enum View<'a> {
+    Live(&'a Screen),
+    Settled(&'a Display),
+}
+
+impl View<'_> {
+    pub fn size(self) -> TerminalSize {
+        match self {
+            Self::Live(screen) => screen.size(),
+            Self::Settled(display) => display.metadata.size,
+        }
+    }
+
+    pub fn line_count(self) -> usize {
+        let history = match self {
+            Self::Live(screen) => screen.history_size(),
+            Self::Settled(display) => display.scrollback.len(),
+        };
+        history + usize::from(self.size().rows())
+    }
+
+    pub fn cursor(self) -> TerminalCursor {
+        match self {
+            Self::Live(screen) => {
+                let term = &screen.state.term;
+                let mut pos = cursor(term);
+                pos.visible &= term.cursor_style().shape != ansi::CursorShape::Hidden;
+                pos
+            }
+            Self::Settled(display) => {
+                let mut pos = display.metadata.cursor.clone();
+                pos.visible &= display.metadata.cursor_shape != display::CursorShape::Hidden;
+                pos
+            }
+        }
+    }
+
+    pub fn input_modes(self) -> TerminalInputModes {
+        match self {
+            Self::Live(screen) => screen.input_modes(),
+            Self::Settled(display) => display.metadata.input,
+        }
+    }
+
+    pub fn bracketed_paste(self) -> bool {
+        match self {
+            Self::Live(screen) => screen.bracketed_paste(),
+            Self::Settled(_) => false,
+        }
+    }
+
+    pub fn mouse_tracking(self) -> MouseTracking {
+        self.input_modes().mouse_tracking_mode
+    }
+
+    pub fn palette(self, index: u16) -> Option<[u8; 3]> {
+        match self {
+            Self::Live(screen) if usize::from(index) < color::COUNT => {
+                screen.state.term.colors()[usize::from(index)].map(|rgb| [rgb.r, rgb.g, rgb.b])
+            }
+            Self::Live(_) => None,
+            Self::Settled(display) => display
+                .metadata
+                .palette
+                .iter()
+                .find_map(|&(i, rgb)| (i == index).then_some(rgb)),
+        }
+    }
+
+    pub fn visit_line(
+        self,
+        index: usize,
+        scratch: &mut String,
+        mut visit: impl FnMut(&str, &Style),
+    ) {
+        if index >= self.line_count() {
+            return;
+        }
+        match self {
+            Self::Settled(display) => {
+                let history = display.scrollback.len();
+                let row = if index < history {
+                    &display.scrollback[index]
+                } else {
+                    &display.screen[index - history]
+                };
+                for run in row {
+                    if !CellFlags::from_bits_retain(run.style.flags)
+                        .contains(CellFlags::WIDE_CHAR_SPACER)
+                    {
+                        visit(&run.text, &run.style);
+                    }
+                }
+            }
+            Self::Live(screen) => {
+                let term = &screen.state.term;
+                let row = &term.grid()[Line(index as i32 - screen.history_size() as i32)];
+                let mut style = None;
+                scratch.clear();
+                for column in 0..term.columns() {
+                    let cell = &row[Column(column)];
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let next = cell_style(cell);
+                    if let Some(previous) = &style
+                        && previous != &next
+                    {
+                        visit(scratch, previous);
+                        scratch.clear();
+                    }
+                    style = Some(next);
+                    scratch.push(cell.c);
+                    scratch.extend(cell.zerowidth().unwrap_or_default());
+                }
+                if let Some(style) = style {
+                    visit(scratch, &style);
+                }
+            }
+        }
+    }
+}
+
+fn cursor(term: &Term<Events>) -> TerminalCursor {
+    let point = term.grid().cursor.point;
+    TerminalCursor {
+        x: point.column.0 as u16,
+        y: point.line.0.max(0) as u16,
+        visible: term.mode().contains(TermMode::SHOW_CURSOR),
+    }
+}
+
+fn cell_style(cell: &Cell) -> Style {
+    Style {
+        foreground: color(cell.fg),
+        background: color(cell.bg),
+        flags: cell.flags.bits(),
+        underline: cell.underline_color().map(color),
+    }
+}
+
 impl Screen {
     /// Capture at most one screen of original styled cells, without walking or
     /// encoding the retained history. Offset zero follows the live bottom.
@@ -147,15 +291,10 @@ impl Screen {
 }
 
 fn metadata(term: &Term<Events>, screen: &Screen) -> Metadata {
-    let point = term.grid().cursor.point;
     let style = term.cursor_style();
     Metadata {
         size: screen.size(),
-        cursor: TerminalCursor {
-            x: point.column.0 as u16,
-            y: point.line.0.max(0) as u16,
-            visible: term.mode().contains(TermMode::SHOW_CURSOR),
-        },
+        cursor: cursor(term),
         cursor_shape: match style.shape {
             ansi::CursorShape::Block => display::CursorShape::Block,
             ansi::CursorShape::Underline => display::CursorShape::Underline,
@@ -183,12 +322,7 @@ fn row(term: &Term<Events>, line: i32) -> Row {
     let mut columns = 0;
     for column in 0..term.columns() {
         let cell = &term.grid()[Line(line)][Column(column)];
-        let style = Style {
-            foreground: color(cell.fg),
-            background: color(cell.bg),
-            flags: cell.flags.bits(),
-            underline: cell.underline_color().map(color),
-        };
+        let style = cell_style(cell);
         if out.last().is_none_or(|run| run.style != style) {
             out.push(Run {
                 style,
