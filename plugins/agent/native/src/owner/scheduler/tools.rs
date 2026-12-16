@@ -730,6 +730,20 @@ impl Owner {
                             let _session = current_session()?;
                             let is_discovery =
                                 matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. });
+                            if !is_discovery && let Some(approval) = &saved.plan.authorization {
+                                let grant_ceiling = approval
+                                    .sandbox_ceiling()
+                                    .unwrap_or(&maka_sandbox::Sandbox::Disabled);
+                                if !view
+                                    .spec
+                                    .permission_ceiling
+                                    .sandbox
+                                    .contains(grant_ceiling)
+                                    .map_err(reason)?
+                                {
+                                    return Err("scheduler_authorization_changed".into());
+                                }
+                            }
                             if is_discovery && matches!(schedule, Some(ToolSchedule::Script { .. }))
                             {
                                 return Err("discovery_requires_time_schedule".into());
@@ -1846,5 +1860,172 @@ mod tests {
             .send(&session_a, json!("verify-stale-cursor-and-restart"))
             .await;
         fx.wait_done(&session_a, &r7).await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_update_rejects_narrower_run_sandbox_ceiling() {
+        let task_ref: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+        let task_ref_cb = task_ref.clone();
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_, request, _| {
+            let task_ref = task_ref_cb.clone();
+            let user = last_user(&request).to_owned();
+            let step = tools_after_last_user(&request);
+            let prev = last_tool(&request).map(str::to_owned);
+            async move {
+                if user == "create-high-priv-script" {
+                    return match step {
+                        0 => tool_call(
+                            "c-hi".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "High-priv watcher",
+                                    "intentBody": "notify",
+                                    "schedule": {
+                                        "kind": "script",
+                                        "everySeconds": 3600,
+                                        "startAt": now_ms() + 3_600_000,
+                                        "source": "return false;"
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            let id = out["taskId"].as_str().unwrap().to_owned();
+                            let rev = out["revision"].as_u64().unwrap();
+                            *task_ref.lock().await = Some((id, rev));
+                            reply("created")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "update-from-restricted-run" {
+                    let (task_id, rev) = task_ref.lock().await.clone().expect("created task");
+                    return match step {
+                        0 => tool_call(
+                            "u-lo".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "update",
+                                    "taskId": task_id,
+                                    "revision": rev,
+                                    "schedule": {
+                                        "kind": "script",
+                                        "everySeconds": 3600,
+                                        "startAt": now_ms() + 3_600_000,
+                                        "source": "return true;"
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let err = prev.as_deref().unwrap();
+                            assert!(
+                                err.contains("scheduler_authorization_changed"),
+                                "narrower-sandbox run must not rewrite higher-privilege script: {err}"
+                            );
+                            reply("denied")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "update-from-high-priv-run" {
+                    let (task_id, rev) = task_ref.lock().await.clone().expect("created task");
+                    return match step {
+                        0 => tool_call(
+                            "u-hi".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "update",
+                                    "taskId": task_id,
+                                    "revision": rev,
+                                    "schedule": {
+                                        "kind": "script",
+                                        "everySeconds": 3600,
+                                        "startAt": now_ms() + 3_600_000,
+                                        "source": "return { trigger: false };"
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(out["taskId"], task_id, "{out}");
+                            assert_eq!(out["revision"], rev + 1, "{out}");
+                            reply("updated")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                reply("ok")
+            }
+        })
+        .await;
+
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let session = fx
+            .create_session_with_tools("ceiling-check", &["ScheduledTask"])
+            .await;
+
+        let created = fx.send(&session, json!("create-high-priv-script")).await;
+        fx.wait_done(&session, &created).await;
+        let (task_id, rev) = task_ref.lock().await.clone().expect("created task");
+
+        // Send a turn into the exact same session with a narrower Run sandbox ceiling.
+        let restricted = maka_sandbox::Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy::uniform(
+                maka_sandbox::filesystem::Access::Read,
+            ),
+            network: maka_sandbox::Network::Denied,
+        };
+        let reply = fx
+            .request()
+            .with_sandbox_floor(&restricted)
+            .expect("attach restricted sandbox floor")
+            .mutate(
+                "agent",
+                0,
+                "send".into(),
+                json!({ "sessionId": session, "message": "update-from-restricted-run" }),
+                uuid::Uuid::new_v4(),
+                json!({}),
+                maka_capabilities::call::Attachments::new(),
+            )
+            .expect("send restricted mutate")
+            .await
+            .expect("send restricted response");
+        let sent_restricted = returned_result(&reply).expect("restricted send result");
+        fx.wait_done(&session, &sent_restricted).await;
+
+        let after_denied = fx
+            .query("schedules", json!({ "kind": "get", "taskId": task_id }))
+            .await;
+        assert_eq!(after_denied["detail"]["revision"], rev, "{after_denied}");
+        assert_eq!(
+            after_denied["detail"]["task"]["schedule"]["source"], "return false;",
+            "{after_denied}"
+        );
+
+        // Same session with its normal high-privilege ceiling can still update the task.
+        let allowed = fx.send(&session, json!("update-from-high-priv-run")).await;
+        fx.wait_done(&session, &allowed).await;
+        let after_allowed = fx
+            .query("schedules", json!({ "kind": "get", "taskId": task_id }))
+            .await;
+        assert_eq!(
+            after_allowed["detail"]["revision"],
+            rev + 1,
+            "{after_allowed}"
+        );
+        assert_eq!(
+            after_allowed["detail"]["task"]["schedule"]["source"], "return { trigger: false };",
+            "{after_allowed}"
+        );
     }
 }
