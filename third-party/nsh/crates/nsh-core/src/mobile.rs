@@ -290,7 +290,6 @@ pub fn TabView(props: TabViewProps, cx: Scope<TabViewEvent>) -> impl IntoElement
             .w(move || size.get().width)
             .h(move || size.get().height)
             .opacity(0.0)
-            .pointer_events(PointerEvents::None)
             .grid()
             .grid_cols(1)
             .grid_rows(1)
