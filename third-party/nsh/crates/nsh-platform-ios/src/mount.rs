@@ -1927,9 +1927,10 @@ impl Mounter {
                             UIScrollViewKeyboardDismissMode::Interactive
                         }
                     });
-                    let bounces = s.behavior.as_ref().is_none_or(|b| b.bounces);
-                    scroll.setAlwaysBounceVertical(bounces && !horizontal);
-                    scroll.setAlwaysBounceHorizontal(bounces && horizontal);
+                    // Keep the axis even for short content. UIKit gates bounce
+                    // with bounces separately; large-title insets need the axis.
+                    scroll.setAlwaysBounceVertical(!horizontal);
+                    scroll.setAlwaysBounceHorizontal(horizontal);
                     scroll.setShowsVerticalScrollIndicator(scrollbar_visible && !horizontal);
                     scroll.setShowsHorizontalScrollIndicator(scrollbar_visible && horizontal);
                     s.horizontal = horizontal;
@@ -2010,8 +2011,6 @@ impl Mounter {
                     scroll.setScrollEnabled(b.enabled);
                     scroll.setBounces(b.bounces);
                     scroll.setScrollsToTop(b.scrolls_to_top);
-                    scroll.setAlwaysBounceVertical(b.bounces && !s.horizontal);
-                    scroll.setAlwaysBounceHorizontal(b.bounces && s.horizontal);
                     // The keyboard and refreshing add to the content inset.
                     let old = ui_insets(
                         s.behavior
@@ -6439,7 +6438,7 @@ impl Mounter {
             if let Some(scroll) = view.downcast_ref::<UIScrollView>()
                 && scroll.isScrollEnabled()
                 && (scroll.contentSize().height > scroll.bounds().size.height
-                    || scroll.alwaysBounceVertical())
+                    || (scroll.bounces() && scroll.alwaysBounceVertical()))
             {
                 s.pan_scroll = Some(PanScroll {
                     view: scroll.retain(),
