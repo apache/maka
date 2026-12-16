@@ -226,7 +226,7 @@ private struct MiniExpression: View {
         GeometryReader { proxy in
             let size = min(proxy.size.width, proxy.size.height)
             ZStack {
-                MiniOutline()
+                MiniOutline(waiting: phase == .waiting)
                     .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
                 MiniDetails(phase: phase, fresh: fresh)
                     .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
@@ -244,18 +244,16 @@ private struct MiniExpression: View {
 }
 
 private struct MiniOutline: Shape {
+    let waiting: Bool
+
     func path(in rect: CGRect) -> Path {
-        var path = Path()
         let size = min(rect.width, rect.height)
-        for index in 0...64 {
-            let angle = -Double.pi / 2 + Double(index) * Double.pi * 2 / 64
-            let radius = (20.6 + 4.8 * cos(4 * (angle + Double.pi / 2)) - 0.9 * cos(8 * (angle + Double.pi / 2))) / 24.5 * 7.2
-            let point = CGPoint(x: rect.minX + size * (13 + radius * cos(angle)) / 24,
-                                y: rect.minY + size * (13 + radius * sin(angle)) / 24)
-            if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-        }
-        path.closeSubpath()
-        return path
+        return thinkingOutline(
+            center: CGPoint(x: rect.minX + size * 13 / 24, y: rect.minY + size * 13 / 24),
+            radius: size * 7.2 / 24,
+            segments: 64,
+            waiting: waiting
+        )
     }
 }
 
@@ -278,9 +276,7 @@ private struct MiniDetails: Shape {
             path.move(to: point(13, 12)); path.addLine(to: point(13, 14))
             path.move(to: point(16, 12)); path.addLine(to: point(16, 14))
         case .waiting:
-            path.move(to: point(7, 18)); path.addLine(to: point(6.6, 21.2)); path.addLine(to: point(10, 20))
-            path.move(to: point(18, 5.1)); path.addLine(to: point(18.8, 2.4))
-            path.move(to: point(20, 6.1)); path.addLine(to: point(22, 4.4))
+            break
         case .finished:
             path.move(to: point(10.3, 12.6)); path.addQuadCurve(to: point(13.1, 12.6), control: point(11.7, 15))
             path.move(to: point(14.2, 12.6)); path.addQuadCurve(to: point(17, 12.6), control: point(15.6, 15))
@@ -293,10 +289,10 @@ private struct MiniWaitingDots: Shape {
     func path(in rect: CGRect) -> Path {
         let size = min(rect.width, rect.height)
         var path = Path()
-        for x: CGFloat in [10.5, 13.3, 16.1] {
-            path.addEllipse(in: CGRect(x: rect.minX + size * (x - 0.65) / 24,
-                                       y: rect.minY + size * 12.35 / 24,
-                                       width: size * 1.3 / 24, height: size * 1.3 / 24))
+        for x: CGFloat in [10.2, 13, 15.8] {
+            path.addEllipse(in: CGRect(x: rect.minX + size * (x - 0.82) / 24,
+                                       y: rect.minY + size * 12.18 / 24,
+                                       width: size * 1.64 / 24, height: size * 1.64 / 24))
         }
         return path
     }
@@ -310,7 +306,7 @@ private struct ThinkingMark: View {
         GeometryReader { geometry in
             let size = min(geometry.size.width, geometry.size.height)
             ZStack {
-                ThinkingOutline()
+                ThinkingOutline(waiting: waiting)
                     .stroke(
                         LinearGradient(
                             colors: waiting || finished ? [.white, .white] : [.white.opacity(0.45), .white],
@@ -320,12 +316,6 @@ private struct ThinkingMark: View {
                         style: StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round)
                     )
                 if waiting {
-                    Path { path in
-                        path.move(to: CGPoint(x: size * 0.27, y: size * 0.62))
-                        path.addLine(to: CGPoint(x: size * 0.23, y: size * 0.83))
-                        path.addLine(to: CGPoint(x: size * 0.43, y: size * 0.77))
-                    }
-                    .stroke(.white, style: StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round))
                     HStack(spacing: size * 0.07) {
                         ForEach(0..<3) { _ in Circle().fill(.white).frame(width: size * 0.08, height: size * 0.08) }
                     }
@@ -348,16 +338,35 @@ private struct ThinkingMark: View {
 }
 
 private struct ThinkingOutline: Shape {
+    let waiting: Bool
+
     func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let radius = min(rect.width, rect.height) * 0.38
-        for i in 0...80 {
-            let angle = -Double.pi / 2 + Double(i) * Double.pi * 2 / 80
-            let r = (20.6 + 4.8 * cos(4 * (angle + Double.pi / 2)) - 0.9 * cos(8 * (angle + Double.pi / 2))) / 24.5
-            let point = CGPoint(x: rect.midX + radius * r * cos(angle), y: rect.midY + radius * r * sin(angle))
-            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
-        }
-        path.closeSubpath()
-        return path
+        thinkingOutline(center: CGPoint(x: rect.midX, y: rect.midY),
+                        radius: min(rect.width, rect.height) * 0.38,
+                        segments: 80, waiting: waiting)
     }
+}
+
+private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, waiting: Bool) -> Path {
+    let steps = waiting ? 80 : segments
+    func petal(_ index: Int) -> CGPoint {
+        let angle = -Double.pi / 2 + Double(index) * Double.pi * 2 / Double(steps)
+        let r = (20.6 + 4.8 * cos(4 * (angle + Double.pi / 2)) - 0.9 * cos(8 * (angle + Double.pi / 2))) / 24.5
+        return CGPoint(x: center.x + radius * r * cos(angle), y: center.y + radius * r * sin(angle))
+    }
+    func bubble(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: center.x + radius * (x - 13) / 7.2, y: center.y + radius * (y - 13) / 7.2)
+    }
+    var path = Path()
+    for index in 0...steps {
+        if waiting && (48...55).contains(index) { continue }
+        let point = petal(index)
+        if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        if waiting && index == 47 {
+            path.addCurve(to: bubble(6.4, 20.4), control1: bubble(9.6, 18.7), control2: bubble(7.5, 20.4))
+            path.addCurve(to: petal(55), control1: bubble(6.2, 20.5), control2: bubble(7.7, 15.8))
+        }
+    }
+    path.closeSubpath()
+    return path
 }
