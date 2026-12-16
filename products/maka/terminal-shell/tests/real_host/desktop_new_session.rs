@@ -706,29 +706,19 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     desktop.new_draft().await;
     desktop.attach(&path).await;
     desktop.type_text("UNSENT_LOCAL_ONLY").await;
+    let (folders, mut requests) = tokio::sync::mpsc::channel(1);
+    desktop.host.handle("workspace.chooseFolder", move |call| {
+        folders.try_send(call).unwrap();
+    });
     desktop.press("Choose composer workspace").await;
     desktop.press("Choose another folder…").await;
-    desktop.press("Browse folder ~").await;
-    let folder = fixture
-        .directory
-        .path()
-        .file_name()
-        .unwrap()
-        .to_str()
+    let request = desktop
+        .wait("native folder picker was not requested", requests.recv())
+        .await
         .unwrap();
-    desktop.press(&format!("Browse folder {folder}")).await;
-    desktop.press("Browse folder workspace").await;
-    desktop.press("Browse folder other-project").await;
-    desktop.press("Browse folder workspace").await;
-    desktop
-        .until("subfolder navigation did not leave parent listing", || {
-            desktop
-                .controls("Browse folder workspace")
-                .is_empty()
-                .then_some(())
-        })
-        .await;
-    desktop.press("Use this workspace folder").await;
+    assert_eq!(request.data(), &json!({}));
+    assert!(desktop.controls("Close workspace picker").is_empty());
+    request.resolve(json!(nested_workspace));
     desktop.press("Focus message composer").await;
     desktop.expect_text("UNSENT_LOCAL_ONLY").await;
     desktop.press("Choose composer workspace").await;
@@ -4586,25 +4576,6 @@ pub(crate) const CASES: &[&str] = &[
 ];
 
 pub(crate) fn run(name: &str) {
-    // The picker starts at the OS home. Set it before AppKit or Tokio starts
-    // rather than mutating process-wide environment on a running runtime.
-    if name == "desktop_remembers_folders_without_restoring_unsent_drafts"
-        && std::env::var_os("MAKA_FOLDER_TEST_CHILD").is_none()
-    {
-        let home = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg(format!("terminal::desktop_new_session::{name}"))
-            .env("MAKA_FOLDER_TEST_CHILD", "1")
-            .env("HOME", home.path())
-            .env("USERPROFILE", home.path())
-            .env("TMPDIR", home.path())
-            .env("TMP", home.path())
-            .status()
-            .unwrap();
-        assert!(status.success(), "folder test exited with {status}");
-        return;
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

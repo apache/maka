@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Clipboard, safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
+import { safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
 import { isAvailable } from 'nsh/mobile';
 import { pathLabel } from '../../bridge';
@@ -30,14 +30,14 @@ import {
   currentPendingTicket,
   isPairingBusy,
   setDeviceLabel,
-  showToast,
 } from '../../state/hostPool';
-import { hapticSelection } from '../../state/preferences';
+import { createTextCopy } from '../../copyText';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, Icon, InsetGroup, ScreenHeader } from '../../ui';
 
 export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirmed: () => void }) {
   const insets = safeAreaInsets();
+  const copy = createTextCopy();
   const ticket = () => currentPendingTicket();
   const editedName = signal<string | null>(null);
   const computerName = () => editedName() ?? ticket()?.hostName ?? '';
@@ -160,13 +160,11 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
             >
               <View
                 role="button"
-                accessibilityLabel={tr('Verification code')}
+                accessibilityLabel={[tr('Copy'), tr('Verification code')].join(' · ')}
                 onPress={() => {
                   const code = ticket()?.sasCode;
                   if (!code) return;
-                  hapticSelection();
-                  void Clipboard.writeText(code);
-                  showToast(tr('Verification code copied'));
+                  void copy(code, tr('Verification code copied'));
                 }}
                 class="active:bg-row-pressed"
                 style={{
@@ -189,9 +187,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
                 </Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                   <Icon name="copy" color={token('primary')} size={13} />
-                  <Text style={{ ...type.caption, color: token('primary') }}>
-                    {tr('Tap to copy')}
-                  </Text>
+                  <Text style={{ ...type.caption, color: token('primary') }}>{tr('Copy')}</Text>
                 </View>
               </View>
             </InsetGroup>
@@ -207,12 +203,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
             </InsetGroup>
 
             {/* Editable iPhone Label */}
-            <InsetGroup
-              header={tr('This iPhone')}
-              footer={tr(
-                'A friendly label to help identify this iPhone in your computer settings.',
-              )}
-            >
+            <InsetGroup header={tr('This iPhone')}>
               <Input
                 accessibilityLabel={tr('Device name')}
                 value={currentDeviceLabel()}

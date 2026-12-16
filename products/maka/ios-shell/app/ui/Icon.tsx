@@ -175,6 +175,11 @@ const glyphs = {
     { tag: 'path', d: 'M19.5 12a7.5 7.5 0 1 1-2.2-5.3' },
     { tag: 'path', d: 'M19.5 4.5v4h-4' },
   ],
+  archive: [
+    { tag: 'rect', x: 2.5, y: 4, width: 19, height: 4, rx: 1 },
+    { tag: 'path', d: 'M4 8v11a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V8M9 12h6' },
+  ],
+  restore: [{ tag: 'path', d: 'M9 4 3 10l6 6M3 10h11a7 7 0 0 1 7 7v3' }],
   trash: [
     { tag: 'path', d: 'M4.5 7h15' },
     { tag: 'path', d: 'M9 7V5a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 5v2' },

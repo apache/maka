@@ -19,7 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { nextPreviewTarget } from '../app/screens/chats/computerPreviewTarget.ts';
+import {
+  nextPreviewTarget,
+  selectPreviewTarget,
+  targetKey,
+} from '../app/screens/chats/computerPreviewTarget.ts';
 import type { ComputerStageSnapshot } from '../../../../packages/plugin-sdk/src/generated/runtime';
 
 test('a pinned target follows its new revision and releases to the active target when removed', () => {
@@ -59,4 +63,26 @@ test('a manual selection is released when the active target changes', () => {
   });
   assert.equal(switched?.target.id, 'a2');
   assert.equal(switched?.mode, 'follow');
+});
+
+test('only a changed live menu choice produces a preview selection', () => {
+  const stage = {
+    activeTargetId: 'a',
+    targets: [
+      { id: 'a', revision: 1 },
+      { id: 'b', revision: 2 },
+    ],
+  } as ComputerStageSnapshot;
+  const current = nextPreviewTarget(null, stage)!;
+  const key = targetKey(current.target);
+  assert.equal(selectPreviewTarget(current, key), undefined);
+  assert.equal(selectPreviewTarget(current, 'follow'), undefined);
+  assert.equal(selectPreviewTarget(current, JSON.stringify(['b', 1])), undefined);
+  const pinned = selectPreviewTarget(current, 'pin:' + key)!;
+  assert.equal(pinned.mode, 'pinned');
+  assert.equal(selectPreviewTarget(pinned, 'pin:' + key), undefined);
+  const moved = selectPreviewTarget(pinned, targetKey(stage.targets[1]!))!;
+  assert.equal(moved.mode, 'pinned');
+  assert.equal(moved.target.id, 'b');
+  assert.deepEqual(selectPreviewTarget(moved, 'follow'), current);
 });

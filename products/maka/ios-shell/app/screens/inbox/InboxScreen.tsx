@@ -56,10 +56,15 @@ import { ListSkeleton } from '../../ui/Skeleton';
 type CategoryFilter = 'all' | 'approvals' | 'questions';
 
 export function InboxScreen(props: {
+  active: () => boolean;
   bottomPadding: number;
   onOpenItem: (item: InboxItem) => void;
 }) {
   const category = signal<CategoryFilter>('all');
+  const selectCategory = (id: string) => {
+    hapticSelection(category(), id);
+    category.set(id as CategoryFilter);
+  };
   const listStatus = computed(() => hostListStatus(savedHosts()));
   const allCaughtUp = () =>
     (listStatus() === 'empty' || listStatus() === 'connected') &&
@@ -87,13 +92,9 @@ export function InboxScreen(props: {
     allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
 
   const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
-  const respond = async (
-    item: InboxItem,
-    answer: Record<string, unknown>,
-    kind: 'success' | 'warning',
-  ) => {
+  const respond = async (item: InboxItem, answer: Record<string, unknown>) => {
     const index = allInboxItems().findIndex(({ key }) => key === item.key);
-    const result = await respondInboxItem(item, answer);
+    const result = await respondInboxItem(item, answer, props.active);
     const accepted = approvalOutcome(result?.outcome);
     if (accepted !== null) feedback.show({ item, index, accepted });
   };
@@ -150,10 +151,7 @@ export function InboxScreen(props: {
               <ScopePills
                 items={categoryItems()}
                 selectedId={category()}
-                onSelect={(id) => {
-                  hapticSelection();
-                  category.set(id as CategoryFilter);
-                }}
+                onSelect={selectCategory}
               />
             }
           >
@@ -161,10 +159,7 @@ export function InboxScreen(props: {
               <SegmentedControl
                 items={categoryItems().map((item) => ({ title: item.label }))}
                 selectedIndex={categoryItems().findIndex((item) => item.id === category())}
-                onChange={({ index }) => {
-                  hapticSelection();
-                  category.set(categoryItems()[index].id as CategoryFilter);
-                }}
+                onChange={({ index }) => selectCategory(categoryItems()[index].id)}
               />
             </View>
           </If>
@@ -202,18 +197,7 @@ export function InboxScreen(props: {
                     }
                   >
                     <View style={{ flex: 1, justifyContent: 'center' }}>
-                      <EmptyState
-                        icon="checkCircle"
-                        tint="success"
-                        title={tr('All caught up')}
-                        subtitle={
-                          savedHosts().length > 1
-                            ? tr(
-                                'No approvals or questions are waiting across your connected computers.',
-                              )
-                            : tr('No approvals or questions are waiting.')
-                        }
-                      />
+                      <EmptyState icon="checkCircle" tint="success" title={tr('All caught up')} />
                     </View>
                   </If>
                 }
@@ -253,15 +237,11 @@ export function InboxScreen(props: {
                           : undefined
                       }
                       onAllowSession={
-                        allowSession()
-                          ? () => void respond(item(), allowSession()!, 'success')
-                          : undefined
+                        allowSession() ? () => void respond(item(), allowSession()!) : undefined
                       }
                       denyLabel={deny() ? tr('Deny') : undefined}
-                      onAllow={
-                        allow() ? () => void respond(item(), allow()!.answer, 'success') : undefined
-                      }
-                      onDeny={deny() ? () => void respond(item(), deny()!, 'warning') : undefined}
+                      onAllow={allow() ? () => void respond(item(), allow()!.answer) : undefined}
+                      onDeny={deny() ? () => void respond(item(), deny()!) : undefined}
                       onPress={
                         feedback.outcome()?.item.key === item().key
                           ? undefined

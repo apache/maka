@@ -300,7 +300,7 @@ export function dismissRecoveryNotice(rootId: string) {
 }
 
 export function selectScope(scope: string | null) {
-  hapticSelection();
+  hapticSelection(selectedScope(), scope);
   selectedScope.set(scope);
 }
 
@@ -740,6 +740,7 @@ async function manualHostAction(
     feedback();
     return true;
   } catch (cause) {
+    hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return false;
   } finally {
@@ -748,18 +749,16 @@ async function manualHostAction(
   }
 }
 
-export async function connectSavedHost(
+export function connectSavedHost(
   rootId: string,
   relayUrl?: string,
   relayToken?: string,
 ): Promise<boolean> {
-  const ok = await manualHostAction(
+  return manualHostAction(
     rootId,
     () => connectHost(rootId, relayUrl?.trim() || undefined, relayToken?.trim() || undefined),
     () => hapticNotification('success'),
   );
-  if (!ok) hapticNotification('error');
-  return ok;
 }
 
 export function disconnectSavedHost(rootId: string): Promise<boolean> {

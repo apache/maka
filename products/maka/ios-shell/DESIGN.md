@@ -54,3 +54,5 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Code blocks | Present the reader full screen with a fade, immediately under Reduce Motion. Keep wrap, line numbers and copy feedback in place; the editor owns scrolling. |
 | Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |
 | Inline requests | Preserve the focused request across reorder. On replacement, keep actions disabled through handoff, including under Reduce Motion. Update the position and result in place; never animate a decision into the next button. |
+| Selection and receipts | Tick only a changed user selection or settled page, never frame updates, sheet motion or scroll offsets. Acknowledge a current send once. Feedback is optional and independent of Reduce Motion. |
+| Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
