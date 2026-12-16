@@ -217,7 +217,7 @@ const scopedCatalog = computed(() => {
       !snapshot ||
       !hasAgentEndpoint(connection) ||
       hostSessionSync(rootId).kind !== 'idle' ||
-      (hosts.length > 1 && snapshot.catalog.after !== null);
+      snapshot.catalog.after !== null;
     return snapshot?.items.length ? [{ hostName, items: snapshot.items, index: 0 }] : [];
   });
   const rows: ScopedSession[] = [];
@@ -234,10 +234,10 @@ const scopedCatalog = computed(() => {
     rows.push(item.hostName === head.hostName ? item : { ...item, hostName: head.hostName });
     if (head.index === head.items.length) heads.splice(winner, 1);
   }
-  return { rows, partial: hasHead && partial };
+  return { rows, complete: hasHead && !partial };
 });
 
-export const scopedCatalogPartial = () => scopedCatalog().partial;
+export const scopedCatalogComplete = computed(() => scopedCatalog().complete);
 
 export const catalogSessions = computed(() => {
   const archived = showArchived();
@@ -530,8 +530,6 @@ function scopedWindows() {
   });
 }
 
-export const hasMoreSessions = () =>
-  scopedWindows().some(({ window }) => window.snapshot?.catalog.after != null);
 const extendableSnapshot = (window: SessionWindow) =>
   window.kind === 'ready' && window.snapshot.catalog.after !== null ? window.snapshot : undefined;
 export const canLoadMoreSessions = () =>

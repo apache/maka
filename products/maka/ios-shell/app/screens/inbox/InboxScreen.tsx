@@ -197,18 +197,7 @@ export function InboxScreen(props: {
                     }
                   >
                     <View style={{ flex: 1, justifyContent: 'center' }}>
-                      <EmptyState
-                        icon="checkCircle"
-                        tint="success"
-                        title={tr('All caught up')}
-                        subtitle={
-                          savedHosts().length > 1
-                            ? tr(
-                                'No approvals or questions are waiting across your connected computers.',
-                              )
-                            : tr('No approvals or questions are waiting.')
-                        }
-                      />
+                      <EmptyState icon="checkCircle" tint="success" title={tr('All caught up')} />
                     </View>
                   </If>
                 }

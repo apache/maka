@@ -296,11 +296,7 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
         </InsetGroup>
 
         <If when={showAdvanced()}>
-          <InsetGroup
-            elevated
-            header={tr('Direct WebSocket')}
-            footer={tr('Connect directly to a Host exposing a WebSocket endpoint.')}
-          >
+          <InsetGroup elevated header={tr('Direct WebSocket')}>
             <View style={{ paddingHorizontal: 16, paddingVertical: 10, gap: 4 }}>
               <Text style={{ ...type.caption, color: token('muted-foreground') }}>
                 {tr('Endpoint URL')}

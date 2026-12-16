@@ -70,7 +70,6 @@ import {
   renameSession,
   sessionSearchQuery,
   canLoadMoreSessions,
-  hasMoreSessions,
   loadingMoreSessions,
   loadMoreSessions,
   setSessionSearchQuery,
@@ -79,7 +78,7 @@ import {
   togglePinSession,
   filteredSessions,
   scopedBots,
-  scopedCatalogPartial,
+  scopedCatalogComplete,
   scopedSessionLoad,
   openHostBot,
   readRoom,
@@ -1114,7 +1113,7 @@ export function ChatListScreen(props: {
                   <GroupRow
                     leading={<Icon name="laptop" color={token('muted-foreground')} size={17} />}
                     title={host().hostName}
-                    subtitle={tr('Offline mirror · Read only')}
+                    subtitle={tr('Offline · Read-only')}
                     chevron
                     divider={index() < offlineMirroredHosts().length - 1}
                     onPress={() => props.onOpenMirror(host().rootId)}
@@ -1149,19 +1148,6 @@ export function ChatListScreen(props: {
               </If>
             )}
           </Each>
-
-          <If when={scopedCatalogPartial()}>
-            <Text
-              style={{
-                ...type.footnote,
-                color: token('muted-foreground'),
-                paddingHorizontal: spacing.pageX,
-                marginBottom: 12,
-              }}
-            >
-              {tr('Showing partial results')}
-            </Text>
-          </If>
 
           <SessionSection
             title={tr('Needs Attention')}
@@ -1245,19 +1231,10 @@ export function ChatListScreen(props: {
                 icon="chat"
                 title={
                   category() !== 'all' || sessionSearchQuery().trim() || projects.selected()
-                    ? hasMoreSessions() || scopedCatalogPartial()
-                      ? tr('No matches in loaded chats')
-                      : tr('No matching chats')
+                    ? scopedCatalogComplete()
+                      ? tr('No matching chats')
+                      : tr('No matches yet')
                     : tr('No conversations yet')
-                }
-                subtitle={
-                  projects.selected() || category() !== 'all'
-                    ? undefined
-                    : sessionSearchQuery().trim()
-                      ? tr('Try a different search term or switch the computer filter.')
-                      : tr(
-                          'Start a conversation on any connected computer and it will appear here automatically.',
-                        )
                 }
                 actionTitle={
                   projects.selected()

@@ -201,13 +201,6 @@ export function MoveToGroupSheet(props: {
             </If>
           </View>
         }
-        footer={
-          <GroupFooter
-            text={tr(
-              'Only the group changes. Moving chats to another project or computer isn’t supported.',
-            )}
-          />
-        }
       >
         {(group, index) => (
           <View
