@@ -551,6 +551,14 @@ impl FleetClient {
         self.wsl.set_provider(provider);
     }
 
+    pub fn snapshot_wsl_targets(&self) -> Vec<crate::wsl::WslTargetSnapshot> {
+        self.wsl.snapshot_targets()
+    }
+
+    pub fn restore_wsl_targets(&self, targets: Vec<crate::wsl::WslTargetSnapshot>) {
+        self.wsl.restore_targets(targets);
+    }
+
     pub async fn refresh_wsl_environments(&self) -> Result<Vec<crate::wsl::WslEnvironment>> {
         self.wsl.refresh().await
     }

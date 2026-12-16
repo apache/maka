@@ -704,6 +704,10 @@ async fn follow(
             },
         };
         let mut fallback = was_shown.then_some(candidate_fallback);
+        let prev_wsl_targets = bindings
+            .as_ref()
+            .map(maka_workbench::bindings::Bindings::snapshot_wsl_targets)
+            .unwrap_or_default();
         host::detach(
             bindings.take().expect("a connected Host owns bindings"),
             &endpoint,
@@ -840,6 +844,9 @@ async fn follow(
         // launch hint on reconnect.
         if let Some(current) = bindings.as_ref() {
             attach_wsl_provider(current, root.path(), root.launcher(), None);
+            if !prev_wsl_targets.is_empty() {
+                current.restore_wsl_targets(prev_wsl_targets);
+            }
             if let Some(state) = saved_ui_state.take() {
                 current.reload().seed_restored(state);
             }
