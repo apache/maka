@@ -98,6 +98,11 @@ impl Args {
             }
             _ => {}
         }
+        if std::env::var_os("MAKA_DISABLE_BROWSER_EXT_AUTOREGISTER").is_none()
+            && crate::application::root_path(None).ok().as_deref() == Some(root.as_path())
+        {
+            maka_computer_use::extension_browser_host::sync_official_registration_in_background();
+        }
         let code = Self::launch(&root, &stop, &wsl_env).await?;
         #[cfg(target_os = "macos")]
         let code = {
