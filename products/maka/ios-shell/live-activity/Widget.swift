@@ -359,12 +359,13 @@ private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, wa
     }
     var path = Path()
     for index in 0...steps {
-        if waiting && (48...55).contains(index) { continue }
+        if waiting && (28...55).contains(index) { continue }
         let point = petal(index)
         if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-        if waiting && index == 47 {
-            path.addCurve(to: bubble(6.4, 20.4), control1: bubble(9.6, 18.7), control2: bubble(7.5, 20.4))
-            path.addCurve(to: petal(55), control1: bubble(6.2, 20.5), control2: bubble(7.7, 15.8))
+        if waiting && index == 27 {
+            path.addCurve(to: bubble(12.1, 16.65), control1: bubble(15.8, 16.7), control2: bubble(13.9, 16.65))
+            path.addCurve(to: bubble(8.15, 19.6), control1: bubble(11, 18.1), control2: bubble(9.45, 19.25))
+            path.addCurve(to: petal(55), control1: bubble(8.65, 18.3), control2: bubble(8.95, 16.95))
         }
     }
     path.closeSubpath()
