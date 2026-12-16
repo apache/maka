@@ -322,13 +322,7 @@ export function DingTalkSettings(props: {
                           ? t('account.testingButton')
                           : t('account.testButton')
                       }
-                      disabled={
-                        store.busy() ||
-                        store.testing() ||
-                        !store.clientIdDraft().trim() ||
-                        (!store.clientSecretDraft().trim() &&
-                          !editingAccount()?.credentialConfigured)
-                      }
+                      disabled={!store.canTestForm()}
                       onPress={() => void store.testFormConnection()}
                     />
                     <SettingsButton
