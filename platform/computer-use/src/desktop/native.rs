@@ -739,6 +739,7 @@ impl Desktop {
         let mut rect = None;
         let mut lock = None;
         let mut held = HeldState::default();
+        let mut pre_approved: std::collections::VecDeque<Option<Input>> = Default::default();
         #[cfg(windows)]
         let mut monitor = None;
         let mut state = None;
@@ -747,6 +748,7 @@ impl Desktop {
         let mut sent = false;
         let work = (|| -> Result<()> {
             while let Some(step) = request.steps.pop_front() {
+                let expected = pre_approved.pop_front().flatten();
                 if cancel.is_cancelled() {
                     stop = Some("cancelled");
                     break;
@@ -878,35 +880,113 @@ impl Desktop {
                                 return Err(e);
                             }
                         };
-                        match rt.block_on(safety.assess(&input.evidence))? {
-                            Decision::Deny => {
-                                stop = Some("denied");
+                        if let Some(expected) = expected {
+                            if input.evidence != expected.evidence
+                                || input.point != expected.point
+                                || input.geometry != expected.geometry
+                                || input.path != expected.path
+                            {
+                                stop = Some("target_changed");
                                 break;
                             }
-                            Decision::HandOver => {
-                                stop = Some("hand_over");
-                                break;
-                            }
-                            Decision::Confirm => {
-                                if !held.keys.is_empty() {
-                                    stop = Some("confirmation_requires_separate_step");
-                                    break;
-                                }
-                                if !rt.block_on(safety.confirm(&input.evidence))? {
+                        } else {
+                            match rt.block_on(safety.assess(&input.evidence))? {
+                                Decision::Deny => {
                                     stop = Some("denied");
                                     break;
                                 }
-                                let now = self.prepare(id, id.geometry()?, &step, &[])?;
-                                if now.evidence != input.evidence
-                                    || now.point != input.point
-                                    || now.geometry != input.geometry
-                                    || now.path != input.path
-                                {
-                                    stop = Some("target_changed");
+                                Decision::HandOver => {
+                                    stop = Some("hand_over");
+                                    break;
+                                }
+                                Decision::Confirm => {
+                                    if !held.keys.is_empty() {
+                                        stop = Some("confirmation_requires_separate_step");
+                                        break;
+                                    }
+                                    if !rt.block_on(safety.confirm(&input.evidence))? {
+                                        stop = Some("denied");
+                                        break;
+                                    }
+                                    let now = self.prepare(id, id.geometry()?, &step, &[])?;
+                                    if now.evidence != input.evidence
+                                        || now.point != input.point
+                                        || now.geometry != input.geometry
+                                        || now.path != input.path
+                                    {
+                                        stop = Some("target_changed");
+                                        break;
+                                    }
+                                }
+                                Decision::Allow => {}
+                            }
+                            if lock.is_none()
+                                && let Step::Hold {
+                                    target: ref key, ..
+                                } = step
+                            {
+                                let mut sim_held = vec![key.to_ascii_lowercase()];
+                                for upcoming in &request.steps {
+                                    if sim_held.is_empty() {
+                                        break;
+                                    }
+                                    match upcoming {
+                                        Step::Apps
+                                        | Step::Windows
+                                        | Step::Observe { .. }
+                                        | Step::Inspect { .. }
+                                        | Step::Wait { .. } => pre_approved.push_back(None),
+                                        Step::Release { target: rel } => {
+                                            let rel = rel.to_ascii_lowercase();
+                                            sim_held.retain(|k| k != &rel);
+                                            pre_approved.push_back(None);
+                                        }
+                                        Step::Open { .. } => break,
+                                        _ => {
+                                            let next_input =
+                                                match self.prepare(id, g, upcoming, &sim_held) {
+                                                    Ok(v) => v,
+                                                    Err(e) => {
+                                                        stop = Some("element_unavailable");
+                                                        return Err(e);
+                                                    }
+                                                };
+                                            match rt
+                                                .block_on(safety.assess(&next_input.evidence))?
+                                            {
+                                                Decision::Allow => {}
+                                                Decision::Deny => {
+                                                    stop = Some("denied");
+                                                    break;
+                                                }
+                                                Decision::HandOver => {
+                                                    stop = Some("hand_over");
+                                                    break;
+                                                }
+                                                Decision::Confirm => {
+                                                    stop =
+                                                        Some("confirmation_requires_separate_step");
+                                                    break;
+                                                }
+                                            }
+                                            if let Step::Hold {
+                                                target: next_key, ..
+                                            } = upcoming
+                                            {
+                                                let next_key = next_key.to_ascii_lowercase();
+                                                if !sim_held.iter().any(|k| k == &next_key) {
+                                                    sim_held.push(next_key);
+                                                }
+                                            }
+                                            pre_approved.push_back(Some(next_input));
+                                        }
+                                    }
+                                }
+                                if stop.is_some() {
+                                    pre_approved.clear();
                                     break;
                                 }
                             }
-                            Decision::Allow => {}
                         }
                         if lock.is_none() {
                             let local = rt.block_on(async {
@@ -960,6 +1040,9 @@ impl Desktop {
                             break;
                         }
                         ensure!(!cancel.is_cancelled(), "Cancelled");
+                        if matches!(step, Step::Drag { .. }) {
+                            os::ensure_drag_start_visible(id.id, input.path[0])?;
+                        }
                         sent = true;
                         held.dispatch(&step, &input, &cancel)?;
                         sent = false;

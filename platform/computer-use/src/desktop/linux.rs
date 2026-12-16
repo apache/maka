@@ -269,37 +269,26 @@ pub(super) fn press(keys: &str) -> Result<()> {
     let key = parts.pop().unwrap();
     input::send_key_xtest(key, &parts)
 }
+pub(super) fn ensure_drag_start_visible(_window: u64, _point: Point) -> Result<()> {
+    Ok(())
+}
 struct WaylandPointer {
     session: wl::VptrSession,
     space: DesktopInputSpace,
-    start: std::time::Instant,
 }
 impl WaylandPointer {
-    fn time(&self) -> u32 {
-        self.start.elapsed().as_millis() as u32
-    }
-    fn frame(&self) -> Result<()> {
-        self.session.vptr.frame();
-        self.session.conn.roundtrip()?;
-        Ok(())
-    }
-    fn move_to(&self, [x, y]: Point) -> Result<()> {
+    fn move_to(&mut self, [x, y]: Point) -> Result<()> {
         let (x, y) = self.space.input_layout(x, y)?;
-        let s = &self.session;
-        let (px, py) = s.abs(x, y);
-        s.vptr
-            .motion_absolute(self.time(), px, py, s.output_w, s.output_h);
-        self.frame()
+        let (px, py) = self.session.abs(x, y);
+        self.session.motion(px, py)
     }
-    fn button(&self, button: u8, down: bool) -> Result<()> {
-        // wl_pointer.button_state uses 0 for released and 1 for pressed.
-        let state = u32::from(down)
-            .try_into()
-            .expect("valid wl_pointer button state");
-        self.session
-            .vptr
-            .button(self.time(), wl::evdev_pointer_button(button), state);
-        self.frame()
+    fn button(&mut self, button: u8, down: bool) -> Result<()> {
+        let code = wl::evdev_pointer_button(button);
+        if down {
+            self.session.press(code)
+        } else {
+            self.session.release(code)
+        }
     }
 }
 
@@ -316,7 +305,7 @@ impl Device {
     }
     pub(super) fn move_to(&mut self, point: Point) -> Result<()> {
         let [x, y] = point;
-        if let Some(pointer) = &self.wayland {
+        if let Some(pointer) = &mut self.wayland {
             pointer.move_to(point)?;
         } else if wl::is_wayland() {
             wl::move_cursor_desktop(&DesktopInputSpace::current()?, x, y)?;
@@ -350,12 +339,11 @@ impl Device {
         if wl::is_wayland() {
             // Hyprland's native address is not a foreign-toplevel handle. The desktop
             // already owns focus, so keep one untargeted pointer until release.
-            let pointer = match &self.wayland {
+            let pointer = match &mut self.wayland {
                 Some(pointer) => pointer,
                 None => self.wayland.insert(WaylandPointer {
                     session: wl::open_vptr_session(None)?,
                     space: DesktopInputSpace::current()?,
-                    start: std::time::Instant::now(),
                 }),
             };
             if down {

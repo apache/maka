@@ -348,6 +348,9 @@ pub(super) fn click([x, y]: Point, b: Button, count: u8) -> Result<()> {
         &[],
     )
 }
+pub(super) fn ensure_drag_start_visible(window: u64, [x, y]: Point) -> Result<()> {
+    input::ensure_target_visible_at_point(window, x, y)
+}
 pub(super) fn scroll([x, y]: Point, dx: i32, dy: i32) -> Result<()> {
     let r = mouse::send_pixel_wheel_synthesized(x, y, dx, dy)?;
     ensure!(r.inserted == r.requested, "Partial wheel input");
