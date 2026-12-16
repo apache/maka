@@ -1298,6 +1298,10 @@ test('iOS PR workflow validates optional packaging without releasing an IPA', ()
     'scripts/rust/package-ios-live-activity.mjs',
     'products/maka/workbench/app/roomMessage.ts',
     'plugins/shared/userMessagePreview.ts',
+    'products/maka/workbench/app/messageExportSelectionCore.ts',
+    'products/maka/workbench/app/agentLoader.ts',
+    'products/maka/workbench/app/streamPacing.ts',
+    'package-lock.json',
   ])
     assert.ok(prInputs.includes(input), input);
   assert.match(
