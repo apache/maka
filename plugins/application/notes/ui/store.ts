@@ -46,6 +46,7 @@ import type { DailyNoteClient, DailyNoteDocument } from '../../../shared/dailyNo
 import {
   createNoteTaskIndex,
   DEFAULT_TASK_SCAN_CONCURRENCY,
+  invalidateNoteTaskIfStale,
   type ParsedMarkdownTask,
 } from '../../../shared/noteTasks.ts';
 import {
@@ -273,9 +274,9 @@ export function createPersonalNotesStore(host: Host) {
               bumpContentEpoch(event.id);
               contentCache.delete(event.id);
             }
-            const indexed = taskIndex.get(event.id);
-            if (!indexed || indexed.revision !== event.revision) {
-              tasksChanged = taskIndex.invalidate([event.id]);
+            const status = invalidateNoteTaskIfStale(taskIndex, event.id, event.revision);
+            if (status.stale) {
+              tasksChanged = status.removed;
               taskIndexReady.set(false);
             }
           }
@@ -309,9 +310,14 @@ export function createPersonalNotesStore(host: Host) {
     };
   };
 
-  const recordTaskContent = (id: string, revision: string, content: string) => {
-    taskIndex.updateFromContent(id, revision, content);
-    taskIndexVersion.set(taskIndexVersion() + 1);
+  const invalidateTaskIndexEntry = (id: string, revision: string) => {
+    const status = invalidateNoteTaskIfStale(taskIndex, id, revision);
+    if (status.removed) {
+      taskIndexVersion.set(taskIndexVersion() + 1);
+    }
+    if (status.stale) {
+      taskIndexReady.set(false);
+    }
   };
 
   const registerParentFolders = (noteId: string) => {
@@ -335,7 +341,7 @@ export function createPersonalNotesStore(host: Host) {
   const commitAuthoritativeDoc = (doc: NoteDocument): PersonalNote => {
     bumpContentEpoch(doc.id);
     contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
-    recordTaskContent(doc.id, doc.revision, doc.content);
+    invalidateTaskIndexEntry(doc.id, doc.revision);
     const mapped = docToPersonal(doc);
     notes.set(
       [mapped, ...notes().filter((n) => n.id !== doc.id)].sort((a, b) => b.updatedAt - a.updatedAt),
@@ -357,7 +363,7 @@ export function createPersonalNotesStore(host: Host) {
     const doc = res?.note ?? null;
     if (doc && contentEpochOf(doc.id) === startEpoch) {
       contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
-      recordTaskContent(doc.id, doc.revision, doc.content);
+      invalidateTaskIndexEntry(doc.id, doc.revision);
       const mapped = docToPersonal(doc);
       notes.set(
         [mapped, ...notes().filter((n) => n.id !== doc.id)].sort(

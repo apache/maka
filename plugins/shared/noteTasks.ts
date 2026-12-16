@@ -218,7 +218,7 @@ function scanMarkdownTasks(markdown: string, boundStrings: boolean): ParsedMarkd
   const withoutBom = bomLen ? markdown.slice(1) : markdown;
   const { frontmatter, body } = splitFrontmatter(withoutBom);
   const bodyOffset = bomLen + frontmatter.length;
-  if (!body) return [];
+  if (!body || !CHECKBOX_TOKEN_RE.test(body)) return [];
 
   const tree = markdownParser.parse(body) as unknown as MdastNodeLike;
   const tasks: ParsedMarkdownTask[] = [];
@@ -696,7 +696,21 @@ export interface NoteTaskIndex {
   ): Promise<NoteTaskSyncResult>;
 }
 
-export function createNoteTaskIndex(): NoteTaskIndex {
+export function invalidateNoteTaskIfStale(
+  index: Pick<NoteTaskIndex, 'get' | 'invalidate'>,
+  id: string,
+  revision: string,
+): { readonly stale: boolean; readonly removed: boolean } {
+  const indexed = index.get(id);
+  if (indexed && indexed.revision === revision) {
+    return { stale: false, removed: false };
+  }
+  return { stale: true, removed: index.invalidate([id]) };
+}
+
+export function createNoteTaskIndex(
+  parse: (markdown: string) => readonly ParsedMarkdownTask[] = parseMarkdownTasks,
+): NoteTaskIndex {
   const cache = new Map<string, CachedNoteTasks>();
   const noteEpochs = new Map<string, number>();
   let clearEpoch = 0;
@@ -720,7 +734,7 @@ export function createNoteTaskIndex(): NoteTaskIndex {
     content: string,
   ): readonly ParsedMarkdownTask[] => {
     bumpEpoch(id);
-    const tasks = parseMarkdownTasks(content);
+    const tasks = parse(content);
     cache.set(id, { revision, tasks });
     return tasks;
   };
@@ -790,7 +804,7 @@ export function createNoteTaskIndex(): NoteTaskIndex {
       const inMemory = options.knownContent?.(note.id, note.revision);
       if (inMemory !== undefined) {
         bumpEpoch(note.id);
-        cache.set(note.id, { revision: note.revision, tasks: parseMarkdownTasks(inMemory) });
+        cache.set(note.id, { revision: note.revision, tasks: parse(inMemory) });
         changed = true;
         continue;
       }
@@ -833,7 +847,7 @@ export function createNoteTaskIndex(): NoteTaskIndex {
             bumpEpoch(target.id);
             cache.set(target.id, {
               revision: doc.revision,
-              tasks: parseMarkdownTasks(doc.content),
+              tasks: parse(doc.content),
             });
             changed = true;
           }

@@ -26,6 +26,7 @@ import {
   countOpenTasks,
   createNoteTaskIndex,
   createTasksSyncController,
+  invalidateNoteTaskIfStale,
   parseMarkdownTasks,
   resolveFullTaskText,
   toggleNoteTaskStatusWithCas,
@@ -795,4 +796,106 @@ test('createTasksSyncController handles Retry -> Exit -> Re-enter without droppi
   coord.start(true);
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(syncCalls, 3);
+});
+
+test('parseMarkdownTasks fast pre-check skips 68KB non-checkbox prose without missing valid checkbox tokens', () => {
+  const paragraph =
+    '## Architecture Notes\n\nThis document explains state sync, caching, [links](https://example.com), [ref][id], and `code` without any checklist items.\n\n';
+  const prose68kb = `---\ntitle: Large Spec\nstatus: todo\n---\n${paragraph.repeat(500)}`;
+  assert.ok(prose68kb.length > 68_000);
+
+  const t0 = performance.now();
+  const none = parseMarkdownTasks(prose68kb);
+  const elapsedMs = performance.now() - t0;
+  assert.deepEqual(none, []);
+  assert.ok(elapsedMs < 50, `expected fast pre-check under 50ms, took ${elapsedMs.toFixed(2)}ms`);
+
+  // Every valid checkbox token variant embedded in a 68KB note must still be parsed cleanly.
+  const withTasks =
+    prose68kb +
+    [
+      '- [ ] **bold open**',
+      '- [x] lower x done',
+      '- [X] upper X done',
+      '- [\t] tab unchecked',
+      '> -\r\n>   [x] **quoted**',
+      '- [ ]\n  ![diagram](a.png)',
+    ].join('\n') +
+    '\n';
+  const found = parseMarkdownTasks(withTasks);
+  assert.deepEqual(
+    found.map((t) => [t.checked, t.text]),
+    [
+      [false, '**bold open**'],
+      [true, 'lower x done'],
+      [true, 'upper X done'],
+      [false, 'tab unchecked'],
+      [true, '**quoted**'],
+      [false, 'diagram'],
+    ],
+  );
+});
+
+test('invalidateNoteTaskIfStale invalidates lazily with 0 parse calls until syncNotes runs', async () => {
+  let parseCalls = 0;
+  const index = createNoteTaskIndex((md) => {
+    parseCalls += 1;
+    return parseMarkdownTasks(md);
+  });
+
+  // Initial lazy sync parses once.
+  const cache = new Map([['doc-1', { revision: 'r1', content: '- [ ] Initial\n' }]]);
+  await index.syncNotes(
+    [{ id: 'doc-1', revision: 'r1' }],
+    async () => {
+      throw new Error('knownContent should satisfy read');
+    },
+    {
+      knownContent: (id, rev) => {
+        const entry = cache.get(id);
+        return entry && entry.revision === rev ? entry.content : undefined;
+      },
+    },
+  );
+  assert.equal(parseCalls, 1);
+  assert.equal(index.get('doc-1')?.tasks[0]?.text, 'Initial');
+
+  // Same revision read does NOT invalidate or re-parse.
+  assert.deepEqual(invalidateNoteTaskIfStale(index, 'doc-1', 'r1'), {
+    stale: false,
+    removed: false,
+  });
+  assert.equal(parseCalls, 1);
+  assert.equal(index.get('doc-1')?.tasks[0]?.text, 'Initial');
+
+  // Autosave / edit to r2 only invalidates (0 parse calls on save path).
+  cache.set('doc-1', { revision: 'r2', content: '- [x] Updated\n' });
+  assert.deepEqual(invalidateNoteTaskIfStale(index, 'doc-1', 'r2'), {
+    stale: true,
+    removed: true,
+  });
+  assert.equal(parseCalls, 1);
+  assert.equal(index.get('doc-1'), undefined);
+
+  // Opening Tasks later lazily parses the invalidated note from knownContent with 0 RPCs.
+  let rpcReads = 0;
+  const res = await index.syncNotes(
+    [{ id: 'doc-1', revision: 'r2' }],
+    async () => {
+      rpcReads += 1;
+      return null;
+    },
+    {
+      knownContent: (id, rev) => {
+        const entry = cache.get(id);
+        return entry && entry.revision === rev ? entry.content : undefined;
+      },
+    },
+  );
+  assert.equal(rpcReads, 0);
+  assert.equal(parseCalls, 2);
+  assert.equal(res.changed, true);
+  assert.equal(index.get('doc-1')?.revision, 'r2');
+  assert.equal(index.get('doc-1')?.tasks[0]?.checked, true);
+  assert.equal(index.get('doc-1')?.tasks[0]?.text, 'Updated');
 });
