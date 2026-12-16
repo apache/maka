@@ -248,6 +248,8 @@ fn native_root_bytes(root: &std::path::Path) -> Vec<u8> {
 }
 
 const DEV_APP_ID: &str = "org.apache.maka.desktop.dev";
+const WINDOWS_ICON_ICO: &[u8] = include_bytes!("../maka.ico");
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 fn windows_app_id_for_channel(channel: maka_updater::Channel) -> &'static str {
     // Isolate dev builds from installed release/nightly Start Menu shortcuts so
@@ -260,6 +262,140 @@ fn windows_app_id_for_channel(channel: maka_updater::Channel) -> &'static str {
 
 fn windows_app_id() -> &'static str {
     windows_app_id_for_channel(maka_updater::BuildInfo::current().channel)
+}
+
+/// Extracts the largest PNG frame embedded in a Windows `.ico` container.
+/// Windows toast `AppUserModelId\IconUri` requires a flat raster image
+/// (such as `.png`) rather than an `.ico` container.
+fn extract_largest_ico_png(ico: &[u8]) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let kind = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    if reserved != 0 || kind != 1 || count == 0 {
+        return None;
+    }
+    let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if dir_end > ico.len() {
+        return None;
+    }
+    let mut best: Option<(u32, u32, &[u8])> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let width = match ico[base] {
+            0 => 256u32,
+            w => u32::from(w),
+        };
+        let height = match ico[base + 1] {
+            0 => 256u32,
+            h => u32::from(h),
+        };
+        let size =
+            u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                as usize;
+        let offset = u32::from_le_bytes([
+            ico[base + 12],
+            ico[base + 13],
+            ico[base + 14],
+            ico[base + 15],
+        ]) as usize;
+        let Some(end) = offset.checked_add(size) else {
+            continue;
+        };
+        if end > ico.len() || size < PNG_SIGNATURE.len() {
+            continue;
+        }
+        let frame = &ico[offset..end];
+        if !frame.starts_with(PNG_SIGNATURE) {
+            continue;
+        }
+        let score = width.max(height);
+        let area = width.saturating_mul(height);
+        if best.is_none_or(|(best_score, best_area, _)| (score, area) > (best_score, best_area)) {
+            best = Some((score, area, frame));
+        }
+    }
+    best.map(|(_, _, frame)| frame)
+}
+
+fn notification_icon_dir() -> Option<std::path::PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(local).join("Maka"));
+    }
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            std::path::PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("Maka")
+        })
+}
+
+fn strip_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            return std::path::PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        return std::path::PathBuf::from(rest);
+    }
+    path
+}
+
+fn existing_non_empty_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() > 0)
+        .map(|_| path.to_path_buf())
+}
+
+fn ensure_notification_icon_in(dir: &std::path::Path, app_id: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write as _;
+
+    let png = extract_largest_ico_png(WINDOWS_ICON_ICO)?;
+    let target = strip_verbatim_prefix(dir.join(format!("{app_id}.png")));
+    if std::fs::read(&target).ok().as_deref() == Some(png) {
+        return Some(target);
+    }
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        eprintln!("maka-desktop-shell: notification icon dir: {error}");
+        return existing_non_empty_file(&target);
+    }
+    let mut tmp = match tempfile::NamedTempFile::new_in(dir) {
+        Ok(tmp) => tmp,
+        Err(error) => {
+            eprintln!("maka-desktop-shell: notification icon temp file: {error}");
+            return existing_non_empty_file(&target);
+        }
+    };
+    if let Err(error) = tmp.write_all(png) {
+        eprintln!("maka-desktop-shell: notification icon write: {error}");
+        return existing_non_empty_file(&target);
+    }
+    match tmp.persist(&target) {
+        Ok(_) => Some(target),
+        Err(error) => {
+            eprintln!(
+                "maka-desktop-shell: notification icon persist: {}",
+                error.error
+            );
+            existing_non_empty_file(&target)
+        }
+    }
+}
+
+fn windows_notification_icon(app_id: &str) -> Option<std::path::PathBuf> {
+    let dir = notification_icon_dir()?;
+    ensure_notification_icon_in(&dir, app_id)
 }
 
 pub(crate) fn claim(
@@ -376,6 +512,8 @@ fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInsta
     let events = shell.events.clone();
     let components = nsh_platform_windows::Components::default();
     crate::screenshot_windows::stage::register(&components);
+    let app_id = windows_app_id();
+    let icon = windows_notification_icon(app_id);
     AppOptions {
         window_modifiers: Some(nsh_platform_windows::WindowModifiers {
             id: "quick-launcher".into(),
@@ -388,7 +526,10 @@ fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInsta
             }),
         }),
         components,
-        app_id: windows_app_id().into(),
+        app_id: app_id.into(),
+        // Passing a `.png` here relies on `windows.rc` embedding resource ID 1
+        // so `has_own_icon()` stays true and `set_startup_icon` is skipped.
+        icon,
         preclaimed_instance: Some(property),
         single_instance: true,
         title: TITLE.into(),
@@ -1052,5 +1193,113 @@ mod tests {
     async fn capture_ui_state_returns_none_when_engine_not_attached() {
         let host = nsh_engine::HostChannel::default();
         assert_eq!(capture_ui_state(&host).await, None);
+    }
+
+    #[test]
+    fn extracts_256px_png_frame_from_embedded_maka_ico() {
+        let png = extract_largest_ico_png(WINDOWS_ICON_ICO).expect("embedded PNG frame");
+        assert!(png.starts_with(PNG_SIGNATURE));
+        assert!(png.len() >= 24);
+        assert_eq!(&png[12..16], b"IHDR");
+        let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        assert_eq!((width, height), (256, 256));
+    }
+
+    #[test]
+    fn rejects_malformed_or_non_png_ico_inputs() {
+        assert!(extract_largest_ico_png(&[]).is_none());
+        assert!(extract_largest_ico_png(&[0, 0, 2, 0, 1, 0]).is_none());
+        // Valid 1-entry header pointing past EOF.
+        let mut truncated = vec![0u8; 22];
+        truncated[2] = 1;
+        truncated[4] = 1;
+        truncated[14..18].copy_from_slice(&100u32.to_le_bytes());
+        truncated[18..22].copy_from_slice(&22u32.to_le_bytes());
+        assert!(extract_largest_ico_png(&truncated).is_none());
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_for_toast_icon_uri() {
+        assert_eq!(
+            strip_verbatim_prefix(std::path::PathBuf::from(r"\\?\C:\Users\me\maka.png")),
+            std::path::PathBuf::from(r"C:\Users\me\maka.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(std::path::PathBuf::from(r"\\?\UNC\srv\share\maka.png")),
+            std::path::PathBuf::from(r"\\srv\share\maka.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(std::path::PathBuf::from(r"\\?\unc\srv\share\maka.png")),
+            std::path::PathBuf::from(r"\\srv\share\maka.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(std::path::PathBuf::from(r"C:\Users\me\maka.png")),
+            std::path::PathBuf::from(r"C:\Users\me\maka.png")
+        );
+    }
+
+    #[test]
+    fn writes_and_refreshes_notification_icon_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expected = extract_largest_ico_png(WINDOWS_ICON_ICO).expect("embedded PNG");
+
+        let path = ensure_notification_icon_in(dir.path(), APP_ID).expect("icon path");
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("org.apache.maka.desktop.png")
+        );
+        assert_eq!(std::fs::read(&path).expect("written png"), expected);
+
+        let again = ensure_notification_icon_in(dir.path(), APP_ID).expect("idempotent icon path");
+        assert_eq!(again, path);
+
+        std::fs::write(&path, b"stale").expect("write stale");
+        let refreshed =
+            ensure_notification_icon_in(dir.path(), APP_ID).expect("refreshed icon path");
+        assert_eq!(refreshed, path);
+        assert_eq!(std::fs::read(&path).expect("refreshed png"), expected);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_existing_icon_and_rejects_empty_target() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join(format!("{APP_ID}.png"));
+        std::fs::write(&existing, b"previous-icon").expect("seed existing icon");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&existing)
+            .expect("lock existing icon");
+
+        let kept = ensure_notification_icon_in(dir.path(), APP_ID);
+        assert_eq!(kept.as_deref(), Some(existing.as_path()));
+        drop(lock);
+        assert_eq!(
+            std::fs::read(&existing).expect("read existing"),
+            b"previous-icon"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "temp file should be cleaned up on persist error"
+        );
+
+        let empty_id = "org.apache.maka.empty";
+        let empty = dir.path().join(format!("{empty_id}.png"));
+        std::fs::write(&empty, b"").expect("seed empty file");
+        let empty_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&empty)
+            .expect("lock empty file");
+        assert!(ensure_notification_icon_in(dir.path(), empty_id).is_none());
+        drop(empty_lock);
     }
 }
