@@ -254,8 +254,9 @@ private struct MiniExpression: View {
                     .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
                     .opacity(phase == .running ? 1 : 0)
                     .animation(detailAnimation(enabled: motion, visible: phase == .running), value: phase)
-                MiniWaitingDots().fill(.white).opacity(phase == .waiting ? 1 : 0)
-                    .animation(detailAnimation(enabled: motion, visible: phase == .waiting), value: phase)
+                WaitingDots(visible: phase == .waiting, motion: motion, diameter: size * 1.64 / 24,
+                            spacing: size * 1.16 / 24)
+                    .offset(x: size / 24, y: size / 24)
                 MiniDetails(phase: .finished, fresh: fresh)
                     .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
                     .opacity(phase == .finished ? 1 : 0)
@@ -316,16 +317,24 @@ private struct MiniDetails: Shape {
     }
 }
 
-private struct MiniWaitingDots: Shape {
-    func path(in rect: CGRect) -> Path {
-        let size = min(rect.width, rect.height)
-        var path = Path()
-        for x: CGFloat in [10.2, 13, 15.8] {
-            path.addEllipse(in: CGRect(x: rect.minX + size * (x - 0.82) / 24,
-                                       y: rect.minY + size * 12.18 / 24,
-                                       width: size * 1.64 / 24, height: size * 1.64 / 24))
+private struct WaitingDots: View {
+    let visible: Bool
+    let motion: Bool
+    let diameter: CGFloat
+    let spacing: CGFloat
+
+    var body: some View {
+        HStack(spacing: spacing) {
+            ForEach(0..<3) { index in
+                Circle()
+                    .fill(.white)
+                    .frame(width: diameter, height: diameter)
+                    .opacity(visible ? 1 : 0)
+                    .offset(y: visible ? 0 : diameter * 0.6)
+                    .animation(motion ? .easeOut(duration: 0.12)
+                        .delay(visible ? 0.1 + Double(index) * 0.06 : 0) : nil, value: visible)
+            }
         }
-        return path
     }
 }
 
@@ -360,10 +369,8 @@ private struct ThinkingMark: View {
                         .stroke(gradient, style: stroke)
                         .transition(.identity)
                 }
-                HStack(spacing: size * 0.07) {
-                    ForEach(0..<3) { _ in Circle().fill(.white).frame(width: size * 0.08, height: size * 0.08) }
-                }.opacity(phase == .waiting ? 1 : 0)
-                    .animation(detailAnimation(enabled: motion, visible: phase == .waiting), value: phase)
+                WaitingDots(visible: phase == .waiting, motion: motion, diameter: size * 0.08,
+                            spacing: size * 0.07)
                 HStack(spacing: size * 0.08) {
                     ForEach(0..<2) { _ in
                         Path { path in
@@ -406,36 +413,18 @@ private struct ThinkingOutline: Shape {
 }
 
 private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, progress: CGFloat) -> Path {
-    func petal(_ index: CGFloat) -> CGPoint {
-        let angle = -CGFloat.pi / 2 + index * CGFloat.pi * 2 / 80
-        let r = (20.6 + 4.8 * cos(4 * (angle + CGFloat.pi / 2)) - 0.9 * cos(8 * (angle + CGFloat.pi / 2))) / 24.5
-        return CGPoint(x: center.x + radius * r * cos(angle), y: center.y + radius * r * sin(angle))
-    }
-    func bubble(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-        CGPoint(x: center.x + radius * (x - 13) / 7.2, y: center.y + radius * (y - 13) / 7.2)
-    }
-    func cubic(_ t: CGFloat, _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint) -> CGPoint {
-        let u = 1 - t
-        return CGPoint(x: u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
-                       y: u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y)
-    }
-    func waiting(_ index: CGFloat) -> CGPoint {
-        if index <= 36 {
-            return cubic((index - 27) / 9, petal(27), bubble(15.8, 16.7), bubble(13.9, 16.65), bubble(12.1, 16.65))
-        }
-        if index <= 48 {
-            return cubic((index - 36) / 12, bubble(12.1, 16.65), bubble(11, 18.1), bubble(9.45, 19.25), bubble(8.15, 19.6))
-        }
-        return cubic((index - 48) / 7, bubble(8.15, 19.6), bubble(8.65, 18.3), bubble(8.95, 16.95), petal(55))
-    }
+    let tilt = -progress * CGFloat.pi / 24
+    let horizontal = radius * (1 + 0.09 * progress)
+    let vertical = radius * (1 - 0.14 * progress)
+    let c = cos(tilt)
+    let s = sin(tilt)
     var path = Path()
-    // Both endpoints use the same angular samples so corresponding vertices can interpolate.
-    for index in 0...segments {
-        let i = CGFloat(index) * 80 / CGFloat(segments)
-        let original = petal(i)
-        let target = progress == 0 || i <= 27 || i >= 55 ? original : waiting(i)
-        let point = CGPoint(x: original.x + (target.x - original.x) * progress,
-                            y: original.y + (target.y - original.y) * progress)
+    for index in 0..<segments {
+        let angle = CGFloat(index) * 2 * .pi / CGFloat(segments)
+        let r = (20.6 + 4.8 * cos(4 * angle) - 0.9 * cos(8 * angle)) / 24.5
+        let x = horizontal * r * sin(angle)
+        let y = -vertical * r * cos(angle)
+        let point = CGPoint(x: center.x + x * c - y * s, y: center.y + x * s + y * c)
         if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
     }
     path.closeSubpath()
