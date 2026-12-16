@@ -146,6 +146,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       ...views.sessionHandle,
       title,
       async leave(current = () => true) {
+        if (!rooms().includes(pane)) return current();
         await pane.flush();
         if (!current() || !rooms().includes(pane)) return false;
         return window.workspace()?.confirmLeaveSession?.(id, current) ?? true;

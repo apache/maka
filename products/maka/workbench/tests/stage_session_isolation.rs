@@ -23,7 +23,7 @@ use nsh_core::{
     Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
-    prelude::px,
+    prelude::{Callback, px},
 };
 
 #[nsh_core::element::class]
@@ -43,6 +43,8 @@ impl StageIsolationHost {
 
     pub fn refresh_directory(&self) {}
 
+    pub fn watch_foreground(&self, _callback: Callback<bool>) {}
+
     pub fn notify_network_change(&self) {}
 
     pub fn list_roots(&self) -> Vec<maka_workbench::bindings::RootInfo> {
@@ -55,13 +57,18 @@ impl StageIsolationHost {
 }
 
 fn stage_isolation_app() -> nsh_testing::Headless {
+    session_app("stage-session-isolation.tsx")
+}
+
+fn session_app(fixture: &str) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(StageIsolationHost));
     let sets = vec![nsh_base::registry(), registry];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: manifest_dir
-            .join("tests/fixtures/stage-session-isolation.tsx")
+            .join("tests/fixtures")
+            .join(fixture)
             .canonicalize()
             .unwrap(),
         minify: false,
@@ -94,6 +101,19 @@ fn ask_about_cell(app: &mut nsh_testing::Headless) {
     app.press_key("enter").unwrap();
     app.type_text("label:Ask about these cells…", "Explain")
         .unwrap();
+}
+
+#[test]
+fn an_unmounted_room_split_allows_only_current_navigation() {
+    let mut app = session_app("room-split.tsx");
+    app.wait_for("text:Split room").unwrap();
+    app.press("role:button[Rooms]").unwrap();
+    app.wait_for("text:Rooms active").unwrap();
+    assert!(app.screen().layout("text:Split room").unwrap().is_none());
+    app.press("role:button[Superseded switch]").unwrap();
+    app.wait_for("text:Switch cancelled").unwrap();
+    app.press("role:button[Switch computer]").unwrap();
+    app.wait_for("text:Other computer").unwrap();
 }
 
 #[test]
