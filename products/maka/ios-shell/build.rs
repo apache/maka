@@ -20,9 +20,12 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         let source = "src/attachments/document_scan.m";
+        println!("cargo:rerun-if-changed=src/refresh.m");
+        println!("cargo:rustc-link-lib=framework=BackgroundTasks");
         println!("cargo:rerun-if-changed={source}");
         cc::Build::new()
             .file(source)
+            .file("src/refresh.m")
             .flag("-fobjc-arc")
             .compile("maka_document_scan");
         println!("cargo:rustc-link-lib=framework=VisionKit");

@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal, untracked, type Signal } from 'nsh';
+import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
 import {
   hasAgentEndpoint,
+  takeSessionHead,
   hostMutate,
   hostQuery,
   MutationNotSubmitted,
@@ -38,6 +39,7 @@ import {
   activeHostInfo,
   connectedHosts,
   hostById,
+  isBootstrapped,
   retryDisconnectedHosts,
   savedHosts,
   scopedHosts,
@@ -566,7 +568,12 @@ function holdsCatalog(rootId: string) {
   return browsingScope === 'all' || browsingScope === rootId;
 }
 
+// Catalog revisions are opaque digests. A live delivery wins over a
+// background sample, even when its revision looks older.
+let liveHeads = 0;
+
 function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
+  liveHeads++;
   const window = sessionsByHost()[rootId];
   if (
     holdsCatalog(rootId) &&
@@ -1154,6 +1161,28 @@ function pruneForgottenHosts<T>(
 export function startSessionsStore() {
   if (initialized) return;
   initialized = true;
+
+  let baseline = liveHeads;
+  let activation = 0;
+  effect(() => {
+    const current = ++activation;
+    const phase = lifecycle();
+    if (phase === 'background') baseline = liveHeads;
+    if (phase !== 'active') return;
+    if (!isBootstrapped()) return;
+    void takeSessionHead()
+      .then((head) => {
+        if (!head || current !== activation || baseline !== liveHeads || showArchived()) return;
+        const { rootId, peerId, generation, page } = head;
+        const host = hostById(rootId);
+        if (!host || host.peerId !== peerId || host.ephemeral || host.mirrored) return;
+        if ((activeHostInfo(rootId)?.generation ?? null) !== generation) return;
+        const window = sessionsByHost()[rootId];
+        if (window?.kind === 'loadingHead' || window?.kind === 'extending') return;
+        return receiveCatalogHead(rootId, host.hostName, { generation: generation ?? 0, page });
+      })
+      .catch((cause) => console.warn('Could not read refreshed session head', cause));
+  });
 
   onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {

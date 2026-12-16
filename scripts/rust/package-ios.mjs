@@ -185,6 +185,8 @@ export function appInfo({ platform, bundleId, appVersion, buildNumber }) {
     UIDeviceFamily: [1, 2],
     MinimumOSVersion: minimumOS,
     UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false },
+    UIBackgroundModes: ['fetch'],
+    BGTaskSchedulerPermittedIdentifiers: [`${bundleId}.sessions`],
     UILaunchScreen: launchScreen,
     CADisableMinimumFrameDurationOnPhone: true,
     CFBundleURLTypes: [

@@ -113,11 +113,13 @@ const head = { revision: '1', sessions: [shared] };
 
 function sessions(...rootIds) {
   const nsh = reactive();
-  const hosts = rootIds.map((rootId) => ({ rootId, hostName: rootId }));
+  nsh.lifecycle = nsh.signal('active');
+  const hosts = rootIds.map((rootId) => ({ rootId, hostName: rootId, peerId: rootId }));
   const connectedHosts = nsh.signal([]);
   const catalog = new Map();
   const lists = new Map();
   const bridge = {
+    takeSessionHead: async () => null,
     hasAgentEndpoint: Boolean,
     onWatchAvailability() {},
     watchHost(rootId, _generation, _key, method, _input, receive) {
@@ -138,6 +140,7 @@ function sessions(...rootIds) {
     '../bridge': bridge,
     './sessionCatalog': load('sessionCatalog', { '../bridge': bridge }),
     './hostPool': {
+      isBootstrapped: () => true,
       connectedHosts,
       savedHosts: () => hosts,
       scopedHosts: () => hosts,
@@ -150,6 +153,11 @@ function sessions(...rootIds) {
   store.startSessionsStore();
   return {
     store,
+    resume(sample) {
+      nsh.lifecycle.set('background');
+      bridge.takeSessionHead = async () => sample;
+      nsh.lifecycle.set('active');
+    },
     catalog,
     lists,
     connect: (generation) =>
@@ -253,4 +261,27 @@ test('a failed next page keeps the catalog readable and can be retried on its ho
     store.catalogSessions().map((row) => row.session.id),
     ['same', 'older'],
   );
+});
+
+test('a background catalog seeds a cold scene without replacing a newer live delivery', async () => {
+  const { store, resume, connect, catalog, running } = sessions('B');
+  const sample = { rootId: 'B', peerId: 'B', generation: null, page: head };
+  resume(sample);
+  await setImmediate();
+  assert.deepEqual(
+    store.catalogSessions().map(({ session }) => session.id),
+    ['same'],
+  );
+  connect(1);
+  catalog.get('B')(head);
+  resume({ ...sample, generation: 1, page: { revision: 'older', sessions: [] } });
+  catalog.get('B')({ revision: 'live', sessions: [{ id: 'fresh', activity: 'working' }] });
+  await setImmediate();
+  assert.deepEqual(running(), [['B', 'fresh']]);
+  resume({ ...sample, generation: 2 });
+  await setImmediate();
+  assert.deepEqual(running(), [['B', 'fresh']]);
+  resume({ ...sample, generation: 1 });
+  await setImmediate();
+  assert.deepEqual(running(), [['B', 'same']]);
 });

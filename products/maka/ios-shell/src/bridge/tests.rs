@@ -1655,3 +1655,80 @@ async fn dictation_rejects_a_directory_rejoin_even_if_the_phone_missed_revocatio
     attached.close().await.unwrap();
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn background_refresh_hands_off_one_paired_head_and_respects_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let cancel = CancellationToken::new();
+    assert!(bridge.refresh_head(&cancel).await.is_err());
+    let profile: HostProfile = serde_json::from_value(json!({
+        "rootId":"root", "hostName":"Fixture", "hostPeerId":bridge.peer_id,
+        "relays":[], "directEndpoints":[], "pairingId":Uuid::new_v4()
+    }))
+    .unwrap();
+    bridge.persist_profile(&profile).await.unwrap();
+    let generation = {
+        let mut state = bridge.state.lock().await;
+        state.profiles.insert("root".into(), profile);
+        state.start_admission("root", CancellationToken::new(), Authority::Independent)
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = Uuid::new_v4();
+    let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
+    let (connection, _anchor) = tokio::join!(
+        RemoteHostConnection::connect_websocket(
+            &endpoint,
+            TlsTrust::System,
+            "fixture".into(),
+            "root",
+            "test".into()
+        ),
+        admit_anchor(&listener, "root", session)
+    );
+    bridge
+        .install(generation, connection.unwrap(), "quic", None)
+        .await
+        .unwrap();
+    let page = json!({"revision":"digest","sessions":[{"id":"fresh"}],"after":null});
+    let refresh = |token: CancellationToken| {
+        let listener = &listener;
+        let page = &page;
+        async move {
+            let (result, ()) = tokio::join!(bridge.refresh_head(&token), async {
+                let (method, mut query) = open_rpc(&listener, session).await;
+                assert_eq!(method, "list");
+                send_frame(
+                    &mut query,
+                    json!({"kind":"finished","result":{"Ok":page},"cleanup":{"Ok":null}}),
+                )
+                .await;
+            });
+            result.unwrap();
+        }
+    };
+    let take = || bridge.dispatch("ios.takeSessionHead", json!({}));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let expired = CancellationToken::new();
+        refresh(expired.clone()).await;
+        expired.cancel();
+        assert!(take().await.unwrap().is_null());
+        refresh(cancel.clone()).await;
+        let head = take().await.unwrap();
+        assert_eq!(head["page"], page);
+        assert_eq!(head["generation"], generation);
+        assert!(take().await.unwrap().is_null());
+        refresh(cancel.clone()).await;
+        bridge
+            .dispatch("ios.disconnectHost", json!({"rootId":"root"}))
+            .await
+            .unwrap();
+        assert!(take().await.unwrap().is_null());
+        assert!(bridge.refresh_head(&cancel).await.is_err());
+    })
+    .await
+    .unwrap();
+}
