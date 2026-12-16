@@ -21,10 +21,20 @@ function App() {
   const nav = createNavStack<Animation | "root">(["root"]);
   const detail = signal<string[]>([]);
   const root = signal<string[]>([]);
+  const endedAfter = signal(-1);
+  const interruptedAt = signal(0);
+  let interruptFade = false;
+  const open = (animation: Animation, interrupt = false) => {
+    detail.set([]);
+    root.set([]);
+    endedAfter.set(-1);
+    interruptedAt.set(0);
+    interruptFade = interrupt;
+    nav.push(animation);
+  };
   // When the last `onTransitionStart` came, and how long after it the
   // `onTransitionEnd` that followed came.
   let started = 0;
-  const endedAfter = signal(-1);
   const hear = (log: typeof detail, event: string, closing: boolean) =>
     log.update((l) => [...l, `${event}:${closing}`]);
   return (
@@ -33,6 +43,7 @@ function App() {
       <Text>{`detail:${detail().join(",")}`}</Text>
       <Text>{`root:${root().join(",")}`}</Text>
       <Text>{`ended:${ended(endedAfter())}`}</Text>
+      <Text>{`interrupted-at-depth:${interruptedAt()}`}</Text>
       <NavStack state={nav} style={{ flex: 1 }}>
         {(route) =>
           route === "root" ? (
@@ -44,18 +55,16 @@ function App() {
                 <Each of={animations}>
                   {(animation) => (
                     <View role="button" style={{ height: 56, flexDirection: "row", alignItems: "center" }}
-                      onPress={() => {
-                        detail.set([]);
-                        root.set([]);
-                        endedAfter.set(-1);
-                        nav.push(animation());
-                      }}>
+                      onPress={() => open(animation())}>
                       <View sharedElement={`photo-${animation()}`} sharedTransition={hero}
                         style={{ width: 48, height: 48, backgroundColor: "#4f7cff" }} />
                       <Text>{`Open ${animation()}`}</Text>
                     </View>
                   )}
                 </Each>
+                <View role="button" style={{ height: 56 }} onPress={() => open("fade", true)}>
+                  <Text>Interrupt fade</Text>
+                </View>
               </View>
             </NavPage>
           ) : (
@@ -64,6 +73,12 @@ function App() {
                 started = Date.now();
                 endedAfter.set(-1);
                 hear(detail, "start", e.closing);
+                // A second simulator round-trip can outlast the entire 250 ms fade.
+                if (interruptFade && !e.closing) {
+                  interruptFade = false;
+                  interruptedAt.set(nav.routes().length);
+                  nav.pop();
+                }
               }}
               onTransitionEnd={(e) => {
                 endedAfter.set(Date.now() - started);
@@ -74,12 +89,7 @@ function App() {
                 <View sharedElement={`photo-${route}`} sharedTransition={hero}
                   style={{ width: "100%", height: 320, backgroundColor: "#4f7cff" }} />
                 <View role="button" style={{ height: 56 }}
-                  onPress={() => {
-                    detail.set([]);
-                    root.set([]);
-                    endedAfter.set(-1);
-                    nav.pop();
-                  }}>
+                  onPress={() => nav.pop()}>
                   <Text>Pop</Text>
                 </View>
               </View>
