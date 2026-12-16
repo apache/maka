@@ -1240,7 +1240,9 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
-test('scheduled CI events plan full validation across all maintained workers', async () => {
+test('scheduled CI events plan full validation across all maintained workers', {
+  skip: !existsSync(join(root, '.git')) && 'planning reads the Git revision of a checkout',
+}, async () => {
   const planned = await planCi({ event: 'schedule' });
   assert.equal(planned.full, true);
   assert.equal(planned.baseline, null);
