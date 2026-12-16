@@ -11034,7 +11034,7 @@ DEALINGS IN THE SOFTWARE.
 
 clipboard-rs@0.3.5 (MIT); authors declared by package: ChurchTao <swkzymlyy@gmail.com>
 
-git+https://github.com/maka-agent/cua?rev=bec965ce02a12fbe041d772559389486af2ecbea#bec965ce02a12fbe041d772559389486af2ecbea :: LICENSE
+git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581 :: LICENSE
 https://crates.io/api/v1/crates/clipboard-rs/0.3.5/download :: LICENSE
 
 MIT License
@@ -11072,7 +11072,7 @@ platform-macos@0.54.0 (MIT)
 platform-windows@0.54.0 (MIT)
 zbus@5.19.0 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 
-git+https://github.com/maka-agent/cua?rev=bec965ce02a12fbe041d772559389486af2ecbea#bec965ce02a12fbe041d772559389486af2ecbea
+git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581
 
 Cua Driver Rust SDK and its workspace crates
 Source: https://github.com/trycua/cua
@@ -14248,7 +14248,7 @@ DEALINGS IN THE SOFTWARE.
 
 cua-cursor-motion@0.54.0 (MIT); authors declared by package: trycua
 
-git+https://github.com/maka-agent/cua?rev=bec965ce02a12fbe041d772559389486af2ecbea#bec965ce02a12fbe041d772559389486af2ecbea :: LICENSE
+git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581 :: LICENSE
 
 MIT License
 
@@ -26958,7 +26958,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 nom@1.2.4 (MIT); authors declared by package: contact@geoffroycouprie.com
 
-git+https://github.com/maka-agent/cua?rev=bec965ce02a12fbe041d772559389486af2ecbea#bec965ce02a12fbe041d772559389486af2ecbea :: LICENSE
+git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581 :: LICENSE
 
 Copyright (c) 2015 Geoffroy Couprie
 
@@ -51471,7 +51471,7 @@ zbus_xml@5.2.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@g
 zvariant@5.15.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 zvariant_derive@5.15.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 
-git+https://github.com/maka-agent/cua?rev=bec965ce02a12fbe041d772559389486af2ecbea#bec965ce02a12fbe041d772559389486af2ecbea :: LICENSE
+git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581 :: LICENSE
 https://crates.io/api/v1/crates/zbus_macros/5.19.0/download :: LICENSE
 https://crates.io/api/v1/crates/zbus_names/4.3.5/download :: LICENSE
 https://crates.io/api/v1/crates/zbus_xml/5.2.1/download :: LICENSE
