@@ -81,9 +81,11 @@ struct Window {
     geometry: Geometry,
 }
 struct Element {
-    handle: os::HandleId,
+    handle: Option<os::HandleId>,
     role: String,
     name: String,
+    value: Option<String>,
+    checked: Option<bool>,
     secure: bool,
     focused: bool,
     enabled: bool,
@@ -130,16 +132,25 @@ impl Identity {
             }
             Some(DesktopTarget::Window { app, window_id }) => (app, window_id.map(u64::from)),
         };
-        let owner = os::windows(None)?
-            .into_iter()
+        let candidates = os::windows(None)?;
+        let owner = candidates
+            .iter()
             .find(|w| {
                 id.map_or(w.visible, |id| w.owner.id == id)
                     && app
                         .as_ref()
                         .is_none_or(|a| a.eq_ignore_ascii_case(&w.owner.app))
             })
+            .or_else(|| {
+                let q = app.as_ref()?.to_lowercase();
+                candidates.iter().find(|w| {
+                    id.map_or(w.visible, |id| w.owner.id == id)
+                        && w.title.to_lowercase().contains(&q)
+                })
+            })
             .context("No matching window")?
-            .owner;
+            .owner
+            .clone();
         owner.check()?;
         Ok(owner)
     }
@@ -317,29 +328,43 @@ impl Desktop {
         self.refs.clear();
         if include != Include::Screenshot && id.id != 0 {
             let mut elements = vec![];
+            let mut readonly_text = 0usize;
             for el in os::elements(id)? {
                 let point = g.local(el.center());
                 if !el.enabled || el.bounds[2] <= 0 || el.bounds[3] <= 0 || g.screen(point).is_err()
                 {
                     continue;
                 }
-                self.next += 1;
-                self.refs.insert(self.next, el.handle);
                 let mut entry = serde_json::Map::new();
-                entry.insert("id".into(), json!(format!("@{}", self.next)));
+                if let Some(handle) = el.handle {
+                    self.next += 1;
+                    self.refs.insert(self.next, handle);
+                    entry.insert("id".into(), json!(format!("@{}", self.next)));
+                } else {
+                    if readonly_text >= 40 {
+                        continue;
+                    }
+                    readonly_text += 1;
+                }
                 entry.insert("role".into(), json!(el.role));
                 entry.insert("name".into(), json!(el.name));
                 entry.insert("point".into(), json!(point));
+                if let Some(v) = el.value.filter(|v| !v.is_empty() && v != &el.name) {
+                    entry.insert("value".into(), json!(v));
+                }
+                if let Some(c) = el.checked {
+                    entry.insert("checked".into(), json!(c));
+                }
                 if el.focused {
                     entry.insert("focused".into(), json!(true));
                 }
                 entry.insert(
                     "bounds".into(),
                     json!([
-                        el.bounds[0] - g.origin[0],
-                        el.bounds[1] - g.origin[1],
-                        el.bounds[2],
-                        el.bounds[3]
+                        ((el.bounds[0] - g.origin[0]) as f64 / g.scale).round() as i32,
+                        ((el.bounds[1] - g.origin[1]) as f64 / g.scale).round() as i32,
+                        (el.bounds[2] as f64 / g.scale).round() as i32,
+                        (el.bounds[3] as f64 / g.scale).round() as i32
                     ]),
                 );
                 elements.push(Value::Object(entry))
@@ -438,7 +463,7 @@ impl Desktop {
                         .context("Stale element")?;
                     let el = tree
                         .iter()
-                        .find(|el| el.enabled && &el.handle == handle)
+                        .find(|el| el.enabled && el.handle.as_ref() == Some(handle))
                         .context("Element unavailable")?;
                     let p = el.center();
                     g.screen(g.local(p))?;
@@ -762,7 +787,7 @@ impl Desktop {
                                 if now.evidence != input.evidence
                                     || now.point != input.point
                                     || now.geometry != input.geometry
-                                    || now.end != input.end
+                                    || now.path != input.path
                                 {
                                     stop = Some("target_changed");
                                     break;

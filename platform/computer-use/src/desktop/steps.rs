@@ -133,17 +133,32 @@ impl Identity {
                 app_name.eq_ignore_ascii_case(resolved_name) || pids.contains(&pid)
             })
         };
+        let mut matched_by_title = false;
         let id = if let Some(id) = window {
             id
         } else {
-            windows::visible_windows()
-                .into_iter()
+            let visible = windows::visible_windows();
+            if let Some(w) = visible
+                .iter()
                 .find(|w| w.layer == 0 && matches_app(&w.app_name, w.pid))
-                .context("No matching window")?
-                .window_id
+            {
+                w.window_id
+            } else if let Some(q) = name.as_deref() {
+                let q_lc = q.to_lowercase();
+                matched_by_title = true;
+                visible
+                    .iter()
+                    .find(|w| w.layer == 0 && w.title.to_lowercase().contains(&q_lc))
+                    .context("No matching window")?
+                    .window_id
+            } else {
+                bail!("No matching window");
+            }
         };
         let result = Self::window(id)?;
-        ensure!(matches_app(&result.app, result.pid), "Window owner changed");
+        if !matched_by_title {
+            ensure!(matches_app(&result.app, result.pid), "Window owner changed");
+        }
         Ok(result)
     }
 }

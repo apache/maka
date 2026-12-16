@@ -237,11 +237,31 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
                 IUIAutomationElement::from_raw(n.element_ptr as _)
             };
             let [x, y, r, b] = n.rect?.into();
+            let role = n.control_type;
+            let name = n.name.or(n.help_text).unwrap_or_default();
+            let value = n
+                .value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let is_toggle = matches!(role.as_str(), "CheckBox" | "RadioButton");
+            let checked = is_toggle.then_some(n.selected).flatten();
+            let actionable = n.element_index.is_some();
+            let handle = if actionable {
+                Some(runtime_id(&element).ok()?)
+            } else if matches!(role.as_str(), "Text" | "StatusBar")
+                && (value.is_some() || !name.is_empty())
+            {
+                None
+            } else {
+                return None;
+            };
             Some(Element {
-                handle: runtime_id(&element).ok()?,
+                handle,
                 bounds: [x, y, r - x, b - y],
-                role: n.control_type,
-                name: n.name.or(n.help_text).unwrap_or_default(),
+                role,
+                name,
+                value,
+                checked,
                 secure: n.is_password == Some(true),
                 enabled: n.enabled != Some(false),
                 focused: n.focused == Some(true),
@@ -279,21 +299,26 @@ pub(super) fn drag_path(points: &[Point]) -> Result<()> {
         );
     }
     let mut device = Device;
+    mouse::move_cursor_desktop(points[0][0], points[0][1])?;
+    std::thread::sleep(Duration::from_millis(8));
     device.edge("mouse_left", points[0], true)?;
     let result = (|| -> Result<()> {
+        std::thread::sleep(Duration::from_millis(12));
         let segments = points.len() - 1;
-        let max_per_seg = (120usize / segments).clamp(2, 16);
+        let max_per_seg = (120usize / segments).clamp(3, 18);
         for pair in points.windows(2) {
             let ([x0, y0], [x1, y1]) = (pair[0], pair[1]);
             let dist = (((x1 - x0) as f64).hypot((y1 - y0) as f64)).ceil() as usize;
-            let steps = (dist / 12).clamp(2, max_per_seg);
+            let steps = (dist / 12).clamp(3, max_per_seg);
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
                 let px = x0 + ((x1 - x0) as f64 * t).round() as i32;
                 let py = y0 + ((y1 - y0) as f64 * t).round() as i32;
                 mouse::move_cursor_desktop(px, py)?;
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::sleep(Duration::from_millis(6));
             }
+            // Pause briefly at each vertex so Win32 WM_MOUSEMOVE coalescing does not clip corners.
+            std::thread::sleep(Duration::from_millis(16));
         }
         Ok(())
     })();

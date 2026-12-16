@@ -156,12 +156,37 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
         .nodes
         .into_iter()
         .filter_map(|n| {
+            let b = *bounds.get(&n.element_index?)?;
+            let role_lc = n.role.to_ascii_lowercase();
+            let name = n.name.or(n.description).unwrap_or_default();
+            let value = n
+                .value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let checked = n.checked.or_else(|| {
+                (role_lc.contains("check")
+                    || role_lc.contains("radio")
+                    || role_lc.contains("toggle"))
+                .then_some(n.selected)
+                .flatten()
+            });
+            let handle = n.identity;
+            if handle.is_none()
+                && !(matches!(
+                    role_lc.as_str(),
+                    "label" | "static" | "heading" | "status bar"
+                ) && (value.is_some() || !name.is_empty()))
+            {
+                return None;
+            }
             Some(Element {
-                handle: n.identity?,
-                bounds: *bounds.get(&n.element_index?)?,
-                secure: n.role.to_ascii_lowercase().contains("password"),
+                handle,
+                bounds: b,
+                secure: role_lc.contains("password"),
                 role: n.role,
-                name: n.name.or(n.description).unwrap_or_default(),
+                name,
+                value,
+                checked,
                 focused: n.focused == Some(true),
                 enabled: n.enabled != Some(false),
             })
@@ -190,7 +215,7 @@ pub(super) fn click([x, y]: Point, b: Button, count: u8) -> Result<()> {
 }
 pub(super) fn move_to([x, y]: Point) -> Result<()> {
     if wl::is_wayland() {
-        wl::move_desktop(&DesktopInputSpace::current()?, x, y)
+        wl::move_cursor_desktop(&DesktopInputSpace::current()?, x, y)
     } else {
         input::send_move_xtest_desktop(x, y)
     }
@@ -206,21 +231,26 @@ pub(super) fn drag_path(points: &[Point]) -> Result<()> {
         };
     }
     let mut device = Device::default();
+    move_to(points[0])?;
+    std::thread::sleep(Duration::from_millis(8));
     device.edge("mouse_left", points[0], true)?;
     let result = (|| -> Result<()> {
+        std::thread::sleep(Duration::from_millis(12));
         let segments = points.len() - 1;
-        let max_per_seg = (120usize / segments).clamp(2, 16);
+        let max_per_seg = (120usize / segments).clamp(3, 18);
         for pair in points.windows(2) {
             let ([x0, y0], [x1, y1]) = (pair[0], pair[1]);
             let dist = (((x1 - x0) as f64).hypot((y1 - y0) as f64)).ceil() as usize;
-            let steps = (dist / 12).clamp(2, max_per_seg);
+            let steps = (dist / 12).clamp(3, max_per_seg);
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
                 let px = x0 + ((x1 - x0) as f64 * t).round() as i32;
                 let py = y0 + ((y1 - y0) as f64 * t).round() as i32;
                 move_to([px, py])?;
-                std::thread::sleep(Duration::from_millis(4));
+                std::thread::sleep(Duration::from_millis(6));
             }
+            // Pause briefly at each vertex so X11/Wayland motion coalescing does not clip corners.
+            std::thread::sleep(Duration::from_millis(16));
         }
         Ok(())
     })();
