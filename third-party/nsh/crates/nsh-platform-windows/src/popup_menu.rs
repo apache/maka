@@ -132,18 +132,30 @@ impl PreparedMenu {
     }
 }
 
+/// How a message captured on modal-loop exit should be delivered once the
+/// caller finishes tearing down and settling the popup.
+#[derive(Clone, Copy)]
+pub(crate) enum DeferredMsg {
+    /// An ordinary queued message already dequeued by `GetMessageW` when
+    /// cancellation tripped; dispatch directly to preserve UI-thread FIFO order.
+    Dispatch(MSG),
+    /// An outside right-click that dismissed the menu; re-post after cleanup
+    /// so the new click opens cleanly.
+    Repost(MSG),
+}
+
 /// Result of [`track`].
 pub(crate) enum TrackResult {
     /// The 1-based index into the `entries` passed to [`prepare`].
     Chosen(usize),
-    /// The menu closed with nothing selected; `repost_msg` is an outside
+    /// The menu closed with nothing selected; `deferred_msg` is an outside
     /// right-button-down or a non-popup queued message dequeued when
-    /// cancellation tripped, to be re-posted after the caller finishes
+    /// cancellation tripped, to be delivered after the caller finishes
     /// settling this popup's state.
-    Dismissed { repost_msg: Option<MSG> },
+    Dismissed { deferred_msg: Option<DeferredMsg> },
     /// Custom Direct2D menu creation or painting failed; caller should fall
     /// back to the native Win32 `TrackPopupMenuEx` path.
-    FallbackToNative { repost_msg: Option<MSG> },
+    FallbackToNative { deferred_msg: Option<DeferredMsg> },
 }
 
 #[derive(Clone)]
@@ -1729,14 +1741,14 @@ pub(crate) fn track(
     font_scale: f32,
 ) -> TrackResult {
     if prepared.rows.is_empty() {
-        return TrackResult::Dismissed { repost_msg: None };
+        return TrackResult::Dismissed { deferred_msg: None };
     }
 
     // Refuse recursive re-entrancy into a live session on this thread:
     // cancel the active session and bail cleanly.
     if let Some(prev) = active_session() {
         prev.cancel();
-        return TrackResult::Dismissed { repost_msg: None };
+        return TrackResult::Dismissed { deferred_msg: None };
     }
 
     // Release any mouse capture held by the owner window (for example from the
@@ -1787,11 +1799,11 @@ pub(crate) fn track(
     )
     .is_none()
     {
-        return TrackResult::FallbackToNative { repost_msg: None };
+        return TrackResult::FallbackToNative { deferred_msg: None };
     }
 
     let mut chosen = 0usize;
-    let mut repost_msg: Option<MSG> = None;
+    let mut deferred_msg: Option<DeferredMsg> = None;
     let mut pressed_button: Option<bool> = None; // Some(false) = left, Some(true) = right
     let mut msg = MSG::default();
 
@@ -1813,9 +1825,10 @@ pub(crate) fn track(
                 // `GetMessageW` may have dispatched a synchronous sent message
                 // (e.g. `WM_ACTIVATE`/`WM_CANCELMODE`) that cancelled the menu
                 // and then returned a real queued message (`WM_NSH_WAKE`,
-                // `WM_NSH_CALL`, `WM_NSH_MENU`, etc.). Never drop it.
+                // `WM_NSH_CALL`, `WM_NSH_MENU`, etc.). Dispatch it directly
+                // after teardown so UI-thread FIFO order is preserved.
                 if msg.message != WM_NULL && session.level_index_of(msg.hwnd).is_none() {
-                    repost_msg = Some(msg);
+                    deferred_msg = Some(DeferredMsg::Dispatch(msg));
                 }
                 break;
             }
@@ -1849,7 +1862,7 @@ pub(crate) fn track(
                     // Defer outside right-clicks until after `show_popup` clears
                     // tracking state and settles any `awaited` promise.
                     if matches!(msg.message, WM_RBUTTONDOWN | WM_NCRBUTTONDOWN) {
-                        repost_msg = Some(msg);
+                        deferred_msg = Some(DeferredMsg::Repost(msg));
                     }
                     break;
                 }
@@ -1972,18 +1985,18 @@ pub(crate) fn track(
                             }
                         }
                         VK_PRIOR => {
-                            if let Some(lvl) = session.levels.borrow().get(top_idx).cloned()
+                            let lvl = session.levels.borrow().get(top_idx).cloned();
+                            if let Some(lvl) = lvl
                                 && lvl.scroll_by(-lvl.layout.viewport_height * 0.8)
                             {
-                                session.destroy_levels_from(top_idx + 1);
                                 lvl.sync_hover_to_viewport();
                             }
                         }
                         VK_NEXT => {
-                            if let Some(lvl) = session.levels.borrow().get(top_idx).cloned()
+                            let lvl = session.levels.borrow().get(top_idx).cloned();
+                            if let Some(lvl) = lvl
                                 && lvl.scroll_by(lvl.layout.viewport_height * 0.8)
                             {
-                                session.destroy_levels_from(top_idx + 1);
                                 lvl.sync_hover_to_viewport();
                             }
                         }
@@ -2082,12 +2095,12 @@ pub(crate) fn track(
     }
 
     if session.paint_failed.get() {
-        return TrackResult::FallbackToNative { repost_msg };
+        return TrackResult::FallbackToNative { deferred_msg };
     }
     if chosen != 0 {
         TrackResult::Chosen(chosen)
     } else {
-        TrackResult::Dismissed { repost_msg }
+        TrackResult::Dismissed { deferred_msg }
     }
 }
 
@@ -2444,7 +2457,7 @@ mod tests {
         let outcome2 = track(owner, prepared2, POINT { x: 40, y: 40 }, false, true, 1.0);
         match outcome2 {
             TrackResult::Dismissed {
-                repost_msg: Some(msg),
+                deferred_msg: Some(DeferredMsg::Repost(msg)),
             } => {
                 assert_eq!(msg.hwnd, owner);
                 assert_eq!(msg.message, WM_RBUTTONDOWN);
@@ -2477,7 +2490,7 @@ mod tests {
         let outcome3 = track(owner, prepared3, POINT { x: 40, y: 40 }, false, true, 1.0);
         assert!(matches!(
             outcome3,
-            TrackResult::Dismissed { repost_msg: None }
+            TrackResult::Dismissed { deferred_msg: None }
         ));
         assert!(dummy.cancelled.get());
         ACTIVE_SESSION.with_borrow_mut(|slot| *slot = None);
@@ -2497,7 +2510,7 @@ mod tests {
         let outcome4 = track(owner, prepared4, POINT { x: 40, y: 40 }, false, true, 1.0);
         assert!(matches!(
             outcome4,
-            TrackResult::Dismissed { repost_msg: None }
+            TrackResult::Dismissed { deferred_msg: None }
         ));
         assert!(!is_active());
 
@@ -2521,7 +2534,7 @@ mod tests {
         assert!(!is_active());
 
         // 6. Cancelling while a real queued message (WM_APP + 77) is pending never
-        //    drops it: it is either returned in `repost_msg` or remains in the queue.
+        //    drops it: it is either returned in `DeferredMsg::Dispatch` or remains queued.
         let mut entries6 = Vec::new();
         let prepared6 = prepare(
             &[sample_action(19, "Redo", true)],
@@ -2535,7 +2548,7 @@ mod tests {
             let _ = unsafe { KillTimer(Some(owner), 2) };
         }
         match outcome6 {
-            TrackResult::Dismissed { repost_msg } => {
+            TrackResult::Dismissed { deferred_msg } => {
                 let mut queued = MSG::default();
                 let still_queued = unsafe {
                     PeekMessageW(
@@ -2547,9 +2560,10 @@ mod tests {
                     )
                     .as_bool()
                 };
-                let preserved = repost_msg
-                    .is_some_and(|m| m.hwnd == owner && m.message == WM_APP + 77)
-                    || (still_queued && queued.message == WM_APP + 77);
+                let preserved = matches!(
+                    deferred_msg,
+                    Some(DeferredMsg::Dispatch(m)) if m.hwnd == owner && m.message == WM_APP + 77
+                ) || (still_queued && queued.message == WM_APP + 77);
                 assert!(
                     preserved,
                     "queued message must never be swallowed on cancel"
@@ -2557,6 +2571,49 @@ mod tests {
             }
             _ => panic!("expected Dismissed preserving queued message"),
         }
+
+        // 7. PageDown in a scrollable menu moves hover into the visible viewport
+        //    without panicking on `levels` borrow, and Enter activates a visible item.
+        let tall_items: Vec<MenuItem> = (1..=80u32)
+            .map(|id| sample_action(id, &format!("Item {id}"), true))
+            .collect();
+        let mut entries7 = Vec::new();
+        let prepared7 = prepare(
+            &tall_items,
+            &MenuLabels::default(),
+            &mut entries7,
+            &mut |_, _, _| None,
+        );
+        unsafe {
+            let _ = PostMessageW(
+                Some(owner),
+                WM_KEYDOWN,
+                WPARAM(VK_DOWN.0 as usize),
+                LPARAM(0),
+            );
+            let _ = PostMessageW(
+                Some(owner),
+                WM_KEYDOWN,
+                WPARAM(VK_NEXT.0 as usize),
+                LPARAM(0),
+            );
+            let _ = PostMessageW(
+                Some(owner),
+                WM_KEYDOWN,
+                WPARAM(VK_RETURN.0 as usize),
+                LPARAM(0),
+            );
+        }
+        match track(owner, prepared7, POINT { x: 40, y: 40 }, false, true, 1.0) {
+            TrackResult::Chosen(chosen) => {
+                assert!(
+                    chosen > 1,
+                    "Down -> PageDown -> Enter should select a visible scrolled item, got {chosen}"
+                );
+            }
+            _ => panic!("expected Chosen after Down -> PageDown -> Enter"),
+        }
+        assert!(!is_active());
 
         unsafe {
             let _ = DestroyWindow(owner);

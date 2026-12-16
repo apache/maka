@@ -589,22 +589,32 @@ fn popup_icon_size(p: POINT, hwnd: HWND) -> (u32, f32) {
     (side, side as f32 / menu_icon::SIDE.0)
 }
 
-fn repost_deferred_msg(msg: MSG) {
-    // SAFETY: re-posting an outside right-button-down or a non-popup queued
-    // message dequeued as cancellation tripped, after this menu has settled.
+fn deliver_deferred_msg(deferred: crate::popup_menu::DeferredMsg) {
+    // SAFETY: delivering either an already-dequeued message in FIFO order or
+    // re-posting an outside right-button-down after this menu has settled.
     unsafe {
-        if msg.hwnd.is_invalid() {
-            let _ = PostThreadMessageW(
-                windows::Win32::System::Threading::GetCurrentThreadId(),
-                msg.message,
-                msg.wParam,
-                msg.lParam,
-            );
-        } else if IsWindow(Some(msg.hwnd)).as_bool()
-            && PostMessageW(Some(msg.hwnd), msg.message, msg.wParam, msg.lParam).is_err()
-        {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        match deferred {
+            crate::popup_menu::DeferredMsg::Dispatch(msg) => {
+                if msg.hwnd.is_invalid() || IsWindow(Some(msg.hwnd)).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            crate::popup_menu::DeferredMsg::Repost(msg) => {
+                if msg.hwnd.is_invalid() {
+                    let _ = PostThreadMessageW(
+                        windows::Win32::System::Threading::GetCurrentThreadId(),
+                        msg.message,
+                        msg.wParam,
+                        msg.lParam,
+                    );
+                } else if IsWindow(Some(msg.hwnd)).as_bool()
+                    && PostMessageW(Some(msg.hwnd), msg.message, msg.wParam, msg.lParam).is_err()
+                {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
         }
     }
 }
@@ -2968,7 +2978,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         return;
     };
     let mut entries = Vec::new();
-    let mut deferred_msg: Option<MSG> = None;
+    let mut deferred_msg: Option<crate::popup_menu::DeferredMsg> = None;
     let mut use_native = tray || crate::popup_menu::should_use_native(surface);
     let mut chosen = 0usize;
 
@@ -2979,34 +2989,50 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         let font_scale = surface.font_scale();
 
         let mut custom_entries = Vec::new();
+        let mut pending_icon = false;
         // Prepare rows and release the `labels` `RefCell` borrow BEFORE
         // entering the modal loop so `SetMenuLabels` on `WM_NSH_WAKE` never
         // collides with an active borrow.
         let prepared = {
             let labels = surface.chrome.labels.borrow();
-            let mut resolve_icon =
-                |source: &nsh_core::ImageSource, enabled: bool, destructive: bool| {
-                    let loaded: Rc<RefCell<Option<crate::image::MenuIcon>>> = Rc::default();
-                    let slot = loaded.clone();
-                    let _ = crate::image::load_menu_icon(surface, source, icon_scale, move |res| {
-                        if let Ok(icon) = res {
-                            *slot.borrow_mut() = Some(icon);
-                        }
-                    });
-                    let icon = loaded.borrow_mut().take()?;
-                    Some(crate::popup_menu::rasterize_icon(
+            let mut resolve_icon = |source: &nsh_core::ImageSource,
+                                    enabled: bool,
+                                    destructive: bool| {
+                let loaded: Rc<RefCell<Option<crate::image::MenuIcon>>> = Rc::default();
+                let slot = loaded.clone();
+                let load = crate::image::load_menu_icon(surface, source, icon_scale, move |res| {
+                    if let Ok(icon) = res {
+                        *slot.borrow_mut() = Some(icon);
+                    }
+                });
+                match loaded.borrow_mut().take() {
+                    Some(icon) => Some(crate::popup_menu::rasterize_icon(
                         &icon,
                         icon_side,
                         dark,
                         enabled,
                         destructive,
-                    ))
-                };
+                    )),
+                    None => {
+                        if load.is_some() {
+                            pending_icon = true;
+                        }
+                        None
+                    }
+                }
+            };
             crate::popup_menu::prepare(&items, &labels, &mut custom_entries, &mut resolve_icon)
         };
-        surface.chrome.popup_icons.borrow_mut().clear();
+        if pending_icon {
+            // At least one icon is still decoding past `ICON_WAIT`; fall back
+            // to the native `TrackPopupMenuEx` path so `load_icons` keeps `Load`
+            // handles alive and populates slow icons as they arrive.
+            use_native = true;
+        } else {
+            surface.chrome.popup_icons.borrow_mut().clear();
+        }
 
-        if !prepared.is_empty() {
+        if !use_native && !prepared.is_empty() {
             // Bring the owning top-level window to the foreground (unless running
             // in background test mode) so clicking another app dismisses the menu.
             if !crate::window::in_background() {
@@ -3034,16 +3060,20 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
                     }));
                     chosen = c;
                 }
-                crate::popup_menu::TrackResult::Dismissed { repost_msg } => {
+                crate::popup_menu::TrackResult::Dismissed {
+                    deferred_msg: deferred,
+                } => {
                     entries.extend(custom_entries.into_iter().map(|e| Entry {
                         id: e.id,
                         role: e.role,
                     }));
-                    deferred_msg = repost_msg;
+                    deferred_msg = deferred;
                 }
-                crate::popup_menu::TrackResult::FallbackToNative { repost_msg } => {
-                    if let Some(msg) = repost_msg {
-                        repost_deferred_msg(msg);
+                crate::popup_menu::TrackResult::FallbackToNative {
+                    deferred_msg: deferred,
+                } => {
+                    if let Some(deferred) = deferred {
+                        deliver_deferred_msg(deferred);
                     }
                     use_native = true;
                 }
@@ -3140,8 +3170,8 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             ]),
         );
     }
-    if let Some(msg) = deferred_msg {
-        repost_deferred_msg(msg);
+    if let Some(deferred) = deferred_msg {
+        deliver_deferred_msg(deferred);
     }
 }
 
