@@ -24,9 +24,40 @@ use cua_driver_core::browser::{
     ExtensionBrowserProvider, ExtensionDownloadInfo, ExtensionProviderEvent,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+
+/// Tracks active extension downloads per Chrome profile generation and URL so
+/// concurrent owners cannot release identical URLs and claim each other's files.
+static IN_FLIGHT_URLS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+fn in_flight_urls() -> &'static Mutex<HashSet<(String, String)>> {
+    IN_FLIGHT_URLS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightGuard {
+    key: (String, String),
+}
+
+impl InFlightGuard {
+    fn acquire(profile_generation: String, url: String) -> Result<Self, ToolError> {
+        let key = (profile_generation, url);
+        let mut active = in_flight_urls().lock().unwrap();
+        if !active.insert(key.clone()) {
+            return Err(failed(
+                "Another download for this URL is already in flight in this browser profile; wait for it to finish before starting a duplicate download",
+            ));
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        in_flight_urls().lock().unwrap().remove(&self.key);
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -120,21 +151,21 @@ impl Metadata {
         stop: &CancellationToken,
     ) -> Result<ExtensionDownloadInfo, ToolError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut first_check = true;
         loop {
             let should_sync = {
                 let state = self.state.lock().unwrap();
                 state.needs_sync
-                    || first_check
                     || state
                         .downloads
                         .values()
                         .any(|d| !baseline_ids.contains(&d.id) && d.url.is_none())
             };
-            first_check = false;
             if should_sync {
                 let _ = self.synchronize().await;
             }
+            // Register notification before checking state so an event arriving
+            // between the state check and select! cannot be missed.
+            let notified = self.changed.notified();
             {
                 let state = self.state.lock().unwrap();
                 if let Some(reason) = &state.disconnected {
@@ -149,21 +180,18 @@ impl Metadata {
             if stop.is_cancelled() {
                 return Err(failed("Download cancelled"));
             }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(failed(
                     "Timed out waiting for extension download to complete",
                 ));
             }
-            // Wait primarily on extension downloads.changed events; fallback poll is slow (1s)
-            // only to catch Chrome downloads that finish without emitting a delta with URL.
-            let wait = (deadline - now).min(Duration::from_secs(1));
-            let notified = self.changed.notified();
             tokio::select! {
                 _ = stop.cancelled() => return Err(failed("Download cancelled")),
                 _ = notified => {}
-                _ = tokio::time::sleep(wait) => {
-                    self.state.lock().unwrap().needs_sync = true;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(failed(
+                        "Timed out waiting for extension download to complete",
+                    ));
                 }
             }
         }
@@ -265,10 +293,17 @@ pub(super) struct Completion {
     url: String,
     baseline_ids: HashSet<u64>,
     timeout: Duration,
+    _in_flight: InFlightGuard,
 }
 
 impl Metadata {
-    pub(super) fn completion(&self, url: String, timeout: Duration) -> Completion {
+    pub(super) fn completion(
+        &self,
+        url: String,
+        timeout: Duration,
+    ) -> Result<Completion, ToolError> {
+        let guard =
+            InFlightGuard::acquire(self.provider.identity().generation.clone(), url.clone())?;
         let baseline_ids = self
             .state
             .lock()
@@ -277,12 +312,13 @@ impl Metadata {
             .keys()
             .copied()
             .collect();
-        Completion {
+        Ok(Completion {
             metadata: self.clone(),
             url,
             baseline_ids,
             timeout,
-        }
+            _in_flight: guard,
+        })
     }
 }
 
@@ -346,5 +382,25 @@ mod tests {
             MatchOutcome::Failed(msg) => assert!(msg.contains("Multiple concurrent")),
             _ => panic!("expected ambiguity failure"),
         }
+    }
+
+    #[test]
+    fn blocks_cross_owner_in_flight_duplicate_url_until_first_releases() {
+        let generation = "profile-gen-conflict-test".to_owned();
+        let url = "https://example.test/export.csv".to_owned();
+        let first = InFlightGuard::acquire(generation.clone(), url.clone()).unwrap();
+        let second = InFlightGuard::acquire(generation.clone(), url.clone());
+        assert!(
+            second.is_err(),
+            "concurrent same-URL download in same profile must be refused"
+        );
+        // Different URL in same profile is unaffected.
+        let other_url =
+            InFlightGuard::acquire(generation.clone(), "https://example.test/other.csv".into());
+        assert!(other_url.is_ok());
+        drop(first);
+        // Once the first finishes, a subsequent download of the same URL is admitted again.
+        let retry = InFlightGuard::acquire(generation, url);
+        assert!(retry.is_ok());
     }
 }

@@ -644,6 +644,9 @@ impl Input {
                         }
                     }
                 }
+                if move_err.is_ok() {
+                    move_err = check_input(&self.cancel);
+                }
                 if let Some(held) = owned {
                     self.pointer = None;
                     let rel = if move_err.is_err() {
