@@ -557,14 +557,14 @@ export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['qu
 }
 
 export function QuoteReturnButton(props: {
-  joined: boolean;
+  latest: 'absent' | 'arrow' | 'unread';
   seeking: boolean;
   onPress: () => void;
 }) {
   const offset = createAnimatedValue(0);
   effect(() => {
-    const x = props.joined ? 16 : 0;
-    if (reduceMotion()) offset.set(x);
+    const x = props.latest === 'arrow' ? 16 : 0;
+    if (props.latest === 'absent' || reduceMotion()) offset.set(x);
     else void offset.timing(x, { duration: motion.normal, easing: 'easeOut' });
   });
   return (

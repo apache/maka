@@ -926,7 +926,14 @@ impl Visual {
             }
             b.spec = spec;
             let layer = b.view.layer();
-            match radii.shared().map(|r| r.0) {
+            let radius = radii.shared().map(|r| r.0);
+            let overflow = radius.is_some_and(|r| !spec.clips_to_bounds(r));
+            if glass.is_some()
+                && let Some(native) = view.downcast_ref::<crate::native_view::NshView>()
+            {
+                native.set_glass_overflow(overflow);
+            }
+            match radius {
                 Some(r) => {
                     // A shape the corners draw: the mask of another shape
                     // goes.
@@ -939,7 +946,7 @@ impl Visual {
                         crate::decor::corner_mask(&radii),
                         radii.continuous,
                     );
-                    b.view.setClipsToBounds(spec.clips_to_bounds(r));
+                    b.view.setClipsToBounds(!overflow);
                 }
                 None => {
                     b.view.setClipsToBounds(false);

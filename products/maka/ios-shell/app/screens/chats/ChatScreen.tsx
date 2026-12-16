@@ -2603,11 +2603,14 @@ export function ChatScreen(
       }
       return count;
     });
+    const latestControl = computed(() => {
+      if (compact() || !showLatest()) return 'absent';
+      return newMessages() ? 'unread' : 'arrow';
+    });
     const showJumps = () =>
       !selection.active() &&
-      (quoteJump() || sectionOrigin() || sections() || (!compact() && showLatest())) &&
+      (quoteJump() || sectionOrigin() || sections() || latestControl() !== 'absent') &&
       !suggestions.visible();
-    const joinLatest = computed(() => !compact() && showLatest() && newMessages() === 0);
     const latestLabel = () =>
       newMessages()
         ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
@@ -3809,24 +3812,14 @@ export function ChatScreen(
                     </MenuButton>
                   )}
                 </If>
-                <If when={!quoteJump() && sectionOrigin()}>
+                <If when={!!quoteJump() || !!sectionOrigin()}>
                   <QuoteReturnButton
-                    joined={joinLatest()}
-                    seeking={false}
-                    onPress={returnFromSection}
+                    latest={latestControl()}
+                    seeking={quoteJump()?.kind === 'seeking'}
+                    onPress={() => (quoteJump() ? returnFromQuote() : returnFromSection())}
                   />
                 </If>
-                <If when={quoteJump()?.kind === 'seeking'}>
-                  <QuoteReturnButton joined={joinLatest()} seeking onPress={cancelJump} />
-                </If>
-                <If when={quoteJump()?.kind === 'position'}>
-                  <QuoteReturnButton
-                    joined={joinLatest()}
-                    seeking={false}
-                    onPress={returnFromQuote}
-                  />
-                </If>
-                <If when={!compact() && showLatest()}>
+                <If when={latestControl() !== 'absent'}>
                   <Button
                     testID="chat-latest"
                     accessibilityLabel={latestLabel()}

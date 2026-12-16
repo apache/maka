@@ -64,6 +64,7 @@ pub(crate) struct NshViewIvars {
     /// (`Decor::set_glass`): a touch on it, between the children, is a touch
     /// on this view, which must land inside the glass for it to react.
     glass: RefCell<Option<Retained<UIView>>>,
+    glass_overflow: std::cell::Cell<bool>,
     /// An `increment` / `decrement` reported whose value has not arrived
     /// yet, and the value VoiceOver read since (`Some` once it asked).
     step: RefCell<Option<Option<String>>>,
@@ -438,7 +439,13 @@ impl NshView {
     /// topmost subview with a target under the point; never the view itself
     /// (the point is outside it).
     fn hit_overflow(&self, point: CGPoint, event: Option<&UIEvent>) -> Option<Retained<UIView>> {
-        let subviews = self.subviews();
+        // UIKit rejects the point at both the effect view and its holder.
+        // Only a rectangular, unclipped container lets us skip those boxes.
+        let subviews = match self.ivars().glass.borrow().as_deref() {
+            Some(holder) if self.ivars().glass_overflow.get() => holder.subviews(),
+            Some(_) => return None,
+            None => self.subviews(),
+        };
         for i in (0..subviews.count()).rev() {
             let sub = subviews.objectAtIndex(i);
             let local = self.convertPoint_toView(point, Some(&sub));
@@ -850,6 +857,10 @@ impl NshView {
         self.ivars().glass.replace(glass);
     }
 
+    pub(crate) fn set_glass_overflow(&self, visible: bool) {
+        self.ivars().glass_overflow.set(visible);
+    }
+
     /// Replaces the label of the props set last (`MountItem::AccessibilityLabel`).
     pub(crate) fn set_accessibility_label(&self, label: Option<std::sync::Arc<str>>) {
         self.ivars().props.borrow_mut().accessibility.label = label;
@@ -1140,6 +1151,51 @@ mod tests {
         let before_listener_removed = view.begin_url_drop();
         view.set_events(EventMask::default());
         assert!(!view.valid_url_drop(&before_listener_removed));
+    }
+
+    #[test]
+    #[ignore = "requires an iOS 26 UIKit main-thread harness"]
+    fn glass_overflow_hits_frontmost_child_only_when_visible() {
+        use crate::decor::{Decor, Kind};
+        use nsh_core::ViewStyle;
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let view = NshView::new(mtm);
+        view.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(40.0, 40.0)));
+        view.set_overflow(Some(CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0))));
+        let back = UIView::new(mtm);
+        let front = UIView::new(mtm);
+        for child in [&back, &front] {
+            child.setFrame(CGRect::new(CGPoint::new(50.0, 0.0), CGSize::new(20.0, 20.0)));
+            view.addSubview(child);
+        }
+        let mut decor = Decor::default();
+        let mut style = ViewStyle {
+            glass_container_spacing: Points(16.0),
+            ..ViewStyle::default()
+        };
+        let mut apply = |s: &ViewStyle| decor.apply(&view, Kind::View, s, s.background_color, mtm);
+        let hit = || view.hitTest_withEvent(CGPoint::new(60.0, 10.0), None);
+        apply(&style);
+        assert_eq!(hit().as_deref(), Some(&*front));
+        front.setHidden(true);
+        view.ivars().props.borrow_mut().pointer_events = PointerEvents::BoxNone;
+        assert_eq!(hit().as_deref(), Some(&*back));
+        for mode in [PointerEvents::BoxOnly, PointerEvents::None] {
+            view.ivars().props.borrow_mut().pointer_events = mode;
+            assert!(hit().is_none());
+        }
+        view.ivars().props.borrow_mut().pointer_events = PointerEvents::Auto;
+        style.overflow_hidden = true;
+        apply(&style);
+        assert!(hit().is_none());
+        style.overflow_hidden = false;
+        style.border_radius = Points(8.0);
+        apply(&style);
+        assert!(hit().is_none());
+        style.border_radius = Points::ZERO;
+        apply(&style);
+        assert_eq!(hit().as_deref(), Some(&*back));
     }
 
     fn props(role: AccessibilityRole, actions: &[&str]) -> ViewProps {
