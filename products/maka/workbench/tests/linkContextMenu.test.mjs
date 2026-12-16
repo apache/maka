@@ -330,6 +330,13 @@ test('any non-disk link keeps the original menu for the entire Markdown view', (
 
 test('explicit directory links only reveal, including when sharing a menu with files', async () => {
   for (const url of [
+    '.',
+    '..',
+    './docs/.',
+    './docs/%2e?x#top',
+    './docs/%2E%2e',
+    './docs/:10',
+    './docs%2F:42:1',
     './docs/',
     'file:///tmp/',
     'C:\\Users\\a\\',
@@ -371,4 +378,28 @@ test('explicit directory links only reveal, including when sharing a menu with f
     typeof linkFileActions(desktop, 'desktop', 's', 'file:///tmp/a.txt?q=/').openInDefaultApp,
     'function',
   );
+});
+
+test('current and parent directories restrict a shared README menu to reveal', () => {
+  for (const [text, directory] of [
+    ['[当前目录](.) [README](./README.md)', '.'],
+    ['[上级目录](..) [README](./README.md)', '..'],
+  ]) {
+    assert.equal(
+      markdownFileMenu(desktop, text, () => ({
+        blocks: [paragraph(link(directory), link('./README.md'))],
+      })),
+      'reveal',
+    );
+  }
+});
+
+test('dotfiles and filenames ending in dots still allow default-app open', () => {
+  for (const url of ['./.env', './docs/name.', './docs/name..', './docs/...', './docs/%252e:10']) {
+    assert.equal(
+      typeof linkFileActions(desktop, 'desktop', 's', url).openInDefaultApp,
+      'function',
+      url,
+    );
+  }
 });

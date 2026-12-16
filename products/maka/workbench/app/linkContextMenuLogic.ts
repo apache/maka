@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { Buffer } from 'buffer';
 import type { TextViewDocument } from 'nsh/base';
 import { visitDocumentLinks } from './documentLinks.ts';
 import { localDesktop, type FileActions } from './fileActions.ts';
@@ -44,7 +45,8 @@ function diskLink(host: Host, url: string | null | undefined) {
   try {
     const link = host.markdownLink(url);
     if (link.kind !== 'disk') return;
-    const directory = /(?:[\\/]|%2f|%5c)$/i.test(url.split(/[?#]/, 1)[0]!);
+    const path = Buffer.from(link.pathBytes, 'base64').toString('utf8');
+    const directory = /(?:^|[\\/])\.{1,2}$|[\\/]$/.test(path);
     return { pathBytes: link.pathBytes, directory };
   } catch {
     // The native parser rejects unsupported schemes and non-local file authorities.
