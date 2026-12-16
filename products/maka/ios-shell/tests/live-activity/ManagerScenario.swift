@@ -41,6 +41,13 @@ struct ManagerScenario: App {
 
     @MainActor
     func scenario() async throws {
+        let mixed = MakaActivity.ContentState(running: 7, waiting: 2, observedAt: Date(), finished: false)
+        let runningOnly = MakaActivity.ContentState(running: 3, waiting: 0, observedAt: Date(), finished: false)
+        let ended = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: Date(), finished: true)
+        guard MiniValue(state: mixed, fresh: true) == .waiting(2),
+              MiniValue(state: runningOnly, fresh: true) == .running(3),
+              MiniValue(state: mixed, fresh: false) == .stale,
+              MiniValue(state: ended, fresh: false) == .finished else { throw Failure.miniValue }
         let manager = ActivityManager.shared
         await manager.end().value
         let old = MakaActivity.ContentState(running: 1, waiting: 1, observedAt: Date().addingTimeInterval(-301), finished: false)
@@ -87,4 +94,4 @@ struct ManagerScenario: App {
     }
 }
 
-enum Failure: Error { case noActivity, lostWaiting, waitingNotEnded, runningNotEnded }
+enum Failure: Error { case noActivity, lostWaiting, waitingNotEnded, runningNotEnded, miniValue }

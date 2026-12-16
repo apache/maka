@@ -29,3 +29,15 @@ struct MakaActivity: ActivityAttributes {
         var finished: Bool
     }
 }
+
+@available(iOS 16.1, *)
+enum MiniValue: Equatable {
+    case finished, stale, running(Int), waiting(Int)
+
+    init(state: MakaActivity.ContentState, fresh: Bool) {
+        if state.finished { self = .finished }
+        else if !fresh { self = .stale }
+        else if state.waiting > 0 { self = .waiting(state.waiting) }
+        else { self = .running(state.running) }
+    }
+}

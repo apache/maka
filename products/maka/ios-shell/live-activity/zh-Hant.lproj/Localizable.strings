@@ -24,3 +24,5 @@
 "Last observed" = "上次更新";
 "Activity at last sync" = "上次同步時的活動";
 "Connected computers" = "已連線電腦";
+"Running: %lld" = "執行中：%lld";
+"Waiting: %lld" = "待處理：%lld";

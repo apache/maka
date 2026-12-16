@@ -24,3 +24,5 @@
 "Last observed" = "Last observed";
 "Activity at last sync" = "Activity at last sync";
 "Connected computers" = "Connected computers";
+"Running: %lld" = "Running: %lld";
+"Waiting: %lld" = "Waiting: %lld";

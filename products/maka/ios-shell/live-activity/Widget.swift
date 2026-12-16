@@ -77,18 +77,13 @@ struct MakaLiveWidget: Widget {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
             } compactLeading: {
-                ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
                     .frame(width: 17, height: 17).privacySensitive()
             } compactTrailing: {
-                if isStale(context) {
-                    Text(context.state.waiting > 0 ? "!" : "–").privacySensitive()
-                } else if #available(iOS 16.2, *) {
-                    Text("\(context.state.running + context.state.waiting)").privacySensitive()
-                } else {
-                    Text(context.state.waiting > 0 ? "!" : "·").privacySensitive()
-                }
+                MiniCount(state: context.state, fresh: miniFresh(context))
+                    .privacySensitive()
             } minimal: {
-                ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
                     .frame(width: 18, height: 18).privacySensitive()
             }
             .widgetURL(URL(string: "maka://activity"))
@@ -185,6 +180,123 @@ private struct MakaMark: Shape {
         var path = Path()
         for index in makaMarkStrokes.indices {
             path.addPath(MakaMarkStroke(index: index).path(in: rect))
+        }
+        return path
+    }
+}
+
+private func miniFresh(_ context: ActivityViewContext<MakaActivity>) -> Bool {
+    if #available(iOS 16.2, *) { return !context.isStale }
+    return false
+}
+
+private struct MiniCount: View {
+    let state: MakaActivity.ContentState
+    let fresh: Bool
+
+    var body: some View {
+        switch MiniValue(state: state, fresh: fresh) {
+        case .finished:
+            Text("zZ")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .accessibilityLabel(Text("No active sessions"))
+        case .stale:
+            Text("–").accessibilityLabel(Text("Last observed"))
+        case .running(let count):
+            number(count, key: "Running: %lld")
+        case .waiting(let count):
+            number(count, key: "Waiting: %lld")
+        }
+    }
+
+    private func number(_ count: Int, key: String) -> some View {
+        Text("\(count)")
+            .font(.system(.caption, design: .rounded).weight(.semibold))
+            .monospacedDigit()
+            .minimumScaleFactor(0.75)
+            .accessibilityLabel(Text(String(format: NSLocalizedString(key, comment: ""), Int64(count))))
+    }
+}
+
+private struct MiniExpression: View {
+    let phase: ActivityPhase
+    let fresh: Bool
+
+    var body: some View {
+        GeometryReader { proxy in
+            let size = min(proxy.size.width, proxy.size.height)
+            ZStack {
+                MiniOutline()
+                    .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
+                MiniDetails(phase: phase, fresh: fresh)
+                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
+                if phase == .waiting {
+                    MiniWaitingDots().fill(.white)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(NSLocalizedString(
+            phase == .finished ? "No active sessions" : phase == .waiting ? "Attention was needed at last sync" : "Activity at last sync",
+            comment: ""
+        )))
+    }
+}
+
+private struct MiniOutline: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let size = min(rect.width, rect.height)
+        for index in 0...64 {
+            let angle = -Double.pi / 2 + Double(index) * Double.pi * 2 / 64
+            let radius = (20.6 + 4.8 * cos(4 * (angle + Double.pi / 2)) - 0.9 * cos(8 * (angle + Double.pi / 2))) / 24.5 * 7.2
+            let point = CGPoint(x: rect.minX + size * (13 + radius * cos(angle)) / 24,
+                                y: rect.minY + size * (13 + radius * sin(angle)) / 24)
+            if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct MiniDetails: Shape {
+    let phase: ActivityPhase
+    let fresh: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let size = min(rect.width, rect.height)
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + size * x / 24, y: rect.minY + size * y / 24)
+        }
+        var path = Path()
+        switch phase {
+        case .running:
+            if fresh {
+                path.move(to: point(1, 10)); path.addLine(to: point(4, 10))
+                path.move(to: point(0.8, 13)); path.addLine(to: point(3.2, 13))
+            }
+            path.move(to: point(13, 12)); path.addLine(to: point(13, 14))
+            path.move(to: point(16, 12)); path.addLine(to: point(16, 14))
+        case .waiting:
+            path.move(to: point(7, 18)); path.addLine(to: point(6.6, 21.2)); path.addLine(to: point(10, 20))
+            path.move(to: point(18, 5.1)); path.addLine(to: point(18.8, 2.4))
+            path.move(to: point(20, 6.1)); path.addLine(to: point(22, 4.4))
+        case .finished:
+            path.move(to: point(10.3, 12.6)); path.addQuadCurve(to: point(13.1, 12.6), control: point(11.7, 15))
+            path.move(to: point(14.2, 12.6)); path.addQuadCurve(to: point(17, 12.6), control: point(15.6, 15))
+        }
+        return path
+    }
+}
+
+private struct MiniWaitingDots: Shape {
+    func path(in rect: CGRect) -> Path {
+        let size = min(rect.width, rect.height)
+        var path = Path()
+        for x: CGFloat in [10.5, 13.3, 16.1] {
+            path.addEllipse(in: CGRect(x: rect.minX + size * (x - 0.65) / 24,
+                                       y: rect.minY + size * 12.35 / 24,
+                                       width: size * 1.3 / 24, height: size * 1.3 / 24))
         }
         return path
     }
