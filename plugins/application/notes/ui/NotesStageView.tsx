@@ -487,7 +487,7 @@ export function NotesStageView(props: {
       quoteDiagram(source) {
         quoteToSession({
           label: buildStructuredQuoteLabel({
-            title: tr('Mermaid Diagram'),
+            title: tr('Mermaid diagram'),
             uri: currentDocUri(),
             revision: activeVersion() ?? undefined,
           }),

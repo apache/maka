@@ -1062,6 +1062,7 @@ export function SettingsSegmented(props: {
         <View
           style={{
             flexDirection: 'row',
+            flexWrap: 'wrap',
             gap: terminal ? 4 : 2,
             flexShrink: 1,
             // A well the selected choice sits in, a white key lifted from it.
