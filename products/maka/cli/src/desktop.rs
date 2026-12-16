@@ -98,7 +98,12 @@ impl Args {
             }
             _ => {}
         }
-        if std::env::var_os("MAKA_DISABLE_BROWSER_EXT_AUTOREGISTER").is_none()
+        #[cfg(windows)]
+        let wsl_isolated_root = wsl_env.root.is_some();
+        #[cfg(not(windows))]
+        let wsl_isolated_root = false;
+        if !wsl_isolated_root
+            && std::env::var_os("MAKA_DISABLE_BROWSER_EXT_AUTOREGISTER").is_none()
             && crate::application::root_path(None).ok().as_deref() == Some(root.as_path())
         {
             maka_computer_use::extension_browser_host::sync_official_registration_in_background();
@@ -224,6 +229,7 @@ impl Args {
                 }
                 if let Some(wsl_root) = &wsl_env.root {
                     command.env("MAKA_DESKTOP_WSL_ROOT", wsl_root);
+                    command.env("MAKA_DISABLE_BROWSER_EXT_AUTOREGISTER", "1");
                     command.args(["--wsl-root", wsl_root]);
                 } else {
                     command.env_remove("MAKA_DESKTOP_WSL_ROOT");
