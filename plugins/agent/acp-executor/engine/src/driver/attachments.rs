@@ -592,6 +592,44 @@ mod tests {
     }
 
     #[test]
+    fn embedded_video_reaches_prompt_even_when_only_the_image_is_staged() {
+        let temp = tempfile::tempdir().unwrap();
+        let movie = b"\0\0\0\x14ftypmp42\0\0\0\0isom";
+        let attachments = vec![
+            crate::ports::PromptAttachment {
+                name: "3.png".into(),
+                mime_type: "image/png".into(),
+                resource: Arc::new(VecResource(b"png".to_vec())),
+            },
+            crate::ports::PromptAttachment {
+                name: "ScreenRecording_01-02-2026 12-34-56_1.mp4".into(),
+                mime_type: "video/mp4".into(),
+                resource: Arc::new(VecResource(movie.to_vec())),
+            },
+        ];
+        let (prompt, staged) = blocks(
+            vec!["review".into()],
+            attachments,
+            Some(temp.path()),
+            false,
+            false,
+            true,
+            maka_agent_facts::language::Language::EN,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let dir = staged.unwrap();
+        let image = dir.join("0").join("3.png");
+        assert_eq!(std::fs::read(&image).unwrap(), b"png");
+        let summary = prompt.last().unwrap()["text"].as_str().unwrap();
+        assert!(summary.contains(&serde_json::to_string(&image).unwrap()));
+        let video = prompt.iter().find(|b| b["type"] == "resource").unwrap();
+        assert_eq!(video["resource"]["mimeType"], "video/mp4");
+        assert_eq!(video["resource"]["blob"], STANDARD.encode(movie));
+        remove_materialized_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn small_text_and_json_escaping_deduct_from_inline_frame_budget() {
         let temp = tempfile::tempdir().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();

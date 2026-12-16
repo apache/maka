@@ -1166,7 +1166,10 @@ mod tests {
         let back = UIView::new(mtm);
         let front = UIView::new(mtm);
         for child in [&back, &front] {
-            child.setFrame(CGRect::new(CGPoint::new(50.0, 0.0), CGSize::new(20.0, 20.0)));
+            child.setFrame(CGRect::new(
+                CGPoint::new(50.0, 0.0),
+                CGSize::new(20.0, 20.0),
+            ));
             view.addSubview(child);
         }
         let mut decor = Decor::default();

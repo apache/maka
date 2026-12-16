@@ -286,3 +286,95 @@ test('recycling during a suspended Host call drops obsolete rows instead of queu
     ['visible', 32768],
   ]);
 });
+
+test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
+  const source = new URL('./attachments.ts', file);
+  const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'ts', format: 'cjs' });
+  const clip = new Blob(['encoded movie'], { type: 'video/mp4' });
+  const encoded = Promise.withResolvers();
+  const media = {
+    name: 'ScreenRecording_01-02-2026 12-34-56_1.mp4',
+    video: true,
+    load: async () => ({ duration: 3, thumbnail: null }),
+    encode: async () => {
+      throw Object.assign(new Error('too large'), { code: 'too_large' });
+    },
+    dispose: t.mock.fn(),
+  };
+  const picks = [media, { ...media, encode: () => encoded.promise }];
+  const uploaded = { id: 'movie-id', name: media.name, mimeType: clip.type, bytes: clip.size };
+  const image = new File(['png'], '3.png', { type: 'image/png' });
+  const photo = { id: 'photo-id', name: image.name, mimeType: image.type, bytes: image.size };
+  const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, url) => {
+    const record = name === image.name ? photo : uploaded;
+    assert.equal(name, record.name);
+    assert.equal(await (await fetch(url)).text(), record === photo ? 'png' : 'encoded movie');
+    return { kind: 'uploaded', attachment: { ...record, sessionId } };
+  });
+  const modules = {
+    nsh: {
+      signal,
+      host: { on() {} },
+      lifecycle: () => 'active',
+      cleanup() {},
+      effect: (fn) => fn(),
+      reduceMotion: () => true,
+      Picker: {
+        pickFiles: async () => [
+          {
+            file: null,
+            name: 'clip.mov',
+            type: 'video/quicktime',
+            size: 17 * 1024 ** 2,
+            status: 'tooLarge',
+          },
+          { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
+        ],
+      },
+    },
+    'maka/host': {
+      iosAttachments: {
+        scanAvailable: async () => false,
+        pickMedia: async () => [picks.shift()],
+        upload,
+      },
+    },
+    '../locale': { tr: (s) => s },
+    './hostPool': { showToast() {} },
+  };
+  const mod = { exports: {} };
+  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
+  const { createAttachmentComposer, takeAttachmentSnapshot, conversationKey } = mod.exports;
+  const composer = createAttachmentComposer(
+    'host',
+    'chat',
+    () => true,
+    () => 1,
+    () => false,
+    () => undefined,
+  );
+  const snapshot = () => takeAttachmentSnapshot(conversationKey('host', 'chat'));
+  await composer.pick('files');
+  await upload.mock.calls[0].result;
+  assert.equal(snapshot(), null);
+  assert.equal(composer.items()[0].reason, 'too_large');
+  composer.remove(composer.items()[0].key);
+  assert.deepEqual(snapshot(), [photo]);
+
+  await composer.pick('photos');
+  await setImmediate();
+  assert.equal(snapshot(), null);
+  assert.equal(composer.items()[1].reason, 'too_large');
+  assert.equal(media.dispose.mock.callCount(), 1);
+  assert.equal(upload.mock.callCount(), 1);
+  const key = composer.items()[1].key;
+  composer.recover(key);
+  await setImmediate();
+  assert.equal(snapshot(), null);
+  encoded.resolve(clip);
+  await setImmediate();
+  await upload.mock.calls[1].result;
+  assert.deepEqual(snapshot(), [photo, uploaded]);
+  composer.remove(key);
+  composer.remove(composer.items()[0].key);
+});

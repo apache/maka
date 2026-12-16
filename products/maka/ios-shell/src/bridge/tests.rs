@@ -1534,6 +1534,8 @@ async fn dictation_rejects_a_directory_rejoin_even_if_the_phone_missed_revocatio
         limits: Default::default(),
         web_origins: vec![],
         web_limits: Default::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     })
