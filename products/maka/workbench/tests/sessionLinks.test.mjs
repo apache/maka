@@ -28,8 +28,12 @@ import {
   extractDocumentAssetMentions,
   extractHistoryAttachmentMentions,
   filterSessionAssets,
+  isActiveStreamingRow,
+  isAmbiguousAttachmentTarget,
   isScanEligibleHistoryRow,
   normalizeAssetTarget,
+  preferMoreCompleteRow,
+  rowTextCoverage,
   SessionAssetIndex,
 } from '../app/sessionLinksCore.ts';
 
@@ -465,7 +469,7 @@ test('SessionAssetIndex incrementally merges new messages in O(1), updates chang
   assert.equal(index.removeSource('row:3'), true);
   assert.deepEqual(
     index.list().map((item) => item.label),
-    ['Four', 'Two'],
+    ['Four', 'Two', 'One Updated'],
   );
 });
 
@@ -575,4 +579,254 @@ test('historyOrder deterministically orders firstAnchor and latestAnchor when ol
   assert.equal(asset.latestAnchor.entryKey, 'row-newer');
   assert.equal(asset.openTarget, 'src/core.ts:90');
   assert.deepEqual(asset.actors, ['user', 'assistant']);
+});
+
+test('isScanEligibleHistoryRow skips work rows and isActiveStreamingRow detects in-flight assistant rows', () => {
+  assert.equal(
+    isScanEligibleHistoryRow(
+      { role: 'assistant', field: 'body', work: { kinds: ['tool'] } },
+      { botChat: false },
+    ),
+    false,
+  );
+  assert.equal(
+    isActiveStreamingRow(
+      {
+        role: 'assistant',
+        position: { kind: 'live', sequence: 10, index: 0 },
+        turnId: 'turn-1',
+        closedAt: null,
+      },
+      'turn-1',
+    ),
+    true,
+  );
+  assert.equal(
+    isActiveStreamingRow(
+      {
+        role: 'assistant',
+        position: { kind: 'live', sequence: 10, index: 0 },
+        turnId: 'turn-1',
+        closedAt: 12345,
+      },
+      'turn-1',
+    ),
+    false,
+  );
+  assert.equal(
+    isActiveStreamingRow(
+      {
+        role: 'assistant',
+        position: { kind: 'live', sequence: 10, index: 0 },
+        turnId: 'turn-1',
+        finalOutput: true,
+      },
+      'turn-1',
+    ),
+    false,
+  );
+  assert.equal(
+    isActiveStreamingRow(
+      {
+        role: 'assistant',
+        position: { kind: 'live', sequence: 10, index: 0 },
+        turnId: 'turn-1',
+      },
+      'turn-2',
+    ),
+    false,
+  );
+});
+
+test('rowTextCoverage blocks headless tail fragments and preferMoreCompleteRow favors complete rows', () => {
+  const headlessTail = {
+    text: '[Leaked](https://code.example.com)\n```',
+    fragments: [{ offset: 120, text: '[Leaked](https://code.example.com)\n```' }],
+    totalBytes: 200,
+  };
+  const tailCov = rowTextCoverage(headlessTail);
+  assert.equal(tailCov.hasPrefix, false);
+  assert.equal(tailCov.complete, false);
+  assert.equal(tailCov.prefixText, '');
+
+  const gapped = {
+    text: 'head-tail',
+    fragments: [
+      { offset: 0, text: 'head' },
+      { offset: 50, text: 'tail' },
+    ],
+    totalBytes: 60,
+  };
+  const gappedCov = rowTextCoverage(gapped);
+  assert.equal(gappedCov.hasPrefix, true);
+  assert.equal(gappedCov.complete, false);
+  assert.equal(gappedCov.prefixText, 'head');
+
+  const completeText = '```md\n[Ignored](https://code.example.com)\n```';
+  const complete = {
+    text: completeText,
+    fragments: [{ offset: 0, text: completeText }],
+    totalBytes: Buffer.byteLength(completeText, 'utf8'),
+  };
+  const completeCov = rowTextCoverage(complete);
+  assert.equal(completeCov.hasPrefix, true);
+  assert.equal(completeCov.complete, true);
+
+  assert.equal(preferMoreCompleteRow(headlessTail, gapped), gapped);
+  assert.equal(preferMoreCompleteRow(gapped, complete), complete);
+  assert.equal(preferMoreCompleteRow(complete, headlessTail), complete);
+});
+
+test('normalizeAssetTarget unifies Windows file:///C:/ URLs and :line-endLine ranges', () => {
+  const winOpts = {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: 'C:\\repo',
+  };
+  const a = normalizeAssetTarget('file:///C:/repo/src/app.ts:10-20', winOpts);
+  const b = normalizeAssetTarget('file://LOCALHOST/c%3A/repo/src/app.ts#L5', winOpts);
+  const c = normalizeAssetTarget('C:\\repo\\src\\app.ts:10:2-20:8', winOpts);
+  const d = normalizeAssetTarget('src/app.ts:10-20', winOpts);
+  assert.ok(a && b && c && d);
+  assert.equal(a.canonicalPath, 'src/app.ts');
+  assert.equal(a.key, b.key);
+  assert.equal(b.key, c.key);
+  assert.equal(c.key, d.key);
+
+  const readmeRange = normalizeAssetTarget('README.md:10-20', winOpts);
+  const makefileRange = normalizeAssetTarget('Makefile:1-5', winOpts);
+  assert.ok(readmeRange && makefileRange);
+  assert.equal(readmeRange.canonicalPath, 'README.md');
+  assert.equal(makefileRange.canonicalPath, 'Makefile');
+
+  assert.equal(normalizeAssetTarget('javascript:1-2', winOpts), null);
+  assert.equal(normalizeAssetTarget('tel:123-456', winOpts), null);
+});
+
+test('SessionAssetIndex clear resets emptyRefs, force re-extracts without breaking ref cache, and older out-of-window adds do not thrash', () => {
+  const index = new SessionAssetIndex({ maxAssets: 2, maxStoredAssets: 4 });
+  const emptyMsg = { id: 'reused-empty' };
+  let calls = 0;
+
+  assert.equal(
+    index.upsertSource('row:e', emptyMsg, () => {
+      calls += 1;
+      return [];
+    }),
+    false,
+  );
+  assert.equal(
+    index.upsertSource('row:e', emptyMsg, () => {
+      calls += 1;
+      return [];
+    }),
+    false,
+  );
+  assert.equal(calls, 1);
+
+  index.clear();
+  assert.equal(
+    index.upsertSource('row:e', emptyMsg, () => {
+      calls += 1;
+      return extractDocumentAssetMentions(
+        [{ target: 'https://after-clear.example.com', label: 'Recovered', kind: 'Web page' }],
+        {
+          actor: 'assistant',
+          anchor: makeAnchor({ at: 500, order: 5, entryKey: 'row:e', sourceKey: 'row:e' }),
+          resolveTargetSessionId: () => 's1',
+        },
+      );
+    }),
+    true,
+  );
+  assert.equal(calls, 2);
+
+  const botMsg = { id: 'bot-msg' };
+  let owner = 'bot-1';
+  let botCalls = 0;
+  const extractBot = () => {
+    botCalls += 1;
+    return extractDocumentAssetMentions(
+      [{ target: 'attachment:img_7', label: 'Chart', kind: 'Image' }],
+      {
+        actor: 'assistant',
+        anchor: makeAnchor({
+          at: 600,
+          order: 6,
+          entryKey: 'bot/t1',
+          sourceKey: 'bot:t1:1:0',
+          sourceKind: 'bot',
+        }),
+        resolveTargetSessionId: () => owner,
+      },
+    );
+  };
+  assert.equal(index.upsertSource('bot:t1:1:0', botMsg, extractBot), true);
+  assert.equal(index.list()[0].targetSessionId, 'bot-1');
+
+  owner = 'worker-7';
+  assert.equal(index.upsertSource('bot:t1:1:0', botMsg, extractBot, { force: true }), true);
+  assert.equal(index.list()[0].targetSessionId, 'worker-7');
+  assert.equal(index.list()[0].anchorSessionId, 'parent-session');
+  assert.equal(index.upsertSource('bot:t1:1:0', botMsg, extractBot), false);
+  assert.equal(botCalls, 2);
+
+  for (let i = 1; i <= 6; i++) {
+    const changed = index.upsertSource(`row:old-${i}`, { id: `old-${i}` }, () =>
+      extractDocumentAssetMentions(
+        [{ target: `https://old-${i}.example.com`, label: `Old ${i}`, kind: 'Web page' }],
+        {
+          actor: 'user',
+          anchor: makeAnchor({
+            at: i * 10,
+            order: i,
+            entryKey: `old-${i}`,
+            sourceKey: `row:old-${i}`,
+          }),
+          resolveTargetSessionId: () => 's1',
+        },
+      ),
+    );
+    assert.equal(changed, false);
+  }
+  assert.equal(index.size(), 2);
+  assert.equal(index.storedSize(), 4);
+
+  assert.equal(index.removeSource('bot:t1:1:0'), true);
+  assert.deepEqual(
+    index.list().map((item) => item.label),
+    ['Recovered', 'Old 6'],
+  );
+});
+
+test('skipAmbiguousAttachments defers direct attachments while keeping explicit worker and web links', () => {
+  assert.equal(isAmbiguousAttachmentTarget('attachment:a1'), true);
+  assert.equal(isAmbiguousAttachmentTarget('maka://runtime/attachments/a1'), true);
+  assert.equal(isAmbiguousAttachmentTarget('maka://session/worker-2/attachments/a1'), false);
+
+  const mentions = extractDocumentAssetMentions(
+    [
+      { target: 'attachment:ambiguous_1', label: 'Wait for report', kind: 'File' },
+      { target: 'maka://runtime/attachments/ambiguous_2', label: 'Wait too', kind: 'Image' },
+      {
+        target: 'maka://session/worker-2/attachments/explicit_1',
+        label: 'Known worker',
+        kind: 'Image',
+      },
+      { target: 'https://docs.example.com', label: 'Docs', kind: 'Web page' },
+    ],
+    {
+      actor: 'assistant',
+      anchor: makeAnchor({ at: 100, order: 1 }),
+      resolveTargetSessionId: () => 'bot-1',
+      skipAmbiguousAttachments: true,
+    },
+  );
+  assert.deepEqual(
+    mentions.map((m) => [m.label, m.targetSessionId]),
+    [
+      ['Known worker', 'worker-2'],
+      ['Docs', 'bot-1'],
+    ],
+  );
 });

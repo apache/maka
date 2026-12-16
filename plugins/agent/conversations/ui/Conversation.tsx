@@ -103,7 +103,10 @@ import {
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
   extractHistoryAttachmentMentions,
+  isActiveStreamingRow,
   isScanEligibleHistoryRow,
+  preferMoreCompleteRow,
+  rowTextCoverage,
   SessionAssetIndex,
   type SessionAssetAnchor,
   type SessionLink,
@@ -4051,8 +4054,10 @@ export function Conversation(props: ConversationProps) {
     loadPage: loadNewer,
   });
   const prefetchNewer = () => void newerHistory().catch(report);
+  let cancelAssetJump = () => {};
   const cancelNavigation = (turnId = navigatingTurn()) => {
     if (!alive || turnId !== navigatingTurn()) return;
+    cancelAssetJump();
     navigation.set(null);
     if (windowTask !== null && historyWindow() !== null) {
       // A user scroll/focus change also revokes a pending replacement page.
@@ -4230,6 +4235,7 @@ export function Conversation(props: ConversationProps) {
     item: TurnNavigationItem,
     mode: 'select' | 'scrub' = 'select',
     chapter?: string,
+    preferredAnchorKey?: string,
   ) => {
     if (!alive) return;
     const key = loadedAnchorKey(item);
@@ -4267,7 +4273,10 @@ export function Conversation(props: ConversationProps) {
       if (chapter) turnToc.jumpTo(chapter, item.turnKey);
       else if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else {
-        const key = loadedAnchorKey(item);
+        const key =
+          preferredAnchorKey !== undefined && displayKeys().includes(preferredAnchorKey)
+            ? preferredAnchorKey
+            : loadedAnchorKey(item);
         if (key !== null) showAnchor(key, true);
         else scrollToTurn(item.turnKey);
       }
@@ -5766,17 +5775,41 @@ export function Conversation(props: ConversationProps) {
       return tr('Waiting for access to be restored');
     return '';
   });
+  const STREAMING_EXTRACT_DEBOUNCE_MS = 1200;
   const inspectorOpen = signal(false);
   const assetsFocusTick = signal(0);
   const linkHistory = signal<HistoryRows | null>(null);
+  const olderScanComplete = signal(false);
   const inspectorLinks = signal<readonly SessionLink[]>([]);
   const assetIndex = new SessionAssetIndex();
   const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
   const assetSourceOrder = new Map<string, number>();
+  const deferredStreamingRows = new Map<string, Row>();
+  const botTurnReportState = new Map<string, string>();
+  let activeOlderRows: HistoryRows | null = null;
+  let streamingFlushTimer: ReturnType<typeof setTimeout> | undefined;
   let nextAssetSourceOrder = 0;
+  let assetJumpSeq = 0;
   let indexedHistoryRef: HistoryRows | null = null;
   let indexedBotView: 'unknown' | 'bot' | 'ordinary' | null = null;
   let indexedWorkspace: string | undefined;
+
+  const clearStreamingFlushTimer = () => {
+    if (streamingFlushTimer !== undefined) {
+      clearTimeout(streamingFlushTimer);
+      streamingFlushTimer = undefined;
+    }
+  };
+
+  cancelAssetJump = () => {
+    assetJumpSeq += 1;
+  };
+
+  cleanup(() => {
+    cancelAssetJump();
+    clearStreamingFlushTimer();
+    deferredStreamingRows.clear();
+  });
 
   const orderForAssetSource = (sourceKey: string): number => {
     let order = assetSourceOrder.get(sourceKey);
@@ -5787,11 +5820,11 @@ export function Conversation(props: ConversationProps) {
     return order;
   };
 
-  const targetsForMessage = (message: { text: string }) => {
-    let targets = parsedTargets.get(message);
+  const targetsForText = (owner: object, text: string) => {
+    let targets = parsedTargets.get(owner);
     if (!targets) {
-      targets = documentTargets(TextView.parse(message.text));
-      parsedTargets.set(message, targets);
+      targets = documentTargets(TextView.parse(text));
+      parsedTargets.set(owner, targets);
     }
     return targets;
   };
@@ -5816,12 +5849,15 @@ export function Conversation(props: ConversationProps) {
     };
     const defaultTargetSessionId =
       row.role === 'user' ? (senderSession(row.origin) ?? sessionId) : sessionId;
-    const docMentions = extractDocumentAssetMentions(targetsForMessage(row), {
-      actor: row.role === 'assistant' ? 'assistant' : 'user',
-      anchor,
-      resolveTargetSessionId: () => defaultTargetSessionId,
-      workspacePath,
-    });
+    const coverage = rowTextCoverage(row);
+    const docMentions = coverage.hasPrefix
+      ? extractDocumentAssetMentions(targetsForText(row, coverage.prefixText), {
+          actor: row.role === 'assistant' ? 'assistant' : 'user',
+          anchor,
+          resolveTargetSessionId: () => defaultTargetSessionId,
+          workspacePath,
+        })
+      : [];
     const attachmentMentions = extractHistoryAttachmentMentions(row.attachments, {
       targetSessionId: sessionId,
       position: row.position,
@@ -5831,24 +5867,61 @@ export function Conversation(props: ConversationProps) {
     return attachmentMentions.length > 0 ? [...docMentions, ...attachmentMentions] : docMentions;
   };
 
-  const syncBotAssets = (
+  const collectTurnReports = (
+    turn: string,
+    older: HistoryRows | null,
+    known: HistoryRows,
+  ): Row[] => {
+    const byKey = new Map<string, Row>();
+    for (const row of older?.byTurn.get(turn) ?? []) byKey.set(row.key, row);
+    for (const row of known.byTurn.get(turn) ?? []) {
+      byKey.set(row.key, preferMoreCompleteRow(byKey.get(row.key), row));
+    }
+    return [...byKey.values()];
+  };
+
+  const areBotTurnReportsReady = (turn: string, known: HistoryRows): boolean => {
+    if (olderScanComplete()) return true;
+    const win = historyWindow();
+    if (win && win.before === null) return true;
+    if (!known.byTurn.has(turn)) return false;
+    for (const row of known.ordered) {
+      const rowTurn = historyTurnKey(row);
+      if (rowTurn === turn) return false;
+      if (rowTurn !== undefined) return true;
+    }
+    return false;
+  };
+
+  const botTurnReportSignature = (reports: readonly Row[], ready: boolean): string => {
+    let sig = ready ? '1|' : '0|';
+    for (const row of reports) {
+      if (row.role !== 'user' || row.field !== 'body' || !row.origin) continue;
+      sig += `${row.key}:${row.text.length};`;
+    }
+    return sig;
+  };
+
+  const syncBotTurn = (
+    turn: string,
+    messages: readonly BotTranscriptMessage[],
     older: HistoryRows | null,
     known: HistoryRows,
     workspacePath: string | undefined,
-    forceReextract = false,
+    forceAll = false,
   ): boolean => {
-    if (botView() !== 'bot') {
-      return assetIndex.pruneSources(new Set(), 'bot:');
-    }
-    const activeBotKeys = new Set<string>();
+    const reports = collectTurnReports(turn, older, known);
+    const reportsReady = areBotTurnReportsReady(turn, known);
+    const sig = botTurnReportSignature(reports, reportsReady);
+    const forceTurn = forceAll || botTurnReportState.get(turn) !== sig;
+    botTurnReportState.set(turn, sig);
     let changed = false;
-    for (const [turn, messages] of bot.turns()) {
-      const reports = [...(older?.byTurn.get(turn) ?? []), ...(known.byTurn.get(turn) ?? [])];
-      for (const message of messages) {
-        const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
-        activeBotKeys.add(sourceKey);
-        const ref = forceReextract ? {} : message;
-        const updated = assetIndex.upsertSource(sourceKey, ref, () => {
+    for (const message of messages) {
+      const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
+      const updated = assetIndex.upsertSource(
+        sourceKey,
+        message,
+        () => {
           const anchor: SessionAssetAnchor = {
             anchorSessionId: sessionId,
             entryKey: `bot/${turn}`,
@@ -5858,49 +5931,149 @@ export function Conversation(props: ConversationProps) {
             at: message.at,
             order: orderForAssetSource(sourceKey),
           };
-          const docMentions = extractDocumentAssetMentions(targetsForMessage(message), {
+          const docMentions = extractDocumentAssetMentions(targetsForText(message, message.text), {
             actor: 'assistant',
             anchor,
             resolveTargetSessionId: (target) => reportedImageSession(reports, target) ?? sessionId,
             workspacePath,
+            skipAmbiguousAttachments: !reportsReady,
           });
           const attMentions = extractArtifactAttachmentMentions(message.attachments, {
             targetSessionId: sessionId,
             anchor,
           });
           return attMentions.length > 0 ? [...docMentions, ...attMentions] : docMentions;
-        });
-        if (updated) changed = true;
+        },
+        { force: forceTurn },
+      );
+      if (updated) changed = true;
+    }
+    return changed;
+  };
+
+  const syncBotAssets = (
+    older: HistoryRows | null,
+    known: HistoryRows,
+    workspacePath: string | undefined,
+    forceAll = false,
+  ): boolean => {
+    if (botView() !== 'bot') {
+      botTurnReportState.clear();
+      return assetIndex.pruneSources(new Set(), 'bot:');
+    }
+    const activeBotKeys = new Set<string>();
+    const activeTurns = new Set<string>();
+    let changed = false;
+    for (const [turn, messages] of bot.turns()) {
+      activeTurns.add(turn);
+      for (const message of messages) {
+        activeBotKeys.add(`bot:${turn}:${message.sequence}:${message.index}`);
       }
+      if (syncBotTurn(turn, messages, older, known, workspacePath, forceAll)) {
+        changed = true;
+      }
+    }
+    for (const turn of [...botTurnReportState.keys()]) {
+      if (!activeTurns.has(turn)) botTurnReportState.delete(turn);
     }
     if (assetIndex.pruneSources(activeBotKeys, 'bot:')) changed = true;
     return changed;
+  };
+
+  const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
+    if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
+    const known = historyRows();
+    const older = activeOlderRows;
+    const botChat = botView() !== 'ordinary';
+    const ws = workspace() || undefined;
+    const ready: Row[] = [];
+    for (const [key, row] of [...deferredStreamingRows.entries()]) {
+      const latest = known.byKey.get(key) ?? row;
+      if (onlyTurnNotEqual !== undefined && latest.turnId === onlyTurnNotEqual) continue;
+      deferredStreamingRows.delete(key);
+      const best = older?.byKey.has(key)
+        ? preferMoreCompleteRow(older.byKey.get(key), latest)
+        : latest;
+      ready.push(best);
+    }
+    if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
+    if (
+      ready.length > 0 &&
+      upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true })
+    ) {
+      inspectorLinks.set(assetIndex.list());
+    }
+  };
+
+  const scheduleStreamingFlush = () => {
+    clearStreamingFlushTimer();
+    streamingFlushTimer = setTimeout(() => {
+      streamingFlushTimer = undefined;
+      if (alive && inspectorOpen()) flushDeferredStreamingRows();
+    }, STREAMING_EXTRACT_DEBOUNCE_MS);
   };
 
   const upsertRowsIntoAssetIndex = (
     rowsToMerge: readonly Row[],
     botChat: boolean,
     workspacePath: string | undefined,
+    options?: { flushStreaming?: boolean },
   ): boolean => {
+    const activeTurn = runTurn();
     let changed = false;
+    let deferredAny = false;
     for (const row of rowsToMerge) {
       const sourceKey = `row:${row.key}`;
       if (!isScanEligibleHistoryRow(row, { botChat })) {
+        deferredStreamingRows.delete(row.key);
         if (assetIndex.removeSource(sourceKey)) changed = true;
-      } else if (
+        continue;
+      }
+      if (!options?.flushStreaming && isActiveStreamingRow(row, activeTurn)) {
+        deferredStreamingRows.set(row.key, row);
+        deferredAny = true;
+        continue;
+      }
+      deferredStreamingRows.delete(row.key);
+      if (
         assetIndex.upsertSource(sourceKey, row, () => extractRowAssets(row, botChat, workspacePath))
       ) {
         changed = true;
       }
     }
+    if (deferredAny) scheduleStreamingFlush();
     return changed;
   };
 
   mergeInspectorRows = (changedRows: readonly Row[]) => {
     if (!inspectorOpen() || changedRows.length === 0) return;
-    const botChat = botView() !== 'ordinary';
+    const view = botView();
+    const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
-    if (upsertRowsIntoAssetIndex(changedRows, botChat, ws)) {
+    const older = activeOlderRows;
+    const resolvedRows = older
+      ? changedRows.map((row) => preferMoreCompleteRow(older.byKey.get(row.key), row))
+      : changedRows;
+    let changed = upsertRowsIntoAssetIndex(resolvedRows, botChat, ws);
+    if (view === 'bot') {
+      const affectedTurns = new Set<string>();
+      for (const row of changedRows) {
+        if (row.role === 'user' && row.field === 'body' && row.origin != null) {
+          const turn = historyTurnKey(row);
+          if (turn !== undefined) affectedTurns.add(turn);
+        }
+      }
+      if (affectedTurns.size > 0) {
+        const known = historyRows();
+        for (const turn of affectedTurns) {
+          const messages = bot.forTurn(turn);
+          if (messages.length > 0 && syncBotTurn(turn, messages, older, known, ws)) {
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) {
       inspectorLinks.set(assetIndex.list());
     }
   };
@@ -5910,23 +6083,32 @@ export function Conversation(props: ConversationProps) {
     const view = botView();
     const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
+    clearStreamingFlushTimer();
+    deferredStreamingRows.clear();
+    botTurnReportState.clear();
     assetIndex.clear();
     assetSourceOrder.clear();
     nextAssetSourceOrder = 0;
     indexedHistoryRef = known;
     indexedBotView = view;
     indexedWorkspace = ws;
+    const mergedByKey = new Map<string, Row>();
     if (older) {
-      const olderOnly = older.ordered.filter((row) => !known.byKey.has(row.key));
-      upsertRowsIntoAssetIndex(olderOnly, botChat, ws);
+      for (const row of older.ordered) mergedByKey.set(row.key, row);
     }
-    upsertRowsIntoAssetIndex(known.ordered, botChat, ws);
+    for (const row of known.ordered) {
+      mergedByKey.set(row.key, preferMoreCompleteRow(mergedByKey.get(row.key), row));
+    }
+    upsertRowsIntoAssetIndex([...mergedByKey.values()], botChat, ws);
     syncBotAssets(older, known, ws, true);
     inspectorLinks.set(assetIndex.list());
   };
 
   effect(() => {
     if (!inspectorOpen()) {
+      clearStreamingFlushTimer();
+      deferredStreamingRows.clear();
+      botTurnReportState.clear();
       assetIndex.clear();
       assetSourceOrder.clear();
       nextAssetSourceOrder = 0;
@@ -5939,16 +6121,22 @@ export function Conversation(props: ConversationProps) {
     const known = historyRows();
     const view = botView();
     const ws = workspace() || undefined;
-    const older = untracked(() => linkHistory());
     if (indexedHistoryRef !== known || indexedBotView !== view || indexedWorkspace !== ws) {
-      untracked(() => rebuildAssetIndex(older));
+      untracked(() => rebuildAssetIndex(activeOlderRows));
     }
+  });
+
+  effect(() => {
+    if (!inspectorOpen()) return;
+    const activeTurn = runTurn();
+    untracked(() => flushDeferredStreamingRows(activeTurn));
   });
 
   effect(() => {
     if (!inspectorOpen() || botView() !== 'bot') return;
     void bot.turns();
-    const older = linkHistory();
+    void olderScanComplete();
+    const older = linkHistory() ?? activeOlderRows;
     untracked(() => {
       if (syncBotAssets(older, historyRows(), workspace() || undefined)) {
         inspectorLinks.set(assetIndex.list());
@@ -5959,12 +6147,16 @@ export function Conversation(props: ConversationProps) {
   effect(() => {
     if (!inspectorOpen()) return;
     let current = true;
+    const olderRows = new HistoryRows();
+    activeOlderRows = olderRows;
+    olderScanComplete.set(false);
     cleanup(() => {
       current = false;
+      if (activeOlderRows === olderRows) activeOlderRows = null;
+      olderScanComplete.set(false);
       linkHistory.set(null);
     });
     void (async () => {
-      const olderRows = new HistoryRows();
       let position: HistoryPosition = { kind: 'tail' };
       let fence: number | null = null;
       for (;;) {
@@ -5977,6 +6169,7 @@ export function Conversation(props: ConversationProps) {
               (chunk.role === 'user' || chunk.role === 'assistant') &&
               chunk.field === 'body' &&
               !chunk.tool &&
+              !chunk.work &&
               !chunk.sourceCitation,
           ),
           (key) => olderRows.byKey.get(key),
@@ -5986,10 +6179,14 @@ export function Conversation(props: ConversationProps) {
         if (pageChanged.length > 0) {
           olderRows.put(pageChanged);
           const known = historyRows();
-          const olderOnly = pageChanged.filter((row) => !known.byKey.has(row.key));
+          const preferred: Row[] = [];
+          for (const row of pageChanged) {
+            const best = preferMoreCompleteRow(known.byKey.get(row.key), row);
+            if (best === row) preferred.push(row);
+          }
           if (
-            olderOnly.length > 0 &&
-            upsertRowsIntoAssetIndex(olderOnly, botView() !== 'ordinary', workspace() || undefined)
+            preferred.length > 0 &&
+            upsertRowsIntoAssetIndex(preferred, botView() !== 'ordinary', workspace() || undefined)
           ) {
             inspectorLinks.set(assetIndex.list());
           }
@@ -5997,11 +6194,24 @@ export function Conversation(props: ConversationProps) {
         if (page.before === null) break;
         position = { kind: 'before', cursor: page.before };
       }
+      if (!current) return;
+      const known = historyRows();
+      const ws = workspace() || undefined;
+      const botChat = botView() !== 'ordinary';
+      const reconciled: Row[] = [];
+      for (const row of olderRows.ordered) {
+        const best = preferMoreCompleteRow(known.byKey.get(row.key), row);
+        if (best === row) reconciled.push(row);
+      }
+      let changed =
+        reconciled.length > 0 ? upsertRowsIntoAssetIndex(reconciled, botChat, ws) : false;
+      olderScanComplete.set(true);
       linkHistory.set(olderRows);
-      if (botView() === 'bot') {
-        if (syncBotAssets(olderRows, historyRows(), workspace() || undefined, true)) {
-          inspectorLinks.set(assetIndex.list());
-        }
+      if (botView() === 'bot' && syncBotAssets(olderRows, known, ws)) {
+        changed = true;
+      }
+      if (changed) {
+        inspectorLinks.set(assetIndex.list());
       }
     })().catch((reason) => {
       if (current) report(reason);
@@ -6039,6 +6249,11 @@ export function Conversation(props: ConversationProps) {
   const jumpToAsset = (link: SessionLink) => {
     if (!alive) return;
     const anchor = link.latestAnchor;
+    cancelPendingRestore();
+    cancelNavigation();
+    turnToc.cancelPendingJump();
+    const seq = ++assetJumpSeq;
+    const isCurrent = () => alive && seq === assetJumpSeq;
     if (floatingInspector()) inspectorOpen.set(false);
     if (anchor.sourceKind === 'bot') {
       reading.set('chat');
@@ -6046,7 +6261,11 @@ export function Conversation(props: ConversationProps) {
       if (anchor.turnId) {
         const navItem = navigationItems().find((item) => item.turnKey === anchor.turnId);
         if (navItem) {
-          void navigateTurn(navItem, 'select');
+          const navPromise = navigateTurn(navItem, 'select', undefined, anchor.entryKey);
+          const navSeq = assetJumpSeq;
+          void navPromise.catch((reason) => {
+            if (alive && navSeq === assetJumpSeq) report(reason);
+          });
           return;
         }
       }
@@ -6072,10 +6291,10 @@ export function Conversation(props: ConversationProps) {
           position: anchor.position,
           through: anchor.through ?? latestKnown,
         },
-        () => alive,
+        isCurrent,
       )
         .then(() => {
-          if (alive) showAnchor(anchor.entryKey, true);
+          if (isCurrent()) showAnchor(anchor.entryKey, true);
         })
         .catch(() => {});
       return;
@@ -6083,6 +6302,17 @@ export function Conversation(props: ConversationProps) {
     if (anchor.position) {
       const targetPosition = anchor.position;
       const through = anchor.through ?? latestKnown;
+      const target: HistoryNavigation = {
+        kind: 'message',
+        anchor: { messageId: '', position: targetPosition, through },
+      };
+      const destination = {
+        position: { kind: 'row' as const, position: targetPosition, field: 'body' as const },
+        explicit: true,
+        failed: false,
+      };
+      historyDestination = destination;
+      navigation.set(target);
       void resetHistory(
         { kind: 'row', position: targetPosition, field: 'body' },
         through,
@@ -6097,11 +6327,11 @@ export function Conversation(props: ConversationProps) {
           )
             throw new UiError('The original message could not be verified.');
         },
-        () => alive,
+        () => navigation() === target && isCurrent(),
         'conversation',
       )
         .then((opened) => {
-          if (!opened || !alive) return;
+          if (!opened || !isCurrent() || navigation() !== target) return;
           const row = rows().find(
             (candidate) =>
               candidate.field === 'body' &&
@@ -6113,7 +6343,11 @@ export function Conversation(props: ConversationProps) {
           showAnchor(anchor.entryKey, true);
         })
         .catch((reason) => {
-          if (alive) report(reason);
+          if (historyDestination === destination) destination.failed = true;
+          if (isCurrent() && navigation() === target) report(reason);
+        })
+        .finally(() => {
+          if (navigation() === target) navigation.set(null);
         });
     }
   };

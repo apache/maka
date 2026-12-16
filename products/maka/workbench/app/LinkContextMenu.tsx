@@ -147,14 +147,14 @@ export function LinkContextMenu(props: {
       margin={8}
       style={props.style}
       popupStyle={floatingStyle()}
-      disabled={!isCopyableLinkUrl(props.url()) && !props.onJump}
+      disabled={!isCopyableLinkUrl(props.url()) && !props.onOpen && !props.onJump}
       trigger={props.trigger}
     >
-      <If when={Boolean(props.onOpen) && isCopyableLinkUrl(props.url())}>
+      <If when={Boolean(props.onOpen)}>
         <MenuItem
           accessibilityLabel={tr('Open link')}
           onSelect={() => {
-            if (isCopyableLinkUrl(props.url())) props.onOpen?.();
+            props.onOpen?.();
           }}
           style={{ ...menuRowStyle(), minWidth: 160 }}
           hoverStyle={menuRowHoverStyle()}

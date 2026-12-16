@@ -26,7 +26,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/generated/runtime.ts';
 import type { TextViewBlock, TextViewDocument, TextViewInline } from 'nsh/base';
 import { botChatHidesRow } from './botTranscriptCore.ts';
-import { compareHistoryOrder, historyRowKey } from './history.ts';
+import { compareHistoryOrder, historyRowKey, messageBytes } from './history.ts';
 
 export type SessionAssetKind = 'Web page' | 'Image' | 'Media' | 'File';
 export type SessionAssetFilter = 'all' | 'files' | 'media' | 'links';
@@ -129,7 +129,14 @@ function safePercentDecode(value: string): string {
   }
 }
 
+const COLON_RANGE_SUFFIX_RE = /^(.+?):([1-9]\d*(?::[1-9]\d*)?-[1-9]\d*(?::[1-9]\d*)?)$/;
+const NUMERIC_LINE_TAIL_RE = /^\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/;
+
 function stripColonLineSuffix(rawPath: string): string {
+  const rangeMatch = COLON_RANGE_SUFFIX_RE.exec(rawPath);
+  if (rangeMatch && !/^[A-Za-z]$/.test(rangeMatch[1]!)) {
+    return rangeMatch[1]!;
+  }
   const lastColon = rawPath.lastIndexOf(':');
   if (lastColon <= 0) return rawPath;
   const lastPart = rawPath.slice(lastColon + 1);
@@ -140,10 +147,10 @@ function stripColonLineSuffix(rawPath: string): string {
     const midPart = beforeLast.slice(prevColon + 1);
     if (/^[1-9]\d*$/.test(midPart)) {
       const prefix = beforeLast.slice(0, prevColon);
-      if (prefix.length > 0) return prefix;
+      if (prefix.length > 0 && !/^[A-Za-z]$/.test(prefix)) return prefix;
     }
   }
-  return beforeLast.length > 0 ? beforeLast : rawPath;
+  return beforeLast.length > 0 && !/^[A-Za-z]$/.test(beforeLast) ? beforeLast : rawPath;
 }
 
 function looksLikeUnsupportedScheme(target: string): boolean {
@@ -153,16 +160,18 @@ function looksLikeUnsupportedScheme(target: string): boolean {
   if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(head)) return false;
   const tail = target.slice(colon + 1);
   const beforeFrag = tail.split(/[?#]/, 1)[0];
-  const segments = beforeFrag.split(':');
-  const numericLineTail =
-    beforeFrag.length > 0 && segments.length <= 2 && segments.every((seg) => /^\d+$/.test(seg));
+  const numericLineTail = beforeFrag.length > 0 && NUMERIC_LINE_TAIL_RE.test(beforeFrag);
   if (!numericLineTail) return true;
   return !head.includes('.') && !/^[A-Z]/.test(head);
 }
 
+function normalizeDriveLetter(path: string): string {
+  return /^[a-z]:\//.test(path) ? path[0]!.toUpperCase() + path.slice(1) : path;
+}
+
 function normalizeWorkspacePrefix(workspacePath: string | undefined): string | null {
   if (!workspacePath) return null;
-  const normalized = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normalized = normalizeDriveLetter(workspacePath.replace(/\\/g, '/').replace(/\/+$/, ''));
   return normalized.length > 0 ? normalized : null;
 }
 
@@ -170,7 +179,9 @@ function normalizeDiskCanonicalPath(raw: string, workspacePath?: string): string
   const beforeQuery = raw.split(/[?#]/, 1)[0];
   const withoutLine = stripColonLineSuffix(beforeQuery);
   const decoded = safePercentDecode(withoutLine).replace(/\\/g, '/');
-  const collapsed = decoded.replace(/\/+/g, '/').replace(/\/+$/, '') || decoded;
+  const collapsed = normalizeDriveLetter(
+    decoded.replace(/\/+/g, '/').replace(/\/+$/, '') || decoded,
+  );
   const strippedDot = collapsed.replace(/^(?:\.\/)+/, '');
   const ws = normalizeWorkspacePrefix(workspacePath);
   if (ws && strippedDot.startsWith(ws + '/')) {
@@ -369,9 +380,12 @@ export function normalizeAssetTarget(
 
   if (/^file:\/\//i.test(target)) {
     const rest = target.slice('file://'.length);
-    const localPath = rest.startsWith('localhost/') ? rest.slice('localhost'.length) : rest;
+    const localPath = /^localhost\//i.test(rest) ? rest.slice('localhost'.length) : rest;
     if (!localPath.startsWith('/') || localPath.startsWith('//')) return null;
-    const canonicalPath = normalizeDiskCanonicalPath(localPath, options.workspacePath);
+    const diskInput = /^\/[A-Za-z](?::|%3[Aa])[\\/]/.test(localPath)
+      ? localPath.slice(1)
+      : localPath;
+    const canonicalPath = normalizeDiskCanonicalPath(diskInput, options.workspacePath);
     if (!canonicalPath) return null;
     return {
       key: `file:${options.defaultTargetSessionId}:${canonicalPath}`,
@@ -420,18 +434,108 @@ export function isScanEligibleHistoryRow(
     role: string;
     field: string;
     tool?: unknown;
+    work?: unknown;
     sourceCitation?: boolean;
     origin?: MessageOrigin | null;
   },
   options: { botChat: boolean },
 ): boolean {
   if ((row.role !== 'user' && row.role !== 'assistant') || row.field !== 'body') return false;
-  if (row.tool != null || row.sourceCitation === true) return false;
+  if (row.tool != null || row.work != null || row.sourceCitation === true) return false;
   if (options.botChat) return !botChatHidesRow(row);
   if (row.role === 'user') {
     return row.origin == null || row.origin.kind === 'session';
   }
   return true;
+}
+
+export function isActiveStreamingRow(
+  row: {
+    role: string;
+    position?: HistoryRowAddress;
+    turnId?: string;
+    closedAt?: number | null;
+    finalOutput?: boolean;
+  },
+  activeTurnId: string | null,
+): boolean {
+  return (
+    row.role === 'assistant' &&
+    row.position?.kind === 'live' &&
+    row.closedAt == null &&
+    row.finalOutput !== true &&
+    activeTurnId !== null &&
+    row.turnId === activeTurnId
+  );
+}
+
+export type RowTextCoverage = {
+  hasPrefix: boolean;
+  complete: boolean;
+  coveredBytes: number;
+  prefixText: string;
+};
+
+export function rowTextCoverage(row: {
+  text: string;
+  fragments?: readonly { offset: number; text: string }[];
+  totalBytes?: number;
+  prefix?: boolean;
+}): RowTextCoverage {
+  if (!row.fragments) {
+    if (row.prefix === false) {
+      return { hasPrefix: false, complete: false, coveredBytes: 0, prefixText: '' };
+    }
+    return {
+      hasPrefix: true,
+      complete: true,
+      coveredBytes: messageBytes(row.text),
+      prefixText: row.text,
+    };
+  }
+  if (row.fragments.length === 0 || row.fragments[0]!.offset !== 0) {
+    return { hasPrefix: false, complete: false, coveredBytes: 0, prefixText: '' };
+  }
+  let offset = 0;
+  let contiguousCount = 0;
+  const parts: string[] = [];
+  for (const fragment of row.fragments) {
+    if (fragment.offset !== offset) break;
+    parts.push(fragment.text);
+    offset += messageBytes(fragment.text);
+    contiguousCount += 1;
+  }
+  const complete =
+    row.totalBytes !== undefined &&
+    offset >= row.totalBytes &&
+    contiguousCount === row.fragments.length;
+  return {
+    hasPrefix: true,
+    complete,
+    coveredBytes: offset,
+    prefixText: parts.join(''),
+  };
+}
+
+export function preferMoreCompleteRow<
+  T extends {
+    text: string;
+    fragments?: readonly { offset: number; text: string }[];
+    totalBytes?: number;
+    prefix?: boolean;
+  },
+>(current: T | undefined, candidate: T): T {
+  if (!current) return candidate;
+  const cur = rowTextCoverage(current);
+  const next = rowTextCoverage(candidate);
+  if (next.complete && !cur.complete) return candidate;
+  if (next.hasPrefix && !cur.hasPrefix) return candidate;
+  if (next.hasPrefix && cur.hasPrefix && next.coveredBytes > cur.coveredBytes) return candidate;
+  return current;
+}
+
+export function isAmbiguousAttachmentTarget(rawTarget: string): boolean {
+  return ATTACHMENT_DIRECT_RE.test(rawTarget.trim());
 }
 
 export function extractDocumentAssetMentions(
@@ -441,10 +545,12 @@ export function extractDocumentAssetMentions(
     anchor: SessionAssetAnchor;
     resolveTargetSessionId: (rawTarget: string) => string;
     workspacePath?: string;
+    skipAmbiguousAttachments?: boolean;
   },
 ): SessionAssetMention[] {
   const mentions: SessionAssetMention[] = [];
   for (const item of targets) {
+    if (options.skipAmbiguousAttachments && isAmbiguousAttachmentTarget(item.target)) continue;
     const normalized = normalizeAssetTarget(item.target, {
       anchorSessionId: options.anchor.anchorSessionId,
       defaultTargetSessionId: options.resolveTargetSessionId(item.target),
@@ -673,35 +779,51 @@ type SourceRecord = {
 
 export class SessionAssetIndex {
   readonly #maxAssets: number;
+  readonly #maxStoredAssets: number;
   readonly #assets = new Map<string, AssetRecord>();
   readonly #sources = new Map<string, SourceRecord>();
-  readonly #emptyRefs = new WeakSet<object>();
-  #cachedList: SessionLink[] | null = null;
+  #emptyRefs = new WeakSet<object>();
+  #publishedList: SessionLink[] = [];
+  #oldestStoredAsset: SessionLink | null = null;
 
-  constructor(options?: { maxAssets?: number }) {
+  constructor(options?: { maxAssets?: number; maxStoredAssets?: number }) {
     this.#maxAssets = Math.max(1, options?.maxAssets ?? DEFAULT_MAX_SESSION_ASSETS);
+    this.#maxStoredAssets = Math.max(
+      this.#maxAssets,
+      options?.maxStoredAssets ?? this.#maxAssets * 2,
+    );
   }
 
   size(): number {
+    return this.#publishedList.length;
+  }
+
+  storedSize(): number {
     return this.#assets.size;
   }
 
   clear(): void {
     this.#assets.clear();
     this.#sources.clear();
-    this.#cachedList = [];
+    this.#emptyRefs = new WeakSet<object>();
+    this.#publishedList = [];
+    this.#oldestStoredAsset = null;
   }
 
   upsertSource(
     sourceKey: string,
     ref: object,
     extract: () => readonly SessionAssetMention[],
+    options?: { force?: boolean },
   ): boolean {
+    const force = options?.force === true;
     const existing = this.#sources.get(sourceKey);
-    if (existing) {
-      if (existing.ref === ref) return false;
-    } else if (this.#emptyRefs.has(ref)) {
-      return false;
+    if (!force) {
+      if (existing) {
+        if (existing.ref === ref) return false;
+      } else if (this.#emptyRefs.has(ref)) {
+        return false;
+      }
     }
 
     const touched = new Set<string>();
@@ -719,7 +841,6 @@ export class SessionAssetIndex {
     if (mentions.length === 0) {
       this.#emptyRefs.add(ref);
     } else {
-      const assetKeys = new Set<string>();
       const grouped = new Map<string, SessionAssetMention[]>();
       for (const mention of mentions) {
         let bucket = grouped.get(mention.key);
@@ -729,21 +850,34 @@ export class SessionAssetIndex {
         }
         bucket.push(mention);
       }
+
+      const assetKeys = new Set<string>();
       for (const [assetKey, list] of grouped) {
-        assetKeys.add(assetKey);
-        touched.add(assetKey);
         let record = this.#assets.get(assetKey);
         if (!record) {
+          const candidate = materializeAsset(list);
+          if (
+            this.#assets.size >= this.#maxStoredAssets &&
+            this.#oldestStoredAsset !== null &&
+            compareAssetsDesc(candidate, this.#oldestStoredAsset) > 0
+          ) {
+            continue;
+          }
           record = {
             bySource: new Map<string, SessionAssetMention[]>([[sourceKey, list]]),
-            asset: undefined as unknown as SessionLink,
+            asset: candidate,
           };
           this.#assets.set(assetKey, record);
         } else {
           record.bySource.set(sourceKey, list);
+          touched.add(assetKey);
         }
+        assetKeys.add(assetKey);
+        touched.add(assetKey);
       }
-      this.#sources.set(sourceKey, { ref, assetKeys });
+      if (assetKeys.size > 0) {
+        this.#sources.set(sourceKey, { ref, assetKeys });
+      }
     }
 
     if (touched.size === 0) return false;
@@ -755,6 +889,13 @@ export class SessionAssetIndex {
         this.#assets.delete(assetKey);
         continue;
       }
+      if (record.bySource.size === 1) {
+        const only = record.bySource.values().next().value!;
+        if (!record.asset || existing) {
+          record.asset = materializeAsset(only);
+        }
+        continue;
+      }
       const all: SessionAssetMention[] = [];
       for (const list of record.bySource.values()) {
         for (const item of list) all.push(item);
@@ -762,9 +903,8 @@ export class SessionAssetIndex {
       record.asset = materializeAsset(all);
     }
 
-    this.#enforceCap();
-    this.#cachedList = null;
-    return true;
+    this.#enforceStoredCap();
+    return this.#syncPublishedList();
   }
 
   removeSource(sourceKey: string): boolean {
@@ -785,8 +925,8 @@ export class SessionAssetIndex {
         record.asset = materializeAsset(all);
       }
     }
-    this.#cachedList = null;
-    return true;
+    this.#refreshOldestStored();
+    return this.#syncPublishedList();
   }
 
   pruneSources(activeSourceKeys: ReadonlySet<string>, prefix?: string): boolean {
@@ -801,21 +941,47 @@ export class SessionAssetIndex {
   }
 
   list(): readonly SessionLink[] {
-    if (this.#cachedList === null) {
-      const items: SessionLink[] = [];
-      for (const record of this.#assets.values()) items.push(record.asset);
-      items.sort(compareAssetsDesc);
-      this.#cachedList = items;
-    }
-    return this.#cachedList;
+    return this.#publishedList;
   }
 
-  #enforceCap(): void {
-    if (this.#assets.size <= this.#maxAssets) return;
+  #syncPublishedList(): boolean {
+    const ranked: SessionLink[] = [];
+    for (const record of this.#assets.values()) ranked.push(record.asset);
+    ranked.sort(compareAssetsDesc);
+    const nextTop = ranked.length > this.#maxAssets ? ranked.slice(0, this.#maxAssets) : ranked;
+    if (
+      nextTop.length === this.#publishedList.length &&
+      nextTop.every((item, idx) => item === this.#publishedList[idx])
+    ) {
+      return false;
+    }
+    this.#publishedList = nextTop;
+    return true;
+  }
+
+  #refreshOldestStored(): void {
+    if (this.#assets.size < this.#maxStoredAssets) {
+      this.#oldestStoredAsset = null;
+      return;
+    }
+    let oldest: SessionLink | null = null;
+    for (const record of this.#assets.values()) {
+      if (oldest === null || compareAssetsDesc(record.asset, oldest) > 0) {
+        oldest = record.asset;
+      }
+    }
+    this.#oldestStoredAsset = oldest;
+  }
+
+  #enforceStoredCap(): void {
+    if (this.#assets.size <= this.#maxStoredAssets) {
+      this.#refreshOldestStored();
+      return;
+    }
     const ranked = [...this.#assets.entries()].sort((a, b) =>
       compareAssetsDesc(a[1].asset, b[1].asset),
     );
-    for (let i = this.#maxAssets; i < ranked.length; i++) {
+    for (let i = this.#maxStoredAssets; i < ranked.length; i++) {
       const [evictKey, record] = ranked[i]!;
       this.#assets.delete(evictKey);
       for (const sourceKey of record.bySource.keys()) {
@@ -825,6 +991,7 @@ export class SessionAssetIndex {
         if (src.assetKeys.size === 0) this.#sources.delete(sourceKey);
       }
     }
+    this.#oldestStoredAsset = ranked[this.#maxStoredAssets - 1]?.[1].asset ?? null;
   }
 }
 

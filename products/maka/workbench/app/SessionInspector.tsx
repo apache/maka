@@ -27,6 +27,7 @@ import {
   Text,
   untracked,
   View,
+  type ScrollRef,
   type ViewRef,
 } from 'nsh';
 import { Input, Popover } from 'nsh/base';
@@ -171,12 +172,14 @@ export function SessionInspector(props: {
   const scrollY = signal(0);
   const viewportHeight = signal(0);
   const contentHeight = signal(0);
+  let bodyScroll: ScrollRef | null = null;
   let alive = true;
   let loadSeq = 0;
   let lastAssetsFocusTick = props.assetsFocusTick?.() ?? 0;
   cleanup(() => {
     alive = false;
     loadSeq += 1;
+    bodyScroll = null;
   });
 
   const selectedWorktree = () => props.activeWorktree?.() ?? null;
@@ -355,6 +358,7 @@ export function SessionInspector(props: {
         onPress={() => {
           manualTab.set(tabProps.id);
           scrollY.set(0);
+          bodyScroll?.scrollTo({ y: 0, animated: false });
         }}
         surface={selected() ? 'bare' : 'quiet'}
         focusStyle={quietFocusStyle()}
@@ -408,6 +412,9 @@ export function SessionInspector(props: {
 
   function AssetsTabContent() {
     let searchInput: { focus(): void } | null = null;
+    cleanup(() => {
+      searchFocused.set(false);
+    });
     return (
       <View style={{ paddingBottom: 8 }}>
         <If when={props.answerSources().length > 0}>
@@ -590,6 +597,7 @@ export function SessionInspector(props: {
                   const name = () => link().label || link().target;
                   const accessibleName = () => accessibleNames().get(link().key) || name();
                   const actorSummary = () => link().actors.map(actorLabel).join(' · ');
+                  const canCopyLink = () => !link().historyAttachment;
                   const actionsVisible = () => hovered() || focused() || isTouchIdiom();
                   const restoreFocus = () => {
                     if (!ref) return false;
@@ -597,6 +605,7 @@ export function SessionInspector(props: {
                     return true;
                   };
                   const copy = () => {
+                    if (!canCopyLink()) return;
                     void copyLinkToClipboard(link().copyTarget);
                   };
                   const jump = () => {
@@ -618,7 +627,7 @@ export function SessionInspector(props: {
                     >
                       <LinkContextMenu
                         style={{ flex: 1, minWidth: 0 }}
-                        url={() => link().copyTarget}
+                        url={() => (canCopyLink() ? link().copyTarget : undefined)}
                         onOpen={() => openAsset(link(), restoreFocus)}
                         onJump={props.jumpToAsset ? jump : undefined}
                         trigger={
@@ -733,13 +742,15 @@ export function SessionInspector(props: {
                           { pointerEvents: actionsVisible() ? 'auto' : 'none' },
                         ]}
                       >
-                        <IconButton
-                          compact
-                          label={tr('Copy link') + ' · ' + accessibleName()}
-                          tooltip={tr('Copy link')}
-                          icon="copy"
-                          onPress={copy}
-                        />
+                        <If when={canCopyLink()}>
+                          <IconButton
+                            compact
+                            label={tr('Copy link') + ' · ' + accessibleName()}
+                            tooltip={tr('Copy link')}
+                            icon="copy"
+                            onPress={copy}
+                          />
+                        </If>
                         <If when={props.jumpToAsset !== undefined}>
                           <IconButton
                             compact
@@ -1202,6 +1213,9 @@ export function SessionInspector(props: {
         style={{ position: 'relative', flexShrink: 1, minHeight: 0 }}
       >
         <Scroll
+          ref={(node) => {
+            bodyScroll = node;
+          }}
           onScroll={({ offset }) => scrollY.set(offset.y)}
           style={{ flexShrink: 1, minHeight: 0 }}
         >

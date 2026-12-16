@@ -18,7 +18,7 @@
  */
 
 import type { AgentAttachmentIsImageRead } from '../../../../packages/plugin-sdk/src/generated/runtime.ts';
-import { computed, effect, signal } from 'nsh';
+import { cleanup, computed, effect, signal } from 'nsh';
 import {
   accessibleLinkNames,
   aggregateSessionAssetMentions,
@@ -30,13 +30,18 @@ import {
   extractDocumentAssetMentions,
   extractHistoryAttachmentMentions,
   filterSessionAssets,
+  isActiveStreamingRow,
+  isAmbiguousAttachmentTarget,
   isScanEligibleHistoryRow,
   matchesAssetFilter,
   normalizeAssetTarget,
+  preferMoreCompleteRow,
   recentLinks,
+  rowTextCoverage,
   SessionAssetIndex,
   type DocumentTarget,
   type NormalizedAssetTarget,
+  type RowTextCoverage,
   type SessionAssetActor,
   type SessionAssetAnchor,
   type SessionAssetFilter,
@@ -57,13 +62,18 @@ export {
   extractDocumentAssetMentions,
   extractHistoryAttachmentMentions,
   filterSessionAssets,
+  isActiveStreamingRow,
+  isAmbiguousAttachmentTarget,
   isScanEligibleHistoryRow,
   matchesAssetFilter,
   normalizeAssetTarget,
+  preferMoreCompleteRow,
   recentLinks,
+  rowTextCoverage,
   SessionAssetIndex,
   type DocumentTarget,
   type NormalizedAssetTarget,
+  type RowTextCoverage,
   type SessionAssetActor,
   type SessionAssetAnchor,
   type SessionAssetFilter,
@@ -76,11 +86,13 @@ export {
 type LinkList = () => readonly SessionLink[];
 type ReadAttachment = (ref: AgentAttachmentIsImageRead) => Promise<boolean>;
 
-function createAttachmentLookup(read: ReadAttachment) {
+export function createAttachmentLookup(read: ReadAttachment) {
   const results = new Map<string, Promise<boolean>>();
   const queued = new Map<string, { run(): void; cancel(): void }>();
   let active = 0;
+  let disposed = false;
   const drain = () => {
+    if (disposed) return;
     for (const [key, job] of queued) {
       if (active >= 4) break;
       queued.delete(key);
@@ -88,7 +100,8 @@ function createAttachmentLookup(read: ReadAttachment) {
       job.run();
     }
   };
-  return (links: readonly SessionLink[]) => {
+  const lookup = (links: readonly SessionLink[]) => {
+    if (disposed) return new Map<string, Promise<boolean>>();
     const current = new Set<string>();
     const probes = new Map<string, Promise<boolean>>();
     for (const link of links) {
@@ -130,19 +143,29 @@ function createAttachmentLookup(read: ReadAttachment) {
     drain();
     return probes;
   };
+  const clear = () => {
+    for (const [key, job] of queued) {
+      results.delete(key);
+      job.cancel();
+    }
+    queued.clear();
+  };
+  const dispose = () => {
+    disposed = true;
+    clear();
+    results.clear();
+  };
+  return Object.assign(lookup, { clear, dispose });
 }
 
-// The conversation owns the links accessor across inspector mounts.
-const attachmentLookups = new WeakMap<LinkList, ReturnType<typeof createAttachmentLookup>>();
-
 export function inspectorAttachmentKinds(links: LinkList, read: ReadAttachment) {
-  let lookup = attachmentLookups.get(links);
-  if (!lookup) {
-    lookup = createAttachmentLookup(read);
-    attachmentLookups.set(links, lookup);
-  }
+  const lookup = createAttachmentLookup(read);
   const verifiedSet = new Set<string>();
   const verifiedImages = signal(new Set<string>());
+  cleanup(() => {
+    lookup.dispose();
+    verifiedSet.clear();
+  });
   effect(() => {
     const nextProbes = lookup(links());
     let active = true;
