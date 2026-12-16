@@ -57,6 +57,7 @@ export function telegramSettingsSearch(t: TelegramTranslator): SettingsSearchIte
         'bot',
         'token',
         'botfather',
+        'long polling',
         'api',
         ...t.keywords('search.addAccount'),
       ],
@@ -132,6 +133,7 @@ export function TelegramSettings(props: {
   cleanup(() => store.unmount());
 
   const adding = signal(false);
+  const accountsRevealed = signal(false);
   const discard = createSettingsDiscard(
     () => store.hasUnsavedDraft(),
     () => {
@@ -156,6 +158,7 @@ export function TelegramSettings(props: {
           if (store.busy()) return false;
           if (discard.back()) return false;
           if (store.editingAccountId() !== null) {
+            adding.set(false);
             store.cancelEdit();
             return false;
           }
@@ -202,7 +205,12 @@ export function TelegramSettings(props: {
           />
         </If>
 
-        <SettingsAnchor id="telegram-accounts">
+        <SettingsAnchor id="telegram-accounts" onReveal={() => accountsRevealed.set(true)}>
+          <If when={accountsRevealed() && store.accounts().length === 0}>
+            <SettingsSection title={t('section.accounts')}>
+              <SettingsRow label={t('account.empty')} tone="muted" />
+            </SettingsSection>
+          </If>
           <If when={store.accounts().length > 0}>
             <SettingsSection
               title={t('section.accounts')}
@@ -323,7 +331,12 @@ export function TelegramSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="telegram-bot-form" onReveal={() => adding.set(true)}>
+        <SettingsAnchor
+          id="telegram-bot-form"
+          onReveal={() => {
+            if (!isEditing()) adding.set(true);
+          }}
+        >
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}

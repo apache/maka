@@ -83,6 +83,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
   cleanup(() => store.unmount());
 
   const adding = signal(false);
+  const accountsRevealed = signal(false);
   const qr = store.qrFlow;
   const isQrOpen = () => qr().status !== 'idle';
   const visibleAccounts = () => {
@@ -140,7 +141,12 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
         />
       </If>
 
-      <SettingsAnchor id="wechat-accounts">
+      <SettingsAnchor id="wechat-accounts" onReveal={() => accountsRevealed.set(true)}>
+        <If when={accountsRevealed() && visibleAccounts().length === 0}>
+          <SettingsSection title={t('section.accounts')}>
+            <SettingsRow label={t('account.empty')} tone="muted" />
+          </SettingsSection>
+        </If>
         <If when={visibleAccounts().length > 0}>
           <SettingsSection
             title={t('section.accounts')}
@@ -213,7 +219,12 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
         </If>
       </SettingsAnchor>
 
-      <SettingsAnchor id="wechat-qr-login" onReveal={() => adding.set(true)}>
+      <SettingsAnchor
+        id="wechat-qr-login"
+        onReveal={() => {
+          if (!isQrOpen()) adding.set(true);
+        }}
+      >
         <If when={showAddSection()}>
           <SettingsSection title={t('section.addAccount')}>
             <SettingsInput

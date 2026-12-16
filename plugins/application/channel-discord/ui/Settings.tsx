@@ -88,6 +88,7 @@ export function DiscordSettings(props: {
   store.mount();
   cleanup(() => store.unmount());
   const adding = signal(false);
+  const accountsRevealed = signal(false);
   const discard = createSettingsDiscard(
     () => store.isDirty(),
     () => {
@@ -105,6 +106,11 @@ export function DiscordSettings(props: {
         navigation: () => store.editingAccountId() ?? (adding() ? 'adding' : 'root'),
         back: () => {
           if (discard.back()) return false;
+          if (store.editingAccountId() !== null) {
+            adding.set(false);
+            store.discardDraft();
+            return false;
+          }
           if (adding() && store.accounts().length > 0) {
             adding.set(false);
             return false;
@@ -151,7 +157,12 @@ export function DiscordSettings(props: {
           />
         </If>
 
-        <SettingsAnchor id="discord-accounts">
+        <SettingsAnchor id="discord-accounts" onReveal={() => accountsRevealed.set(true)}>
+          <If when={accountsRevealed() && store.accounts().length === 0}>
+            <SettingsSection title={t('section.accounts')}>
+              <SettingsRow label={t('account.empty')} tone="muted" />
+            </SettingsSection>
+          </If>
           <If when={store.accounts().length > 0}>
             <SettingsSection
               title={t('section.accounts')}
@@ -245,7 +256,7 @@ export function DiscordSettings(props: {
                             !acc().enabled ||
                             !acc().credentialConfigured
                           }
-                          onTest={() => void store.testAccount(acc())}
+                          onTest={() => void store.testConnection(acc())}
                           toggleLabel={() =>
                             acc().enabled ? t('account.disableButton') : t('account.enableButton')
                           }
@@ -266,7 +277,12 @@ export function DiscordSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="discord-config" onReveal={() => adding.set(true)}>
+        <SettingsAnchor
+          id="discord-config"
+          onReveal={() => {
+            if (!isEditing()) adding.set(true);
+          }}
+        >
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}

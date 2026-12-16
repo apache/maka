@@ -65,6 +65,8 @@ export function dingTalkSettingsSearch(t: DingTalkTranslator): readonly Settings
         'dingtalk',
         'client id',
         'client secret',
+        'appkey',
+        'appsecret',
         'stream',
         '钉钉',
       ],
@@ -90,10 +92,19 @@ export function DingTalkSettings(props: {
   store.mount();
   cleanup(() => store.unmount());
 
-  const nav = attachDingTalkSettingsNavigation(props.input, store, () => t('page.title'));
-  cleanup(() => nav.detach());
-
   const adding = signal(false);
+  const accountsRevealed = signal(false);
+  const nav = attachDingTalkSettingsNavigation(props.input, store, () => t('page.title'), {
+    onReset: () => adding.set(false),
+    back: () => {
+      if (adding() && store.accounts().length > 0) {
+        adding.set(false);
+        return true;
+      }
+      return false;
+    },
+  });
+  cleanup(() => nav.detach());
   const isEditing = () => store.editingAccountId() !== null;
   const showForm = () =>
     isEditing() || adding() || (!store.loading() && store.accounts().length === 0);
@@ -138,7 +149,12 @@ export function DingTalkSettings(props: {
           errorLabel={t('status.error')}
         />
 
-        <SettingsAnchor id="dingtalk-accounts">
+        <SettingsAnchor id="dingtalk-accounts" onReveal={() => accountsRevealed.set(true)}>
+          <If when={accountsRevealed() && store.accounts().length === 0}>
+            <SettingsSection title={t('section.accounts')}>
+              <SettingsRow label={t('account.empty')} tone="muted" />
+            </SettingsSection>
+          </If>
           <If when={store.accounts().length > 0}>
             <SettingsSection
               title={t('section.accounts')}
@@ -226,7 +242,12 @@ export function DingTalkSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="dingtalk-form" onReveal={() => adding.set(true)}>
+        <SettingsAnchor
+          id="dingtalk-form"
+          onReveal={() => {
+            if (!isEditing()) adding.set(true);
+          }}
+        >
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
