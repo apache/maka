@@ -23,6 +23,7 @@ import assert from 'node:assert/strict';
 import {
   MAX_TODO_CAPTURE_LENGTH,
   resolveQuickTodoQuery,
+  shouldIncludeTaskNotesInQuickTodos,
   todoCheckboxDetail,
   todoTaskNoteBadge,
   todoTaskNoteDetail,
@@ -67,14 +68,40 @@ test('resolveQuickTodoQuery strips QuickLauncher prepended keyword inside todos 
     captureTooLong: false,
   });
 
-  // Home screen free-text search (not scoped -> no capture)
-  assert.deepEqual(resolveQuickTodoQuery('release', KEYWORDS, null), {
+  // Raw empty string in both todos scope and home screen.
+  assert.deepEqual(resolveQuickTodoQuery('', KEYWORDS, 'todos'), {
+    scoped: '',
+    isScoped: true,
+    searchTerm: '',
+    captureText: '',
+    captureTooLong: false,
+  });
+  assert.deepEqual(resolveQuickTodoQuery('', KEYWORDS, null), {
+    scoped: null,
+    isScoped: false,
+    searchTerm: '',
+    captureText: '',
+    captureTooLong: false,
+  });
+
+  // Home screen free-text search (not scoped -> no capture, no duplicate task note rows)
+  const homeFree = resolveQuickTodoQuery('release', KEYWORDS, null);
+  assert.deepEqual(homeFree, {
     scoped: null,
     isScoped: false,
     searchTerm: 'release',
     captureText: '',
     captureTooLong: false,
   });
+  assert.equal(shouldIncludeTaskNotesInQuickTodos(homeFree), false);
+  assert.equal(
+    shouldIncludeTaskNotesInQuickTodos(resolveQuickTodoQuery('todo release', KEYWORDS, null)),
+    true,
+  );
+  assert.equal(
+    shouldIncludeTaskNotesInQuickTodos(resolveQuickTodoQuery('todo ', KEYWORDS, 'todos')),
+    true,
+  );
 
   // Over-long capture text flags captureTooLong explicitly instead of silently disappearing.
   const longText = 'x'.repeat(MAX_TODO_CAPTURE_LENGTH + 1);

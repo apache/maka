@@ -4736,5 +4736,7 @@
   "Note status changed externally — list refreshed.": "ノートのステータスが外部で変更されたため一覧を更新しました。",
   "Task text cannot be empty.": "タスクの内容を入力してください。",
   "Task text is too long (max {max} characters)": "タスクが長すぎます（最大 {max} 文字）",
-  "Unable to add task to today's note.": "今日のノートにタスクを追加できませんでした。"
+  "Unable to add task to today's note.": "今日のノートにタスクを追加できませんでした。",
+  "Mark as incomplete": "未完了にする",
+  "Reopened note as To Do": "ノートを未着手に再オープンしました"
 }

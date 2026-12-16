@@ -48,16 +48,18 @@ import {
   buildDualTaskGroups,
   createNoteTaskIndex,
   DEFAULT_TASK_SCAN_CONCURRENCY,
-  markNoteDoneWithCas,
+  toggleNoteTaskStatusWithCas,
   toggleTaskWithCas,
   type AggregatedCheckboxTask,
   type AggregatedNoteTask,
+  type TaskNoteStatus,
 } from '../../../shared/noteTasks.ts';
 import { matchOf } from '../../../shared/quick-search';
 import { noteFolder } from '../notes';
 import {
   MAX_TODO_CAPTURE_LENGTH,
   resolveQuickTodoQuery,
+  shouldIncludeTaskNotesInQuickTodos,
   TODO_ADD_ID_PREFIX,
   TODO_CHECKBOX_ID_PREFIX,
   TODO_NOTE_ID_PREFIX,
@@ -88,7 +90,8 @@ export function todoEntry(): QuickEntry {
   };
 }
 
-function formatTaskStatusLabel(status: 'todo' | 'in-progress'): string {
+function formatTaskStatusLabel(status: TaskNoteStatus): string {
+  if (status === 'done') return tr('Done');
   return status === 'in-progress' ? tr('In Progress') : tr('To Do');
 }
 
@@ -135,7 +138,6 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     };
   });
 
-  // Defer vault-wide task scanning until the user enters the todos scope or types a todo keyword.
   const scanActive = computed(() => input.visible() && activePlan().plan.isScoped);
 
   const readDoc = async (id: string): Promise<DailyNoteDocument | null> => {
@@ -297,7 +299,11 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         dailyClient,
         task.noteId,
         task.noteRevision,
-        { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
+        {
+          checkboxOffset: task.checkboxOffset,
+          lineLength: task.lineLength,
+          canonicalHash: task.canonicalHash,
+        },
         true,
       );
       if (!alive) return;
@@ -322,15 +328,24 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     }
   };
 
-  const completeTaskNote = async (note: AggregatedNoteTask) => {
+  const toggleTaskNoteStatus = async (note: AggregatedNoteTask) => {
     if (inFlightKeys.has(note.key)) return;
     inFlightKeys.add(note.key);
     try {
-      const res = await markNoteDoneWithCas(dailyClient, note.noteId, note.revision);
+      const nextStatus = note.status === 'done' ? 'todo' : 'done';
+      const res = await toggleNoteTaskStatusWithCas(
+        dailyClient,
+        note.noteId,
+        note.revision,
+        nextStatus,
+      );
       if (!alive) return;
       if (res.ok) {
-        upsertLocalDoc(res.note, 'done');
-        getToastStore().show({ tone: 'info', message: tr('Marked note as done') });
+        upsertLocalDoc(res.note, nextStatus);
+        getToastStore().show({
+          tone: 'info',
+          message: nextStatus === 'done' ? tr('Marked note as done') : tr('Reopened note as To Do'),
+        });
       } else {
         if (res.current) upsertLocalDoc(res.current);
         getToastStore().show({
@@ -449,17 +464,32 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     indexVersion();
     const { command, plan } = activePlan();
     const sourceNotes = summaries().map(toTaskSourceNote);
+    const snapshot = taskIndex.snapshot();
+    const today = todayDate();
     const groups = buildDualTaskGroups(
       sourceNotes,
-      taskIndex.snapshot(),
+      snapshot,
       { completion: 'open', query: plan.searchTerm },
-      todayDate(),
+      today,
     );
-    return { command, plan, groups };
+    const doneTaskNotes = shouldIncludeTaskNotesInQuickTodos(plan)
+      ? buildDualTaskGroups(
+          sourceNotes,
+          snapshot,
+          { completion: 'done', query: plan.searchTerm },
+          today,
+        ).taskNotes
+      : [];
+    return {
+      command,
+      plan,
+      groups,
+      doneTaskNotes: plan.searchTerm ? doneTaskNotes : doneTaskNotes.slice(0, 10),
+    };
   });
 
   const items = computed((): QuickItem[] => {
-    const { command, plan, groups } = activeGroups();
+    const { command, plan, groups, doneTaskNotes } = activeGroups();
     if (!plan.isScoped && !plan.searchTerm) {
       return [];
     }
@@ -596,63 +626,79 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       rows.push(buildCheckboxItem(task, tr('Other Notes'), 1000 + idx));
     });
 
-    groups.taskNotes.forEach((note, idx) => {
-      const statusLabel = formatTaskStatusLabel(note.status);
-      const homeMatch = matchOf([note.title, note.noteId, ...note.tags], plan.searchTerm) ?? 3;
-      const actions: QuickAction[] = [
-        {
-          icon: 'edit',
-          title: tr('Mark as done'),
-          shortcut: 'mod+shift+d',
-          run: () => void completeTaskNote(note),
-        },
-        {
-          icon: 'note',
-          title: tr('Open note'),
-          run: () => void input.openStageUri(note.uri).catch(input.report),
-        },
-        {
-          icon: 'note',
-          title: tr("Open today's note"),
-          shortcut: 'mod+shift+t',
-          run: () => void openTodayNote(),
-        },
-        ...(input.stageBotDraft
-          ? [
-              {
-                icon: 'bot' as const,
-                startsGroup: true,
-                title: tr('Send to Maka Bot'),
-                shortcut: 'mod+shift+enter',
-                run: () =>
-                  sendDraftToBot(
-                    tr(
-                      'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
-                      { title: note.title, uri: note.uri },
+    if (shouldIncludeTaskNotesInQuickTodos(plan)) {
+      const buildTaskNoteItem = (
+        note: AggregatedNoteTask,
+        section: string,
+        match: number,
+      ): QuickItem => {
+        const statusLabel = formatTaskStatusLabel(note.status);
+        const actions: QuickAction[] = [
+          {
+            icon: 'edit',
+            title: note.status === 'done' ? tr('Mark as incomplete') : tr('Mark as done'),
+            shortcut: 'mod+shift+d',
+            run: () => void toggleTaskNoteStatus(note),
+          },
+          {
+            icon: 'note',
+            title: tr('Open note'),
+            run: () => void input.openStageUri(note.uri).catch(input.report),
+          },
+          {
+            icon: 'note',
+            title: tr("Open today's note"),
+            shortcut: 'mod+shift+t',
+            run: () => void openTodayNote(),
+          },
+          ...(input.stageBotDraft
+            ? [
+                {
+                  icon: 'bot' as const,
+                  startsGroup: true,
+                  title: tr('Send to Maka Bot'),
+                  shortcut: 'mod+shift+enter',
+                  run: () =>
+                    sendDraftToBot(
+                      tr(
+                        'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
+                        { title: note.title, uri: note.uri },
+                      ),
                     ),
-                  ),
-              },
-            ]
-          : []),
-      ];
-      rows.push({
-        id: TODO_NOTE_ID_PREFIX + note.noteId,
-        title: note.title,
-        detail: todoTaskNoteDetail(note),
-        badge: todoTaskNoteBadge(note, statusLabel),
-        section: tr('Task Notes'),
-        icon: 'note',
-        source: command.title,
-        action: tr('Open note'),
-        match: plan.isScoped ? 2000 + idx : homeMatch,
-        run: () => void input.openStageUri(note.uri).catch(input.report),
-        actions,
+                },
+              ]
+            : []),
+        ];
+        return {
+          id: TODO_NOTE_ID_PREFIX + note.noteId,
+          title: note.title,
+          detail: todoTaskNoteDetail(note),
+          badge: todoTaskNoteBadge(note, statusLabel),
+          section,
+          icon: 'note',
+          source: command.title,
+          action: tr('Open note'),
+          match,
+          run: () => void input.openStageUri(note.uri).catch(input.report),
+          actions,
+        };
+      };
+
+      groups.taskNotes.forEach((note, idx) => {
+        rows.push(buildTaskNoteItem(note, tr('Task Notes'), 2000 + idx));
       });
-    });
+
+      doneTaskNotes.forEach((note, idx) => {
+        rows.push(buildTaskNoteItem(note, tr('Completed'), 2500 + idx));
+      });
+    }
 
     if (plan.isScoped && !plan.captureText && !plan.captureTooLong) {
       const hasTasks =
-        groups.todayTasks.length > 0 || groups.otherTasks.length > 0 || groups.taskNotes.length > 0;
+        groups.todayTasks.length > 0 ||
+        groups.otherTasks.length > 0 ||
+        groups.taskNotes.length > 0 ||
+        doneTaskNotes.length > 0;
       rows.push({
         id: TODO_OPEN_TODAY_ID,
         title: tr("Open today's note"),
@@ -682,7 +728,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       return tr('No open tasks yet. Type to add one to today.');
     },
     preview: (id: string): QuickPreview | undefined => {
-      const { groups } = activeGroups();
+      const { groups, doneTaskNotes } = activeGroups();
       if (id === TODO_STATUS_WARNING_ID || id === TODO_TOO_LONG_ID) return undefined;
       if (id.startsWith(TODO_ADD_ID_PREFIX)) {
         const taskText = id.slice(TODO_ADD_ID_PREFIX.length);
@@ -726,7 +772,9 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       }
       if (id.startsWith(TODO_NOTE_ID_PREFIX)) {
         const noteId = id.slice(TODO_NOTE_ID_PREFIX.length);
-        const note = groups.taskNotes.find((n) => n.noteId === noteId);
+        const note =
+          groups.taskNotes.find((n) => n.noteId === noteId) ??
+          doneTaskNotes.find((n) => n.noteId === noteId);
         if (!note) return undefined;
         const fields: { label: string; value: string }[] = [
           { label: tr('Status'), value: formatTaskStatusLabel(note.status) },

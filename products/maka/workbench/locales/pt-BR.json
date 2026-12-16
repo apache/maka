@@ -4736,5 +4736,7 @@
   "Note status changed externally — list refreshed.": "O status da nota mudou externamente — lista atualizada.",
   "Task text cannot be empty.": "O texto da tarefa não pode ficar vazio.",
   "Task text is too long (max {max} characters)": "O texto da tarefa é muito longo (máx. {max} caracteres)",
-  "Unable to add task to today's note.": "Não foi possível adicionar a tarefa à nota de hoje."
+  "Unable to add task to today's note.": "Não foi possível adicionar a tarefa à nota de hoje.",
+  "Mark as incomplete": "Marcar como pendente",
+  "Reopened note as To Do": "Nota reaberta como A fazer"
 }

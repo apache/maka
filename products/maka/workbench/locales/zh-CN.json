@@ -4736,5 +4736,7 @@
   "Note status changed externally — list refreshed.": "笔记状态已被外部修改，已刷新列表。",
   "Task text cannot be empty.": "任务内容不能为空。",
   "Task text is too long (max {max} characters)": "任务内容过长（最多 {max} 个字符）",
-  "Unable to add task to today's note.": "无法向今日笔记添加任务。"
+  "Unable to add task to today's note.": "无法向今日笔记添加任务。",
+  "Mark as incomplete": "标记为未完成",
+  "Reopened note as To Do": "已将笔记重新标记为待办"
 }

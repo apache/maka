@@ -35,8 +35,10 @@ import {
 
 export const DEFAULT_TASK_SCAN_CONCURRENCY = 6;
 
+const MAX_CACHED_TEXT_CHARS = 512;
+const MAX_CACHED_LINE_CHARS = 512;
 const markdownParser = unified().use(remarkParse).use(remarkGfm);
-const CHECKBOX_OPEN_RE = /^((?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\])/;
+const CHECKBOX_TOKEN_RE = /\[([ \txX])\]/;
 
 interface MdastNodeLike {
   readonly type?: string;
@@ -56,11 +58,14 @@ export interface ParsedMarkdownTask {
   readonly text: string;
   readonly depth: number;
   readonly rawLine: string;
+  readonly lineLength: number;
+  readonly canonicalHash: number;
 }
 
 export interface TaskToggleTarget {
   readonly checkboxOffset: number;
-  readonly rawLine: string;
+  readonly lineLength: number;
+  readonly canonicalHash: number;
 }
 
 export type ToggleTaskResult =
@@ -84,6 +89,7 @@ export type TaskMutationResult =
     };
 
 export type TaskCompletionFilter = 'open' | 'all' | 'done';
+export type TaskNoteStatus = 'todo' | 'in-progress' | 'done';
 
 export interface TaskSourceNote {
   readonly id: string;
@@ -111,6 +117,8 @@ export interface AggregatedCheckboxTask {
   readonly checkboxOffset: number;
   readonly lineIndex: number;
   readonly rawLine: string;
+  readonly lineLength: number;
+  readonly canonicalHash: number;
   readonly depth: number;
   readonly checked: boolean;
   readonly text: string;
@@ -124,7 +132,7 @@ export interface AggregatedNoteTask {
   readonly uri: string;
   readonly revision: string;
   readonly updatedAt: number;
-  readonly status: 'todo' | 'in-progress';
+  readonly status: TaskNoteStatus;
   readonly priority?: string | null;
   readonly tags: readonly string[];
   readonly isToday: boolean;
@@ -144,7 +152,8 @@ export interface DualTaskGroups {
   readonly taskNotes: readonly AggregatedNoteTask[];
   readonly openCheckboxCount: number;
   readonly completedCheckboxCount: number;
-  readonly taskNotesCount: number;
+  readonly openTaskNotesCount: number;
+  readonly completedTaskNotesCount: number;
   readonly totalOpenCount: number;
 }
 
@@ -154,6 +163,38 @@ function countLineFeeds(text: string): number {
     if (text.charCodeAt(i) === 10) count += 1;
   }
   return count;
+}
+
+// Re-materialize bounded substrings so QuickJS/V8 sliced strings never pin full note buffers.
+function detachBoundedString(source: string, maxChars: number): string {
+  if (!source) return '';
+  let end = Math.min(source.length, maxChars);
+  if (end < source.length && end > 0) {
+    const prev = source.charCodeAt(end - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) end -= 1;
+  }
+  if (end <= 0) return '';
+  const codes = new Uint16Array(end);
+  for (let i = 0; i < end; i += 1) {
+    codes[i] = source.charCodeAt(i);
+  }
+  return String.fromCharCode(...codes);
+}
+
+// FNV-1a over the checkbox line with the single mark slot normalized so [ ]/[x]/[X]/[	] share identity.
+function hashCanonicalCheckboxLine(
+  markdown: string,
+  lineStart: number,
+  lineEnd: number,
+  checkboxOffset: number,
+): number {
+  let hash = 0x811c9dc5;
+  for (let i = lineStart; i < lineEnd; i += 1) {
+    const code = i === checkboxOffset ? 32 : markdown.charCodeAt(i);
+    hash ^= code;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
 }
 
 function collectNodeText(node: MdastNodeLike): string {
@@ -187,34 +228,58 @@ export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
       if (typeof relStart === 'number' && typeof relEnd === 'number') {
         const absStart = bodyOffset + relStart;
         const absEnd = bodyOffset + relEnd;
-        let lineEnd = absEnd;
-        for (let i = absStart; i < absEnd; i += 1) {
-          const code = markdown.charCodeAt(i);
-          if (code === 10 || code === 13) {
-            lineEnd = i;
-            break;
+        const firstChild = Array.isArray(node.children) ? node.children[0] : undefined;
+        const firstChildStart = firstChild?.position?.start?.offset;
+        const prefixEnd =
+          typeof firstChildStart === 'number' && bodyOffset + firstChildStart > absStart
+            ? Math.min(absEnd, bodyOffset + firstChildStart)
+            : absEnd;
+
+        const tokenMatch = CHECKBOX_TOKEN_RE.exec(markdown.slice(absStart, prefixEnd));
+        if (tokenMatch) {
+          const checkboxOffset = absStart + tokenMatch.index + 1;
+          let lineStart = checkboxOffset;
+          while (lineStart > absStart) {
+            const prev = markdown.charCodeAt(lineStart - 1);
+            if (prev === 10 || prev === 13) break;
+            lineStart -= 1;
           }
-        }
-        const rawLine = markdown.slice(absStart, lineEnd);
-        const match = CHECKBOX_OPEN_RE.exec(rawLine);
-        if (match) {
-          const checkboxOffset = absStart + match[1]!.length;
-          let text = rawLine.slice(match[0].length).trim();
-          if (!text && Array.isArray(node.children)) {
+          let lineEnd = checkboxOffset;
+          while (lineEnd < absEnd) {
+            const code = markdown.charCodeAt(lineEnd);
+            if (code === 10 || code === 13) break;
+            lineEnd += 1;
+          }
+
+          let rawText = markdown.slice(checkboxOffset + 2, lineEnd).trim();
+          if (!rawText && Array.isArray(node.children)) {
             const firstPara = node.children.find((child) => child.type === 'paragraph');
-            if (firstPara)
-              text = collectNodeText(firstPara)
+            if (firstPara) {
+              rawText = collectNodeText(firstPara)
                 .replace(/\r\n|\r|\n/g, ' ')
                 .trim();
+            }
           }
-          if (text) {
+          if (rawText) {
+            const lineLength = lineEnd - lineStart;
+            const canonicalHash = hashCanonicalCheckboxLine(
+              markdown,
+              lineStart,
+              lineEnd,
+              checkboxOffset,
+            );
             tasks.push({
               checkboxOffset,
               lineIndex: frontmatterLineCount + Math.max(0, (relLine ?? 1) - 1),
               checked: node.checked,
-              text,
+              text: detachBoundedString(rawText, MAX_CACHED_TEXT_CHARS),
               depth: Math.max(0, listDepth - 1),
-              rawLine,
+              rawLine: detachBoundedString(
+                markdown.slice(lineStart, lineEnd),
+                MAX_CACHED_LINE_CHARS,
+              ),
+              lineLength,
+              canonicalHash,
             });
           }
         }
@@ -232,33 +297,18 @@ export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
   return tasks;
 }
 
-function canonicalCheckboxLine(rawLine: string, checked: boolean): string | null {
-  const match = CHECKBOX_OPEN_RE.exec(rawLine);
-  if (!match) return null;
-  return `${match[1]}${checked ? 'x' : ' '}${rawLine.slice(match[1]!.length + 1)}`;
-}
-
 export function toggleTaskInMarkdown(
   markdown: string,
   target: TaskToggleTarget,
   nextChecked: boolean,
 ): ToggleTaskResult {
-  const desiredCanonical = canonicalCheckboxLine(target.rawLine, nextChecked);
-  if (desiredCanonical === null) {
-    return { ok: false, reason: 'not_found' };
-  }
-
   const tasks = parseMarkdownTasks(markdown);
   const chosen = tasks.find((task) => task.checkboxOffset === target.checkboxOffset);
-  if (!chosen) {
-    return { ok: false, reason: 'not_found' };
-  }
-
-  const sameOriginal = chosen.rawLine === target.rawLine;
-  const alreadyDesired =
-    chosen.checked === nextChecked &&
-    canonicalCheckboxLine(chosen.rawLine, nextChecked) === desiredCanonical;
-  if (!sameOriginal && !alreadyDesired) {
+  if (
+    !chosen ||
+    chosen.lineLength !== target.lineLength ||
+    chosen.canonicalHash !== target.canonicalHash
+  ) {
     return { ok: false, reason: 'not_found' };
   }
 
@@ -271,7 +321,6 @@ export function toggleTaskInMarkdown(
     };
   }
 
-  // Single-character offset splice preserves arbitrary CRLF, LF, isolated CR, and BOM verbatim.
   const nextMark = nextChecked ? 'x' : ' ';
   const content =
     markdown.slice(0, chosen.checkboxOffset) + nextMark + markdown.slice(chosen.checkboxOffset + 1);
@@ -313,25 +362,30 @@ export async function toggleTaskWithCas(
   return { ok: false, reason: 'not_found' };
 }
 
-export async function markNoteDoneWithCas(
+export async function toggleNoteTaskStatusWithCas(
   client: Pick<DailyNoteClient, 'read' | 'edit'>,
   noteId: string,
   expectedRevision: string,
+  nextStatus: 'done' | 'todo',
 ): Promise<TaskMutationResult> {
   const doc = await client.read(noteId);
   if (!doc) return { ok: false, reason: 'not_found' };
 
   const currentStatus = normalizeNoteStatus(extractFrontmatterStatus(doc.content));
-  if (currentStatus === 'done') return { ok: true, note: doc };
+  if (currentStatus === nextStatus) return { ok: true, note: doc };
   // Never overwrite archived or non-task notes whose status changed concurrently.
-  if (currentStatus !== 'todo' && currentStatus !== 'in-progress') {
+  const allowed =
+    nextStatus === 'done'
+      ? currentStatus === 'todo' || currentStatus === 'in-progress'
+      : currentStatus === 'done';
+  if (!allowed) {
     return { ok: false, reason: 'status_changed', current: doc };
   }
   if (doc.revision !== expectedRevision) {
     return { ok: false, reason: 'conflict', current: doc };
   }
 
-  const nextContent = updateFrontmatterStatus(doc.content, 'done');
+  const nextContent = updateFrontmatterStatus(doc.content, nextStatus);
   if (nextContent === doc.content) return { ok: true, note: doc };
 
   const editOut = await client.edit({
@@ -393,6 +447,12 @@ function matchesQueryTokens(haystacks: readonly string[], query: string): boolea
   return tokens.every((token) => joined.includes(token));
 }
 
+function taskNoteStatusOrder(status: TaskNoteStatus): number {
+  if (status === 'in-progress') return 0;
+  if (status === 'todo') return 1;
+  return 2;
+}
+
 export function buildDualTaskGroups(
   notes: readonly TaskSourceNote[],
   tasksByNoteId: ReadonlyMap<string, readonly ParsedMarkdownTask[]>,
@@ -405,7 +465,8 @@ export function buildDualTaskGroups(
 
   let openCheckboxCount = 0;
   let completedCheckboxCount = 0;
-  let taskNotesCount = 0;
+  let openTaskNotesCount = 0;
+  let completedTaskNotesCount = 0;
 
   const todayTasks: AggregatedCheckboxTask[] = [];
   const otherTasks: AggregatedCheckboxTask[] = [];
@@ -443,6 +504,8 @@ export function buildDualTaskGroups(
         checkboxOffset: task.checkboxOffset,
         lineIndex: task.lineIndex,
         rawLine: task.rawLine,
+        lineLength: task.lineLength,
+        canonicalHash: task.canonicalHash,
         depth: task.depth,
         checked: task.checked,
         text: task.text,
@@ -451,27 +514,34 @@ export function buildDualTaskGroups(
       else otherTasks.push(item);
     }
 
-    if (normalizedStatus === 'todo' || normalizedStatus === 'in-progress') {
-      taskNotesCount += 1;
-      if (completion !== 'done' && metaMatches) {
-        if (
-          !query ||
-          matchesQueryTokens([note.title, note.id, normalizedStatus, ...note.tags], query)
-        ) {
-          taskNotes.push({
-            kind: 'note',
-            key: `note:${note.id}`,
-            noteId: note.id,
-            title: note.title,
-            uri: note.uri,
-            revision: note.revision,
-            updatedAt: note.updatedAt,
-            status: normalizedStatus,
-            priority: note.priority ?? null,
-            tags: note.tags,
-            isToday,
-          });
-        }
+    const isOpenTaskNote = normalizedStatus === 'todo' || normalizedStatus === 'in-progress';
+    const isDoneTaskNote = normalizedStatus === 'done';
+    if (isOpenTaskNote) openTaskNotesCount += 1;
+    else if (isDoneTaskNote) completedTaskNotesCount += 1;
+
+    if (isOpenTaskNote || isDoneTaskNote) {
+      const includeNote =
+        completion === 'all' ||
+        (completion === 'open' && isOpenTaskNote) ||
+        (completion === 'done' && isDoneTaskNote);
+      if (
+        includeNote &&
+        metaMatches &&
+        (!query || matchesQueryTokens([note.title, note.id, normalizedStatus, ...note.tags], query))
+      ) {
+        taskNotes.push({
+          kind: 'note',
+          key: `note:${note.id}`,
+          noteId: note.id,
+          title: note.title,
+          uri: note.uri,
+          revision: note.revision,
+          updatedAt: note.updatedAt,
+          status: normalizedStatus,
+          priority: note.priority ?? null,
+          tags: note.tags,
+          isToday,
+        });
       }
     }
   }
@@ -488,8 +558,9 @@ export function buildDualTaskGroups(
   });
 
   taskNotes.sort((a, b) => {
+    const statusDiff = taskNoteStatusOrder(a.status) - taskNoteStatusOrder(b.status);
+    if (statusDiff !== 0) return statusDiff;
     if (a.isToday !== b.isToday) return a.isToday ? -1 : 1;
-    if (a.status !== b.status) return a.status === 'in-progress' ? -1 : 1;
     const priDiff = prioritySortRank(a.priority) - prioritySortRank(b.priority);
     if (priDiff !== 0) return priDiff;
     if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
@@ -503,8 +574,9 @@ export function buildDualTaskGroups(
     taskNotes,
     openCheckboxCount,
     completedCheckboxCount,
-    taskNotesCount,
-    totalOpenCount: openCheckboxCount + taskNotesCount,
+    openTaskNotesCount,
+    completedTaskNotesCount,
+    totalOpenCount: openCheckboxCount + openTaskNotesCount,
   };
 }
 

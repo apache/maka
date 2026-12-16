@@ -33,6 +33,7 @@ export type NoteAssetInfo = NotesListAssetsOutput['assets'][number];
 type NotesDeleteAssetsOutput = ServiceMethods['notes']['deleteAssets']['output'];
 type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
+import { tr } from '../../../../products/maka/workbench/app/locale';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   extractDocumentTitle,
@@ -158,9 +159,11 @@ export function createPersonalNotesStore(host: Host) {
   const bumpContentEpoch = (id: string) => {
     contentEpochs.set(id, contentEpochOf(id) + 1);
   };
+  const listError = signal<string | null>(null);
   const taskIndex = createNoteTaskIndex();
   const taskIndexVersion = signal(0);
   const taskIndexLoading = signal(false);
+  const taskIndexReady = signal(false);
   const taskIndexFailedCount = signal(0);
   const taskIndexError = signal<string | null>(null);
   let taskSyncSeq = 0;
@@ -197,11 +200,13 @@ export function createPersonalNotesStore(host: Host) {
           cached && cached.revision === s.revision ? cached.content : undefined,
         );
       });
+      listError.set(null);
       notes.set(list);
       folders.set([...(res?.folders ?? [])].sort());
       loaded.set(true);
       return list;
-    } catch {
+    } catch (reason) {
+      listError.set(reason instanceof Error ? reason.message : String(reason ?? 'list_failed'));
       loaded.set(true);
       return notes();
     }
@@ -361,7 +366,7 @@ export function createPersonalNotesStore(host: Host) {
       ...(content !== undefined ? { content } : {}),
     });
     const out = unwrapMutationReply<{ note: NoteDocument }>(attempt);
-    if (!out?.note) throw new Error('Unable to create note on Host.');
+    if (!out?.note) throw new Error(tr('Unable to create note.'));
     commitAuthoritativeDoc(out.note);
     registerParentFolders(out.note.id);
     return out.note;
@@ -456,7 +461,7 @@ export function createPersonalNotesStore(host: Host) {
       ...(expectedRevision ? { expectedRevision } : {}),
     });
     const out = unwrapMutationReply<NotesEditOutput>(attempt);
-    if (!out) throw new Error('Unable to save note on Host.');
+    if (!out) throw new Error(tr('Unable to save note.'));
     if (out.kind === 'updated') {
       commitAuthoritativeDoc(out.note);
     } else if (out.kind === 'conflict' && out.current) {
@@ -488,6 +493,13 @@ export function createPersonalNotesStore(host: Host) {
     try {
       await ready;
       if (abortSignal?.aborted || seq !== taskSyncSeq) return;
+      const currentListError = listError();
+      if (currentListError !== null) {
+        taskIndexReady.set(false);
+        taskIndexFailedCount.set(0);
+        taskIndexError.set(currentListError);
+        return;
+      }
       const result = await taskIndex.syncNotes(notes(), readNoteForTaskIndex, {
         concurrency: options?.concurrency ?? DEFAULT_TASK_SCAN_CONCURRENCY,
         signal: abortSignal,
@@ -508,6 +520,9 @@ export function createPersonalNotesStore(host: Host) {
             : String(result.error ?? 'read_failed')
           : null,
       );
+      if (result.failedCount === 0 && !result.aborted) {
+        taskIndexReady.set(true);
+      }
     } catch (reason) {
       if (abortSignal?.aborted || seq !== taskSyncSeq) return;
       taskIndexFailedCount.set(1);
@@ -846,6 +861,7 @@ export function createPersonalNotesStore(host: Host) {
     notes,
     folders,
     loaded,
+    listError,
     ready,
     refresh,
     onWatch,
@@ -855,6 +871,7 @@ export function createPersonalNotesStore(host: Host) {
     dailyNoteClient,
     taskIndexVersion,
     taskIndexLoading,
+    taskIndexReady,
     taskIndexFailedCount,
     taskIndexError,
     taskSnapshot,

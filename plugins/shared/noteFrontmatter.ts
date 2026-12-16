@@ -228,13 +228,28 @@ interface FrontmatterLine {
 
 function splitPreservingEol(text: string): FrontmatterLine[] {
   if (!text) return [];
-  const matches = text.match(/[^\r\n]*(?:\r?\n|$)/g) ?? [];
   const out: FrontmatterLine[] = [];
-  for (let i = 0; i < matches.length; i += 1) {
-    const chunk = matches[i]!;
-    if (i === matches.length - 1 && chunk === '') break;
-    const eol = chunk.endsWith('\r\n') ? '\r\n' : chunk.endsWith('\n') ? '\n' : '';
-    out.push({ text: eol ? chunk.slice(0, -eol.length) : chunk, eol });
+  let lineStart = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
+        out.push({ text: text.slice(lineStart, i), eol: '\r\n' });
+        i += 1;
+      } else {
+        out.push({ text: text.slice(lineStart, i), eol: '\r' });
+      }
+      lineStart = i + 1;
+    } else if (ch === 10) {
+      out.push({ text: text.slice(lineStart, i), eol: '\n' });
+      lineStart = i + 1;
+    }
+  }
+  if (lineStart < text.length) {
+    out.push({ text: text.slice(lineStart), eol: '' });
+  } else {
+    // Preserve trailing EOL (e.g. isolated CR before closing newline) when last line is stripped.
+    out.push({ text: '', eol: '' });
   }
   return out;
 }

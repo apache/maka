@@ -4736,5 +4736,7 @@
   "Note status changed externally — list refreshed.": "노트 상태가 외부에서 변경되어 목록을 새로고침했습니다.",
   "Task text cannot be empty.": "할 일 내용을 입력해 주세요.",
   "Task text is too long (max {max} characters)": "할 일이 너무 깁니다(최대 {max}자)",
-  "Unable to add task to today's note.": "오늘 노트에 할 일을 추가할 수 없습니다."
+  "Unable to add task to today's note.": "오늘 노트에 할 일을 추가할 수 없습니다.",
+  "Mark as incomplete": "미완료로 표시",
+  "Reopened note as To Do": "노트를 할 일로 다시 열었습니다"
 }

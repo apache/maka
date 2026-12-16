@@ -25,8 +25,8 @@ import {
   buildDualTaskGroups,
   countOpenTasks,
   createNoteTaskIndex,
-  markNoteDoneWithCas,
   parseMarkdownTasks,
+  toggleNoteTaskStatusWithCas,
   toggleTaskInMarkdown,
   toggleTaskWithCas,
 } from './noteTasks.ts';
@@ -98,6 +98,53 @@ test('parseMarkdownTasks handles YAML ... closing delimiter and unclosed leading
   assert.equal(tasksHr[0].text, 'Task below horizontal rule');
 });
 
+test('parseMarkdownTasks and toggleTaskInMarkdown support multiline, quoted multiline, tab, and oversized lines', () => {
+  const multiline = '-\n  [ ] task\n';
+  const [mTask] = parseMarkdownTasks(multiline);
+  assert.ok(mTask);
+  assert.equal(mTask.checked, false);
+  assert.equal(mTask.text, 'task');
+  const mToggled = toggleTaskInMarkdown(multiline, mTask, true);
+  assert.equal(mToggled.ok, true);
+  assert.equal(mToggled.content, '-\n  [x] task\n');
+
+  const quotedMulti = '> -\r\n>   [x] quoted\r\n';
+  const [qTask] = parseMarkdownTasks(quotedMulti);
+  assert.ok(qTask);
+  assert.equal(qTask.checked, true);
+  assert.equal(qTask.text, 'quoted');
+  const qToggled = toggleTaskInMarkdown(quotedMulti, qTask, false);
+  assert.equal(qToggled.ok, true);
+  assert.equal(qToggled.content, '> -\r\n>   [ ] quoted\r\n');
+
+  const tabTask = '- [\t] Tab\n';
+  const [tTask] = parseMarkdownTasks(tabTask);
+  assert.ok(tTask);
+  assert.equal(tTask.checked, false);
+  assert.equal(tTask.text, 'Tab');
+  const tToggled = toggleTaskInMarkdown(tabTask, tTask, true);
+  assert.equal(tToggled.ok, true);
+  assert.equal(tToggled.content, '- [x] Tab\n');
+
+  // Oversized task line stays bounded in cache while full-line CAS verification still toggles accurately.
+  const hugeBody = 'A'.repeat(2400);
+  const hugeMd = `- [ ] ${hugeBody}\n`;
+  const [hugeTask] = parseMarkdownTasks(hugeMd);
+  assert.ok(hugeTask);
+  assert.ok(hugeTask.text.length <= 512);
+  assert.ok(hugeTask.rawLine.length <= 512);
+  assert.equal(hugeTask.lineLength, `- [ ] ${hugeBody}`.length);
+  const hugeToggled = toggleTaskInMarkdown(hugeMd, hugeTask, true);
+  assert.equal(hugeToggled.ok, true);
+  assert.equal(hugeToggled.content, `- [x] ${hugeBody}\n`);
+  // Mutating the tail beyond 512 chars must still fail CAS verification.
+  const mutatedTail = `- [ ] ${'A'.repeat(2399)}B\n`;
+  assert.deepEqual(toggleTaskInMarkdown(mutatedTail, hugeTask, true), {
+    ok: false,
+    reason: 'not_found',
+  });
+});
+
 test('toggleTaskInMarkdown preserves isolated CR, CRLF, BOM, blockquote prefix, indentation, and marker verbatim', () => {
   const isolatedCr = 'keep me\rMore\n- [ ] Real\n';
   const crTasks = parseMarkdownTasks(isolatedCr);
@@ -156,11 +203,15 @@ test('toggleTaskInMarkdown enforces strict offset identity and [x]/[X] idempoten
   assert.deepEqual(toggleTaskInMarkdown(shifted, first, true), { ok: false, reason: 'not_found' });
 
   // Uppercase [X] at exact offset is idempotent for nextChecked: true.
+  const [openTarget] = parseMarkdownTasks('- [ ] Already done\n');
   const upper = '- [X] Already done\n';
-  const [upperTask] = parseMarkdownTasks(upper);
   const upperRes = toggleTaskInMarkdown(
     upper,
-    { checkboxOffset: upperTask.checkboxOffset, rawLine: '- [ ] Already done' },
+    {
+      checkboxOffset: openTarget.checkboxOffset,
+      lineLength: openTarget.lineLength,
+      canonicalHash: openTarget.canonicalHash,
+    },
     true,
   );
   assert.equal(upperRes.ok, true);
@@ -178,6 +229,11 @@ test('toggleTaskWithCas rejects stale expectedRevision and server conflicts with
     updatedAt: 100,
   };
   const [task] = parseMarkdownTasks(docV1.content);
+  const target = {
+    checkboxOffset: task.checkboxOffset,
+    lineLength: task.lineLength,
+    canonicalHash: task.canonicalHash,
+  };
 
   // 1. Happy path passes expectedRevision directly.
   let editedRevision = null;
@@ -193,7 +249,7 @@ test('toggleTaskWithCas rejects stale expectedRevision and server conflicts with
     },
     docV1.id,
     'rev-1',
-    { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
+    target,
     true,
   );
   assert.equal(okRes.ok, true);
@@ -214,7 +270,7 @@ test('toggleTaskWithCas rejects stale expectedRevision and server conflicts with
     },
     docV1.id,
     'rev-1',
-    { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
+    target,
     true,
   );
   assert.equal(staleEditCalls, 0);
@@ -242,7 +298,7 @@ test('toggleTaskWithCas rejects stale expectedRevision and server conflicts with
     },
     docV1.id,
     'rev-1',
-    { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
+    target,
     true,
   );
   assert.equal(conflictEditCalls, 1);
@@ -250,7 +306,13 @@ test('toggleTaskWithCas rejects stale expectedRevision and server conflicts with
   assert.equal(conflictRes.reason, 'conflict');
 });
 
-test('markNoteDoneWithCas preserves YAML comments, enforces CAS, and refuses to overwrite archived notes', async () => {
+test('toggleNoteTaskStatusWithCas preserves isolated CR & YAML comments, enforces CAS, supports done->todo, and protects archived', async () => {
+  const isolatedCrFrontmatter = '---\nstatus: todo\ntags: [safe]\rtitle: Also\n---\nBody';
+  assert.equal(
+    updateFrontmatterStatus(isolatedCrFrontmatter, 'done'),
+    '---\nstatus: done\ntags: [safe]\rtitle: Also\n---\nBody',
+  );
+
   const crlfDoc =
     '\uFEFF---\r\ntitle: Launch\r\nstatus: in-progress # active\r\ntags: [release]\r\n---\r\n# Launch\r\n';
   assert.equal(
@@ -278,65 +340,63 @@ test('markNoteDoneWithCas preserves YAML comments, enforces CAS, and refuses to 
     '---\nstatus: done\n  # untouched comment\ntitle: Safe\n---\n# Body\n',
   );
 
-  // Archived note must NOT be overwritten to done.
+  // Archived note must NOT be overwritten to done or reopened to todo.
   let archivedEdits = 0;
-  const archivedRes = await markNoteDoneWithCas(
-    {
-      async read() {
-        return {
-          id: 'launch',
-          title: 'Launch',
-          uri: 'note://launch',
-          content: '---\nstatus: archived\n---\n# Launch\n',
-          revision: 'r2',
-          updatedAt: 20,
-        };
-      },
-      async edit() {
-        archivedEdits += 1;
-        throw new Error('must not overwrite archived note');
-      },
+  const archivedClient = {
+    async read() {
+      return {
+        id: 'launch',
+        title: 'Launch',
+        uri: 'note://launch',
+        content: '---\nstatus: archived\n---\n# Launch\n',
+        revision: 'r1',
+        updatedAt: 20,
+      };
     },
-    'launch',
-    'r1',
-  );
+    async edit() {
+      archivedEdits += 1;
+      throw new Error('must not overwrite archived note');
+    },
+  };
+  const archivedDoneRes = await toggleNoteTaskStatusWithCas(archivedClient, 'launch', 'r1', 'done');
+  const archivedTodoRes = await toggleNoteTaskStatusWithCas(archivedClient, 'launch', 'r1', 'todo');
   assert.equal(archivedEdits, 0);
-  assert.equal(archivedRes.ok, false);
-  assert.equal(archivedRes.reason, 'status_changed');
+  assert.equal(archivedDoneRes.ok, false);
+  assert.equal(archivedDoneRes.reason, 'status_changed');
+  assert.equal(archivedTodoRes.ok, false);
+  assert.equal(archivedTodoRes.reason, 'status_changed');
 
-  // Matching revision & open status succeeds cleanly.
-  const okRes = await markNoteDoneWithCas(
-    {
-      async read() {
-        return {
-          id: 'launch',
-          title: 'Launch',
-          uri: 'note://launch',
-          content: '---\nstatus: todo\n---\n# Launch\n',
-          revision: 'r1',
-          updatedAt: 10,
-        };
-      },
-      async edit(input) {
-        assert.equal(input.expectedRevision, 'r1');
-        return {
-          kind: 'updated',
-          note: {
-            id: 'launch',
-            title: 'Launch',
-            uri: 'note://launch',
-            content: input.content,
-            revision: 'r2',
-            updatedAt: 20,
-          },
-        };
-      },
+  // Matching revision & open status succeeds cleanly (preserving isolated CR), then done -> todo reopens cleanly.
+  let stored = {
+    id: 'launch',
+    title: 'Launch',
+    uri: 'note://launch',
+    content: isolatedCrFrontmatter,
+    revision: 'r1',
+    updatedAt: 10,
+  };
+  const liveClient = {
+    async read() {
+      return stored;
     },
-    'launch',
-    'r1',
-  );
-  assert.equal(okRes.ok, true);
-  assert.equal(okRes.note.content, '---\nstatus: done\n---\n# Launch\n');
+    async edit(input) {
+      assert.equal(input.expectedRevision, stored.revision);
+      stored = {
+        ...stored,
+        content: input.content,
+        revision: stored.revision === 'r1' ? 'r2' : 'r3',
+      };
+      return { kind: 'updated', note: stored };
+    },
+  };
+
+  const doneRes = await toggleNoteTaskStatusWithCas(liveClient, 'launch', 'r1', 'done');
+  assert.equal(doneRes.ok, true);
+  assert.equal(doneRes.note.content, '---\nstatus: done\ntags: [safe]\rtitle: Also\n---\nBody');
+
+  const reopenRes = await toggleNoteTaskStatusWithCas(liveClient, 'launch', 'r2', 'todo');
+  assert.equal(reopenRes.ok, true);
+  assert.equal(reopenRes.note.content, isolatedCrFrontmatter);
 });
 
 test('buildDualTaskGroups and countOpenTasks group dual sources and recognize to_do alias', () => {
@@ -370,13 +430,30 @@ test('buildDualTaskGroups and countOpenTasks group dual sources and recognize to
       updatedAt: 400,
     },
     {
-      id: 'archive/old',
-      title: 'Old Note',
-      uri: 'note://archive/old',
+      id: 'projects/shipped',
+      title: 'Shipped Feature',
+      uri: 'note://projects/shipped',
       status: 'done',
       tags: ['work'],
       revision: 'r4',
       updatedAt: 200,
+    },
+    {
+      id: 'archive/old',
+      title: 'Archived Note',
+      uri: 'note://archive/old',
+      status: 'archived',
+      tags: ['work'],
+      revision: 'r5',
+      updatedAt: 100,
+    },
+    {
+      id: 'notes/plain',
+      title: 'Plain Note',
+      uri: 'note://notes/plain',
+      tags: ['work'],
+      revision: 'r6',
+      updatedAt: 50,
     },
   ];
 
@@ -406,6 +483,29 @@ test('buildDualTaskGroups and countOpenTasks group dual sources and recognize to
   );
   assert.equal(openGroups.totalOpenCount, 4);
   assert.equal(countOpenTasks(notes, taskMap), 4);
+
+  // Done filter symmetrically surfaces completed checkboxes AND status: done notes (excluding archived/plain).
+  const doneGroups = buildDualTaskGroups(notes, taskMap, { completion: 'done' }, '2026-12-15');
+  assert.deepEqual(
+    doneGroups.todayTasks.map((t) => t.text),
+    ['Drink coffee'],
+  );
+  assert.deepEqual(
+    doneGroups.taskNotes.map((n) => [n.noteId, n.status]),
+    [['projects/shipped', 'done']],
+  );
+  assert.equal(doneGroups.completedTaskNotesCount, 1);
+
+  // All filter includes todo, in-progress, and done task notes while excluding archived and plain notes.
+  const allGroups = buildDualTaskGroups(notes, taskMap, { completion: 'all' }, '2026-12-15');
+  assert.deepEqual(
+    allGroups.taskNotes.map((n) => [n.noteId, n.status]),
+    [
+      ['projects/alpha', 'in-progress'],
+      ['projects/snake', 'todo'],
+      ['projects/shipped', 'done'],
+    ],
+  );
 });
 
 test('createNoteTaskIndex respects bounded concurrency, AbortSignal, error reporting, and per-note epochs', async () => {
@@ -445,6 +545,42 @@ test('createNoteTaskIndex respects bounded concurrency, AbortSignal, error repor
   );
   assert.equal(aborted.aborted, true);
   assert.equal(aborted.failedCount, 0);
+
+  // Mid-scan abort stops remaining queued notes from being read.
+  const midAbortIndex = createNoteTaskIndex();
+  const midController = new AbortController();
+  const readIds = [];
+  let releaseFirst;
+  const firstStarted = new Promise((r) => {
+    releaseFirst = r;
+  });
+  let finishFirst;
+  const firstGate = new Promise((r) => {
+    finishFirst = r;
+  });
+  const midScanP = midAbortIndex.syncNotes(
+    [
+      { id: 'first', revision: 'r1' },
+      { id: 'second', revision: 'r1' },
+      { id: 'third', revision: 'r1' },
+    ],
+    async (id) => {
+      readIds.push(id);
+      if (id === 'first') {
+        releaseFirst();
+        await firstGate;
+      }
+      return { revision: 'r1', content: `- [ ] ${id}\n` };
+    },
+    { concurrency: 1, signal: midController.signal },
+  );
+  await firstStarted;
+  midController.abort();
+  finishFirst();
+  const midResult = await midScanP;
+  assert.equal(midResult.aborted, true);
+  assert.deepEqual(readIds, ['first']);
+  assert.equal(midAbortIndex.get('second'), undefined);
 
   // Stale slow read discarded per note without aborting unrelated dirty scans.
   const iso = createNoteTaskIndex();

@@ -4736,5 +4736,7 @@
   "Note status changed externally — list refreshed.": "Note status changed externally — list refreshed.",
   "Task text cannot be empty.": "Task text cannot be empty.",
   "Task text is too long (max {max} characters)": "Task text is too long (max {max} characters)",
-  "Unable to add task to today's note.": "Unable to add task to today's note."
+  "Unable to add task to today's note.": "Unable to add task to today's note.",
+  "Mark as incomplete": "Mark as incomplete",
+  "Reopened note as To Do": "Reopened note as To Do"
 }

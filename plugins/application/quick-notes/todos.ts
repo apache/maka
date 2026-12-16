@@ -60,6 +60,10 @@ export function resolveQuickTodoQuery(
   return { scoped, isScoped, searchTerm, captureText, captureTooLong };
 }
 
+export function shouldIncludeTaskNotesInQuickTodos(plan: QuickTodoQueryPlan): boolean {
+  return plan.isScoped;
+}
+
 export function toTaskSourceNote(summary: {
   readonly id: string;
   readonly title: string;

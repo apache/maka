@@ -37,7 +37,7 @@ import { appendDailyTask, DailyNoteError, normalizeTaskText } from '../../../sha
 import { extractNoteFilterFacets, formatPriorityBadge } from '../../../shared/noteMeta.ts';
 import {
   buildDualTaskGroups,
-  markNoteDoneWithCas,
+  toggleNoteTaskStatusWithCas,
   toggleTaskWithCas,
   type AggregatedCheckboxTask,
   type AggregatedNoteTask,
@@ -50,6 +50,7 @@ export interface NotesTasksViewProps {
   store: PersonalNotesStore;
   todayDate: () => string;
   canSendToSession: () => boolean;
+  onRequestRefresh: () => void;
   onOpenNote: (noteId: string) => void;
   onOpenToday: () => void;
   onSendCheckboxTaskToSession: (task: AggregatedCheckboxTask) => void;
@@ -135,11 +136,6 @@ export function NotesTasksView(props: NotesTasksViewProps) {
   const addingTask = signal(false);
   const busyKeys = signal<ReadonlySet<string>>(new Set());
 
-  const visibleTags = computed(() => {
-    const all = facets().tags;
-    return showAllTags() ? all : all.slice(0, 8);
-  });
-
   const formatDailyError = (reason: unknown): string => {
     if (reason instanceof DailyNoteError) {
       if (reason.code === 'daily_note_conflict') {
@@ -160,8 +156,6 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     busyKeys.set(next);
   };
 
-  const refreshAll = () => void store.refresh().then(() => store.syncTasks());
-
   const groups = computed(() =>
     buildDualTaskGroups(
       store.notes(),
@@ -180,10 +174,16 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     const snap = store.taskSnapshot();
     const relevant = store.notes().filter((note) => {
       const hasTasks = (snap.get(note.id)?.length ?? 0) > 0;
-      const isTaskNote = note.status === 'todo' || note.status === 'in-progress';
+      const isTaskNote =
+        note.status === 'todo' || note.status === 'in-progress' || note.status === 'done';
       return hasTasks || isTaskNote;
     });
     return extractNoteFilterFacets(relevant);
+  });
+
+  const visibleTags = computed(() => {
+    const all = facets().tags;
+    return showAllTags() ? all : all.slice(0, 8);
   });
 
   const hasFilters = computed(
@@ -194,6 +194,13 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     const g = groups();
     return g.todayTasks.length > 0 || g.otherTasks.length > 0 || g.taskNotes.length > 0;
   });
+
+  const hasLoadError = computed(
+    () =>
+      store.listError() !== null ||
+      store.taskIndexFailedCount() > 0 ||
+      store.taskIndexError() !== null,
+  );
 
   const clearFilters = () => {
     query.set('');
@@ -224,7 +231,11 @@ export function NotesTasksView(props: NotesTasksViewProps) {
         store.dailyNoteClient,
         task.noteId,
         task.noteRevision,
-        { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
+        {
+          checkboxOffset: task.checkboxOffset,
+          lineLength: task.lineLength,
+          canonicalHash: task.canonicalHash,
+        },
         !task.checked,
       );
       if (!res.ok) {
@@ -233,7 +244,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             ? tr('Note changed externally — refresh and try again.')
             : tr('Task line changed in the note — list refreshed.');
         toast.show({ tone: 'warning', message });
-        refreshAll();
+        props.onRequestRefresh();
       }
     } catch (reason) {
       toast.show({
@@ -245,13 +256,22 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     }
   };
 
-  const handleCompleteTaskNote = async (note: AggregatedNoteTask) => {
+  const handleToggleTaskNote = async (note: AggregatedNoteTask) => {
     if (busyKeys().has(note.key)) return;
     setBusy(note.key, true);
     try {
-      const res = await markNoteDoneWithCas(store.dailyNoteClient, note.noteId, note.revision);
+      const nextStatus = note.status === 'done' ? 'todo' : 'done';
+      const res = await toggleNoteTaskStatusWithCas(
+        store.dailyNoteClient,
+        note.noteId,
+        note.revision,
+        nextStatus,
+      );
       if (res.ok) {
-        toast.show({ tone: 'info', message: tr('Marked note as done') });
+        toast.show({
+          tone: 'info',
+          message: nextStatus === 'done' ? tr('Marked note as done') : tr('Reopened note as To Do'),
+        });
       } else {
         const message =
           res.reason === 'status_changed'
@@ -260,7 +280,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
               ? tr('Note changed externally — refresh and try again.')
               : tr('This note no longer exists.');
         toast.show({ tone: 'warning', message });
-        refreshAll();
+        props.onRequestRefresh();
       }
     } catch (reason) {
       toast.show({
@@ -408,17 +428,22 @@ export function NotesTasksView(props: NotesTasksViewProps) {
 
   const renderTaskNoteRow = (note: () => AggregatedNoteTask) => {
     const busy = () => busyKeys().has(note().key);
+    const isDone = () => note().status === 'done';
     const priBadge = () => formatPriorityBadge(note().priority);
     return (
       <View style={{ ...cardRowBase(), alignItems: 'center', opacity: busy() ? 0.6 : 1 }}>
         <Button
-          accessibilityLabel={tr('Mark as done')}
-          tooltip={textTooltip(() => tr('Mark as done'))}
+          accessibilityLabel={isDone() ? tr('Mark as incomplete') : tr('Mark as done')}
+          tooltip={textTooltip(() => (isDone() ? tr('Mark as incomplete') : tr('Mark as done')))}
           disabled={busy()}
-          onPress={() => void handleCompleteTaskNote(note())}
+          onPress={() => void handleToggleTaskNote(note())}
           style={checkBtnStyle()}
         >
-          <Icon name="statusPending" size={15} color={C.muted} />
+          <Icon
+            name={isDone() ? 'statusSuccess' : 'statusPending'}
+            size={15}
+            color={isDone() ? C.accentText : C.muted}
+          />
         </Button>
 
         <Button
@@ -433,13 +458,14 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           }}
         >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, width: '100%' }}>
-            <Icon name="note" size={12} color={C.secondary} />
+            <Icon name="note" size={12} color={isDone() ? C.muted : C.secondary} />
             <Text
               style={[
                 {
                   ...bodyTextStyle,
                   fontSize: 13,
-                  color: C.text,
+                  color: isDone() ? C.muted : C.text,
+                  textDecorationLine: isDone() ? 'line-through' : 'none',
                   fontWeight: fontWeights.medium,
                   flexShrink: 1,
                 },
@@ -732,7 +758,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </If>
         </View>
 
-        <If when={store.taskIndexFailedCount() > 0 || store.taskIndexError() !== null}>
+        <If when={hasLoadError()}>
           <View
             style={{
               flexDirection: 'row',
@@ -750,7 +776,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
               <Icon name="warning" size={13} color={C.danger} />
               <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
-                {store.taskIndexFailedCount() > 0
+                {store.listError() === null && store.taskIndexFailedCount() > 0
                   ? tr('Could not load tasks from {count} notes.', {
                       count: store.taskIndexFailedCount(),
                     })
@@ -759,7 +785,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             </View>
             <Button
               accessibilityLabel={tr('Retry')}
-              onPress={refreshAll}
+              onPress={props.onRequestRefresh}
               style={{
                 height: 24,
                 paddingHorizontal: 8,
@@ -779,14 +805,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </View>
         </If>
 
-        <If
-          when={
-            !store.taskIndexLoading() &&
-            !hasAnyVisibleItems() &&
-            store.taskIndexFailedCount() === 0 &&
-            store.taskIndexError() === null
-          }
-        >
+        <If when={!store.taskIndexLoading() && !hasAnyVisibleItems() && !hasLoadError()}>
           <View
             style={{ paddingVertical: 32, paddingHorizontal: 16, alignItems: 'center', gap: 10 }}
           >

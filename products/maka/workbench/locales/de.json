@@ -4736,5 +4736,7 @@
   "Note status changed externally — list refreshed.": "Notizstatus wurde extern geändert — Liste aktualisiert.",
   "Task text cannot be empty.": "Der Aufgabentext darf nicht leer sein.",
   "Task text is too long (max {max} characters)": "Aufgabentext zu lang (max. {max} Zeichen)",
-  "Unable to add task to today's note.": "Aufgabe konnte der heutigen Notiz nicht hinzugefügt werden."
+  "Unable to add task to today's note.": "Aufgabe konnte der heutigen Notiz nicht hinzugefügt werden.",
+  "Mark as incomplete": "Als unerledigt markieren",
+  "Reopened note as To Do": "Notiz wieder als Zu erledigen geöffnet"
 }

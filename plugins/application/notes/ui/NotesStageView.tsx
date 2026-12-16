@@ -219,6 +219,9 @@ export function NotesStageView(props: {
   });
   const todayNoteId = computed(() => dailyNoteIdForDate(todayDate()));
   const openTaskCount = computed(() => countOpenTasks(store.notes(), store.taskSnapshot()));
+  const visibleOpenTaskCount = computed(() =>
+    store.taskIndexReady() && store.listError() === null ? openTaskCount() : 0,
+  );
   const sendingToSession = signal(false);
   const statusMenuOpen = signal(false);
   const statusSaving = signal(false);
@@ -970,15 +973,20 @@ export function NotesStageView(props: {
     translate: (key, values) => tr(key, values),
   });
 
+  let modeSwitchSeq = 0;
+
   const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) => {
+    modeSwitchSeq += 1;
     stageMode.set('doc');
     return docSession.openWorkspace(target);
   };
   const openPersonalNote = async (id?: string) => {
+    modeSwitchSeq += 1;
     stageMode.set('doc');
     return docSession.openPersonal(id);
   };
   const createNewPersonalNote = async (title = tr('Untitled'), folder?: string) => {
+    modeSwitchSeq += 1;
     switcherOpen.set(false);
     stageMode.set('doc');
     const ok = await docSession.createPersonal(title, folder);
@@ -993,10 +1001,11 @@ export function NotesStageView(props: {
     sendMenuOpen.set(false);
     statusMenuOpen.set(false);
     if (openingToday()) return;
+    const seq = ++modeSwitchSeq;
     openingToday.set(true);
     try {
       const { note, created } = await ensureDailyNote(store.dailyNoteClient, todayDate());
-      if (!alive) return;
+      if (!alive || seq !== modeSwitchSeq) return;
       stageMode.set('doc');
       await docSession.openPersonal(note.id);
       if (created && alive) {
@@ -1019,10 +1028,40 @@ export function NotesStageView(props: {
     exportMenuOpen.set(false);
     sendMenuOpen.set(false);
     statusMenuOpen.set(false);
-    if (dirty() && incomingReview() === null) {
-      await docSession.flushSave();
+    if (incomingReview() !== null) {
+      toast.show({
+        tone: 'warning',
+        message: tr('Note changed externally — review conflict before saving'),
+      });
+      return;
     }
-    if (!alive) return;
+    const seq = ++modeSwitchSeq;
+    const targetDoc = docSession.current;
+    if (dirty()) {
+      const saved = await docSession.flushSave();
+      if (
+        !alive ||
+        seq !== modeSwitchSeq ||
+        (targetDoc !== null && !docSession.isCurrent(targetDoc))
+      ) {
+        return;
+      }
+      if (!saved) {
+        if (incomingReview() !== null) {
+          toast.show({
+            tone: 'warning',
+            message: tr('Note changed externally — review conflict before saving'),
+          });
+        } else {
+          toast.show({
+            tone: 'danger',
+            message: saveError() ?? tr('Unable to save note.'),
+          });
+        }
+        return;
+      }
+    }
+    if (!alive || seq !== modeSwitchSeq) return;
     stageMode.set('tasks');
   };
 
@@ -1926,14 +1965,55 @@ export function NotesStageView(props: {
     });
   });
 
+  let tasksSyncController: AbortController | null = null;
+  let lastSyncedNotes: ReturnType<typeof store.notes> | null = null;
+  let refreshingTasksList = false;
+
+  const abortTasksSync = () => {
+    tasksSyncController?.abort();
+    tasksSyncController = null;
+  };
+
+  const startTasksSync = (refreshList: boolean) => {
+    if (!alive || !stageProps.active() || stageMode() !== 'tasks') return;
+    abortTasksSync();
+    const controller = new AbortController();
+    tasksSyncController = controller;
+    void (async () => {
+      if (refreshList) {
+        refreshingTasksList = true;
+        try {
+          await store.refresh();
+          lastSyncedNotes = store.notes();
+        } finally {
+          refreshingTasksList = false;
+        }
+        if (!alive || controller.signal.aborted) return;
+      } else {
+        lastSyncedNotes = store.notes();
+      }
+      await store.syncTasks({ signal: controller.signal });
+    })();
+  };
+
+  // Separate lifecycle abort from notes-change trigger so store.refresh() cannot abort Retry.
+  effect(() => {
+    if (!stageProps.active() || stageMode() !== 'tasks') {
+      lastSyncedNotes = null;
+      abortTasksSync();
+      return;
+    }
+    return () => {
+      lastSyncedNotes = null;
+      abortTasksSync();
+    };
+  });
+
   effect(() => {
     if (!stageProps.active() || stageMode() !== 'tasks') return;
-    void store.notes();
-    const controller = new AbortController();
-    void store.syncTasks({ signal: controller.signal });
-    return () => {
-      controller.abort();
-    };
+    const currentNotes = store.notes();
+    if (refreshingTasksList || currentNotes === lastSyncedNotes) return;
+    startTasksSync(false);
   });
 
   effect(() => {
@@ -1977,6 +2057,7 @@ export function NotesStageView(props: {
   cleanup(() => {
     docSession.dispose(stageProps.tabKey, untracked(stageProps.params));
     alive = false;
+    abortTasksSync();
     stopHostWatch();
     stopTx();
     stopUpdate();
@@ -2142,7 +2223,7 @@ export function NotesStageView(props: {
                         activePersonalId() === todayNoteId()
                       }
                       isTasksSelected={() => stageMode() === 'tasks'}
-                      openTaskCount={openTaskCount}
+                      openTaskCount={visibleOpenTaskCount}
                       onOpenToday={() => void openTodayNote()}
                       onOpenTasks={() => void openTasksView()}
                       isPersonalSelected={(id) =>
@@ -2228,81 +2309,34 @@ export function NotesStageView(props: {
 
         <If when={!(stageProps.fullscreen() && sidebarOpen())}>
           <Button
-            accessibilityLabel={tr("Open today's note")}
-            tooltip={textTooltip(() => tr("Open today's note"))}
-            disabled={openingToday()}
-            onPress={() => void openTodayNote()}
-            style={{
-              height: 24,
-              paddingHorizontal: 7,
-              borderRadius: radius(6),
-              backgroundColor:
-                stageMode() === 'doc' &&
-                docMode() === 'personal' &&
-                activePersonalId() === todayNoteId()
-                  ? stateLayer('selected')
-                  : 'transparent',
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-            }}
-          >
-            <Icon
-              name="note"
-              size={12}
-              color={
-                stageMode() === 'doc' &&
-                docMode() === 'personal' &&
-                activePersonalId() === todayNoteId()
-                  ? C.accentText
-                  : C.secondary
-              }
-            />
-            <Text
-              style={{
-                ...captionTextStyle,
-                color:
-                  stageMode() === 'doc' &&
-                  docMode() === 'personal' &&
-                  activePersonalId() === todayNoteId()
-                    ? C.accentText
-                    : C.secondary,
-              }}
-            >
-              {tr('Today')}
-            </Text>
-          </Button>
-          <Button
             accessibilityLabel={tr('Tasks')}
             tooltip={textTooltip(() => tr('Tasks'))}
             onPress={() => {
-              if (stageMode() === 'tasks') stageMode.set('doc');
-              else void openTasksView();
+              if (stageMode() === 'tasks') {
+                modeSwitchSeq += 1;
+                stageMode.set('doc');
+              } else {
+                void openTasksView();
+              }
             }}
             style={{
               height: 24,
-              paddingHorizontal: 7,
+              minWidth: 24,
+              paddingHorizontal: visibleOpenTaskCount() > 0 ? 6 : 4,
               borderRadius: radius(6),
               backgroundColor: stageMode() === 'tasks' ? stateLayer('selected') : 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
+              justifyContent: 'center',
               gap: 4,
             }}
           >
             <Icon
               name="statusSuccess"
-              size={12}
+              size={13}
               color={stageMode() === 'tasks' ? C.accentText : C.secondary}
             />
-            <Text
-              style={{
-                ...captionTextStyle,
-                color: stageMode() === 'tasks' ? C.accentText : C.secondary,
-              }}
-            >
-              {tr('Tasks')}
-            </Text>
-            <If when={openTaskCount() > 0}>
+            <If when={visibleOpenTaskCount() > 0}>
               <Text
                 style={{
                   ...captionTextStyle,
@@ -2310,7 +2344,7 @@ export function NotesStageView(props: {
                   color: stageMode() === 'tasks' ? C.accentText : C.muted,
                 }}
               >
-                {String(openTaskCount())}
+                {String(visibleOpenTaskCount())}
               </Text>
             </If>
           </Button>
@@ -2887,7 +2921,7 @@ export function NotesStageView(props: {
               activePersonalId() === todayNoteId()
             }
             isTasksSelected={() => stageMode() === 'tasks'}
-            openTaskCount={openTaskCount}
+            openTaskCount={visibleOpenTaskCount}
             onOpenToday={() => void openTodayNote()}
             onOpenTasks={() => void openTasksView()}
             outline={() => (stageMode() === 'doc' && !sourceMode() ? outline() : [])}
@@ -2927,12 +2961,12 @@ export function NotesStageView(props: {
           />
         </If>
 
-        {/* Tasks View or Document RichEditor Canvas */}
         <If when={stageMode() === 'tasks'}>
           <NotesTasksView
             store={store}
             todayDate={todayDate}
             canSendToSession={() => stageProps.sessionId !== null}
+            onRequestRefresh={() => startTasksSync(true)}
             onOpenNote={(id) => void openPersonalNote(id)}
             onOpenToday={() => void openTodayNote()}
             onSendCheckboxTaskToSession={sendCheckboxTaskToSession}
