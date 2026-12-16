@@ -24,7 +24,7 @@ use maka_agent_facts::tool_output::{
 
 fn summarize_target(method: &str, input: &Value) -> Option<String> {
     if method == "browser" {
-        return input["tab"]
+        return input["target"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);

@@ -7013,7 +7013,7 @@ export interface BrowserRequest {
   /**
    * Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.
    */
-  tab?: string | null;
+  target?: string | null;
   /**
    * Latest observation ID from a prior reply; aborts with stale_observation if the document changed.
    */

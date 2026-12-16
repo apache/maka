@@ -135,7 +135,7 @@ pub enum DesktopStep {
 #[serde(deny_unknown_fields)]
 pub struct BrowserRequest {
     /// Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.
-    pub tab: Option<String>,
+    pub target: Option<String>,
     /// Latest observation ID from a prior reply; aborts with stale_observation if the document changed.
     pub observation: Option<String>,
     /// Steps run in order and stop on navigation or changes to the document, dialog, tab visibility, or geometry. Same-page clicks may go undetected. Omit to observe the active tab.
@@ -413,7 +413,7 @@ mod tests {
             {"op":"release","target":"shift"},
             {"op":"click","target":[10.5,29.25]},
             {"op":"inspect","rect":[8,22,40,28]}]});
-        let browser = json!({"tab":"t1","steps":[
+        let browser = json!({"target":"t1","steps":[
             {"op":"eval_js","script":"document.title='new'"},
             {"op":"upload","target":"@4","paths":["a.png"]},
             {"op":"download","target":[2,7],"timeoutMs":5000}]});

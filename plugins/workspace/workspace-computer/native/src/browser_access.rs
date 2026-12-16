@@ -55,6 +55,7 @@ impl Access {
             basis,
             authority: call.authority.clone(),
             network: ceiling(call.scope.sandbox_floor()),
+            floor: call.scope.sandbox_floor().clone(),
         });
         Arc::new(Self {
             owner,
@@ -380,6 +381,7 @@ pub(super) fn network_allowed(network: &Network, origin: &str) -> Result<(), Too
 #[derive(Clone)]
 pub(super) struct Attachment {
     pub(super) network: Network,
+    pub(super) floor: Sandbox,
     pub(super) authority: Arc<dyn maka_agent_authority::computer::ComputerAccess>,
     owner: std::sync::Weak<Computer>,
     basis: PermissionBasis,
@@ -435,6 +437,9 @@ impl Attachment {
     ) -> Result<ResolvedConfiguration, ToolError> {
         let configuration = self.current_global(owner).await?;
         network_allowed(&self.network, origin)?;
+        if access::full_access(configuration.permissions.access, &self.floor) {
+            return Ok(configuration);
+        }
         if self
             .authority
             .client_grant(&target(origin.to_owned()))

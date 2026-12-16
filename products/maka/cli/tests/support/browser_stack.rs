@@ -49,6 +49,7 @@ fn http_response(body: String, content_type: &str) -> Response<Full<Bytes>> {
 // The child Host still uses the real Root, authority, Bridge, REPL and CDP driver.
 struct Peer {
     code_mode: bool,
+    full_access: bool,
     origin: String,
     marker: String,
     pixels: String,
@@ -775,13 +776,24 @@ async fn scenario(
         "workspace":{"kind":"directory","path":sandbox.workspace},"backend":{"kind":"model","connectionId":id,"modelId":"gpt-4.1","thinkingLevel":null}}),Attachments::new()).await?;
     let session = &created["session"];
     let sid = session["id"].as_str().unwrap();
+    let full_access = peer.lock().unwrap().full_access;
+    let access_mode = if full_access {
+        "danger_full_access"
+    } else {
+        "workspace_write"
+    };
     mutate(client,"agent","metadata",json!({"sessionId":sid,"expectedRevision":session["revision"],"title":session["title"],"labels":[],
-        "hostCapabilities":{"browser":true,"desktop":true},"permissions":{"settings":{"access":"workspace_write","requestPermissions":true},"revokeGrants":false}}),Attachments::new()).await?;
+        "hostCapabilities":{"browser":true,"desktop":true},"permissions":{"settings":{"access":access_mode,"requestPermissions":true},"revokeGrants":false}}),Attachments::new()).await?;
     progress["phase"] = json!("admit original Browser Run");
     let sent=mutate(client,"agent","send",json!({"sessionId":sid,"message":"Use Browser only for the owned-stack loopback protocol peer and its /fixture URL. Perform the one Browser regression and release the owned tab.","delivery":"queue"}),Attachments::new()).await?;
     let work_target = json!({"kind":"message","messageId":sent["messageId"]});
     progress["phase"] = json!("Browser origin approval");
-    for (kind, decision) in [("client_capability", "allow"), ("service_approval", "deny")] {
+    let approvals: &[(&str, &str)] = if full_access {
+        &[("service_approval", "deny")]
+    } else {
+        &[("client_capability", "allow"), ("service_approval", "deny")]
+    };
+    for &(kind, decision) in approvals {
         let request_id = loop {
             let pending = client
                 .query("agent", "pendingInteractions", json!({"sessionId":sid}))
@@ -1281,15 +1293,20 @@ async fn scenario(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_stage_presents_the_same_window_after_tool_settlement() {
-    browser_stack(false).await;
+    browser_stack(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_emits_the_browser_frame_without_an_image_call() {
-    browser_stack(true).await;
+    browser_stack(true, false).await;
 }
 
-async fn browser_stack(code_mode: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn danger_full_access_skips_browser_origin_approval_and_streams_preview() {
+    browser_stack(false, true).await;
+}
+
+async fn browser_stack(code_mode: bool, full_access: bool) {
     let sandbox = Sandbox::new().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut jpeg = std::io::Cursor::new(Vec::new());
@@ -1300,6 +1317,7 @@ async fn browser_stack(code_mode: bool) {
     let (presentation_done, resume_model) = tokio::sync::oneshot::channel();
     let peer = Arc::new(Mutex::new(Peer {
         code_mode,
+        full_access,
         origin: format!("http://{}", listener.local_addr().unwrap()),
         marker: Uuid::new_v4().to_string(),
         pixels: base64::engine::general_purpose::STANDARD.encode(jpeg.into_inner()),
