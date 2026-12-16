@@ -40,4 +40,5 @@ test("a native input keeps the focus through the root recovery turn", async () =
   await app.keyboard.press("a");
   await app.waitFor("text:input:aba");
   expect(app.shows("text:focus:field")).toBe(true);
+  expect(app.shows("text:fieldBlurs:0")).toBe(true);
 });

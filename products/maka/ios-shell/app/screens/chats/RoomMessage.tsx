@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { Clipboard, computed, Scroll, signal, Text, token, View } from 'nsh';
-import { ContextMenu, MenuButton, TextView, type MenuButtonItem } from 'nsh/base';
+import { computed, Scroll, signal, Text, token, View } from 'nsh';
+import { ContextMenu, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { Markdown } from '../../CodeBlockModal';
 import {
   roomAvatarColor,
   roomAvatarInitial,
@@ -27,7 +28,8 @@ import {
 } from '../../../../workbench/app/roomMessage';
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
-import { openChatLink, showToast } from '../../state/hostPool';
+import { createTextCopy } from '../../copyText';
+import { openChatLink } from '../../state/hostPool';
 import { roomDeliveryNotices, roomReply, roomText, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -270,11 +272,10 @@ export function RoomTranscriptItem(props: {
       disabled: props.disabled,
     })),
   ]);
+  const copy = createTextCopy();
   const select = ({ id }: { id: string }) => {
     if (id === 'copy') {
-      void Clipboard.writeText(props.message.content.text).catch((cause) =>
-        showToast(String(cause)),
-      );
+      void copy(props.message.content.text, tr('Copied'));
       return;
     }
     if (props.disabled || props.message.deletedAt != null) return;
@@ -375,7 +376,7 @@ export function RoomTranscriptItem(props: {
                     <If
                       when={!sender()}
                       else={
-                        <TextView
+                        <Markdown
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}

@@ -31,7 +31,7 @@ import {
 } from '../../state/attachments';
 import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, Icon } from '../../ui';
+import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
 
 const attachmentStripHeight = 56;
 const attachmentStripGap = 8;
@@ -122,13 +122,20 @@ function durationLabel(seconds: number) {
   return Math.floor(time / 60) + ':' + String(time % 60).padStart(2, '0');
 }
 
+let nextThumbnail = 0;
+
 function AttachmentRow(props: {
   item: DraftAttachment;
   composer: AttachmentComposer;
-  onPreview: (item: DraftAttachment) => void;
+  onPreview: (item: DraftAttachment, zoomSource?: string) => void;
   sheet?: boolean;
 }) {
   const item = () => props.item;
+  const thumbnail = 'draft-image-' + ++nextThumbnail;
+  const zoomSource = () =>
+    !props.sheet && item().local && isPreviewableImage(item().info.mimeType)
+      ? thumbnail
+      : undefined;
   const label = () => item().info.name;
   const size = () => (item().info.bytes ? sizeLabel(item().info.bytes) : '');
   const detail = () => status(item());
@@ -186,7 +193,11 @@ function AttachmentRow(props: {
       >
         {(url) => (
           <View style={{ width: 48, height: 44, borderRadius: 8, overflow: 'hidden' }}>
-            <Image src={url()} style={{ width: 48, height: 44, objectFit: 'cover' }} />
+            <Image
+              sharedElement={zoomSource()}
+              src={url()}
+              style={{ width: 48, height: 44, objectFit: item().video ? 'cover' : 'contain' }}
+            />
             <If when={item().video}>
               {(video) => (
                 <View
@@ -260,8 +271,8 @@ function AttachmentRow(props: {
         <Button
           accessibilityLabel={tr('Preview {name}', { name: label() })}
           accessibilityHint={[size(), detail()].filter(Boolean).join(' · ')}
-          onPress={() => props.onPreview(item())}
-          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+          onPress={() => props.onPreview(item(), zoomSource())}
+          activeStyle={glassContentPressStyle()}
           style={{ ...summaryStyle, minHeight: 44, borderRadius: 8 }}
         >
           {summary()}
@@ -273,7 +284,7 @@ function AttachmentRow(props: {
           disabled={sharing()}
           onPress={() => void shareRecording()}
           style={buttonStyle}
-          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+          activeStyle={glassContentPressStyle()}
         >
           <Icon name="share" color={token('glass-foreground')} size={18} />
         </Button>
@@ -285,9 +296,10 @@ function AttachmentRow(props: {
               action() === 'retry' ? 'Retry upload of {name}' : 'Choose a replacement for {name}',
               { name: label() },
             )}
+            disabled={action() === 'pick' && !props.composer.canReplace()}
             onPress={() => props.composer.recover(item().key)}
             style={{ ...buttonStyle, maxWidth: 104 }}
-            activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+            activeStyle={glassContentPressStyle()}
           >
             <Text style={{ ...type.caption, color: token('glass-foreground') }}>
               {action() === 'retry' ? tr('Retry') : tr('Choose again')}
@@ -305,7 +317,7 @@ function AttachmentRow(props: {
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+        activeStyle={glassContentPressStyle()}
       >
         <Icon name="close" color={token('glass-muted')} size={14} />
       </Button>
@@ -315,7 +327,7 @@ function AttachmentRow(props: {
 
 export function AttachmentStrip(props: {
   composer: AttachmentComposer;
-  onPreview: (item: DraftAttachment) => void;
+  onPreview: (item: DraftAttachment, zoomSource?: string) => void;
   sheet?: boolean;
 }) {
   const rows = () => (

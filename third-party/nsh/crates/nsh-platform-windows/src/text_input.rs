@@ -1,3 +1,5 @@
+// Modified by Apache Maka (Incubating) from upstream longbridge/nsh; see third-party/nsh/SOURCE.md.
+
 //! Text inputs: Windows' own text box, a windowless RichEdit control
 //! ([`crate::richedit`]), hosted in the input's view at the content box the
 //! core laid out (inside padding and border) and drawn with Direct2D into
@@ -1848,8 +1850,14 @@ fn dwrite_align(config: &InputConfig) -> DWRITE_TEXT_ALIGNMENT {
 // --- Focus -------------------------------------------------------------------
 
 enum Held {
-    Char(String),
-    Key(KeyEvent),
+    Char {
+        window: NodeId,
+        text: String,
+    },
+    Key {
+        window: NodeId,
+        event: KeyEvent,
+    },
     #[cfg(feature = "terminal")]
     Paste(nsh_core::PasteEvent),
     #[cfg(feature = "terminal")]
@@ -1862,11 +1870,14 @@ enum Held {
     },
 }
 
-/// A surface's focused field, and whether its window is active.
+/// A surface's focused field, and which of its windows currently holds Win32
+/// keyboard focus (`None` before any `WM_SETFOCUS` / `WM_KILLFOCUS` has been
+/// observed, `Some(Some(window))` when `window` has focus, `Some(None)` when
+/// no window of the surface has focus).
 #[derive(Default)]
 struct Focus {
     view: Option<NshView>,
-    inactive: bool,
+    active_window: Option<Option<NodeId>>,
     auto_focus: Option<NshView>,
     pending: VecDeque<Held>,
     armed: bool,
@@ -1983,6 +1994,11 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     focused_view(surface).filter(|view| view.state().input.is_some())
 }
 
+/// The focused field belonging to `window` (for example `surface.input_root().id()`).
+pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
+    focused(surface).filter(|view| crate::app_window::window_of(surface, view) == window)
+}
+
 pub(crate) fn focused_has_selection(surface: &Surface) -> bool {
     focused(surface)
         .and_then(|view| input_of(&view))
@@ -1996,33 +2012,45 @@ pub(crate) fn composing(view: &NshView) -> bool {
     input_of(view).is_some_and(|input| input.is_composing())
 }
 
-pub(crate) fn composing_focused(surface: &Surface) -> bool {
-    focused(surface).is_some_and(|view| {
-        if !is_replaying(surface) {
-            #[cfg(feature = "terminal")]
-            let expected = (view.id(), surface.terminal_focus_generation.get());
-            if let Some(active) = FOCUS.with(|f| {
-                f.borrow().get(&surface.key()).and_then(|focus| {
-                    focus.pending.iter().rev().find_map(|held| match held {
-                        #[cfg(feature = "terminal")]
-                        Held::TerminalComposition {
-                            expected: item_expected,
-                            active,
-                            ..
-                        } if *item_expected == expected => Some(*active),
-                        _ => None,
-                    })
+fn composing_view(surface: &Surface, view: &NshView) -> bool {
+    if !is_replaying(surface) {
+        #[cfg(feature = "terminal")]
+        let expected = (view.id(), surface.terminal_focus_generation.get());
+        if let Some(active) = FOCUS.with(|f| {
+            f.borrow().get(&surface.key()).and_then(|focus| {
+                focus.pending.iter().rev().find_map(|held| match held {
+                    #[cfg(feature = "terminal")]
+                    Held::TerminalComposition {
+                        expected: item_expected,
+                        active,
+                        ..
+                    } if *item_expected == expected => Some(*active),
+                    _ => None,
                 })
-            }) {
-                return active;
-            }
+            })
+        }) {
+            return active;
         }
-        composing(&view)
-    })
+    }
+    composing(view)
+}
+
+pub(crate) fn composing_focused(surface: &Surface) -> bool {
+    focused(surface).is_some_and(|view| composing_view(surface, &view))
+}
+
+pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window).is_some_and(|view| composing_view(surface, &view))
 }
 
 pub(crate) fn wants_text(surface: &Surface) -> bool {
     focused(surface)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.config.borrow().editable)
+}
+
+fn wants_text_in(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window)
         .and_then(|view| input_of(&view))
         .is_some_and(|input| input.config.borrow().editable)
 }
@@ -2151,8 +2179,13 @@ pub(crate) fn destroyed(surface: &Surface) {
     FOCUS.with(|f| f.borrow_mut().remove(&surface.key()));
 }
 
-fn window_active(surface: &Surface) -> bool {
-    FOCUS.with(|f| f.borrow().get(&surface.key()).is_none_or(|f| !f.inactive))
+fn window_active_for(surface: &Surface, window: NodeId) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .and_then(|f| f.active_window)
+            .is_none_or(|active| active == Some(window))
+    })
 }
 
 /// Moves the surface's focus to `view` (or nowhere), reporting the blur of
@@ -2182,6 +2215,8 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
         } else if moved_to && !behind(surface) && !has_pending(surface) {
             disarm(surface);
         }
+    } else if let Some(target) = view {
+        crate::window::reclaim_keyboard(crate::app_window::hwnd_showing(surface, target));
     }
     set_changing(surface, false);
     flush_pending(surface);
@@ -2224,11 +2259,15 @@ fn move_focus(surface: &Rc<Surface>, old: Option<NshView>, view: Option<&NshView
         old.changed();
     }
     if let Some(view) = view {
+        // Reclaim Win32 focus before storing `FOCUS.view` so any synchronous
+        // `WM_SETFOCUS` updates `active_window` without re-entering this field.
+        crate::window::reclaim_keyboard(crate::app_window::hwnd_showing(surface, view));
+        let window = crate::app_window::window_of(surface, view);
         FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().view = Some(view.clone()));
         if let Some(input) = input_of(view) {
             input.focused.set(true);
             input.record_retries.set(0);
-            input.active.set(window_active(surface));
+            input.active.set(window_active_for(surface, window));
             input.wake_caret();
             input.follow(view);
             update_ime(surface);
@@ -2261,6 +2300,27 @@ pub(crate) fn arm(surface: &Surface) {
 fn behind(surface: &Surface) -> bool {
     let after = FOCUS.with(|f| f.borrow().get(&surface.key()).map_or(0, |f| f.after));
     surface.events_handled() < after
+}
+
+#[cfg(test)]
+pub(crate) fn arm_behind_for_test(surface: &Surface) {
+    let after = surface.events_handled() + 1;
+    FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let focus = map.entry(surface.key()).or_default();
+        focus.armed = true;
+        focus.after = after;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_behind_for_test(surface: &Surface) {
+    let handled = surface.events_handled();
+    FOCUS.with(|f| {
+        if let Some(focus) = f.borrow_mut().get_mut(&surface.key()) {
+            focus.after = handled;
+        }
+    });
 }
 
 pub(crate) fn engine_caught_up(surface: &Rc<Surface>) {
@@ -2313,25 +2373,52 @@ pub(crate) fn hold_key(surface: &Surface, event: &KeyEvent) -> bool {
         {
             return false;
         }
+        let window = surface.input_root().id();
         if !event.down
             && !focus
                 .pending
                 .iter()
                 .rev()
                 .find_map(|held| match held {
-                    Held::Key(key) if key.vk == vk => Some(key.down),
+                    Held::Key {
+                        window: held_window,
+                        event: key,
+                    } if *held_window == window && key.vk == vk => Some(key.down),
                     _ => None,
                 })
                 .unwrap_or(false)
         {
             return false;
         }
-        focus.pending.push_back(Held::Key(*event));
+        focus.pending.push_back(Held::Key {
+            window,
+            event: *event,
+        });
         true
     })
 }
 
+/// Drops any queued input and active-window state belonging to a closed or
+/// removed window `window`.
+pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
+    FOCUS.with(|f| {
+        if let Some(focus) = f.borrow_mut().get_mut(&surface.key()) {
+            focus.pending.retain(|held| match held {
+                Held::Char { window: w, .. } | Held::Key { window: w, .. } => *w != window,
+                #[cfg(feature = "terminal")]
+                Held::Paste(_) | Held::TerminalComposition { .. } => true,
+            });
+            if focus.active_window == Some(Some(window)) {
+                focus.active_window = Some(None);
+            }
+        }
+    });
+}
+
 pub(crate) fn removing(surface: &Rc<Surface>, view: &NshView) {
+    if crate::app_window::is_window(surface, view.id()) {
+        forget_window(surface, view.id());
+    }
     let inside = |candidate: &NshView| {
         let mut at = Some(candidate.clone());
         while let Some(node) = at {
@@ -2463,13 +2550,38 @@ fn flush_pending(surface: &Rc<Surface>) {
         let Some(next) = next else {
             break;
         };
-        let needs_editable = match &next {
-            Held::Char(_) => true,
+        let (ready, drop_stale) = match &next {
+            Held::Char { window, .. } => {
+                if wants_text_in(surface, *window) {
+                    (true, false)
+                } else {
+                    let window_gone = *window != nsh_core::ROOT_ID
+                        && crate::app_window::root_view(surface, *window).is_none();
+                    let focused_elsewhere = match FOCUS.with(|f| {
+                        f.borrow()
+                            .get(&surface.key())
+                            .and_then(|focus| focus.active_window)
+                    }) {
+                        Some(Some(active)) => active != *window,
+                        Some(None) => false,
+                        None => wants_text(surface),
+                    };
+                    (false, window_gone || focused_elsewhere)
+                }
+            }
             #[cfg(feature = "terminal")]
-            Held::Paste(_) | Held::TerminalComposition { .. } => true,
-            Held::Key(_) => false,
+            Held::Paste(_) | Held::TerminalComposition { .. } => (wants_text(surface), false),
+            Held::Key { window, .. } => {
+                let window_gone = *window != nsh_core::ROOT_ID
+                    && crate::app_window::root_view(surface, *window).is_none();
+                (!window_gone, window_gone)
+            }
         };
-        if needs_editable && !wants_text(surface) {
+        if !ready {
+            if drop_stale {
+                taken = true;
+                continue;
+            }
             if is_armed(surface) {
                 FOCUS.with(|f| {
                     f.borrow_mut()
@@ -2482,9 +2594,13 @@ fn flush_pending(surface: &Rc<Surface>) {
             return;
         }
         with_replaying(surface, || match next {
-            Held::Char(text) => char_input_now(surface, &text),
-            Held::Key(event) => {
-                crate::input::key_now(surface, event);
+            Held::Char { window, text } => {
+                with_input_window(surface, window, || char_input_now(surface, &text));
+            }
+            Held::Key { window, event } => {
+                with_input_window(surface, window, || {
+                    crate::input::key_now(surface, event);
+                });
             }
             #[cfg(feature = "terminal")]
             Held::Paste(content) => terminal_paste_now(surface, content),
@@ -2505,24 +2621,49 @@ fn flush_pending(surface: &Rc<Surface>) {
         });
         taken = true;
     }
-    if taken && !behind(surface) {
+    if taken && !behind(surface) && !has_pending_auto_focus(surface) {
         disarm(surface);
+    }
+}
+
+fn with_input_window(surface: &Surface, window: NodeId, run: impl FnOnce()) {
+    if surface.input_root().id() == window {
+        run();
+        return;
+    }
+    if window == nsh_core::ROOT_ID {
+        struct MainRootGuard<'a> {
+            surface: &'a Surface,
+            outer: Option<NshView>,
+        }
+        impl Drop for MainRootGuard<'_> {
+            fn drop(&mut self) {
+                *self.surface.input_root.borrow_mut() = self.outer.take();
+            }
+        }
+        let outer = surface.input_root.replace(None);
+        let _guard = MainRootGuard { surface, outer };
+        run();
+    } else if let Some(_root) = crate::app_window::enter(surface, window) {
+        run();
     }
 }
 
 // --- The IME -----------------------------------------------------------------
 
 /// Enables the IME on the window showing the focused editable, non-secure
-/// field and on the host window RichEdit reads its input context from, and
-/// detaches it from every other window of the surface.
+/// field (while that window is active) and on the host window RichEdit reads
+/// its input context from, and detaches it from every other window of the
+/// surface.
 fn update_ime(surface: &Surface) {
     let shown = FOCUS
         .with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))
         .filter(|v| {
-            input_of(v).is_some_and(|input| {
-                let c = input.config.borrow();
-                c.editable && !c.secure
-            })
+            window_active_for(surface, crate::app_window::window_of(surface, v))
+                && input_of(v).is_some_and(|input| {
+                    let c = input.config.borrow();
+                    c.editable && !c.secure
+                })
         })
         .map(|v| crate::app_window::hwnd_showing(surface, &v));
     let host = surface.hwnd();
@@ -2721,7 +2862,7 @@ fn test_marked(input: &InputState) -> (u32, u32) {
 /// ends it as they end an IME's.
 #[cfg(feature = "dev")]
 pub(crate) fn compose_focused(surface: &Surface, text: &str) -> Result<(), String> {
-    let view = focused(surface).ok_or("no input has the focus")?;
+    let view = focused_in(surface, surface.input_root().id()).ok_or("no input has the focus")?;
     let input = input_of(&view).ok_or("the focused view is no input")?;
     if !input.config.borrow().editable {
         return Err("the focused input is read-only".into());
@@ -2774,6 +2915,9 @@ pub(crate) fn ime(
         return Some(LRESULT(0));
     }
     let view = focused(surface)?;
+    if crate::app_window::hwnd_showing(surface, &view) != hwnd {
+        return None;
+    }
     let input = input_of(&view)?;
     let lparam = if msg == WM_IME_SETCONTEXT {
         // The composition is drawn in the field, not in the IME's own
@@ -3091,7 +3235,10 @@ fn return_key(behavior: SubmitBehavior, multiline: bool, modifiers: Modifiers) -
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     let input = InputState::new(surface, view);
-    input.active.set(window_active(surface));
+    input.active.set(window_active_for(
+        surface,
+        crate::app_window::window_of(surface, view),
+    ));
     view.state_mut().input = Some(input);
     // Nothing has the focus yet: typing must not open a composition.
     if focused(surface).is_none() {
@@ -3403,14 +3550,20 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
     if surface.input_paused.get() && !surface.blurring_for_pause.get() && !is_replaying(surface) {
         return;
     }
-    if queue_if_unsettled(surface, || Held::Char(text.to_owned())) {
+    let window = surface.input_root().id();
+    if queue_if_unsettled(surface, || Held::Char {
+        window,
+        text: text.to_owned(),
+    }) {
         return;
     }
     char_input_now(surface, text);
 }
 
 fn char_input_now(surface: &Rc<Surface>, text: &str) {
-    let Some(view) = focused(surface) else { return };
+    let Some(view) = focused_in(surface, surface.input_root().id()) else {
+        return;
+    };
     let Some(input) = input_of(&view) else {
         return;
     };
@@ -3452,20 +3605,33 @@ fn type_text(input: &InputState, text: &str) {
     }
 }
 
-/// The window got (or lost) the keyboard focus: the focused field keeps
-/// the focus (an app in the background keeps its field), without a caret.
-pub(crate) fn window_focus(surface: &Rc<Surface>, focused_window: bool) {
-    FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().inactive = !focused_window);
+/// Window `window` got (or lost) the keyboard focus: the focused field keeps
+/// the focus (an app in the background, or another window of the app, keeps
+/// its field without a caret or IME until its own window regains focus).
+pub(crate) fn window_focus(surface: &Rc<Surface>, window: NodeId, focused_window: bool) {
+    FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let focus = map.entry(surface.key()).or_default();
+        if focused_window {
+            focus.active_window = Some(Some(window));
+        } else if focus.active_window.is_none() || focus.active_window == Some(Some(window)) {
+            focus.active_window = Some(None);
+        }
+    });
     if let Some(view) = focused(surface)
         && let Some(input) = input_of(&view)
     {
-        input.active.set(focused_window);
-        input.dragging.set(false);
-        input.select_on_up.set(false);
-        input.caret_on.set(true);
-        input.with_editor(|e| e.set_focus(focused_window));
-        process(surface, &view, &input);
-        view.changed();
+        let owner = crate::app_window::window_of(surface, &view);
+        let active = window_active_for(surface, owner);
+        if owner == window || focused_window {
+            input.active.set(active);
+            input.dragging.set(false);
+            input.select_on_up.set(false);
+            input.caret_on.set(true);
+            input.with_editor(|e| e.set_focus(active));
+            process(surface, &view, &input);
+            view.changed();
+        }
     }
     if focused_window {
         update_ime(surface);
@@ -3870,7 +4036,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if !event.down {
         return false;
     }
-    let Some(view) = focused(surface) else {
+    let Some(view) = focused_in(surface, surface.input_root().id()) else {
         return false;
     };
     let Some(input) = input_of(&view) else {
@@ -4063,7 +4229,8 @@ pub(crate) fn paste_focused(
     surface: &Surface,
     content: nsh_core::PasteEvent,
 ) -> Result<(), String> {
-    let view = focused(surface).ok_or("no focused input to paste into")?;
+    let view =
+        focused_in(surface, surface.input_root().id()).ok_or("no focused input to paste into")?;
     let input = input_of(&view).ok_or("the focused view is no input")?;
     if !input.config.borrow().editable {
         return Err("the focused input is read-only".into());
@@ -4105,10 +4272,18 @@ mod blink {
         FOCUS.with(|f| {
             f.borrow()
                 .iter()
-                .filter(|(key, f)| {
-                    !f.inactive && Surface::by_key(**key).is_some_and(|s| s.composing())
+                .filter_map(|(key, focus)| {
+                    let view = focus.view.clone()?;
+                    let surface = Surface::by_key(*key)?;
+                    if !surface.composing() {
+                        return None;
+                    }
+                    let window = crate::app_window::window_of(&surface, &view);
+                    let active = focus
+                        .active_window
+                        .is_none_or(|active| active == Some(window));
+                    active.then_some(view)
                 })
-                .filter_map(|(_, f)| f.view.clone())
                 .collect()
         })
     }
@@ -4678,13 +4853,18 @@ mod tests {
     #[test]
     fn stop_and_destroy_forget_the_focus() {
         let surface = Surface::new(Default::default());
-        FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().inactive = true);
+        FOCUS.with(|f| {
+            f.borrow_mut()
+                .entry(surface.key())
+                .or_default()
+                .active_window = Some(None);
+        });
         stopped(&surface);
         // Stopping keeps whether the window is active (the app may restart).
-        assert!(!window_active(&surface));
+        assert!(!window_active_for(&surface, nsh_core::ROOT_ID));
         destroyed(&surface);
         assert!(FOCUS.with(|f| !f.borrow().contains_key(&surface.key())));
-        assert!(window_active(&surface));
+        assert!(window_active_for(&surface, nsh_core::ROOT_ID));
     }
 
     /// The rich editor's sink: a multiline input a point wide. However

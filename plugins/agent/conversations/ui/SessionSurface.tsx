@@ -33,6 +33,7 @@ import {
   untracked,
   computed,
   effect,
+  host as nativeShell,
   inputAction,
   signal,
   Scroll,
@@ -76,7 +77,10 @@ import {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { StageFloatingComposer } from '../../../../products/maka/workbench/app/StageFloatingComposer';
 import { ComposerUsageLimits } from '../../../../products/maka/workbench/app/ComposerUsageLimits';
-import type { WorkspacePullRequestTarget } from '../../../../packages/plugin-sdk/src/workspace-view.js';
+import type {
+  SelectionAskMode,
+  WorkspacePullRequestTarget,
+} from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import {
   backendName,
   nativeModelSelection,
@@ -96,6 +100,7 @@ import type {
   AgentMarkReadResult,
   AgentSession,
   AgentWorkspaceAccess,
+  HostCapabilities,
   SettingsAssistantPreferences,
   SettingsPreferencesUpdated,
   ModelSelection,
@@ -154,6 +159,12 @@ import {
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
+import {
+  clipAccessByRole,
+  draftCreation,
+  draftHostPermissions,
+  draftPermissionChange,
+} from './draftPermissions';
 import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
 import {
   RecallSearch,
@@ -318,6 +329,10 @@ type OverlayTarget = {
     }
 );
 type Overlay = OverlayTarget & { instance: number };
+type WorkspaceChange = Pick<
+  Extract<Overlay, { kind: 'change-workspace' }>,
+  'sessionId' | 'revision'
+>;
 function unavailableSession(reason: unknown): boolean {
   return (
     reason === 'agent_session_unavailable' ||
@@ -356,15 +371,6 @@ function isExternalBackend(backend: ModelBackend | null | undefined): boolean {
   );
 }
 
-function clipAccessByRole(
-  access: AgentWorkspaceAccess | null,
-  role: RoleSummary | null,
-): AgentWorkspaceAccess | null {
-  if (!role || role.permissions === 'inherit') return access;
-  if (role.permissions === 'read_only') return 'read_only';
-  return access === 'danger_full_access' ? 'workspace_write' : access;
-}
-
 type PendingDraft = {
   workspace: BrowserWorkspace;
   workspaceLabel: string;
@@ -375,6 +381,7 @@ type PendingDraft = {
   rememberedModel: boolean;
   access: AgentWorkspaceAccess | null;
   requests: boolean | null;
+  hostCapabilities: HostCapabilities;
   modelChosen: boolean;
   files: PendingFile[];
   target: { kind: 'creating'; operationId: string } | { kind: 'session'; sessionId: string } | null;
@@ -395,6 +402,7 @@ export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
+  selectionAskMode?(id: string): SelectionAskMode;
   command(id: string): void;
   prompt?(
     sessionId: string,
@@ -669,6 +677,14 @@ export function createConversationUi(
   const pendingRole = computed(() => pending()?.role ?? null);
   const pendingRequests = computed(() => pending()?.requests ?? null);
   const pendingBackend = computed(() => pending()?.backend ?? null);
+  const pendingHostCapabilities = computed(() => pending()?.hostCapabilities);
+  const draftHost = computed(() =>
+    draftHostPermissions(
+      isExternalBackend(pendingBackend()) ? 'danger_full_access' : draftAccess(),
+      pendingRole(),
+      isExternalBackend(pendingBackend()) ? {} : (pendingHostCapabilities() ?? {}),
+    ),
+  );
   const pendingBackendLabel = computed(() => pending()?.backendLabel ?? null);
   const pendingModelChosen = computed(() => pending()?.modelChosen ?? false);
   const pendingModelDetails = signal<ModelDetails>({
@@ -774,6 +790,7 @@ export function createConversationUi(
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
   let editor: ComposerFocusHandle | undefined;
+  let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
     return owner && owner.sessionId === selected()
@@ -1023,7 +1040,6 @@ export function createConversationUi(
     setCompactionPrompt: 'Save compaction instructions',
     setSystemPrompt: 'Save session prompt',
     stop: 'Stop response',
-    stopComputerApp: 'Stop computer access',
     trustProjectMcp: 'Update project MCP access',
     declineProjectMcp: 'Update project MCP access',
   };
@@ -1072,7 +1088,7 @@ export function createConversationUi(
   const isRevisionControlActive = (sessionId: string): boolean =>
     activeControls().has(`revision:${sessionId}`);
   const control: Control = async (method, input) => {
-    const urgent = method === 'stop' || method === 'stopComputerApp';
+    const urgent = method === 'stop';
     if (!urgent && !controlsKnown()) throw new ActionPending();
     const originals: any[] = urgent ? await host.pendingControls() : controls();
     const unresolved = originals.find(
@@ -1084,7 +1100,6 @@ export function createConversationUi(
         (method !== 'continueRun' ||
           (original.correlation.sourceRunId === input.sourceRunId &&
             original.correlation.sourceHighWater === input.sourceHighWater)) &&
-        (method !== 'stopComputerApp' || original.correlation.operationId === input.operationId) &&
         (method !== 'respond' || original.correlation.requestId === input.requestId),
     );
     const key = controlKey(method, input);
@@ -1159,6 +1174,32 @@ export function createConversationUi(
     if (current.focusOnClose === 'composer') owner.focus();
     return true;
   };
+  const browseSessions = async (sessionId: string | null) => {
+    const stage = workspace();
+    const owner = stage?.stageSessionId?.();
+    const previous = overlay();
+    if (owner && stage?.shown() && stage.confirmLeaveSession) {
+      const current = () =>
+        alive &&
+        !reloading() &&
+        selected() === sessionId &&
+        workspace() === stage &&
+        stage.stageSessionId?.() === owner &&
+        overlay() === previous &&
+        !!shell()?.visible();
+      if (!(await stage.confirmLeaveSession(owner, current)) || !current()) return;
+    }
+    resources.hide();
+    status.set('');
+    browserFocus.set(true);
+    if (previous?.kind === 'sessions') return;
+    if (shell()?.sidebarDocked() || isCompactViewport()) {
+      overlay.set(null);
+      sidebarExpanded.set(true);
+      return;
+    }
+    overlay.set({ kind: 'sessions', sessionId, instance: ++overlayInstance });
+  };
   const open = (request: OverlayTarget) => {
     const { sessionId } = request;
     if (!alive || selected() !== sessionId) return;
@@ -1172,22 +1213,9 @@ export function createConversationUi(
       return;
     }
     if (!(shell()?.visible() ?? false) && !shell()?.dismissRoute()) return;
-    if (target.kind === 'sessions') {
-      resources.hide();
-      status.set('');
-      if (overlay()?.kind === 'sessions') {
-        browserFocus.set(true);
-        return;
-      }
-      if (shell()?.sidebarDocked() || isCompactViewport()) {
-        overlay.set(null);
-        sidebarExpanded.set(true);
-        browserFocus.set(true);
-        return;
-      }
-    }
+    if (target.kind === 'sessions') return void browseSessions(sessionId).catch(report);
     status.set('');
-    browserFocus.set(target.kind === 'sessions');
+    browserFocus.set(false);
     overlay.set({ ...target, instance: ++overlayInstance });
   };
   const toggleModels = ({
@@ -1317,6 +1345,8 @@ export function createConversationUi(
           pendingRole() !== null ||
           pendingAccess() !== null ||
           pendingRequests() !== null ||
+          pendingHostCapabilities()?.desktop === false ||
+          pendingHostCapabilities()?.browser === false ||
           pendingModelChosen())
       ) {
         overlay.set(null);
@@ -1333,6 +1363,7 @@ export function createConversationUi(
         rememberedModel: false,
         access: null,
         requests: null,
+        hostCapabilities: {},
         modelChosen: false,
         files: [],
         target: null,
@@ -1414,17 +1445,17 @@ export function createConversationUi(
     try {
       const { session } = await owner.refresh();
       if (handle() === owner && !session.archived)
-        open({ kind: 'change-workspace', sessionId: owner.sessionId, revision: session.revision });
+        await openWorkspacePicker(owner.sessionId, {
+          sessionId: owner.sessionId,
+          revision: session.revision,
+        });
     } catch (reason) {
       report(reason);
     }
   };
   const busyWorkspaceMessage =
     'Stop the current run and clear any queued messages before changing workspaces.';
-  const changeSessionWorkspace = async (
-    target: Extract<Overlay, { kind: 'change-workspace' }>,
-    path: string,
-  ) => {
+  const changeSessionWorkspace = async (target: WorkspaceChange, path: string) => {
     const owner = handle();
     if (!alive || !owner || owner.sessionId !== target.sessionId || selected() !== target.sessionId)
       return;
@@ -1468,6 +1499,45 @@ export function createConversationUi(
       }
     }
   };
+  const pickingWorkspaceFolder = signal(false);
+  let projectActionBusy = () => false;
+  const openWorkspacePicker = async (sessionId: string | null, change?: WorkspaceChange) => {
+    if (!alive || selected() !== sessionId || pickingWorkspaceFolder() || projectActionBusy())
+      return;
+    if (!ownTitleBar || host.localFolderPicker === false) {
+      open(change ? { kind: 'change-workspace', ...change } : { kind: 'workspaces', sessionId });
+      return;
+    }
+    if (shell()?.connectionLost() || recovering()) return;
+    if (!(shell()?.visible() ?? false) && !shell()?.dismissRoute()) return;
+    status.set('');
+    browserFocus.set(false);
+    pickingWorkspaceFolder.set(true);
+    try {
+      const folderParams = host.wslDistro ? { wslDistro: host.wslDistro } : {};
+      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
+        timeout: 0,
+      });
+      if (!path || !alive || selected() !== sessionId) return;
+      if (change) {
+        await changeSessionWorkspace(change, path);
+        return;
+      }
+      if (!(await confirmAutomationsLeave()) || !alive || selected() !== sessionId) return;
+      closeAutomations();
+      await create({ kind: 'directory', path }, sessionId, path);
+    } catch (reason) {
+      if (alive)
+        error.set(
+          errorText(
+            reason,
+            'This folder is unavailable or cannot be opened. Choose another location or retry.',
+          ),
+        );
+    } finally {
+      if (alive) pickingWorkspaceFolder.set(false);
+    }
+  };
   const newConversation = (sessionId: string | null) => {
     if (!alive || selected() !== sessionId) return;
     withAutomationsLeave(() => {
@@ -1475,7 +1545,7 @@ export function createConversationUi(
       closeAutomations();
       if (sessionId) void create({ kind: 'session', sessionId }, sessionId);
       else if (pendingWorkspace()) focusComposer();
-      else open({ kind: 'workspaces', sessionId });
+      else void openWorkspacePicker(sessionId);
     });
   };
   const removeSelected = async (sessionId: string) => {
@@ -1609,7 +1679,13 @@ export function createConversationUi(
       modelDetails: pendingModelDetails,
       permissions: {
         id: `pending/${generation}`,
-        access: draftAccess,
+        access: () => clipAccessByRole(draftAccess(), pendingRole()),
+        host: draftHost,
+        selectHost: (name: keyof HostCapabilities, value: boolean) => {
+          if (!owns() || pendingSending() || draftHost().hostCapabilityCeiling?.[name] === false)
+            return;
+          updatePending({ hostCapabilities: { ...draftHost().hostCapabilities, [name]: value } });
+        },
         requestPermissions: pendingRequests,
         pending: pendingSending,
         selectAccess: (access: AgentWorkspaceAccess) => {
@@ -1619,7 +1695,10 @@ export function createConversationUi(
               currentRole !== null &&
               currentRole.permissions !== 'inherit' &&
               currentRole.permissions !== access;
-            updatePending({ access, ...(roleDeviated ? { role: null } : {}) });
+            updatePending({
+              access,
+              ...(roleDeviated ? { role: null } : {}),
+            });
             rememberDefaultAccess(access);
           }
         },
@@ -1662,6 +1741,7 @@ export function createConversationUi(
         const files = staged.map((item) => item.file);
         const access = clipAccessByRole(draftAccess(), role);
         const requests = pendingRequests();
+        const { hostCapabilities } = draftHost();
         if (
           !owns() ||
           !workspace ||
@@ -1733,19 +1813,10 @@ export function createConversationUi(
             }
             const reusingSession = id !== null;
             if (!id) {
-              const createWorkspace =
-                role?.workspace === 'worktree' &&
-                (workspace.kind === 'directory' || workspace.kind === 'project')
-                  ? ({ kind: 'isolated_git', path: workspace.path } as const)
-                  : workspace;
-              const result = await control('create', {
-                title: tr('New conversation'),
-                automaticTitle: true,
-                labels: [],
-                workspace: createWorkspace,
-                backend,
-                ...(role ? { role: role.slug, roleLocation: role.location } : {}),
-              });
+              const result = await control(
+                'create',
+                draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
+              );
               if (result.kind !== 'created')
                 throw new UiError('Conversation creation rejected: {reason}', {
                   reason: result.reason ?? result.kind,
@@ -1767,21 +1838,14 @@ export function createConversationUi(
                 sessionId: id,
               });
               const session = observed.session;
-              const settings = {
-                access: effectiveAccess ?? session.permissions.access,
-                requestPermissions: requests ?? session.permissions.requestPermissions,
-              };
-              const permissionsChanged =
-                settings.access !== session.permissions.access ||
-                settings.requestPermissions !== session.permissions.requestPermissions;
-              if (permissionsChanged) {
-                const changed = await control('metadata', {
-                  sessionId: id,
-                  expectedRevision: session.revision,
-                  title: session.title,
-                  labels: session.labels,
-                  permissions: { settings, revokeGrants: false },
-                });
+              const change = draftPermissionChange(
+                session,
+                effectiveAccess,
+                requests,
+                hostCapabilities,
+              );
+              if (change) {
+                const changed = await control('metadata', change);
                 if (changed.kind !== 'committed')
                   throw new UiError('Sandbox settings rejected: {reason}', {
                     reason: changed.reason ?? changed.kind,
@@ -1831,6 +1895,14 @@ export function createConversationUi(
   cleanup(() => {
     prefills.clear();
   });
+  const confirmRemoval = async (id: string, origin: string | null) => {
+    const stage = workspace();
+    const current = () =>
+      alive && !reloading() && !switching() && selected() === origin && workspace() === stage;
+    if (!current()) return false;
+    if (stage?.confirmLeaveSession && !(await stage.confirmLeaveSession(id, current))) return false;
+    return current();
+  };
   const changeBrowsedSession = async (
     action: SessionAction,
     origin: string | null,
@@ -1850,6 +1922,7 @@ export function createConversationUi(
         throw new UiError(
           'The draft is not ready to save. Return to the conversation before deleting it.',
         );
+      if (!(await confirmRemoval(action.session.id, origin))) return false;
     }
     if (!alive) throw new UiError('This conversation action is no longer current.');
     const source = { sessionId: selected(), instance: overlay()?.instance ?? null };
@@ -2339,7 +2412,7 @@ export function createConversationUi(
     await browsing.refresh();
   };
   const commandWorkspace = (context: ActionContext) => {
-    if (closeCommand(context)) open({ kind: 'workspaces', sessionId: context.sessionId });
+    if (closeCommand(context)) void openWorkspacePicker(context.sessionId);
   };
   const commandModels = (context: ActionContext) => {
     if (!closeCommand(context)) return;
@@ -2436,6 +2509,7 @@ export function createConversationUi(
       const files = pendingFiles().map((item) => item.file);
       const access = clipAccessByRole(draftAccess(), role);
       const requests = pendingRequests();
+      const { hostCapabilities } = draftHost();
       const owns = () =>
         alive &&
         selected() === null &&
@@ -2469,19 +2543,10 @@ export function createConversationUi(
         let id = pendingCreated();
         const reusingSession = id !== null;
         if (!id) {
-          const createWorkspace =
-            role?.workspace === 'worktree' &&
-            (workspace.kind === 'directory' || workspace.kind === 'project')
-              ? ({ kind: 'isolated_git', path: workspace.path } as const)
-              : workspace;
-          const result = await control('create', {
-            title: tr('New conversation'),
-            automaticTitle: true,
-            labels: [],
-            workspace: createWorkspace,
-            backend,
-            ...(role ? { role: role.slug, roleLocation: role.location } : {}),
-          });
+          const result = await control(
+            'create',
+            draftCreation(tr('New conversation'), workspace, role, backend, hostCapabilities),
+          );
           if (result.kind !== 'created')
             throw new Error(`Goal conversation creation rejected: ${result.reason ?? result.kind}`);
           if (role) rememberUsedRole(role.slug, host.rootId);
@@ -2490,21 +2555,9 @@ export function createConversationUi(
         requireOwner();
         const effectiveAccess = isExternalBackend(backend) ? null : access;
         const session = (await host.query('agent', 'observe', { sessionId: id })).session;
-        const settings = {
-          access: effectiveAccess ?? session.permissions.access,
-          requestPermissions: requests ?? session.permissions.requestPermissions,
-        };
-        if (
-          settings.access !== session.permissions.access ||
-          settings.requestPermissions !== session.permissions.requestPermissions
-        ) {
-          const changed = await control('metadata', {
-            sessionId: id,
-            expectedRevision: session.revision,
-            title: session.title,
-            labels: session.labels,
-            permissions: { settings, revokeGrants: false },
-          });
+        const change = draftPermissionChange(session, effectiveAccess, requests, hostCapabilities);
+        if (change) {
+          const changed = await control('metadata', change);
           if (changed.kind !== 'committed')
             throw new Error(`Goal conversation permission update rejected: ${changed.kind}`);
         }
@@ -2745,7 +2798,6 @@ export function createConversationUi(
       });
     }
   }
-  let projectActionBusy = () => false;
   const recoverControls = async () => {
     if (recovering() || projectActionBusy()) return;
     recovering.set(true);
@@ -3172,7 +3224,8 @@ export function createConversationUi(
     host,
     useNativeFolderPicker: () => ownTitleBar,
     alive: () => alive,
-    blocked: () => connectionLost() || recovering() || removingProject(),
+    blocked: () =>
+      connectionLost() || recovering() || removingProject() || pickingWorkspaceFolder(),
     refresh: () => browsing.refresh(),
     expandProject: expandProjectGroup,
     openPicker: () =>
@@ -3552,6 +3605,7 @@ export function createConversationUi(
     const id = selected();
     if (id === null) return;
     const observed = await host.query('agent', 'observe', { sessionId: id });
+    if (!(await confirmRemoval(id, id))) return;
     const removed = await control('changeSession', {
       sessionId: id,
       expectedRevision: observed.session.revision,
@@ -3575,6 +3629,7 @@ export function createConversationUi(
     botSessionId: () => botSession() ?? null,
     botHead: notificationBotHead,
   };
+  let leaveGeneration = 0;
   const sessionHandle: ConversationSessionHandle = {
     title: () =>
       automationsOpen()
@@ -3625,6 +3680,10 @@ export function createConversationUi(
     floatingComposer: () =>
       selected() === null ? null : (
         <StageFloatingComposer
+          hidden={workspace()?.editingSelection?.()}
+          attachFocus={(focus) => {
+            focusStageDraft = focus;
+          }}
           title={() => handle()?.title() ?? tr('New conversation')}
           session={composerSession}
           stop={() => stopAction()()}
@@ -3710,7 +3769,9 @@ export function createConversationUi(
       if (automationsView() !== null) automationsView.set(null);
     },
     automationsOpen,
-    async leave() {
+    async leave(current = () => true) {
+      if (!current()) return false;
+      const generation = ++leaveGeneration;
       if (
         (pendingSending() && pendingHandoff() === null) ||
         pendingCreateUncertain() ||
@@ -3721,6 +3782,16 @@ export function createConversationUi(
       const origin = selected();
       const originalOverlay = overlay();
       const visible = shell()?.visible();
+      const stage = workspace();
+      const canLeave = () =>
+        alive &&
+        generation === leaveGeneration &&
+        current() &&
+        handle() === owner &&
+        selected() === origin &&
+        overlay() === originalOverlay &&
+        workspace() === stage &&
+        shell()?.visible() === visible;
       let shouldCloseAutomations = false;
       if (automationsOpen() && automationsLeaveGuard) {
         if (!(await confirmAutomationsLeave())) return false;
@@ -3730,14 +3801,16 @@ export function createConversationUi(
         await owner.captureScrollPosition();
         if (!(await owner.flushDraft())) return false;
       }
-      const ok =
-        alive &&
-        handle() === owner &&
-        selected() === origin &&
-        overlay() === originalOverlay &&
-        shell()?.visible() === visible;
-      if (ok && shouldCloseAutomations) closeAutomations();
-      return ok;
+      if (!canLeave()) return false;
+      if (
+        origin &&
+        stage?.confirmLeaveSession &&
+        !(await stage.confirmLeaveSession(origin, canLeave))
+      )
+        return false;
+      if (!canLeave()) return false;
+      if (shouldCloseAutomations) closeAutomations();
+      return true;
     },
   };
   const computerSource = computed<ComputerFrameSource | null>(() => {
@@ -3778,6 +3851,10 @@ export function createConversationUi(
     visible: computerVisible,
     report: (reason) => console.warn('Computer Stage:', reason),
   });
+  const selectionAskMode = (): SelectionAskMode => {
+    const owner = handle();
+    return owner && owner.sessionId === selected() ? owner.selectionAskMode() : 'unavailable';
+  };
   const deliverPrompt = (input: {
     text?: string;
     quotes?: QuoteRef[];
@@ -3807,7 +3884,8 @@ export function createConversationUi(
           prev.length === 0 || prev.endsWith('\n\n') ? '' : prev.endsWith('\n') ? '\n' : '\n\n';
         owner.changeDraft(prev + sep + text);
       }
-      owner.focus();
+      if (resources.fullscreen() && focusStageDraft) focusStageDraft();
+      else owner.focus();
       return true;
     }
     if (!owner.connected()) return false;
@@ -3817,6 +3895,9 @@ export function createConversationUi(
   };
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
+    confirmLeaveSession: (id: string, current?: () => boolean) =>
+      workspace()?.confirmLeaveSession?.(id, current) ?? Promise.resolve(true),
+    selectionConversation: () => workspace()?.selectionConversation?.() ?? null,
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,
     async leaveAutomations(beforeConfirm?: () => void) {
@@ -3845,6 +3926,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
     command: invokeOwn,
@@ -3879,6 +3961,7 @@ export function createConversationUi(
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
           },
+          selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
           get docked() {
@@ -4658,7 +4741,9 @@ export function createConversationUi(
                         disabled={() => pendingSending() || pendingFileBusy()}
                         select={(role) => {
                           if (pendingSending()) return;
-                          const patch: Partial<Omit<PendingDraft, 'revision'>> = { role };
+                          const patch: Partial<Omit<PendingDraft, 'revision'>> = {
+                            role,
+                          };
                           if (role.backendDisplay?.backend) {
                             patch.backend = role.backendDisplay.backend;
                             patch.backendLabel = role.backendDisplay.label;
@@ -4805,7 +4890,9 @@ export function createConversationUi(
                         recent={recentWorkspaces}
                         open={recentOpen}
                         changed={(open) => recentOpen.set(open)}
-                        disabled={() => pendingSending() || pendingFileBusy()}
+                        disabled={() =>
+                          pendingSending() || pendingFileBusy() || pickingWorkspaceFolder()
+                        }
                         choose={(item) => {
                           recentOpen.set(false);
                           void create(
@@ -5359,7 +5446,6 @@ function projectComposerSession(
     editSend: owner.editSend,
     checkSend: owner.checkSend,
     dismissSend: owner.dismissSend,
-    computerAccess: owner.computerAccess,
     completion: projectComposerCompletion(
       host,
       { kind: 'session', sessionId: owner.sessionId },

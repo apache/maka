@@ -17,10 +17,8 @@ use dispatch2::{
 };
 use nsh_core::JsonValue;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::{Retained, Weak},
-    runtime::ProtocolObject,
-    sel,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+    runtime::ProtocolObject, sel,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -38,17 +36,10 @@ use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
 /// What the delegate and the bar share: the items to show and which is
 /// selected, for the bar to lay them out again when it gets its width.
 struct BarIvars {
-    items: Rc<RefCell<Vec<Retained<UITabBarItem>>>>,
+    items: Rc<TabItems>,
     selected: Cell<usize>,
     /// `labelVisibility` is `"hidden"`.
     labels_hidden: Cell<bool>,
-    /// Identifies the list an outstanding icon batch belongs to.
-    icon_generation: Cell<u64>,
-    /// The drawn SVG icons of the current tabs, selected ones included, by
-    /// markup and display scale (`None`: it could not be drawn): a new list
-    /// reuses them at once, so a change of a badge or a title does not blank
-    /// them while they are drawn again.
-    svg_icons: RefCell<SvgIcons>,
     /// The size the items were last laid out at: an element is made before
     /// the layout that sizes it, so the first `setItems:` lands at width 0
     /// and draws nothing until the bar is laid out again; and a bar left
@@ -77,7 +68,7 @@ define_class!(
         /// layout that gave it one).
         #[unsafe(method(nshShowItems))]
         fn nsh_show_items(&self) {
-            show(self, &self.ivars().items.borrow(), self.ivars().selected.get());
+            show(self, &self.ivars().items.values.borrow(), self.ivars().selected.get());
         }
 
         /// `hidesBottomBarWhenPushed` (called by the navigation stack inside
@@ -100,7 +91,7 @@ define_class!(
         fn did_move_to_window(&self) {
             // SAFETY: forwarding UIView's callback to its superclass on the main thread.
             let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
-            show(self, &self.ivars().items.borrow(), self.ivars().selected.get());
+            show(self, &self.ivars().items.values.borrow(), self.ivars().selected.get());
         }
 
         #[unsafe(method(layoutSubviews))]
@@ -242,15 +233,13 @@ impl NshTabBar {
 
     fn new(
         mtm: MainThreadMarker,
-        items: Rc<RefCell<Vec<Retained<UITabBarItem>>>>,
+        items: Rc<TabItems>,
         context: ComponentContext,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(BarIvars {
             items,
             selected: Cell::new(0),
             labels_hidden: Cell::new(false),
-            icon_generation: Cell::new(0),
-            svg_icons: RefCell::default(),
             laid_out: Cell::new((0.0, 0.0)),
             height: Cell::new(0.0),
             visibility: Default::default(),
@@ -512,7 +501,7 @@ fn set_dot_badge(item: &UITabBarItem) {
 /// The tab bar of one `TabBar` element.
 pub(crate) struct SystemTabBar {
     bar: Retained<NshTabBar>,
-    items: Rc<RefCell<Vec<Retained<UITabBarItem>>>>,
+    items: Rc<TabItems>,
     /// The current tabs' titles, in order: the items' titles, or with the
     /// labels hidden their VoiceOver labels.
     titles: Vec<String>,
@@ -533,18 +522,37 @@ fn set_title(item: &UITabBarItem, title: &str, hidden: bool, mtm: MainThreadMark
     }
 }
 
-impl SystemTabBar {
-    /// Makes the items from the tabs the app gave and shows them, with the
-    /// current selection.
-    fn rebuild(&mut self, tabs: Vec<Tab>) {
-        let ivars = self.bar.ivars();
-        let generation = ivars.icon_generation.get().wrapping_add(1);
-        ivars.icon_generation.set(generation);
-        let scale = self.display_scale();
-        let mut cached = ivars.svg_icons.take();
+#[derive(Default)]
+pub(crate) struct TabItems {
+    pub(crate) values: RefCell<Vec<Retained<UITabBarItem>>>,
+    /// Identifies the list an outstanding icon batch belongs to.
+    icon_generation: Cell<u64>,
+    /// The drawn SVG icons of the current tabs, selected ones included, by
+    /// markup and display scale (`None`: it could not be drawn): a new list
+    /// reuses them at once, so a change of a badge or a title does not blank
+    /// them while they are drawn again.
+    svg_icons: RefCell<SvgIcons>,
+}
+
+impl TabItems {
+    pub(crate) fn rebuild(
+        self: &Rc<Self>,
+        bar: &UITabBar,
+        value: Option<&JsonValue>,
+        hidden: bool,
+    ) -> Vec<String> {
+        let tabs = value
+            .and_then(JsonValue::as_array)
+            .map(|items| parse_items(items))
+            .unwrap_or_default();
+        let mtm = bar.mtm();
+        let generation = self.icon_generation.get().wrapping_add(1);
+        self.icon_generation.set(generation);
+        let scale = Self::display_scale(bar);
+        let cached = self.svg_icons.take();
         let mut drawn = HashMap::new();
         let mut pending = Vec::new();
-        self.titles = tabs.iter().map(|tab| tab.title.clone()).collect();
+        let mut titles = Vec::with_capacity(tabs.len());
         let items: Vec<_> = tabs
             .into_iter()
             .enumerate()
@@ -578,12 +586,13 @@ impl SystemTabBar {
                     &mut pending,
                 );
                 let item = UITabBarItem::initWithTitle_image_tag(
-                    UITabBarItem::alloc(self.mtm),
+                    UITabBarItem::alloc(mtm),
                     None,
                     image.as_deref(),
                     index as isize,
                 );
-                set_title(&item, &title, ivars.labels_hidden.get(), self.mtm);
+                set_title(&item, &title, hidden, mtm);
+                titles.push(title);
                 // Drawn as a template, tinted as `image` is.
                 if let Some(selected_image) = selected_image {
                     item.setSelectedImage(Some(&selected_image));
@@ -598,18 +607,13 @@ impl SystemTabBar {
                 item
             })
             .collect();
-        // Only the current tabs' icons are kept.
-        cached.clear();
-        ivars.svg_icons.replace(drawn);
-        *self.items.borrow_mut() = items;
-        let items = self.items.borrow();
-        show(&self.bar, &items, ivars.selected.get());
-        drop(items);
+        self.svg_icons.replace(drawn);
+        *self.values.borrow_mut() = items;
         if pending.is_empty() {
-            return;
+            return titles;
         }
 
-        let bar = MainThreadBound::new(Weak::new(&*self.bar), self.mtm);
+        let weak = MainThreadBound::new(Rc::downgrade(self), mtm);
         DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
             DispatchQueueGlobalPriority::Default,
         ))
@@ -623,15 +627,14 @@ impl SystemTabBar {
                 .collect();
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("the main queue");
-                let Some(bar) = bar.into_inner(mtm).load() else {
+                let Some(current) = weak.into_inner(mtm).upgrade() else {
                     return;
                 };
-                let ivars = bar.ivars();
-                if ivars.icon_generation.get() != generation {
+                if current.icon_generation.get() != generation {
                     return;
                 }
-                let items = ivars.items.borrow();
-                let mut cache = ivars.svg_icons.borrow_mut();
+                let items = current.values.borrow();
+                let mut cache = current.svg_icons.borrow_mut();
                 for (index, slot, svg, image) in images {
                     if let Some(image) = image.as_deref() {
                         match slot {
@@ -643,22 +646,33 @@ impl SystemTabBar {
                 }
             });
         });
+        titles
     }
 
     /// The bar's display scale, the screen's before the bar has inherited
     /// its window's traits.
-    fn display_scale(&self) -> f64 {
+    fn display_scale(bar: &UITabBar) -> f64 {
+        let mtm = bar.mtm();
         // SAFETY: reading the bar's traits on the main thread.
-        let scale = unsafe { self.bar.traitCollection().displayScale() };
+        let scale = unsafe { bar.traitCollection().displayScale() };
         if scale > 0.0 {
             return scale;
         }
         #[allow(deprecated)]
-        self.bar.window().map_or_else(
-            || UIScreen::mainScreen(self.mtm).scale(),
+        bar.window().map_or_else(
+            || UIScreen::mainScreen(mtm).scale(),
             |window| window.screen().scale(),
         )
     }
+}
+
+pub(crate) fn set_tint(bar: &UITabBar, value: Option<&JsonValue>) {
+    let tint = parse_tint(value).map(|c| {
+        let (r, g, b, a) = c.to_f64();
+        UIColor::colorWithRed_green_blue_alpha(r, g, b, a)
+    });
+    // SAFETY: a plain setter on the main thread; None restores the inherited tint.
+    unsafe { bar.setTintColor(tint.as_deref()) };
 }
 
 impl NativeComponent for SystemTabBar {
@@ -670,8 +684,11 @@ impl NativeComponent for SystemTabBar {
         // `TabBar`'s own props arrive as `$items` and `$selectedIndex`.
         match (name.strip_prefix('$').unwrap_or(name), value) {
             ("items", value) => {
-                let items = value.and_then(JsonValue::as_array);
-                self.rebuild(items.map(|items| parse_items(items)).unwrap_or_default());
+                let ivars = self.bar.ivars();
+                self.titles = self
+                    .items
+                    .rebuild(&self.bar, value, ivars.labels_hidden.get());
+                show(&self.bar, &self.items.values.borrow(), ivars.selected.get());
             }
             ("labelVisibility", value) => {
                 // Removed (or a name this backend does not know): visible,
@@ -682,7 +699,7 @@ impl NativeComponent for SystemTabBar {
                 }
                 // The items stay: only their titles change, as with a
                 // selection.
-                let items = self.items.borrow();
+                let items = self.items.values.borrow();
                 for (item, title) in items.iter().zip(&self.titles) {
                     set_title(item, title, hidden, self.mtm);
                 }
@@ -699,21 +716,12 @@ impl NativeComponent for SystemTabBar {
                 // Removed (or not a whole number): the first tab, the default.
                 let selected = value.and_then(JsonValue::as_u64).unwrap_or(0) as usize;
                 self.bar.ivars().selected.set(selected);
-                let items = self.items.borrow();
+                let items = self.items.values.borrow();
                 // Only the selection: the items and their layout stay.
                 self.bar
                     .setSelectedItem(items.get(selected).map(|item| &**item));
             }
-            ("tint", value) => {
-                // The bar draws its selected item in its `tintColor`.
-                let tint = parse_tint(value).map(|c| {
-                    let (r, g, b, a) = c.to_f64();
-                    UIColor::colorWithRed_green_blue_alpha(r, g, b, a)
-                });
-                // SAFETY: a plain setter on the main thread; `None` restores
-                // the inherited tint.
-                unsafe { self.bar.setTintColor(tint.as_deref()) };
-            }
+            ("tint", value) => set_tint(&self.bar, value),
             _ => {}
         }
     }
@@ -724,9 +732,9 @@ impl NativeComponent for SystemTabBar {
 pub(crate) fn factory() -> ComponentFactory {
     Rc::new(|context: ComponentContext| {
         let mtm = MainThreadMarker::new().expect("the tab bar is made on the main thread");
-        let items = Rc::new(RefCell::new(Vec::new()));
+        let items = Rc::new(TabItems::default());
         let bar = NshTabBar::new(mtm, items.clone(), context.clone());
-        let delegate = TabDelegate::new(mtm, context.clone());
+        let delegate = TabDelegate::new(mtm, context);
         bar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         Box::new(SystemTabBar {
             bar,

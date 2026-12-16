@@ -18,18 +18,22 @@
 //!   system's drag rectangle, it becomes the system's move of the window;
 //!   released before that, it reaches the app as a click, so overlays see
 //!   a press outside them and close.
-//! - **Menus** are Win32 menus: the application menu is the menu bar
-//!   (`SetMenu`) of the surface's own window and of every normal window of
-//!   the app's own, each with a menu of its own, not shown while the
-//!   window's title bar is hidden or it is in full screen; the roles of an
-//!   item act on the window it was chosen in (its bar, its context menu, a
-//!   shortcut pressed in it). Bars and context menus (`TrackPopupMenuEx`)
-//!   are themed dark with the app (uxtheme's `SetPreferredAppMode` for the
-//!   menus, the `WM_UAHDRAWMENU*` messages for the bar, which has no dark
-//!   theme of its own). Their shortcuts are matched here before the keys
-//!   reach the app; the editing roles act on the focused text field by
-//!   sending it their keys. A popup for a selectable view's context-menu
-//!   request sends Copy and Select All to that view's selection instead.
+//! - **Menus**: the application menu is the Win32 menu bar (`SetMenu`) of the
+//!   surface's own window and of every normal window of the app's own, each
+//!   with a menu of its own, not shown while the window's title bar is hidden
+//!   or it is in full screen; the roles of an item act on the window it was
+//!   chosen in (its bar, its context menu, a shortcut pressed in it). In-app
+//!   context and edit menus are rendered by [`crate::popup_menu`] using
+//!   Direct2D/DirectWrite with rounded corners, compact rows, optional icons,
+//!   and scrollable overflow, falling back automatically to Win32
+//!   `TrackPopupMenuEx` (`HMENU`) for tray menus, when High Contrast or a
+//!   screen reader is active, or if Direct2D creation/painting fails. Native
+//!   bars and fallback menus are themed dark with the app (uxtheme's
+//!   `SetPreferredAppMode` for menus, `WM_UAHDRAWMENU*` for the bar). Their
+//!   shortcuts are matched here before the keys reach the app; the editing
+//!   roles act on the focused text field by sending it their keys. A popup for
+//!   a selectable view's context-menu request sends Copy and Select All to that
+//!   view's selection instead.
 //! - **Menu icons** are `hbmpItem` bitmaps: 32-bit premultiplied DIB sections
 //!   of `SM_CXSMICON` at the window's DPI, which Windows alpha blends, set
 //!   as each icon arrives from the image loader and kept with their menu
@@ -211,6 +215,9 @@ pub(crate) struct Chrome {
     bars: RefCell<Vec<Bar>>,
     /// The context menu to show once the batch is applied.
     popup: RefCell<Option<Popup>>,
+    /// Generation counter for queued popup requests so stale icon callbacks
+    /// and `ICON_WAIT` timers never post redundant `WM_NSH_MENU` wakeups.
+    popup_gen: Rc<Cell<u64>>,
     /// The last context-menu request, consumed by the app's next popup.
     pub(crate) context_area: RefCell<Option<NshView>>,
     /// The loads of its icons, which it opens once it has or after
@@ -292,7 +299,8 @@ pub(crate) fn choose_open_menu(surface: &Surface, path: &[String]) -> Result<(),
             MenuItem::Separator => {}
         }
     }
-    // SAFETY: ends the menu this thread tracks.
+    crate::popup_menu::cancel();
+    // SAFETY: ends any native Win32 menu this thread tracks.
     let _ = unsafe { EndMenu() };
     Ok(())
 }
@@ -303,7 +311,8 @@ pub(crate) fn close_open_menu(surface: &Surface) -> Result<(), String> {
     if surface.chrome.tracked_popup.borrow().is_none() {
         return Err("no context menu is open".into());
     }
-    // SAFETY: ends the menu this thread tracks.
+    crate::popup_menu::cancel();
+    // SAFETY: ends any native Win32 menu this thread tracks.
     let _ = unsafe { EndMenu() };
     Ok(())
 }
@@ -573,6 +582,43 @@ fn post_popup(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), crate::window::WM_NSH_MENU, WPARAM(0), LPARAM(0)) };
 }
 
+fn popup_icon_size(p: POINT, hwnd: HWND) -> (u32, f32) {
+    let (target_dpi, _) = crate::popup_menu::monitor_dpi_and_work(p, hwnd);
+    // SAFETY: plain DPI-aware system metric query.
+    let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, target_dpi) }.max(1) as u32;
+    (side, side as f32 / menu_icon::SIDE.0)
+}
+
+fn deliver_deferred_msg(deferred: crate::popup_menu::DeferredMsg) {
+    // SAFETY: delivering either an already-dequeued message in FIFO order or
+    // re-posting an outside right-button-down after this menu has settled.
+    unsafe {
+        match deferred {
+            crate::popup_menu::DeferredMsg::Dispatch(msg) => {
+                if msg.hwnd.is_invalid() || IsWindow(Some(msg.hwnd)).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            crate::popup_menu::DeferredMsg::Repost(msg) => {
+                if msg.hwnd.is_invalid() {
+                    let _ = PostThreadMessageW(
+                        windows::Win32::System::Threading::GetCurrentThreadId(),
+                        msg.message,
+                        msg.wParam,
+                        msg.lParam,
+                    );
+                } else if IsWindow(Some(msg.hwnd)).as_bool()
+                    && PostMessageW(Some(msg.hwnd), msg.message, msg.wParam, msg.lParam).is_err()
+                {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+}
+
 /// Shows `menu` from the message loop: `TrackPopupMenuEx` runs one of its
 /// own, which must not run while a batch is applied or an event handled.
 /// With icons not in memory, once they have loaded ([`ICON_WAIT`] at most):
@@ -580,27 +626,40 @@ fn post_popup(hwnd: HWND) {
 pub(crate) fn popup(surface: &Surface, hwnd: HWND, menu: Popup) {
     let mut sources = Vec::new();
     MenuItem::each_icon(&menu.items, &mut |icon| sources.push(icon.clone()));
+    let generation = surface.chrome.popup_gen.get().wrapping_add(1);
+    surface.chrome.popup_gen.set(generation);
+    let anchor = popup_screen_point(surface, hwnd, menu.at);
     *surface.chrome.popup.borrow_mut() = Some(menu);
     if sources.is_empty() {
         post_popup(hwnd);
         return;
     }
-    let (_, scale) = icon_size(hwnd);
+    let (_, scale) = popup_icon_size(anchor, hwnd);
     let waiting = Rc::new(Cell::new(sources.len()));
+    let posted = Rc::new(Cell::new(false));
+    let popup_gen = surface.chrome.popup_gen.clone();
     let loads = sources
         .iter()
         .filter_map(|source| {
             let waiting = waiting.clone();
+            let posted = posted.clone();
+            let popup_gen = popup_gen.clone();
             crate::image::load_menu_icon(surface, source, scale, move |_| {
                 waiting.set(waiting.get() - 1);
-                if waiting.get() == 0 {
+                if waiting.get() == 0 && popup_gen.get() == generation && !posted.replace(true) {
                     post_popup(hwnd);
                 }
             })
         })
         .collect();
     *surface.chrome.popup_icons.borrow_mut() = loads;
-    crate::image::after(ICON_WAIT, move || post_popup(hwnd));
+    if !posted.get() {
+        crate::image::after(ICON_WAIT, move || {
+            if popup_gen.get() == generation && !posted.replace(true) {
+                post_popup(hwnd);
+            }
+        });
+    }
 }
 
 /// The owner that showed the app's context menu went
@@ -611,12 +670,14 @@ pub(crate) fn close_app_popup(surface: &Surface) {
     let c = &surface.chrome;
     let waiting = c.popup.borrow().as_ref().is_some_and(|p| p.awaited);
     if waiting {
+        c.popup_gen.set(c.popup_gen.get().wrapping_add(1));
         let popup = c.popup.borrow_mut().take();
         let icons = std::mem::take(&mut *c.popup_icons.borrow_mut());
         drop(popup);
         drop(icons);
     } else if c.tracking_app_popup.get() {
         c.app_popup_ended.set(true);
+        crate::popup_menu::cancel();
         // SAFETY: ends the menu this thread tracks, the app's.
         let _ = unsafe { EndMenu() };
     }
@@ -677,6 +738,7 @@ pub(crate) fn close_edit_menu(surface: &Surface) {
         drop(popup);
         drop(icons);
     } else if c.tracking_edit_menu.get() {
+        crate::popup_menu::cancel();
         // SAFETY: ends the menu this thread tracks, the input's.
         let _ = unsafe { EndMenu() };
     }
@@ -2366,7 +2428,7 @@ fn item_text(action: &MenuAction, labels: &MenuLabels) -> Vec<u16> {
 /// showing them again are macOS's. Their items are left out, with a warning
 /// so the app knows why. `About` stays (the app hears it, and shows its own
 /// panel) and `Hide` minimizes the window.
-fn unsupported(role: Option<MenuRole>) -> bool {
+pub(crate) fn unsupported(role: Option<MenuRole>) -> bool {
     let skip = matches!(role, Some(MenuRole::HideOthers | MenuRole::ShowAll));
     // Once per role: menus are rebuilt and searched for shortcuts often.
     static WARNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2883,6 +2945,25 @@ fn popup_screen_point(surface: &Surface, hwnd: HWND, at: PopupAnchor) -> POINT {
 
 /// `WM_NSH_MENU`: shows the context menu asked for.
 pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
+    // Ignore stale `WM_NSH_MENU` wakeups (such as an `ICON_WAIT` timer firing
+    // after the popup was already taken) before touching any active menu.
+    let pending_awaited = match surface.chrome.popup.borrow().as_ref() {
+        Some(pending) => pending.awaited,
+        None => return,
+    };
+    // Avoid recursive re-entrancy while a custom popup menu is already open:
+    // cancel the active menu and re-post `WM_NSH_MENU` so the new menu opens
+    // after the old one finishes cleanup. When replacing an `awaited` app menu
+    // with a newer `awaited` menu, `nsh-core` already settled the old promise
+    // and registered the new one in `m.closed`, so suppress the stale close.
+    if crate::popup_menu::is_active() {
+        if surface.chrome.tracking_app_popup.get() && pending_awaited {
+            surface.chrome.app_popup_ended.set(true);
+        }
+        crate::popup_menu::cancel();
+        post_popup(hwnd);
+        return;
+    }
     let Some(Popup {
         items,
         at,
@@ -2897,69 +2978,174 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         return;
     };
     let mut entries = Vec::new();
-    let mut icons = Vec::new();
-    let bitmaps: Rc<RefCell<IconBitmaps>> = Rc::default();
-    // SAFETY: a menu made, tracked and destroyed on this thread.
-    let chosen = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        append(
-            menu,
-            &items,
-            &surface.chrome.labels.borrow(),
-            &mut entries,
-            &mut icons,
-            true,
-        );
-        // What loaded in time is in memory, on the items now; what did not
-        // goes on them while the menu is open.
-        let loads = load_icons(surface, hwnd, icons, &bitmaps);
-        surface.chrome.popup_icons.borrow_mut().clear();
+    let mut deferred_msg: Option<crate::popup_menu::DeferredMsg> = None;
+    let mut use_native = tray || crate::popup_menu::should_use_native(surface);
+    let mut chosen = 0usize;
+
+    if !use_native {
         let p = popup_screen_point(surface, hwnd, at);
-        theme_menus(crate::system::dark(surface));
-        // The window must be in front for the menu to close when clicking
-        // elsewhere; a background app's stays behind (the test agent closes
-        // its menus itself).
-        if !crate::window::in_background() {
-            let _ = SetForegroundWindow(hwnd);
+        let (icon_side, icon_scale) = popup_icon_size(p, hwnd);
+        let dark = crate::system::dark(surface);
+        let font_scale = surface.font_scale();
+
+        let mut custom_entries = Vec::new();
+        let mut pending_icon = false;
+        // Prepare rows and release the `labels` `RefCell` borrow BEFORE
+        // entering the modal loop so `SetMenuLabels` on `WM_NSH_WAKE` never
+        // collides with an active borrow.
+        let prepared = {
+            let labels = surface.chrome.labels.borrow();
+            let mut resolve_icon = |source: &nsh_core::ImageSource,
+                                    enabled: bool,
+                                    destructive: bool| {
+                let loaded: Rc<RefCell<Option<crate::image::MenuIcon>>> = Rc::default();
+                let slot = loaded.clone();
+                let load = crate::image::load_menu_icon(surface, source, icon_scale, move |res| {
+                    if let Ok(icon) = res {
+                        *slot.borrow_mut() = Some(icon);
+                    }
+                });
+                match loaded.borrow_mut().take() {
+                    Some(icon) => Some(crate::popup_menu::rasterize_icon(
+                        &icon,
+                        icon_side,
+                        dark,
+                        enabled,
+                        destructive,
+                    )),
+                    None => {
+                        if load.is_some() {
+                            pending_icon = true;
+                        }
+                        None
+                    }
+                }
+            };
+            crate::popup_menu::prepare(&items, &labels, &mut custom_entries, &mut resolve_icon)
+        };
+        if pending_icon {
+            // At least one icon is still decoding past `ICON_WAIT`; fall back
+            // to the native `TrackPopupMenuEx` path so `load_icons` keeps `Load`
+            // handles alive and populates slow icons as they arrive.
+            use_native = true;
+        } else {
+            surface.chrome.popup_icons.borrow_mut().clear();
         }
-        #[cfg(feature = "dev")]
-        if actions.is_empty() {
-            *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
+
+        if !use_native && !prepared.is_empty() {
+            // Bring the owning top-level window to the foreground (unless running
+            // in background test mode) so clicking another app dismisses the menu.
+            if !crate::window::in_background() {
+                // SAFETY: plain window hierarchy and foreground activation calls.
+                unsafe {
+                    let root = GetAncestor(hwnd, GA_ROOT);
+                    let target = if !root.is_invalid() { root } else { hwnd };
+                    let _ = SetForegroundWindow(target);
+                }
+            }
+            #[cfg(feature = "dev")]
+            if actions.is_empty() {
+                *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
+            }
+            surface.chrome.tracking_app_popup.set(awaited);
+            surface.chrome.tracking_edit_menu.set(edit_menu);
+            let outcome = crate::popup_menu::track(hwnd, prepared, p, end, dark, font_scale);
+            surface.chrome.tracking_app_popup.set(false);
+            surface.chrome.tracking_edit_menu.set(false);
+            match outcome {
+                crate::popup_menu::TrackResult::Chosen(c) => {
+                    entries.extend(custom_entries.into_iter().map(|e| Entry {
+                        id: e.id,
+                        role: e.role,
+                    }));
+                    chosen = c;
+                }
+                crate::popup_menu::TrackResult::Dismissed {
+                    deferred_msg: deferred,
+                } => {
+                    entries.extend(custom_entries.into_iter().map(|e| Entry {
+                        id: e.id,
+                        role: e.role,
+                    }));
+                    deferred_msg = deferred;
+                }
+                crate::popup_menu::TrackResult::FallbackToNative {
+                    deferred_msg: deferred,
+                } => {
+                    if let Some(deferred) = deferred {
+                        deliver_deferred_msg(deferred);
+                    }
+                    use_native = true;
+                }
+            }
         }
-        surface.chrome.tracking_app_popup.set(awaited);
-        surface.chrome.tracking_edit_menu.set(edit_menu);
-        // One tray menu at a time: one asked for while another is open
-        // does not show, and leaves the open one's state alone.
-        let tracks_tray = tray && surface.chrome.tray_menu.borrow().is_none();
-        if tracks_tray {
-            *surface.chrome.tray_menu.borrow_mut() = Some(TrayMenu {
-                menu,
-                shape: menu_shape(&items),
-                entries: std::mem::take(&mut entries),
-            });
-        }
-        let chosen = TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD
-                | TPM_RIGHTBUTTON
-                | if end { TPM_RIGHTALIGN } else { TPM_LEFTALIGN }
-                | TPM_TOPALIGN)
-                .0,
-            p.x,
-            p.y,
-            hwnd,
-            None,
-        );
-        surface.chrome.tracking_app_popup.set(false);
-        surface.chrome.tracking_edit_menu.set(false);
-        if tracks_tray && let Some(open) = surface.chrome.tray_menu.borrow_mut().take() {
-            entries = open.entries;
-        }
-        drop(loads);
-        let _ = DestroyMenu(menu);
-        chosen.0 as usize
-    };
-    drop(bitmaps);
+    }
+
+    if use_native {
+        let mut icons = Vec::new();
+        let bitmaps: Rc<RefCell<IconBitmaps>> = Rc::default();
+        // SAFETY: a menu made, tracked and destroyed on this thread.
+        chosen = unsafe {
+            if let Ok(menu) = CreatePopupMenu() {
+                {
+                    let labels = surface.chrome.labels.borrow();
+                    append(menu, &items, &labels, &mut entries, &mut icons, true);
+                }
+                // What loaded in time is in memory, on the items now; what did not
+                // goes on them while the menu is open.
+                let loads = load_icons(surface, hwnd, icons, &bitmaps);
+                surface.chrome.popup_icons.borrow_mut().clear();
+                let p = popup_screen_point(surface, hwnd, at);
+                theme_menus(crate::system::dark(surface));
+                // The window must be in front for the menu to close when clicking
+                // elsewhere; a background app's stays behind (the test agent closes
+                // its menus itself).
+                if !crate::window::in_background() {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                #[cfg(feature = "dev")]
+                if actions.is_empty() {
+                    *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
+                }
+                surface.chrome.tracking_app_popup.set(awaited);
+                surface.chrome.tracking_edit_menu.set(edit_menu);
+                // One tray menu at a time: one asked for while another is open
+                // does not show, and leaves the open one's state alone.
+                let tracks_tray = tray && surface.chrome.tray_menu.borrow().is_none();
+                if tracks_tray {
+                    *surface.chrome.tray_menu.borrow_mut() = Some(TrayMenu {
+                        menu,
+                        shape: menu_shape(&items),
+                        entries: std::mem::take(&mut entries),
+                    });
+                }
+                let chosen = TrackPopupMenuEx(
+                    menu,
+                    (TPM_RETURNCMD
+                        | TPM_RIGHTBUTTON
+                        | if end { TPM_RIGHTALIGN } else { TPM_LEFTALIGN }
+                        | TPM_TOPALIGN)
+                        .0,
+                    p.x,
+                    p.y,
+                    hwnd,
+                    None,
+                );
+                surface.chrome.tracking_app_popup.set(false);
+                surface.chrome.tracking_edit_menu.set(false);
+                if tracks_tray && let Some(open) = surface.chrome.tray_menu.borrow_mut().take() {
+                    entries = open.entries;
+                }
+                drop(loads);
+                let _ = DestroyMenu(menu);
+                chosen.0 as usize
+            } else {
+                surface.chrome.popup_icons.borrow_mut().clear();
+                0
+            }
+        };
+        drop(bitmaps);
+    }
     #[cfg(feature = "dev")]
     {
         surface.chrome.tracked_popup.borrow_mut().take();
@@ -2983,6 +3169,9 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
                 ("closed", PayloadValue::Bool(true)),
             ]),
         );
+    }
+    if let Some(deferred) = deferred_msg {
+        deliver_deferred_msg(deferred);
     }
 }
 
@@ -4309,6 +4498,25 @@ mod tests {
             assert_eq!(queued.at, PopupAnchor::Screen(expected));
             assert_eq!(popup_screen_point(&surface, app_hwnd, queued.at), expected);
         }
+
+        app.stop();
+        // SAFETY: host window belongs to this test thread.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn stale_wm_nsh_menu_without_pending_popup_does_not_cancel_active_menu() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        // With no queued popup in `surface.chrome.popup`, a redundant `WM_NSH_MENU`
+        // (such as a leftover `ICON_WAIT` timer) must be a no-op and must not
+        // set `app_popup_ended` or touch any active popup.
+        surface.chrome.tracking_app_popup.set(true);
+        show_popup(&surface, app.hwnd());
+        assert!(!surface.chrome.app_popup_ended.get());
+        surface.chrome.tracking_app_popup.set(false);
 
         app.stop();
         // SAFETY: host window belongs to this test thread.

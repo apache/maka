@@ -192,13 +192,15 @@ function scheduleArguments(value: unknown): ToolSection[] | null {
   const request = record(record(value)?.request);
   switch (request?.mode) {
     case 'list':
+    case 'get':
     case 'pause':
     case 'resume':
     case 'delete':
       return [];
     case 'test_script':
       return section(tr('Script condition'), request.source);
-    case 'create': {
+    case 'create':
+    case 'update': {
       const timezone = typeof request.timezone === 'string' ? request.timezone : undefined;
       const schedule = record(request.schedule);
       const time = scheduledTime(

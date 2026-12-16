@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal, untracked, type Signal } from 'nsh';
+import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
 import {
   hasAgentEndpoint,
+  takeSessionHead,
   hostMutate,
   hostQuery,
   MutationNotSubmitted,
@@ -38,6 +39,7 @@ import {
   activeHostInfo,
   connectedHosts,
   hostById,
+  isBootstrapped,
   retryDisconnectedHosts,
   savedHosts,
   scopedHosts,
@@ -217,7 +219,7 @@ const scopedCatalog = computed(() => {
       !snapshot ||
       !hasAgentEndpoint(connection) ||
       hostSessionSync(rootId).kind !== 'idle' ||
-      (hosts.length > 1 && snapshot.catalog.after !== null);
+      snapshot.catalog.after !== null;
     return snapshot?.items.length ? [{ hostName, items: snapshot.items, index: 0 }] : [];
   });
   const rows: ScopedSession[] = [];
@@ -234,10 +236,10 @@ const scopedCatalog = computed(() => {
     rows.push(item.hostName === head.hostName ? item : { ...item, hostName: head.hostName });
     if (head.index === head.items.length) heads.splice(winner, 1);
   }
-  return { rows, partial: hasHead && partial };
+  return { rows, complete: hasHead && !partial };
 });
 
-export const scopedCatalogPartial = () => scopedCatalog().partial;
+export const scopedCatalogComplete = computed(() => scopedCatalog().complete);
 
 export const catalogSessions = computed(() => {
   const archived = showArchived();
@@ -530,8 +532,6 @@ function scopedWindows() {
   });
 }
 
-export const hasMoreSessions = () =>
-  scopedWindows().some(({ window }) => window.snapshot?.catalog.after != null);
 const extendableSnapshot = (window: SessionWindow) =>
   window.kind === 'ready' && window.snapshot.catalog.after !== null ? window.snapshot : undefined;
 export const canLoadMoreSessions = () =>
@@ -568,7 +568,12 @@ function holdsCatalog(rootId: string) {
   return browsingScope === 'all' || browsingScope === rootId;
 }
 
+// Catalog revisions are opaque digests. A live delivery wins over a
+// background sample, even when its revision looks older.
+const liveHeads = new Map<string, number>();
+
 function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
+  liveHeads.set(rootId, (liveHeads.get(rootId) ?? 0) + 1);
   const window = sessionsByHost()[rootId];
   if (
     holdsCatalog(rootId) &&
@@ -724,21 +729,16 @@ export async function changeSessionArchive(
     return;
   }
 
-  type Change = ServiceMethods['agent']['changeSession'];
   try {
-    const result = await hostMutate<Change['output']>(
-      'agent',
-      'changeSession',
-      {
-        sessionId: session.id,
-        expectedRevision: session.revision,
-        action: session.archived ? 'restore' : 'archive',
-      } satisfies Change['input'],
-      { rootId, generation },
-    );
-    if (result.kind === 'changed') hapticNotification('success');
-    else {
-      hapticNotification('error');
+    const result = await submitSessionChange(rootId, generation, {
+      sessionId: session.id,
+      expectedRevision: session.revision,
+      action: session.archived ? 'restore' : 'archive',
+    });
+    if (result.kind === 'changed') {
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('success');
+    } else {
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
       showToast(
         result.kind === 'revision_conflict'
           ? tr('Refresh and try again.')
@@ -747,7 +747,7 @@ export async function changeSessionArchive(
       if (result.kind === 'rejected' && result.reason !== 'session_unavailable') return;
     }
   } catch (cause) {
-    hapticNotification('error');
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     if (cause instanceof MutationNotSubmitted) return;
   }
@@ -755,6 +755,8 @@ export async function changeSessionArchive(
 }
 
 export async function togglePinSession(item: ScopedSession): Promise<boolean> {
+  const { rootId } = item;
+  const generation = activeHostInfo(rootId)?.generation;
   try {
     const res = await hostMutate<{ kind: string; reason?: unknown }>(
       'agent',
@@ -766,7 +768,7 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
         labels: item.session.labels ?? [],
         pinned: !item.session.pinned,
       },
-      { rootId: item.rootId },
+      { rootId, generation },
     );
     if (res.kind === 'revision_conflict') {
       await refreshHostSessions(item.rootId, item.hostName, 'mutation');
@@ -774,11 +776,11 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
     }
     if (res.kind === 'rejected')
       throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
-    hapticSelection();
+    if (activeHostInfo(rootId)?.generation === generation) hapticSelection();
     await refreshHostSessions(item.rootId, item.hostName, 'mutation');
     return true;
   } catch (cause) {
-    hapticNotification('error');
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return false;
   }
@@ -787,6 +789,8 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
 export async function renameSession(item: ScopedSession, nextTitle: string): Promise<boolean> {
   const trimmed = nextTitle.trim();
   if (!trimmed) return false;
+  const { rootId } = item;
+  const generation = activeHostInfo(rootId)?.generation;
   try {
     const res = await hostMutate<{ kind: string; reason?: unknown }>(
       'agent',
@@ -798,7 +802,7 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
         labels: item.session.labels ?? [],
         pinned: item.session.pinned,
       },
-      { rootId: item.rootId },
+      { rootId, generation },
     );
     if (res.kind === 'revision_conflict') {
       await refreshHostSessions(item.rootId, item.hostName, 'mutation');
@@ -806,11 +810,12 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
     }
     if (res.kind === 'rejected')
       throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
-    hapticNotification('success');
+    if (activeHostInfo(rootId)?.generation === generation && trimmed !== item.session.title)
+      hapticNotification('success');
     await refreshHostSessions(item.rootId, item.hostName, 'mutation');
     return true;
   } catch (cause) {
-    hapticNotification('error');
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return false;
   }
@@ -818,7 +823,19 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
 
 type SessionChange = ServiceMethods['agent']['changeSession'];
 
-function deleteRejection(reason: Extract<SessionChange['output'], { kind: 'rejected' }>['reason']) {
+function submitSessionChange(rootId: string, generation: number, input: SessionChange['input']) {
+  return hostMutate<SessionChange['output']>(
+    'agent',
+    'changeSession',
+    { ...input },
+    { rootId, generation },
+  );
+}
+
+function changeRejection(
+  reason: Extract<SessionChange['output'], { kind: 'rejected' }>['reason'],
+  deleting: boolean,
+) {
   switch (reason) {
     case 'busy':
       return tr('This conversation is busy. Check pending requests and queued messages.');
@@ -826,8 +843,12 @@ function deleteRejection(reason: Extract<SessionChange['output'], { kind: 'rejec
       return tr('Maka is shutting down. Try again after it restarts.');
     case 'session_unavailable':
       return tr('This conversation is no longer available.');
+    case 'workspace_unavailable':
+      return tr('The project directory is unavailable.');
     default:
-      return tr('The computer rejected deletion: {reason}', { reason });
+      return deleting
+        ? tr('The computer rejected deletion: {reason}', { reason })
+        : tr('Could not update the conversation.') + ' (' + reason + ')';
   }
 }
 
@@ -847,27 +868,23 @@ export async function deleteSession(
 
   let res: SessionChange['output'] | undefined;
   try {
-    res = await hostMutate<SessionChange['output']>(
-      'agent',
-      'changeSession',
-      {
-        sessionId: id,
-        expectedRevision: revision,
-        action: 'remove',
-      } satisfies SessionChange['input'],
-      { rootId, generation },
-    );
+    res = await submitSessionChange(rootId, generation, {
+      sessionId: id,
+      expectedRevision: revision,
+      action: 'remove',
+    });
   } catch (cause) {
     if (cause instanceof MutationNotSubmitted) {
-      hapticNotification('error');
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
       showToast(cause.message);
       return;
     }
     console.warn('Could not confirm conversation deletion', cause);
   }
-  hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
+  if (activeHostInfo(rootId)?.generation === generation)
+    hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
   if (res?.kind === 'rejected') {
-    showToast(deleteRejection(res.reason));
+    showToast(changeRejection(res.reason, true));
     if (res.reason !== 'session_unavailable') return;
   } else if (res?.kind === 'revision_conflict') {
     showToast(tr('The conversation changed. Review it before deleting.'));
@@ -875,6 +892,98 @@ export async function deleteSession(
     showToast(tr('Deletion not confirmed. Refresh the conversation list to check.'));
   }
   await refreshHostSessions(rootId, hostName, 'mutation');
+}
+
+type WorkspaceChange = ServiceMethods['agent']['changeSessionWorkspace'];
+
+export async function editCatalogSession(
+  {
+    rootId,
+    generation,
+    session,
+  }: {
+    rootId: string;
+    generation: number;
+    session: Pick<AgentSession, 'id' | 'revision' | 'kind'> & { workspace: { path: string } };
+  },
+  action: SessionChange['input']['action'] | { path: string },
+): Promise<'changed' | 'unchanged'> {
+  const sessionId = session.id;
+  const expectedRevision = session.revision;
+  // The catalog can arrive before the Bot outbox. Archiving a Bot also archives its descendants.
+  if (session.kind === 'agent') {
+    const head = await hostQuery<BotOutbox>(
+      'agent',
+      'botOutbox',
+      { sessionId, limit: 0 },
+      rootId,
+      generation,
+    );
+    if (head.sessionId === sessionId) throw new Error(tr('Maka Bot can’t be edited in bulk.'));
+  }
+  // The visible catalog can be frozen while scrolling. Confirm a no-op without writing.
+  if (typeof action !== 'string' && session.workspace.path === action.path) {
+    const { session: live } = await hostQuery<{ session: AgentSession }>(
+      'agent',
+      'observe',
+      { sessionId },
+      rootId,
+      generation,
+    );
+    if (live.revision !== expectedRevision || live.workspace.path !== action.path)
+      throw new Error(tr('Refresh and try again.'));
+    return 'unchanged';
+  }
+  const deleting = action === 'remove';
+  let result: SessionChange['output'] | WorkspaceChange['output'];
+  try {
+    if (typeof action === 'string') {
+      const lifecycle = await submitSessionChange(rootId, generation, {
+        sessionId,
+        expectedRevision,
+        action,
+      });
+      if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId)
+        return 'changed';
+      if (
+        lifecycle.kind === 'changed' &&
+        !deleting &&
+        lifecycle.session.id === sessionId &&
+        lifecycle.session.archived === (action === 'archive')
+      )
+        return 'changed';
+      result = lifecycle;
+    } else {
+      result = await hostMutate<WorkspaceChange['output']>(
+        'agent',
+        'changeSessionWorkspace',
+        { sessionId, expectedRevision, path: action.path } satisfies WorkspaceChange['input'],
+        { rootId, generation },
+      );
+      if (result.kind === 'changed') return 'changed';
+    }
+  } catch (cause) {
+    if (cause instanceof MutationNotSubmitted) throw cause;
+    throw new Error(
+      tr('Could not confirm the result of “{action}”.', {
+        action: deleting
+          ? tr('Delete')
+          : action === 'archive'
+            ? tr('Archive')
+            : action === 'restore'
+              ? tr('Restore')
+              : tr('Move to Project'),
+      }) +
+        ' ' +
+        errorMessage(cause),
+      { cause },
+    );
+  }
+  if (result.kind === 'rejected')
+    throw new Error(changeRejection(result.reason, deleting), { cause: result });
+  if (result.kind === 'revision_conflict')
+    throw new Error(tr('Refresh and try again.'), { cause: result });
+  throw new Error(tr('Could not update the conversation.'), { cause: result });
 }
 
 export async function listHostProjects(rootId: string, current: () => boolean) {
@@ -1052,6 +1161,46 @@ function pruneForgottenHosts<T>(
 export function startSessionsStore() {
   if (initialized) return;
   initialized = true;
+
+  let baseline = new Map(liveHeads);
+  let activation = 0;
+  effect(() => {
+    const current = ++activation;
+    const phase = lifecycle();
+    if (phase === 'background') baseline = new Map(liveHeads);
+    if (phase !== 'active' || !isBootstrapped()) return;
+    void takeSessionHead()
+      .then((heads) => {
+        if (current !== activation || showArchived()) return;
+        for (const { rootId, peerId, generation, page } of heads) {
+          if ((baseline.get(rootId) ?? 0) !== (liveHeads.get(rootId) ?? 0)) continue;
+          const host = hostById(rootId);
+          if (!host || host.peerId !== peerId || host.ephemeral || host.mirrored) continue;
+          if ((activeHostInfo(rootId)?.generation ?? null) !== generation) continue;
+          const window = sessionsByHost()[rootId];
+          if (window?.kind === 'extending') continue;
+          if (window?.kind === 'loadingHead') {
+            if (window.explicit || window.snapshot) continue;
+            try {
+              setWindow(rootId, {
+                ...window,
+                snapshot: sessionSnapshot(
+                  rootId,
+                  host.hostName,
+                  generation ?? 0,
+                  catalogHead(page),
+                ),
+              });
+            } catch (cause) {
+              console.warn('Invalid refreshed session head', cause);
+            }
+          } else {
+            receiveCatalogHead(rootId, host.hostName, { generation: generation ?? 0, page });
+          }
+        }
+      })
+      .catch((cause) => console.warn('Could not read refreshed session heads', cause));
+  });
 
   onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {

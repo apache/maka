@@ -29,8 +29,7 @@ export function ThinkingSlider(props: {
   disabled: boolean;
   maxHeight: number;
   horizontal: boolean;
-  onChange: (level: string | null) => void;
-  onCommit: (level: string | null) => void;
+  onChange: (level: string | null, phase: 'preview' | 'commit') => void;
   onClose: () => void;
 }) {
   keymap.bind('escape', props.onClose, { when: 'always' });
@@ -54,7 +53,7 @@ export function ThinkingSlider(props: {
           min={0}
           max={props.stops.length - 1}
           step={1}
-          value={Math.max(0, props.stops.indexOf(props.value))}
+          value={props.stops.indexOf(props.value)}
           accessibilityLabel={tr('Thinking level') + ' · ' + label(props.value)}
           disabled={props.disabled}
           style={props.horizontal ? { flex: 1, minWidth: 120 } : undefined}
@@ -79,10 +78,10 @@ export function ThinkingSlider(props: {
             borderWidth: 2,
           }}
           onChange={({ value }) => {
-            if (typeof value === 'number') props.onChange(props.stops[value]!);
+            if (typeof value === 'number') props.onChange(props.stops[value]!, 'preview');
           }}
           onChangeEnd={({ value }) => {
-            if (typeof value === 'number') props.onCommit(props.stops[value]!);
+            if (typeof value === 'number') props.onChange(props.stops[value]!, 'commit');
           }}
         />
         <View
@@ -99,7 +98,7 @@ export function ThinkingSlider(props: {
                 accessibilityLabel={label(level())}
                 accessibilityState={{ selected: props.value === level() }}
                 disabled={props.disabled}
-                onPress={() => props.onCommit(level())}
+                onPress={() => props.onChange(level(), 'commit')}
                 activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
                 style={{
                   flexGrow: 1,

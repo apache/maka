@@ -166,6 +166,14 @@ impl Cli {
         self.command.is_none() || matches!(self.command, Some(Command::TerminalShell(_)))
     }
 
+    #[cfg(unix)]
+    pub(super) fn is_host_service(&self) -> bool {
+        matches!(
+            self.command,
+            Some(Command::Host(HostCommand::ServiceRun(_)))
+        )
+    }
+
     pub(super) fn is_relay(&self) -> bool {
         matches!(self.command, Some(Command::Relay(_)))
     }
@@ -205,13 +213,10 @@ impl Cli {
             | HostCommand::Connect(_) | HostCommand::Ensure(_))
             && !matches!(command, HostCommand::Logs(logs) if logs.follow));
         if finite {
-            let default = if matches!(
-                &self.command,
-                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_)))
-            ) {
-                15_000
-            } else {
-                180_000
+            let default = match &self.command {
+                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_))) => 15_000,
+                Some(Command::Host(HostCommand::AutoUpdate(_))) => 900_000,
+                _ => 180_000,
             };
             let timeout = std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default));
             if !self.operation_worker {
@@ -403,9 +408,9 @@ enum BrowserCommand {
         /// Browser extension provider adapter (defaults to maka).
         #[arg(long, value_enum)]
         provider: Option<BrowserProvider>,
-        /// Installed Chrome/Chromium extension ID (32-character a-p string).
+        /// Installed Chrome/Chromium extension ID (32-character a-p string; defaults to the official Chrome Web Store ID for maka).
         #[arg(long)]
-        extension_id: String,
+        extension_id: Option<String>,
         /// Configure on-demand ChatGPT host handoff instead of static registration.
         #[arg(long)]
         on_demand: bool,
@@ -442,13 +447,18 @@ impl BrowserCommand {
                 if on_demand && provider != Some(BrowserProvider::Chatgpt) {
                     return Err("--on-demand requires --provider chatgpt".into());
                 }
+                if provider == Some(BrowserProvider::Chatgpt) && extension_id.is_none() {
+                    return Err("--provider chatgpt requires --extension-id".into());
+                }
                 args.push("install".into());
                 if let Some(provider) = provider {
                     args.push("--provider".into());
                     args.push(provider.as_str().into());
                 }
-                args.push("--extension-id".into());
-                args.push(extension_id.into());
+                if let Some(extension_id) = extension_id {
+                    args.push("--extension-id".into());
+                    args.push(extension_id.into());
+                }
                 if on_demand {
                     args.push("--on-demand".into());
                     if let Some(browser) = browser {

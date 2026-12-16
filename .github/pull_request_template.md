@@ -31,7 +31,9 @@ Select exactly one:
 
 <!-- If the second option applies, name the tool(s) and briefly describe their
 scope. If AI authored material contribution content, add Generated-by trailers
-to the affected commits and ensure the final squash commit retains the trailer. -->
+to the affected commits and ensure the final squash commit retains the trailer.
+Note: per CONTRIBUTING.md, please do not use Grok to generate contributions to
+Maka pending clarification of its terms of use. -->
 
 Tool(s) and scope:
 

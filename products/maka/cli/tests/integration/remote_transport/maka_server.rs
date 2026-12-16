@@ -259,12 +259,15 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             .collect();
         names.sort_unstable();
         assert_eq!(names, ["Alpha", "Beta"]);
-        assert!(
-            directory
-                .hosts
-                .iter()
-                .all(|host| host.online && host.capabilities == ["native-peer"])
-        );
+        let expected_capabilities = [
+                "native-peer".to_owned(),
+                format!("maka-version:{}", maka_updater::BuildInfo::current().version),
+                format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+            ];
+        for host in &directory.hosts {
+            assert!(host.online);
+            assert_eq!(host.capabilities, expected_capabilities);
+        }
         for join in [joined_a, joined_b] {
             assert!(
                 directory
@@ -387,6 +390,16 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             &server_sandbox.directory.path().join("device-membership.json"),
             origin, Vec::new(), Some(pin.to_owned()), rejoined.device_token.clone(), false, None,
         ).await.unwrap();
+        let update = server_connection.server_update(json!({"kind":"status"})).await.unwrap();
+        assert_eq!(update["version"], maka_updater::BuildInfo::current().version);
+        assert_eq!(update["canInstall"], false);
+        assert_eq!(update["phase"], "idle");
+        assert!(matches!(
+            server_connection.server_update(json!({
+                "kind":"apply", "instanceId":update["instanceId"], "version":"1.0.0"
+            })).await,
+            Err(maka_remote_client::ServerReadError::Status(status)) if status.as_u16() == 403
+        ));
         let member_directory = server_connection.directory().await.unwrap();
         let alpha_entry = member_directory.hosts.iter().find(|host| host.peer_id.as_str() == peer_a).unwrap();
         let beta_entry = member_directory.hosts.iter().find(|host| host.peer_id.as_str() == peer_b).unwrap();
@@ -797,6 +810,8 @@ fn local_options(path: &Path) -> MakaServerConfig {
         limits: Default::default(),
         web_origins: Vec::new(),
         web_limits: Default::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     }

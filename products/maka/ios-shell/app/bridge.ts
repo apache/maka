@@ -39,7 +39,11 @@ export interface SavedHostItem {
   relays?: { url: string; quicPort: number | null }[];
 }
 
+export type DictationBasis =
+  ServiceMethods['settings']['dictationConnections']['output'][number]['basis'];
+
 export interface ActiveHostInfo {
+  dictation?: DictationBasis | null;
   rootId: string;
   hostName: string;
   epoch: string;
@@ -136,6 +140,7 @@ interface SubscriptionEndedPayload {
 
 import type {
   AgentModelChoice,
+  AgentSessionPage,
   AgentGoalChange,
   AgentGoalRead,
   AgentGoalResult,
@@ -191,6 +196,17 @@ export type {
 } from '../../../../packages/plugin-sdk/src/generated/methods';
 
 /* ---- Low-level nsh/host transport ---- */
+
+export function takeSessionHead() {
+  return host.call('ios.takeSessionHead', {}) as Promise<
+    {
+      rootId: string;
+      peerId: string;
+      generation: number | null;
+      page: AgentSessionPage;
+    }[]
+  >;
+}
 
 export function bootstrap(): Promise<BootstrapSnapshot> {
   return host.call('ios.bootstrap', {}) as Promise<BootstrapSnapshot>;
@@ -260,6 +276,14 @@ export function removeHost(rootId: string): Promise<HostStateSnapshot> {
 
 export function networkChange(): Promise<unknown> {
   return host.call('ios.networkChange', {});
+}
+
+export function setDictation(rootId: string, generation: number, basis: DictationBasis | null) {
+  return host.call(
+    'ios.setDictation',
+    { rootId, generation, basis },
+    { timeout: 0 },
+  ) as Promise<HostStateSnapshot>;
 }
 
 export function renameHost(rootId: string, hostName: string): Promise<NameEditOutcome> {

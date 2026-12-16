@@ -8,6 +8,9 @@
 //! not a form control. System-styled form controls are not part of the
 //! runtime: an app that wants them adds them as an nshm.
 //!
+//! On iOS, [`TabView`] instead hosts navigation stacks in the system tab
+//! controller, including its bottom accessory.
+//!
 //! It also opens the app's own page in the system's settings
 //! ([`open_app_settings`], TS `AppSettings.open`), where the user turns
 //! back on a permission they denied: iOS's Settings app at the app,
@@ -21,13 +24,14 @@
 //! (the embedding app's page, for an embedded view), so an app that
 //! declares capabilities needs `application`.
 
+pub use crate::element::has_liquid_glass;
 use crate::{
     JsonValue,
     element::{
         JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropEnum as _, PropError, TsTypes,
         native,
     },
-    platform::TAB_BAR_COMPONENT,
+    platform::{TAB_BAR_COMPONENT, TAB_VIEW_COMPONENT},
     prelude::*,
 };
 
@@ -208,6 +212,157 @@ pub enum TabLabelVisibility {
     Hidden,
 }
 
+/// When UIKit minimizes the tab bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum TabBarMinimizeBehavior {
+    /// Use the system default.
+    #[default]
+    Automatic,
+    /// Always keep the bar expanded.
+    Never,
+    /// Minimize while scrolling down.
+    OnScrollDown,
+    /// Minimize while scrolling up.
+    OnScrollUp,
+}
+
+/// Where UIKit is displaying the tab accessory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum TabAccessoryPlacement {
+    /// No active accessory.
+    #[default]
+    None,
+    /// Above the full bar.
+    Regular,
+    /// Beside the minimized bar.
+    Inline,
+}
+
+/// The props of [`TabView`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct TabViewProps {
+    /// One item per navigation stack, in order.
+    #[prop(default)]
+    pub items: Prop<Vec<TabBarItem>>,
+    /// The selected stack, starting at zero.
+    #[prop(default)]
+    pub selected_index: Prop<u32>,
+    /// Hide the tab bar and its accessory together (for example while selecting rows).
+    #[prop(default)]
+    pub tab_bar_hidden: Prop<bool>,
+    /// When to minimize the bar on iOS 26 and later.
+    #[prop(default)]
+    pub minimize_behavior: Prop<TabBarMinimizeBehavior>,
+    /// Content hosted by the system above or beside the bar.
+    pub accessory: Prop<Option<Slot>>,
+    /// One NavStack per tab.
+    pub children: Prop<Children>,
+}
+
+/// The events of [`TabView`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum TabViewEvent {
+    /// The user selected another tab.
+    #[args(index)]
+    Change(u32),
+    /// The user tapped the current tab.
+    #[args(index)]
+    Reselect(u32),
+    /// UIKit changed the accessory's presentation.
+    #[args(placement)]
+    AccessoryPlacementChange(TabAccessoryPlacement),
+}
+
+/// An iOS tab controller. UIKit owns the stacks' visibility and transitions.
+#[component]
+pub fn TabView(props: TabViewProps, cx: Scope<TabViewEvent>) -> impl IntoElement {
+    let page = signal(Size::<Points>::default());
+    let accessory = signal(Size::<Points>::default());
+    // The last wrapper always reserves the accessory slot. UIKit reparents
+    // its content and each stack's controller, not these layout boxes.
+    let wrapper = |size: Signal<Size<Points>>| {
+        view()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w(move || size.get().width)
+            .h(move || size.get().height)
+            .opacity(0.0)
+            .grid()
+            .grid_cols(1)
+            .grid_rows(1)
+    };
+    view()
+        .relative()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .children_each(props.children, move |child, _| wrapper(page).child(child))
+        .child(wrapper(accessory).child(props.accessory.place(|slot| slot)))
+        .child(
+            native(TAB_VIEW_COMPONENT)
+                .absolute()
+                .inset_0()
+                .prop("items", move || props.items.with(|items| tabs_json(items)))
+                .prop("selectedIndex", move || {
+                    JsonValue::from(props.selected_index.get())
+                })
+                .prop("tabBarHidden", move || {
+                    JsonValue::Bool(props.tab_bar_hidden.get())
+                })
+                .prop("minimizeBehavior", move || {
+                    JsonValue::from(props.minimize_behavior.get().js_name())
+                })
+                .prop("accessory", move || {
+                    JsonValue::Bool(props.accessory.with(Option::is_some))
+                })
+                .prop("tint", tab_tint)
+                .on_native_event(move |event: &NativeEvent| {
+                    let data = &event.data;
+                    match &*event.name {
+                        "layout" | "accessoryLayout" => {
+                            let (Some(w), Some(h)) =
+                                (data["width"].as_f64(), data["height"].as_f64())
+                            else {
+                                return;
+                            };
+                            let size = Size::new(px(w as f32), px(h as f32));
+                            if &*event.name == "layout" {
+                                page.set(size);
+                            } else {
+                                accessory.set(size);
+                            }
+                        }
+                        "change" | "reselect" => {
+                            let Some(index) = data.as_u64() else { return };
+                            cx.emit(if &*event.name == "change" {
+                                TabViewEvent::Change(index as u32)
+                            } else {
+                                TabViewEvent::Reselect(index as u32)
+                            });
+                        }
+                        "accessoryPlacement" => {
+                            let placement = match data.as_str() {
+                                Some("inline") => TabAccessoryPlacement::Inline,
+                                Some("regular") => TabAccessoryPlacement::Regular,
+                                Some("none") => TabAccessoryPlacement::None,
+                                _ => return,
+                            };
+                            cx.emit(TabViewEvent::AccessoryPlacementChange(placement));
+                        }
+                        _ => {}
+                    }
+                }),
+        )
+}
+
+fn tab_tint() -> JsonValue {
+    tokens()
+        .color("primary")
+        .map_or(JsonValue::Null, |primary| color(primary).to_hex().into())
+}
+
 /// The props of [`TabBar`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct TabBarProps {
@@ -276,11 +431,7 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
             JsonValue::from(props.label_visibility.get().js_name())
         })
         // One color, for the appearance shown: sent again when either changes.
-        .prop("tint", || {
-            tokens()
-                .color("primary")
-                .map_or(JsonValue::Null, |primary| color(primary).to_hex().into())
-        })
+        .prop("tint", tab_tint)
         .on_native_event(move |event: &NativeEvent| {
             if &*event.name == "change"
                 && let Some(index) = event.data.as_u64()

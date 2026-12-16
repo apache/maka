@@ -1095,8 +1095,54 @@ export function createPlugins(
     retry,
     contextFor,
   };
+  const snapshotOff =
+    local && hasShell()
+      ? shell.on<{ token?: string }>('desktop.snapshotUiState', (payload) => {
+          const token = typeof payload?.token === 'string' ? payload.token : '';
+          if (!token || !alive) return;
+          void (async () => {
+            const activeEntries = untracked(entries).flatMap((entry) => {
+              const state = entry.state();
+              return state.kind === 'active' ? [{ entry, state }] : [];
+            });
+            const snapshotTimeout = Symbol('snapshotTimeout');
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            // Share one budget strictly below Rust's 500ms capture timeout across all
+            // concurrent plugin snapshots so N plugins never accumulate N * 300ms.
+            const deadline = new Promise<typeof snapshotTimeout>((resolve) => {
+              timer = setTimeout(() => resolve(snapshotTimeout), 300);
+            });
+            try {
+              const instances: Array<InstanceIdentity & { state: unknown }> = await Promise.all(
+                activeEntries.map(async ({ entry, state }) => {
+                  let snapshot: unknown = null;
+                  if (state.activation.prepareReload) {
+                    try {
+                      const result = await Promise.race([
+                        Promise.resolve().then(() => state.activation.prepareReload?.()),
+                        deadline,
+                      ]);
+                      snapshot = result === snapshotTimeout ? null : (result ?? null);
+                    } catch {
+                      snapshot = null;
+                    }
+                  }
+                  return { ...identityFor(entry), state: snapshot };
+                }),
+              );
+              if (!alive) return;
+              void shell
+                .call('desktop.snapshotUiStateReply', { token, state: { instances } })
+                .catch(() => undefined);
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
+            }
+          })();
+        })
+      : null;
   cleanup(() => {
     alive = false;
+    snapshotOff?.();
     ++watchGeneration;
     entries().forEach((entry) => retire(entry, true));
     if (local) setDeployedDesktopCapabilities([]);

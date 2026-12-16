@@ -254,6 +254,34 @@ impl Storage {
         self.drain.cancel();
         self.resources.finish().await.map_err(|e| e.to_string())
     }
+    pub async fn live_scan(&self, query: Scan) -> Result<Page, StoreError> {
+        self.run(move |store| {
+            Box::pin(async move {
+                query
+                    .validate()
+                    .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+                let mut page = store
+                    .log
+                    .plugin_data_live_scan(
+                        &store.namespace,
+                        Scan {
+                            prefix: format!("{}{}", store.prefix, query.prefix),
+                            after: query.after.map(|key| format!("{}{key}", store.prefix)),
+                        },
+                    )
+                    .await
+                    .map_err(|cause| error(&cause))?;
+                for entry in &mut page.entries {
+                    entry.key = entry.key[store.prefix.len()..].to_owned();
+                }
+                page.next_after = page
+                    .next_after
+                    .map(|key| key[store.prefix.len()..].to_owned());
+                Ok(page)
+            })
+        })
+        .await
+    }
     async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(Self) -> BoxFuture<'static, Result<T, StoreError>> + Send + 'static,

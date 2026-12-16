@@ -2317,6 +2317,9 @@ pub struct Viewability {
     /// How much of an item must be visible (TS: `itemVisibleThreshold`, 0
     /// to 1).
     pub item_visible_threshold: Option<Percentage>,
+    /// Covered viewport edges in points (TS: `viewportInset`). Only the
+    /// scroll axis counts. Does not affect layout or scrolling.
+    pub viewport_inset: EdgeInsets,
 }
 
 /// Where a header item goes (`<headeritem slot>`).
@@ -2492,7 +2495,11 @@ pub enum ScreenProp {
     /// `preferredTransition = .zoom` does, the swipe back and the pinch
     /// following the finger. No view showing with the key: the page moves
     /// as without it.
-    #[prop(ios = "zoomTransition", on = SCREEN)]
+    /// Dialogs request the same transition. Sheets keep UIKit's detent
+    /// gestures; full-screen dialogs support interactive downward dismissal.
+    /// A matching shared element inside the dialog aligns the source
+    /// with that view (for images, with its fitted picture).
+    #[prop(ios = "zoomTransition", on = SCREEN | MODAL)]
     ZoomTransition(Option<Arc<str>>),
     /// `statusBar`: what the status bar shows while the page or dialog is
     /// up (iOS and Android; ignored on the desktops and the web), as a view

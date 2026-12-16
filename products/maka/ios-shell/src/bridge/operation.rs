@@ -288,7 +288,7 @@ impl Bridge {
         let observer = progress.as_ref();
         let prepared = AtomicBool::new(false);
         let observed = &prepared;
-        let result = self.fleet.call_remote_idempotent(
+        let mutation = self.fleet.call_remote_idempotent(
             &calls,
             op_id,
             scope,
@@ -329,8 +329,8 @@ impl Bridge {
                 },
                 deadline,
             ),
-        ).await;
-        let result = match result {
+        );
+        let result = match Box::pin(mutation).await {
             Err(
                 RemoteClientError::OperationInProgress(_)
                 | RemoteClientError::OperationNeedsReconciliation(_),

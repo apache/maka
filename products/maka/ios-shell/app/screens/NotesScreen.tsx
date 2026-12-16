@@ -34,6 +34,7 @@ import {
 } from 'nsh';
 import { Dialog, NavPage, TextView } from 'nsh/base';
 import { formatCompactTime } from '../../../../../plugins/shared/makaServer';
+import { Markdown } from '../CodeBlockModal';
 import { tr } from '../locale';
 import { activeHostInfo, hostById } from '../state/hostPool';
 import {
@@ -266,7 +267,7 @@ function NoteReader(props: { target: NotesConnection; id: string }) {
                 </Text>
               }
             >
-              <TextView
+              <Markdown
                 document={entry().document}
                 selectable
                 styles={{

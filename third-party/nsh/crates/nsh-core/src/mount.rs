@@ -584,6 +584,10 @@ impl Default for ScreenConfig {
 /// popup and backdrop, which the runtime renders inside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModalConfig {
+    /// Current shared view for an iOS dialog zoom.
+    pub zoom_source: Option<NodeId>,
+    /// Matching shared view inside the dialog, for UIKit's alignment rect.
+    pub zoom_target: Option<NodeId>,
     /// How it appears.
     pub animation: ModalAnimation,
     /// How it covers the screen (iOS).
@@ -629,6 +633,8 @@ pub struct ModalConfig {
 impl Default for ModalConfig {
     fn default() -> Self {
         Self {
+            zoom_source: None,
+            zoom_target: None,
             animation: ModalAnimation::default(),
             presentation: ModalPresentation::default(),
             status_bar_translucent: false,

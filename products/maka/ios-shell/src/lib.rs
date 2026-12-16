@@ -19,6 +19,8 @@
 
 mod attachments;
 pub mod bridge;
+#[cfg(not(target_os = "ios"))]
+mod dictation_unavailable;
 mod identity;
 #[cfg(target_os = "ios")]
 mod launch;
@@ -58,6 +60,10 @@ fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Regist
         nsh_system_controls::registry(),
         nsh_extra::registry(),
         attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
+        #[cfg(target_os = "ios")]
+        bridge::dictation::registry(bridge),
+        #[cfg(not(target_os = "ios"))]
+        dictation_unavailable::registry(),
     ]
 }
 
@@ -104,19 +110,10 @@ pub fn run() {
                 .join("Maka")
         });
     let host = HostChannel::new();
-    let bridge = runtime
-        .block_on(bridge::HostBridge::attach(
-            host.clone(),
-            support_dir.clone(),
-            runtime.handle().clone(),
-        ))
-        .expect("start iOS Host bridge");
-    if let Ok(uri) = std::env::var("MAKA_IOS_PAIR_URI") {
-        bridge.queue_onboarding_uri(uri);
-    }
-    nsh_platform_ios::set_ui_sets(ui_sets(Some(&bridge)));
+    bridge::refresh::install(host.clone(), support_dir.clone(), runtime.handle().clone());
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
+        bridge::preview::register(components);
         scanner::register(components);
         components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
         nsh_system_controls::__nsh_native_components_ios(components);

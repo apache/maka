@@ -22,7 +22,7 @@ use super::{
 };
 use maka_capabilities::call::Attachments;
 use maka_host_runtime::application::host::{
-    Client as HostClient, default_host_name, remote_access::CompanionDeviceJoin,
+    Client as HostClient, default_host_name, remote_access::CompanionDeviceJoin, update,
 };
 use maka_plugin_core::operation::{
     OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
@@ -83,6 +83,7 @@ pub struct RootInfo {
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
+    pub update_supported: bool,
     pub admission: Option<String>,
     pub endpoints: Vec<String>,
 }
@@ -247,6 +248,7 @@ fn apply_directory_if_current(
             name: host.display_name.clone(),
             server_peer: Some(host.peer_id.clone()),
             server_online: host.online,
+            update_supported: false,
             last_relay_urls: host.relay_urls.clone(),
             dial_failures: 0,
             next_dial_at: None,
@@ -275,6 +277,7 @@ fn apply_directory_if_current(
         root.name.clone_from(&host.display_name);
         root.server_peer = Some(host.peer_id.clone());
         root.server_online = host.online;
+        root.update_supported = host.capabilities.iter().any(|cap| cap == "host-update");
         root.last_relay_urls.clone_from(&host.relay_urls);
         if route_changed {
             root.dial_failures = 0;
@@ -308,6 +311,7 @@ enum DisconnectedState {
 struct Registration {
     server_peer: Option<ServerPeerId>,
     server_online: bool,
+    update_supported: bool,
     last_relay_urls: Vec<maka_remote_client::RelayEndpoint>,
     dial_failures: u32,
     next_dial_at: Option<Instant>,
@@ -320,6 +324,18 @@ struct Registration {
 }
 
 impl Registration {
+    fn update_connection(&self) -> Result<&Arc<RemoteRoot>> {
+        use maka_remote_client::ServerConnectFailure::*;
+        match (&self.connection, self.server_connect_failure) {
+            (Some(root), _) => Ok(root),
+            (
+                None,
+                Some(LocalAccessBlocked | AccessDenied | ServerRevoked | ServerNotAuthorized),
+            ) => Err("Host update access denied".into()),
+            (None, _) => Err("Selected Host disconnected".into()),
+        }
+    }
+
     fn info(&self, root_id: &RootId, now: Instant) -> RootInfo {
         let (state, rtt_ms) = if let Some(conn) = &self.connection {
             match conn.calls.path_summary() {
@@ -362,6 +378,10 @@ impl Registration {
                 RootConnectionState::Connecting | RootConnectionState::Reconnecting
             ),
             mirrored: self.server_peer.is_some(),
+            update_supported: self.connection.as_ref().is_some_and(|root| {
+                root.calls.supports_host_update()
+                    && (root.server_scope.is_none() || self.update_supported)
+            }),
             admission: self
                 .connection
                 .as_ref()
@@ -500,6 +520,7 @@ impl RemoteMutations {
 }
 
 struct RemoteRoot {
+    server_scope: Option<ServerScope>,
     session: Uuid,
     calls: RemoteCallHandle,
     application: OnceCell<Client>,
@@ -507,6 +528,21 @@ struct RemoteRoot {
 }
 
 impl RemoteRoot {
+    async fn update(&self, request: update::Request) -> Result<update::Status> {
+        self.stop
+            .run_until_cancelled(async {
+                let channel = self.calls.open_channel().await.map_err(|err| match err {
+                    RemoteClientError::Transport(_) | RemoteClientError::Io(_) => {
+                        "Selected Host disconnected".to_owned()
+                    }
+                    other => error(other),
+                })?;
+                HostClient::update_channel(channel, self.calls.epoch(), request).await
+            })
+            .await
+            .ok_or("Selected Host disconnected")?
+    }
+
     async fn read<T>(
         &self,
         call: impl Future<Output = std::result::Result<T, RemoteClientError>>,
@@ -549,6 +585,14 @@ impl FleetClient {
 
     pub fn set_wsl_provider(&self, provider: Arc<dyn crate::wsl::WslProvider>) {
         self.wsl.set_provider(provider);
+    }
+
+    pub fn snapshot_wsl_targets(&self) -> Vec<crate::wsl::WslTargetSnapshot> {
+        self.wsl.snapshot_targets()
+    }
+
+    pub fn restore_wsl_targets(&self, targets: Vec<crate::wsl::WslTargetSnapshot>) {
+        self.wsl.restore_targets(targets);
     }
 
     pub async fn refresh_wsl_environments(&self) -> Result<Vec<crate::wsl::WslEnvironment>> {
@@ -656,6 +700,7 @@ impl FleetClient {
             connected: true,
             connecting: false,
             mirrored: false,
+            update_supported: false,
             admission: None,
             endpoints: endpoints.into_keys().collect(),
         })
@@ -1021,6 +1066,90 @@ impl FleetClient {
         })
     }
 
+    pub async fn server_update(&self, expected_instance_id: &str, request: Value) -> Result<Value> {
+        let (server, _, _) = self
+            .server_for_instance(ServerScope::External, expected_instance_id)
+            .await?;
+        let polling = request["kind"] == "status";
+        server
+            .server_update(request)
+            .await
+            .map_err(|err| match err {
+                ServerReadError::Status(code) if matches!(code.as_u16(), 404 | 405) => {
+                    "This Server version does not support remote updates.".to_owned()
+                }
+                ServerReadError::Status(code) if polling && matches!(code.as_u16(), 502..=504) => {
+                    "Maka Server temporarily unavailable".to_owned()
+                }
+                other => error(other),
+            })
+    }
+
+    pub async fn server_host_update(
+        &self,
+        scope: ServerScope,
+        expected_instance_id: &str,
+        root_id: &str,
+        peer_id: &str,
+        request: update::Request,
+    ) -> Result<update::Status> {
+        let root_id = root_id.parse::<RootId>().map_err(error)?;
+        let epoch = self.server_epoch.load(Ordering::Acquire);
+        self.server_for_instance(scope, expected_instance_id)
+            .await?;
+        if scope == ServerScope::External
+            && !matches!(
+                *self.ephemeral_server.lock().unwrap(),
+                EphemeralState::Detached
+            )
+        {
+            return Err("External Maka Server is not active".into());
+        }
+        let root = {
+            let remotes = self.remotes.lock().unwrap();
+            let root = remotes
+                .get(&root_id)
+                .filter(|entry| {
+                    entry.server_peer.as_ref().map(ServerPeerId::as_str) == Some(peer_id)
+                })
+                .ok_or("Selected Host changed")?
+                .update_connection()?;
+            if root.server_scope != Some(scope)
+                || self.server_epoch.load(Ordering::Acquire) != epoch
+            {
+                return Err("Selected Host changed".into());
+            }
+            root.clone()
+        };
+        root.update(request).await
+    }
+
+    pub async fn peer_host_update(
+        &self,
+        root_id: &RootId,
+        admission: Uuid,
+        deployment_id: Option<Uuid>,
+        request: update::Request,
+    ) -> Result<(Uuid, update::Status)> {
+        let follow = deployment_id.is_some() && matches!(request, update::Request::Status);
+        let root = self
+            .remotes
+            .lock()
+            .unwrap()
+            .get(root_id)
+            .ok_or("Selected peer changed")?
+            .update_connection()?
+            .clone();
+        if !root.calls.is_authenticated_peer() || (root.session != admission && !follow) {
+            return Err("Selected peer changed; reopen Host updates".into());
+        }
+        let status = root.update(request).await?;
+        if deployment_id.is_some_and(|id| id != status.target.deployment_id) {
+            return Err("Selected Host deployment changed".into());
+        }
+        Ok((root.session, status))
+    }
+
     pub async fn revoke_server_host(
         &self,
         scope: ServerScope,
@@ -1145,6 +1274,11 @@ impl FleetClient {
             match result {
                 Ok(connection) => {
                     self.register_server_remote(
+                        if instance_id.is_some() {
+                            ServerScope::Builtin
+                        } else {
+                            ServerScope::External
+                        },
                         expected_epoch,
                         id,
                         &expected_peer,
@@ -1231,6 +1365,7 @@ impl FleetClient {
     /// resurrected as unmanaged manual entries.
     fn register_server_remote(
         &self,
+        scope: ServerScope,
         expected_epoch: u64,
         root_id: RootId,
         expected_peer: &ServerPeerId,
@@ -1241,7 +1376,7 @@ impl FleetClient {
             root_id,
             name,
             connection,
-            Some((expected_epoch, expected_peer)),
+            Some((expected_epoch, expected_peer, scope)),
         )
         .map(|_| ())
     }
@@ -1263,7 +1398,7 @@ impl FleetClient {
         root_id: RootId,
         name: Option<String>,
         mut connection: RemoteHostConnection,
-        server_fence: Option<(u64, &ServerPeerId)>,
+        server_fence: Option<(u64, &ServerPeerId, ServerScope)>,
     ) -> Result<Option<RootInfo>> {
         if connection.root_id() != root_id.as_str() {
             return Err(error(RemoteClientError::RootIdMismatch {
@@ -1274,13 +1409,14 @@ impl FleetClient {
         let session = connection.session();
         let stop = self.shutdown.child_token();
         let root = Arc::new(RemoteRoot {
+            server_scope: server_fence.map(|(_, _, scope)| scope),
             session,
             calls: connection.call_handle(),
             application: OnceCell::new(),
             stop: stop.clone(),
         });
         let mut remotes = self.remotes.lock().unwrap();
-        if let Some((expected_epoch, expected_peer)) = server_fence
+        if let Some((expected_epoch, expected_peer, _)) = server_fence
             && (self.server_epoch.load(Ordering::Acquire) != expected_epoch
                 || !remotes
                     .get(&root_id)
@@ -1292,6 +1428,7 @@ impl FleetClient {
         let prev = remotes.get(&root_id);
         let registration = Registration {
             server_peer: prev.and_then(|old| old.server_peer.clone()),
+            update_supported: prev.is_some_and(|old| old.update_supported),
             server_online: prev.is_some_and(|old| old.server_online),
             last_relay_urls: prev
                 .map(|old| old.last_relay_urls.clone())
@@ -1339,10 +1476,8 @@ impl FleetClient {
                     );
                     if let Some(Err(err)) = &disconnected {
                         root.last_error = Some(err.to_string());
-                        root.server_connect_failure = root
-                            .server_peer
-                            .as_ref()
-                            .map(|_| err.server_connect_failure());
+                        root.server_connect_failure = (root.server_peer.is_some() || is_revoked)
+                            .then(|| err.server_connect_failure());
                     }
                     if disconnected.is_some() && !is_revoked && root.server_peer.is_some() {
                         root.disconnected = DisconnectedState::Reconnecting {

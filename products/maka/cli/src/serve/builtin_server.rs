@@ -32,7 +32,7 @@ use maka_host_runtime::{
 use maka_remote_pairing::DeviceIdentity;
 use maka_remote_transport::{
     maka_server::{
-        InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerInviter,
+        InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerInviter, ServerUpdates,
         WebGatewayLimits,
     },
     network::{
@@ -680,6 +680,8 @@ pub(super) async fn start(
         limits: Default::default(),
         web_origins: config.web_origins.clone(),
         web_limits: WebGatewayLimits::default(),
+        version: maka_updater::BuildInfo::current().version,
+        updates: ServerUpdates::Builtin,
         web_ui: config.web_enabled.then(embedded_web_assets),
         allow_insecure_http,
     })

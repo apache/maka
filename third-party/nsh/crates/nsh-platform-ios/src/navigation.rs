@@ -36,7 +36,7 @@ use objc2::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
-use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransition};
+use objc2_quartz_core::{CALayer, CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
@@ -47,8 +47,9 @@ use objc2_ui_kit::{
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
     UINavigationBarAppearance, UINavigationController, UINavigationControllerDelegate,
     UINavigationItem, UINavigationItemLargeTitleDisplayMode, UIPresentationController, UIResponder,
-    UIScrollView, UISheetPresentationController, UISheetPresentationControllerDelegate,
-    UISheetPresentationControllerDetent, UISheetPresentationControllerDetentIdentifierLarge,
+    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UISheetPresentationController,
+    UISheetPresentationControllerDelegate, UISheetPresentationControllerDetent,
+    UISheetPresentationControllerDetentIdentifierLarge,
     UISheetPresentationControllerDetentIdentifierMedium,
     UISheetPresentationControllerDetentResolutionContext, UIView, UIViewAutoresizing,
     UIViewController, UIViewControllerTransitionCoordinator,
@@ -108,11 +109,11 @@ pub(crate) struct ScreenIvars {
     /// The header height last reported to the core.
     measured: Cell<Option<f32>>,
     insets: Cell<Option<EdgeInsets>>,
-    /// `headerBackgroundOnScroll`: the header follows the scroll view that
-    /// runs under it (`follow_content_scroll`).
+    /// A large title or scroll-edge background follows the content under it.
     follow_scroll: Cell<bool>,
     /// The scroll view last given to UIKit as the content scroll view.
     followed: RefCell<Option<Weak<UIScrollView>>>,
+    follows_tab: Cell<bool>,
     /// `!headerVisible`: whether the bar is hidden while this screen is on
     /// top of its stack (`follow_header`).
     header_hidden: Cell<bool>,
@@ -190,6 +191,7 @@ impl ScreenController {
             insets: Cell::new(None),
             follow_scroll: Cell::new(false),
             followed: RefCell::new(None),
+            follows_tab: Cell::new(false),
             header_hidden: Cell::new(false),
             large_title: Cell::new(None),
             resize_large_title: Cell::new(false),
@@ -325,24 +327,45 @@ impl ScreenController {
         }
     }
 
-    /// With `headerBackgroundOnScroll`, the header switches to its standard
-    /// appearance once the content scrolls under it. UIKit watches the
-    /// controller's content scroll view for that, and before iOS 26 finds it
-    /// on its own only next to the root view, not deep in the screen's
-    /// content: it is pointed at the scroll view that runs under the header.
+    fn follows_tab(&self) -> bool {
+        !self.hidesBottomBarWhenPushed() && self.tabBarController().is_some()
+    }
+
+    pub(crate) fn tracks_content_scroll(&self) -> bool {
+        self.follows_tab() || self.ivars().follow_scroll.get()
+    }
+
+    // A large title, the header appearance and tab minimization must follow
+    // the same outer scroll, including when its content mounts in a later batch.
     pub(crate) fn follow_content_scroll(&self) {
         let ivars = self.ivars();
-        let found = if ivars.follow_scroll.get() {
-            self.view().and_then(|view| scroll_under_header(&view))
+        let tab = self.follows_tab();
+        let large = ivars.large_title.get() == Some(true);
+        let found = if tab || ivars.follow_scroll.get() {
+            self.viewIfLoaded()
+                .and_then(|view| content_scroll(&view, tab || large))
         } else {
             None
         };
         let followed = ivars.followed.borrow().as_ref().and_then(Weak::load);
-        if followed.as_deref().map(|v| v as *const UIScrollView)
-            != found.as_deref().map(|v| v as *const UIScrollView)
-        {
-            self.setContentScrollView_forEdge(found.as_deref(), NSDirectionalRectEdge::Top);
+        let was_tab = ivars.follows_tab.replace(tab);
+        let changed =
+            followed.as_deref().map(std::ptr::from_ref) != found.as_deref().map(std::ptr::from_ref);
+        if was_tab != tab || changed {
+            if changed && let Some(previous) = &followed {
+                adjust_scroll_insets(previous, false);
+            }
+            let mut edges = NSDirectionalRectEdge::Top;
+            if tab {
+                edges |= NSDirectionalRectEdge::Bottom;
+            } else if was_tab {
+                self.setContentScrollView_forEdge(None, NSDirectionalRectEdge::Bottom);
+            }
+            self.setContentScrollView_forEdge(found.as_deref(), edges);
             *ivars.followed.borrow_mut() = found.as_deref().map(Weak::new);
+        }
+        if let Some(scroll) = found {
+            adjust_scroll_insets(&scroll, large);
         }
     }
 
@@ -371,10 +394,29 @@ impl ScreenController {
     }
 }
 
-/// The scroll view a header follows: the visible one that starts at the top of
-/// `root` (under a transparent header) and shows the most of itself, outside
-/// other scroll views.
-fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
+fn adjust_scroll_insets(scroll: &UIScrollView, large: bool) {
+    let behavior = if large {
+        UIScrollViewContentInsetAdjustmentBehavior::Automatic
+    } else {
+        UIScrollViewContentInsetAdjustmentBehavior::Never
+    };
+    if scroll.contentInsetAdjustmentBehavior() == behavior {
+        return;
+    }
+    // UIKit preserves the top on safe area changes, but not when adjustment
+    // itself changes (e.g. entering or leaving selection mode).
+    let mut offset = scroll.contentOffset();
+    let at_top = offset.y <= -scroll.adjustedContentInset().top + 0.5;
+    scroll.setContentInsetAdjustmentBehavior(behavior);
+    if at_top {
+        offset.y = -scroll.adjustedContentInset().top;
+        scroll.setContentOffset(offset);
+    }
+}
+
+/// The largest visible outer vertical scroll. A tab or large title can
+/// also follow content that starts below an opaque header.
+fn content_scroll(root: &UIView, below_header: bool) -> Option<Retained<UIScrollView>> {
     let bounds = root.bounds();
     let mut best: Option<(CGFloat, Retained<UIScrollView>)> = None;
     let mut queue = vec![root.retain()];
@@ -387,11 +429,19 @@ fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
                 queue.push(child);
                 continue;
             };
+            if !scroll.isScrollEnabled()
+                || scroll.alwaysBounceHorizontal()
+                || (!scroll.alwaysBounceVertical()
+                    && scroll.contentSize().height <= scroll.bounds().size.height)
+            {
+                continue;
+            }
             let frame = parent.convertRect_toView(scroll.frame(), Some(root));
             let width = (frame.origin.x + frame.size.width).min(bounds.size.width)
                 - frame.origin.x.max(0.0);
-            let height = (frame.origin.y + frame.size.height).min(bounds.size.height);
-            if frame.origin.y > 0.5 || width <= 0.0 || height <= 0.0 {
+            let height = (frame.origin.y + frame.size.height).min(bounds.size.height)
+                - frame.origin.y.max(0.0);
+            if (!below_header && frame.origin.y > 0.5) || width <= 0.0 || height <= 0.0 {
                 continue;
             }
             let area = width * height;
@@ -413,6 +463,9 @@ fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
 }
 
 pub(crate) struct ModalIvars {
+    zoom_source: RefCell<Weak<UIView>>,
+    zoom_layers: RefCell<Option<(Weak<CALayer>, Weak<CALayer>)>>,
+    closing_alignment: Cell<Option<CGRect>>,
     id: NodeId,
     control: EngineControl,
     reported: Cell<Option<(CGSize, EdgeInsets)>>,
@@ -467,7 +520,13 @@ define_class!(
             // SAFETY: calling the superclass implementation.
             let _: () = unsafe { msg_send![super(self), viewDidAppear: animated] };
             let id = self.ivars().id;
-            self.ivars().control.dispatch_event(id, EventKind::Show, EventPayload::None);
+            let zoom = self.respondsToSelector(sel!(preferredTransition))
+                && self.preferredTransition().is_some();
+            self.ivars().control.dispatch_event(
+                id,
+                EventKind::Show,
+                EventPayload::Map(vec![("iosZoomTransition", PayloadValue::Bool(zoom))]),
+            );
         }
 
         /// Dismissed by other code than NSH's: a close the user made in
@@ -624,6 +683,9 @@ define_class!(
 impl ModalController {
     fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ModalIvars {
+            zoom_source: RefCell::new(Weak::default()),
+            zoom_layers: RefCell::new(None),
+            closing_alignment: Cell::new(None),
             id,
             control,
             reported: Cell::new(None),
@@ -642,6 +704,148 @@ impl ModalController {
         unsafe {
             msg_send![super(this), initWithNibName: Option::<&NSString>::None, bundle: Option::<&NSObject>::None]
         }
+    }
+
+    fn zoom_source(&self) -> Option<Retained<UIView>> {
+        if objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled() {
+            return None;
+        }
+        let source = self.ivars().zoom_source.borrow().load()?;
+        let window = source.window()?;
+        let mut visible = source.convertRect_toView(source.bounds(), Some(&window));
+        visible = objc2_core_graphics::CGRectIntersection(visible, window.bounds());
+        let mut view = Some(source.clone());
+        while let Some(v) = view {
+            if v.isHidden() || v.alpha() < 0.01 {
+                return None;
+            }
+            if v.clipsToBounds() {
+                let clip = v.convertRect_toView(v.bounds(), Some(&window));
+                visible = objc2_core_graphics::CGRectIntersection(visible, clip);
+            }
+            if visible.is_empty() {
+                return None;
+            }
+            view = v.superview();
+        }
+        Some(source)
+    }
+
+    fn zoom_alignment(&self) -> Option<CGRect> {
+        let ivars = self.ivars();
+        let source = ivars.zoom_source.borrow().load()?;
+        let layers = ivars.zoom_layers.borrow();
+        let (from, to) = layers.as_ref()?;
+        let from = from.load()?;
+        let to = to.load()?;
+        let src = from.bounds();
+        let dst = to.bounds();
+        if src.is_empty() || dst.is_empty() {
+            return None;
+        }
+        // Map the thumbnail viewport through both fitted pictures. A cover
+        // thumbnail can represent just a crop of the contained destination.
+        let crop = source
+            .layer()
+            .convertRect_toLayer(source.bounds(), Some(&from));
+        let sx = dst.size.width / src.size.width;
+        let sy = dst.size.height / src.size.height;
+        let rect = CGRect::new(
+            CGPoint::new(
+                dst.origin.x + (crop.origin.x - src.origin.x) * sx,
+                dst.origin.y + (crop.origin.y - src.origin.y) * sy,
+            ),
+            CGSize::new(crop.size.width * sx, crop.size.height * sy),
+        );
+        Some(to.convertRect_toLayer(rect, Some(&self.view()?.layer())))
+    }
+
+    fn allow_zoom_dismiss(
+        &self,
+        context: &objc2_ui_kit::UIZoomTransitionInteractionContext,
+    ) -> bool {
+        let velocity = context.velocity();
+        if !context.willBegin()
+            || velocity.dy <= velocity.dx.abs()
+            || !self.ivars().close_on_swipe.get()
+            || objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
+        {
+            return false;
+        }
+        let mut hit = self
+            .view()
+            .and_then(|v| v.hitTest_withEvent(context.location(), None));
+        while let Some(view) = hit {
+            if let Some(scroll) = view.downcast_ref::<UIScrollView>()
+                && (scroll.isZooming() || scroll.zoomScale() > scroll.minimumZoomScale())
+            {
+                return false;
+            }
+            hit = view.superview();
+        }
+        true
+    }
+
+    fn install_zoom(&self, enabled: bool, sheet: bool) {
+        if !self.respondsToSelector(sel!(setPreferredTransition:)) {
+            return;
+        }
+        if !enabled || self.zoom_source().is_none() {
+            if self.preferredTransition().is_some() {
+                self.setPreferredTransition(None);
+            }
+            return;
+        }
+        self.ivars().closing_alignment.set(None);
+        // Leave the sheet's detent and dismissal gestures to UIKit.
+        let options = (!sheet).then(|| self.full_screen_zoom_options());
+        let weak = Weak::from(self);
+        let provider = RcBlock::new(
+            move |_: NonNull<objc2_ui_kit::UIZoomTransitionSourceViewProviderContext>| {
+                weak.load()
+                    .and_then(|c| c.zoom_source())
+                    .map_or(std::ptr::null_mut(), Retained::autorelease_return)
+            },
+        );
+        // SAFETY: UIKit receives an autoreleased live view or nil, never a borrowed pointer.
+        let transition = unsafe {
+            objc2_ui_kit::UIViewControllerTransition::zoomWithOptions_sourceViewProvider(
+                options.as_deref(),
+                &provider,
+            )
+        };
+        self.setPreferredTransition(Some(&transition));
+    }
+
+    fn full_screen_zoom_options(&self) -> Retained<objc2_ui_kit::UIZoomTransitionOptions> {
+        let options = objc2_ui_kit::UIZoomTransitionOptions::new();
+        let weak = Weak::from(self);
+        let alignment = RcBlock::new(
+            move |_: NonNull<objc2_ui_kit::UIZoomTransitionAlignmentRectContext>| {
+                weak.load()
+                    .and_then(|c| {
+                        c.ivars()
+                            .closing_alignment
+                            .get()
+                            .or_else(|| c.zoom_alignment())
+                    })
+                    // SAFETY: immutable Core Graphics constant for no preferred alignment.
+                    .unwrap_or_else(|| unsafe { objc2_core_graphics::CGRectNull })
+            },
+        );
+        options.setAlignmentRectProvider(Some(&alignment));
+        let weak = Weak::from(self);
+        let should_begin = RcBlock::new(
+            move |context: NonNull<objc2_ui_kit::UIZoomTransitionInteractionContext>| {
+                // SAFETY: UIKit supplies a live context for the duration of this callback.
+                objc2::runtime::Bool::new(
+                    weak.load()
+                        .is_some_and(|c| c.allow_zoom_dismiss(unsafe { context.as_ref() })),
+                )
+            },
+        );
+        options.setInteractiveDismissShouldBegin(Some(&should_begin));
+        options
     }
 
     /// Applies the close flags (also while presented).
@@ -720,27 +924,62 @@ impl ModalController {
         }
     }
 
+    fn freeze_zoom_alignment(&self) {
+        self.ivars().closing_alignment.set(self.zoom_alignment());
+    }
+
+    // JS can release the entire subtree in the removal batch, before UIKit starts dismissing.
+    fn hold_zoom_content(&self) -> Option<Retained<UIView>> {
+        if self.respondsToSelector(sel!(preferredTransition))
+            && self.preferredTransition().is_some()
+            && !objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
+            && let Some(root) = self.view()
+            && let Some(snapshot) = root.snapshotViewAfterScreenUpdates(false)
+        {
+            snapshot.setAutoresizingMask(
+                UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+            );
+            root.addSubview(&snapshot);
+            return Some(snapshot);
+        }
+        None
+    }
+
     /// Escape: reported as `cancel`, and closed natively with
     /// `closeOnEscape` (reported when done).
     fn cancel(&self) {
         let ivars = self.ivars();
-        // Not presented, or under another modal (the top one handles it).
+        // Only the top modal handles Escape. UIKit reports an ongoing swipe
+        // through the presentation delegate if it completes.
         if ivars.closed.get()
+            || ivars.dismissing.get()
+            || self.isBeingDismissed()
             || self.presentingViewController().is_none()
             || self.presentedViewController().is_some()
         {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
+        let close = ivars.close_on_escape.get();
+        let animated = ivars.animated.get();
+        ivars.closed.set(close);
+        let closing_view = if close && animated {
+            self.freeze_zoom_alignment();
+            self.hold_zoom_content()
+        } else {
+            None
+        };
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
-        if !ivars.close_on_escape.get() {
+        if !close {
             return;
         }
-        ivars.closed.set(true);
         let block = block2::RcBlock::new(move || {
+            if let Some(view) = &closing_view {
+                view.removeFromSuperview();
+            }
             control.dispatch_event(id, EventKind::Dismiss, EventPayload::None);
         });
-        self.dismissViewControllerAnimated_completion(ivars.animated.get(), Some(&block));
+        dismiss_settled(self.retain(), animated, block, false);
     }
 
     /// Lays the modal's content out at the size it is presented at.
@@ -901,6 +1140,8 @@ pub(crate) struct NavIvars {
     /// on screen; one off screen leaves it to its next showing, whose end
     /// then comes as late.
     settles_in: Cell<f64>,
+    /// The outgoing page of a programmatic pop, until UIKit calls willShow.
+    pop_from: RefCell<Option<Retained<UIViewController>>>,
 }
 
 /// The recognizers of `nav`'s swipe back: the screen edge's and, since
@@ -1235,7 +1476,7 @@ fn fit_large_title(nav: &UINavigationController) {
     }
     let scrolled = top
         .viewIfLoaded()
-        .and_then(|view| crate::mount::first_scroll_view(&view))
+        .and_then(|view| content_scroll(&view, true))
         .is_some_and(|s| s.contentOffset().y > -s.adjustedContentInset().top + 0.5);
     let size = bar.frame().size;
     if !scrolled && bar.sizeThatFits(size).height > size.height {
@@ -1354,6 +1595,7 @@ impl NavController {
             applying: Cell::new(false),
             compensating: Cell::new(false),
             settles_in: Cell::new(0.0),
+            pop_from: RefCell::new(None),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -1400,10 +1642,13 @@ define_class!(
             // the transition starts, with a live `transitionCoordinator` — the
             // place a `UITabBarController` moves its bar from.
             update_bottom_bar(nav, BottomBarUpdate::AlongsideTransition);
+            // Native tab accessories reconcile in the coordinator's completion.
             // A swipe back that the user cancels ends without `didShow`, so the
             // bar has to be put back where the stack now says it belongs once
             // the interaction ends (a completed one lands on the same value).
-            if let Some(coordinator) = nav.transitionCoordinator() {
+            if nav.tabBarController().is_none()
+                && let Some(coordinator) = nav.transitionCoordinator()
+            {
                 let nav = unsafe {
                     Retained::retain(
                         nav as *const UINavigationController as *mut UINavigationController,
@@ -2253,9 +2498,8 @@ impl StackDelegate {
     ///
     /// What `willShow` sees differs by how the screens change, so the
     /// page and the moment of the end are not read off one state:
-    /// - an animated `setViewControllers` that pops still lists the page
-    ///   that leaves, below which `controller` sits: the page on top
-    ///   closes when `controller` is below it, or when it is gone;
+    /// - a programmatic pop captures its outgoing page before UIKit mutates
+    ///   the stack. A native back action instead uses the last shown page;
     /// - a change without UIKit's animation (a fade, a shared-element
     ///   move, a shader) has no coordinator: its end comes once the
     ///   motion `reconcile` ran is over (`settles_in`);
@@ -2263,31 +2507,32 @@ impl StackDelegate {
     ///   that stays, with the coordinator cancelled: the completion of
     ///   the first call already tells the cancel.
     fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
-        let settles_in = nav
-            .downcast_ref::<NavController>()
-            .map_or(0.0, |n| n.ivars().settles_in.replace(0.0));
-        let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+        let native = nav.downcast_ref::<NavController>();
+        let settles_in = native.map_or(0.0, |n| n.ivars().settles_in.replace(0.0));
+        let pop_from = native.and_then(|n| n.ivars().pop_from.take());
         let coordinator = nav.transitionCoordinator();
-        if coordinator.as_ref().is_some_and(|c| c.isCancelled())
-            || previous
-                .as_ref()
-                .is_some_and(|p| std::ptr::eq::<UIViewController>(&**p, controller))
-        {
+        if coordinator.as_ref().is_some_and(|c| c.isCancelled()) {
             return;
         }
-        let shown = nav.viewControllers();
-        let index = |c: &UIViewController| {
-            shown
-                .iter()
-                .position(|s| std::ptr::eq::<UIViewController>(&*s, c))
-        };
-        let closing = previous.as_ref().is_some_and(|p| match index(p) {
-            None => true,
-            Some(top) => index(controller).is_some_and(|below| below < top),
-        });
-        let page: Retained<UIViewController> = match previous.filter(|_| closing) {
-            Some(leaving) => leaving,
-            None => controller.retain(),
+        let (page, closing) = if let Some(leaving) = pop_from {
+            (leaving, true)
+        } else {
+            let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+            if previous
+                .as_deref()
+                .is_some_and(|p| std::ptr::eq(p, controller))
+            {
+                return;
+            }
+            let shown = nav.viewControllers();
+            let index = |c: &UIViewController| shown.iter().position(|s| std::ptr::eq(&*s, c));
+            match previous.filter(|p| match index(p) {
+                None => true,
+                Some(top) => index(controller).is_some_and(|below| below < top),
+            }) {
+                Some(leaving) => (leaving, true),
+                None => (controller.retain(), false),
+            }
         };
         // A change made before the motion of the last one was over: that
         // one ends now, before this one starts.
@@ -2387,6 +2632,14 @@ fn screen_transition_event(controller: &UIViewController, kind: EventKind, closi
 /// How long a `fade` or `shared` page cross-fades, in seconds.
 const FADE_SECONDS: f64 = 0.25;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackParent {
+    Detached,
+    Surface,
+    Split(NodeId),
+    Tab(NodeId),
+}
+
 /// A navigation stack.
 pub(crate) struct StackHost {
     /// Placed by the core; hosts the navigation controller's view.
@@ -2400,12 +2653,7 @@ pub(crate) struct StackHost {
     /// The screens last given to the navigation controller (changes wait
     /// while a transition runs).
     pub(crate) applied: std::cell::RefCell<Vec<NodeId>>,
-    /// The controller is a child of the surface's controller.
-    contained: bool,
-    /// The `SplitView` (its native component's node) whose column this
-    /// stack is: the split holds its navigation controller, and while it
-    /// is collapsed its pages are in the split's compact stack.
-    pub(crate) split: Option<NodeId>,
+    parent: StackParent,
 }
 
 impl StackHost {
@@ -2437,16 +2685,14 @@ impl StackHost {
             screens: Vec::new(),
             popped: Vec::new(),
             applied: Default::default(),
-            contained: false,
-            split: None,
+            parent: StackParent::Detached,
         }
     }
 
     /// Makes the navigation controller a child of the controller showing
     /// the stack (appearance callbacks, safe areas, rotation).
     pub(crate) fn contain(&mut self) {
-        // A split's column: the split is its parent.
-        if self.contained || self.split.is_some() {
+        if self.parent != StackParent::Detached {
             return;
         }
         let Some(parent) = controller_of(&self.container) else {
@@ -2463,29 +2709,54 @@ impl StackHost {
         }
         parent.addChildViewController(&self.nav);
         self.nav.didMoveToParentViewController(Some(&parent));
-        self.contained = true;
+        self.parent = StackParent::Surface;
     }
 
-    /// Gives the navigation controller to `split`, as its column.
-    pub(crate) fn join_split(&mut self, split: NodeId) {
-        self.split = Some(split);
-        // The split shows the navigation controller's view in its column: take
-        // the view out of the stack's container first (`leave_split` puts it
-        // back), or UIKit finds it in the root controller's hierarchy and
-        // refuses the split as its parent.
+    pub(crate) fn split(&self) -> Option<NodeId> {
+        match self.parent {
+            StackParent::Split(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn join_split(&mut self, id: NodeId) {
+        self.join(StackParent::Split(id));
+    }
+
+    pub(crate) fn leave_split(&mut self) {
+        if self.split().is_some() {
+            self.leave();
+        }
+    }
+
+    pub(crate) fn join_tab(&mut self, id: NodeId) {
+        self.join(StackParent::Tab(id));
+    }
+
+    pub(crate) fn leave_tab(&mut self, id: NodeId) {
+        if self.parent == StackParent::Tab(id) {
+            self.leave();
+        }
+    }
+
+    fn join(&mut self, parent: StackParent) {
+        if self.parent == parent {
+            return;
+        }
+        // UIKit rejects adoption while the view is still in the surface hierarchy.
+        if self.parent == StackParent::Surface {
+            self.nav.willMoveToParentViewController(None);
+        }
         if let Some(view) = self.nav.viewIfLoaded() {
             view.removeFromSuperview();
         }
-        self.contained = false;
+        if self.parent == StackParent::Surface {
+            self.nav.removeFromParentViewController();
+        }
+        self.parent = parent;
     }
 
-    /// Takes the navigation controller back from the split it was a
-    /// column of, into the stack's own container (its screens are given
-    /// back by the next reconcile, if the split had them).
-    pub(crate) fn leave_split(&mut self) {
-        if self.split.take().is_none() {
-            return;
-        }
+    fn leave(&mut self) {
         let nav = &self.nav;
         nav.willMoveToParentViewController(None);
         if let Some(view) = nav.view() {
@@ -2494,7 +2765,7 @@ impl StackHost {
             self.container.addSubview(&view);
         }
         nav.removeFromParentViewController();
-        self.contained = false;
+        self.parent = StackParent::Detached;
     }
 
     /// Empties the navigation controller without a transition (a collapsing
@@ -2579,6 +2850,17 @@ impl StackHost {
             _ => 0.0,
         };
         self.nav.ivars().settles_in.set(settles_in);
+        // By willShow the old top may already be absent from viewControllers
+        // and no longer owned by its NSH slot. Keep it through that hand-off.
+        let pop_from = if top_changed && !pushing && !desired.is_empty() {
+            current.lastObject().filter(|page| {
+                page.viewIfLoaded()
+                    .is_some_and(|view| view.window().is_some())
+            })
+        } else {
+            None
+        };
+        self.nav.ivars().pop_from.replace(pop_from);
         if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
             fade.setDuration(FADE_SECONDS);
@@ -2675,6 +2957,10 @@ fn hides_bar(nav: &UINavigationController) -> bool {
 /// `sync_bottom_bar` for a stack that did not move. The app owns its
 /// independent `hidden` prop throughout both paths.
 fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
+    if let Some(tabs) = nav.tabBarController() {
+        crate::tab_view::update_navigation(tabs, nav, update);
+        return;
+    }
     let Some(view) = nav.view() else {
         return;
     };
@@ -2972,7 +3258,7 @@ impl ScreenHost {
             .set(c.header_visible && !c.header_transparent && !c.large_title);
         ivars
             .follow_scroll
-            .set(c.header_transparent && c.header_background_on_scroll);
+            .set(c.large_title || (c.header_transparent && c.header_background_on_scroll));
         ivars.header_hidden.set(!c.header_visible);
         let on_top = self.controller.navigationController().is_some_and(|nav| {
             nav.topViewController()
@@ -3292,6 +3578,7 @@ impl ModalHost {
             ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
             _ => UIModalTransitionStyle::CoverVertical,
         });
+        controller.install_zoom(!at_once && c.animation != ModalAnimation::None, sheet);
         if let Some(view) = controller.view() {
             let color = if sheet {
                 UIColor::systemBackgroundColor()
@@ -3331,12 +3618,29 @@ impl ModalHost {
 
     /// Applies `config` (the close flags and the sheet's detents also
     /// while presented).
-    pub(crate) fn configure(&mut self, config: ModalConfig) {
+    pub(crate) fn configure(
+        &mut self,
+        config: ModalConfig,
+        source: Option<&UIView>,
+        alignment: Option<(Retained<CALayer>, Retained<CALayer>)>,
+    ) {
+        self.controller
+            .ivars()
+            .zoom_layers
+            .replace(alignment.map(|(a, b)| (Weak::from(a), Weak::from(b))));
+        self.controller
+            .ivars()
+            .zoom_source
+            .replace(source.map(Weak::from).unwrap_or_default());
         self.controller.set_flags(&config);
         if self.presented && !self.controller.ivars().closed.get() {
             self.controller.apply_sheet(&config, Some(&self.config));
         }
         self.config = config;
+    }
+
+    pub(crate) fn freeze_zoom_alignment(&self) {
+        self.controller.freeze_zoom_alignment();
     }
 
     /// Dismisses the modal (at once when `at_once`: a shader draws its
@@ -3347,17 +3651,28 @@ impl ModalHost {
             return;
         }
         self.presented = false;
-        // Closed by the user already (and reported).
+        // UIKit can deliver viewDidDisappear: after the app has already
+        // hidden a modal in response to Escape, especially if it waited.
+        self.controller.ivars().dismissing.set(true);
         if self.controller.ivars().closed.replace(false) {
             return;
         }
-        self.controller.ivars().dismissing.set(true);
         // Its keyboard hides with it.
         if let Some(view) = self.controller.view() {
             view.endEditing(true);
         }
-        let block = block2::RcBlock::new(done);
         let animated = self.config.animation != ModalAnimation::None && !at_once;
+        let closing_view = if animated {
+            self.controller.hold_zoom_content()
+        } else {
+            None
+        };
+        let block = block2::RcBlock::new(move || {
+            if let Some(view) = &closing_view {
+                view.removeFromSuperview();
+            }
+            done();
+        });
         // Through the presenter: a modal that presents another one (a sheet
         // over it) would otherwise only dismiss that one, and stay on
         // screen with its content already gone (closing a sheet and its
@@ -3403,10 +3718,11 @@ fn dismiss_settled(
     if let Some(moving) = transition_at(&controller)
         && let Some(coordinator) = moving.transitionCoordinator()
     {
-        let pending = Cell::new(Some((controller.clone(), done.clone())));
+        let pending = Rc::new(Cell::new(Some((controller.clone(), done.clone()))));
+        let on_completion = pending.clone();
         let wait = RcBlock::new(
             move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-                let Some((controller, done)) = pending.take() else {
+                let Some((controller, done)) = on_completion.take() else {
                     return;
                 };
                 let mtm = controller.mtm();
@@ -3421,8 +3737,10 @@ fn dismiss_settled(
                 });
             },
         );
-        // Refused when the transition is already ending.
-        if coordinator.animateAlongsideTransition_completion(None, Some(&wait)) {
+        // UIKit can call the completion even when it returns false.
+        if coordinator.animateAlongsideTransition_completion(None, Some(&wait))
+            || pending.take().is_none()
+        {
             controller.ivars().deferred.set(true);
             return;
         }

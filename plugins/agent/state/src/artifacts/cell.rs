@@ -87,7 +87,14 @@ struct Output {
 #[derive(Deserialize)]
 pub(super) struct ToolReturnBody {
     #[serde(default)]
-    pub projection: Option<ProjectionView>,
+    projection: Option<ProjectionView>,
+}
+impl ToolReturnBody {
+    pub(super) fn into_images(self) -> Vec<ImageOutput> {
+        self.projection
+            .map(ProjectionView::into_images)
+            .unwrap_or_default()
+    }
 }
 #[derive(Deserialize)]
 pub(super) struct ProjectionView {
@@ -95,6 +102,7 @@ pub(super) struct ProjectionView {
     kind: Option<String>,
     #[serde(default)]
     parts: Vec<ProjectionPartView>,
+    projection: Option<Box<ProjectionView>>,
 }
 #[derive(Deserialize)]
 struct ProjectionPartView {
@@ -110,6 +118,12 @@ struct ProjectionPartView {
 
 impl ProjectionView {
     pub(super) fn into_images(self) -> Vec<ImageOutput> {
+        if self.kind.as_deref() == Some("inline") {
+            return self
+                .projection
+                .map(|projection| projection.into_images())
+                .unwrap_or_default();
+        }
         if self.kind.as_deref() != Some("content") {
             return Vec::new();
         }

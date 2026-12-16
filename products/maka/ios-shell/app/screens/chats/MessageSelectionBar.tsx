@@ -74,9 +74,10 @@ export function MessageCheckbox(props: {
 }
 
 export function MessageSelectionBar(props: { selection: Selection }) {
-  const { count, busy, clear, cancel, copy, share } = props.selection;
-  const stacked = () => windowSize().width / fontScale() < 390;
-  const label = () => tr('{count} selected', { count: count() });
+  const { count, busy, clear, cancel, quote, quoting, canQuote, canExport, copy, share } =
+    props.selection;
+  const stacked = () => windowSize().width / fontScale() < 440;
+  const label = () => (quoting() ? tr('Loading…') : tr('{count} selected', { count: count() }));
   return (
     <View
       style={{
@@ -98,7 +99,12 @@ export function MessageSelectionBar(props: { selection: Selection }) {
         </Text>
       </If>
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-        <Button accessibilityLabel={tr('Cancel')} style={target} onPress={cancel} disabled={busy()}>
+        <Button
+          accessibilityLabel={tr('Cancel')}
+          style={target}
+          onPress={cancel}
+          disabled={busy() && !quoting()}
+        >
           <Icon name="close" color={token('glass-foreground')} size={20} />
         </Button>
         <If when={!stacked()} else={<View style={{ flex: 1 }} />}>
@@ -141,9 +147,17 @@ export function MessageSelectionBar(props: { selection: Selection }) {
           </Text>
         </Button>
         <Button
+          accessibilityLabel={tr('Quote')}
+          style={target}
+          disabled={!canQuote()}
+          onPress={() => void quote()}
+        >
+          <Icon name="quote" color={token('glass-accent')} size={21} />
+        </Button>
+        <Button
           accessibilityLabel={tr('Copy')}
           style={target}
-          disabled={busy() || !count()}
+          disabled={!canExport()}
           onPress={() => void copy()}
         >
           <Icon name="copy" color={token('glass-accent')} size={21} />
@@ -152,7 +166,7 @@ export function MessageSelectionBar(props: { selection: Selection }) {
           accessibilityLabel={tr('Share or export selection…')}
           style={target}
           onPress={() => void share()}
-          disabled={busy() || !count()}
+          disabled={!canExport()}
         >
           <Icon name="share" color={token('glass-accent')} size={21} />
         </Button>

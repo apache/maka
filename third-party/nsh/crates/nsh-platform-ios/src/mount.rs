@@ -848,8 +848,8 @@ pub(crate) struct Mounter {
     orientations_waiting: bool,
     /// Screens whose header changed in the current batch.
     dirty_headers: Vec<NodeId>,
-    /// Screens whose header follows the scroll view under it
-    /// (`headerBackgroundOnScroll`): checked after every batch, which may
+    /// Screens whose header or tab bar follows the content scroll view
+    /// after every batch, which may
     /// add, move or remove that scroll view.
     following_scroll: Vec<NodeId>,
     /// Modals to present or dismiss at the end of the current batch.
@@ -934,6 +934,7 @@ pub(crate) struct Mounter {
     /// `SplitView`s' splits, by their native component's node
     /// ([`crate::split`]).
     splits: rustc_hash::FxHashMap<NodeId, crate::split::SplitHost>,
+    tab_views: rustc_hash::FxHashMap<NodeId, crate::tab_view::TabHost>,
     /// The app's address given to the system ([`crate::SurfaceOptions::handoff`]):
     /// `None` while the app has not opted in.
     handoff: Option<nsh_platform_apple::handoff::Activity>,
@@ -1055,6 +1056,7 @@ impl Mounter {
             areas: Vec::new(),
             fps: None,
             splits: Default::default(),
+            tab_views: Default::default(),
             handoff: None,
             mtm,
         }
@@ -1628,6 +1630,12 @@ impl Mounter {
                 self.dirty_sticky.remove(&id);
                 self.dirty_sticky_anim.remove(&id);
                 self.split_deleted(id);
+                if let Some(mut tabs) = self.tab_views.remove(&id) {
+                    tabs.release();
+                    for stack in tabs.stacks {
+                        self.leave_tab(id, stack);
+                    }
+                }
                 // A removal animation it was running ends with it: its end
                 // must not find the id, which a new view may take.
                 self.disappearing.remove(&id);
@@ -1919,9 +1927,10 @@ impl Mounter {
                             UIScrollViewKeyboardDismissMode::Interactive
                         }
                     });
-                    let bounces = s.behavior.as_ref().is_none_or(|b| b.bounces);
-                    scroll.setAlwaysBounceVertical(bounces && !horizontal);
-                    scroll.setAlwaysBounceHorizontal(bounces && horizontal);
+                    // Keep the axis even for short content. UIKit gates bounce
+                    // with bounces separately; large-title insets need the axis.
+                    scroll.setAlwaysBounceVertical(!horizontal);
+                    scroll.setAlwaysBounceHorizontal(horizontal);
                     scroll.setShowsVerticalScrollIndicator(scrollbar_visible && !horizontal);
                     scroll.setShowsHorizontalScrollIndicator(scrollbar_visible && horizontal);
                     s.horizontal = horizontal;
@@ -2002,8 +2011,6 @@ impl Mounter {
                     scroll.setScrollEnabled(b.enabled);
                     scroll.setBounces(b.bounces);
                     scroll.setScrollsToTop(b.scrolls_to_top);
-                    scroll.setAlwaysBounceVertical(b.bounces && !s.horizontal);
-                    scroll.setAlwaysBounceHorizontal(b.bounces && s.horizontal);
                     // The keyboard and refreshing add to the content inset.
                     let old = ui_insets(
                         s.behavior
@@ -2228,12 +2235,26 @@ impl Mounter {
             }
             MountItem::NativeProps { id, props } => self.set_native_props(id, props),
             MountItem::ModalConfig { id, config } => {
+                let source = config.zoom_source.and_then(|s| self.ui_view(s));
+                let content = |id| {
+                    let slot = self.slot(id)?;
+                    Some(
+                        slot.decor
+                            .picture()
+                            .map(Message::retain)
+                            .unwrap_or_else(|| slot.native.view().layer()),
+                    )
+                };
+                let alignment = config
+                    .zoom_source
+                    .and_then(content)
+                    .zip(config.zoom_target.and_then(content));
                 if let Some(Slot {
                     native: Native::Modal(modal),
                     ..
                 }) = self.slot_mut(id)
                 {
-                    modal.configure(config);
+                    modal.configure(config, source.as_deref(), alignment);
                 }
             }
             MountItem::Animation(op) => {
@@ -2280,6 +2301,24 @@ impl Mounter {
                 }
             }
             MountItem::Component { id, name }
+                if &*name == nsh_core::platform::TAB_VIEW_COMPONENT =>
+            {
+                let tabs = crate::tab_view::TabHost::new(
+                    self.mtm,
+                    id,
+                    self.shared.clone(),
+                    crate::component::ComponentContext::new(id, &self.control),
+                );
+                if let Some(Slot {
+                    native: Native::Component(host),
+                    ..
+                }) = self.slot_mut(id)
+                {
+                    host.attach(Box::new(ControllerHolder(tabs.holder.clone())));
+                }
+                self.tab_views.insert(id, tabs);
+            }
+            MountItem::Component { id, name }
                 if &*name == nsh_core::platform::SPLIT_VIEW_COMPONENT =>
             {
                 // NSH's own split: the mounter keeps it, as it does stacks.
@@ -2289,7 +2328,7 @@ impl Mounter {
                     ..
                 }) = self.slot_mut(id)
                 {
-                    host.attach(Box::new(SplitHolder(split.holder.clone())));
+                    host.attach(Box::new(ControllerHolder(split.holder.clone())));
                 }
                 self.splits.insert(id, split);
             }
@@ -2326,6 +2365,13 @@ impl Mounter {
                 if self.slot(id).is_some_and(|s| !s.bindings.is_empty()) {
                     self.dirty_animated.insert(id);
                     return true;
+                }
+            }
+            MountItem::ComponentProps { id, props } if self.tab_views.contains_key(&id) => {
+                if let Some(tabs) = self.tab_views.get_mut(&id) {
+                    for (name, value) in &props {
+                        tabs.set_prop(name, value.as_ref());
+                    }
                 }
             }
             MountItem::ComponentProps { id, props } if self.splits.contains_key(&id) => {
@@ -3902,6 +3948,9 @@ impl Mounter {
     /// The surface moved to a window (or out of one): the shaders in it
     /// take the pictures they missed, the GPU views render.
     pub(crate) fn window_changed(&mut self) {
+        for tabs in self.tab_views.values() {
+            tabs.contain();
+        }
         self.shaders.revisit();
         self.gpu.reveal();
         self.restore_root_focus();
@@ -4573,6 +4622,7 @@ impl Mounter {
                         .and_then(|b| stack.screens.iter().position(|&s| s == b))
                         .unwrap_or(stack.screens.len());
                     stack.screens.insert(pos, child);
+                    self.dirty_headers.push(child);
                     self.dirty_stacks.push(parent);
                 }
             }
@@ -4661,6 +4711,9 @@ impl Mounter {
             }
             Some(Native::Modal(modal)) => {
                 let closes = modal.changes(false);
+                if closes {
+                    modal.freeze_zoom_alignment();
+                }
                 self.dirty_modals.push(id);
                 // Pictured with its content, which the app may release
                 // before it closes.
@@ -4718,6 +4771,9 @@ impl Mounter {
         let splits: Vec<NodeId> = self.splits.keys().copied().collect();
         for id in splits {
             self.sync_split(id);
+        }
+        for id in self.tab_views.keys().copied().collect::<Vec<_>>() {
+            self.sync_tab_view(id);
         }
         let mut stacks = std::mem::take(&mut self.dirty_stacks);
         // A collapsed split's column shows in the split's compact stack.
@@ -4830,6 +4886,9 @@ impl Mounter {
                 stack.contain();
             }
         }
+        for tabs in self.tab_views.values_mut() {
+            tabs.report_sizes();
+        }
         if std::mem::take(&mut self.bottom_bar_dirty) {
             for (_, slot) in self.views.iter() {
                 if let Native::Stack(stack) = &slot.native {
@@ -4862,46 +4921,7 @@ impl Mounter {
                 press,
                 self.target.state_words(),
             );
-            follows.push((
-                id,
-                screen.config.header_transparent && screen.config.header_background_on_scroll,
-            ));
-            if screen.config.large_title {
-                // Large titles collapse as the content scrolls under them.
-                if let Some(scroll) = first_scroll_view(&screen.view)
-                    && scroll.contentInsetAdjustmentBehavior()
-                        != UIScrollViewContentInsetAdjustmentBehavior::Automatic
-                {
-                    // UIKit keeps a scroll view at its top when its safe area
-                    // changes, not when it starts to adjust for it. One
-                    // already on screen (new content, or a header that turned
-                    // large in place) would keep its offset: its content
-                    // under the header, read as scrolled, the title collapsed.
-                    let at_top =
-                        scroll.contentOffset().y <= -scroll.adjustedContentInset().top + 0.5;
-                    scroll.setContentInsetAdjustmentBehavior(
-                        UIScrollViewContentInsetAdjustmentBehavior::Automatic,
-                    );
-                    if at_top {
-                        let mut offset = scroll.contentOffset();
-                        offset.y = -scroll.adjustedContentInset().top;
-                        scroll.setContentOffset(offset);
-                    }
-                }
-            } else if let Some(scroll) = first_scroll_view(&screen.view)
-                && scroll.contentInsetAdjustmentBehavior()
-                    != UIScrollViewContentInsetAdjustmentBehavior::Never
-            {
-                let at_top = scroll.contentOffset().y <= -scroll.adjustedContentInset().top + 0.5;
-                scroll.setContentInsetAdjustmentBehavior(
-                    UIScrollViewContentInsetAdjustmentBehavior::Never,
-                );
-                if at_top {
-                    let mut offset = scroll.contentOffset();
-                    offset.y = -scroll.contentInset().top;
-                    scroll.setContentOffset(offset);
-                }
-            }
+            follows.push((id, screen.controller.tracks_content_scroll()));
             screen.controller.follow_large_title();
             // A header changed under a transform is laid out for where the
             // stack is, not for the picture the transform shows.
@@ -5384,6 +5404,84 @@ impl Mounter {
             && top.unwrap_or(true)
     }
 
+    fn controller_wrappers(&self, id: NodeId) -> Vec<Retained<UIView>> {
+        let Some(container) = self.slot(id).map(|s| s.native.view().retain()) else {
+            return Vec::new();
+        };
+        let Some(parent) = container.superview() else {
+            return Vec::new();
+        };
+        parent
+            .subviews()
+            .iter()
+            .take_while(|v| !std::ptr::eq::<UIView>(&**v, &*container))
+            .filter(|v| v.tag() > 0 && self.slot(v.tag() as NodeId).is_some())
+            .collect()
+    }
+
+    fn sync_tab_view(&mut self, id: NodeId) {
+        let Some(mut tabs) = self.tab_views.remove(&id) else {
+            return;
+        };
+        tabs.contain();
+        if self.tree_changed || tabs.stacks.is_empty() || tabs.needs_accessory() {
+            let mut wrappers = self.controller_wrappers(id);
+            if let Some(accessory) = wrappers.pop() {
+                let wanted: Vec<_> = wrappers
+                    .iter()
+                    .filter_map(|w| self.first_stack(w))
+                    .collect();
+                if tabs.stacks != wanted {
+                    let mut controllers = Vec::with_capacity(wanted.len());
+                    for &stack_id in &wanted {
+                        if let Some(Slot {
+                            native: Native::Stack(stack),
+                            ..
+                        }) = self.views.get_mut(stack_id as usize).map(Box::as_mut)
+                        {
+                            stack.join_tab(id);
+                            // A complete stack may join after its screens' first header pass.
+                            self.dirty_headers
+                                .extend_from_slice(&stack.applied.borrow());
+                            controllers.push(Retained::into_super(Retained::into_super(
+                                stack.nav.clone(),
+                            )));
+                        }
+                    }
+                    tabs.set_stacks(&controllers);
+                    for &old in &tabs.stacks {
+                        if !wanted.contains(&old) {
+                            self.leave_tab(id, old);
+                        }
+                    }
+                    tabs.stacks = wanted;
+                }
+                tabs.sync_accessory(&accessory);
+            }
+        }
+        tabs.sync_props();
+        self.tab_views.insert(id, tabs);
+    }
+
+    fn leave_tab(&mut self, id: NodeId, stack_id: NodeId) {
+        if let Some(Slot {
+            native: Native::Stack(stack),
+            ..
+        }) = self.views.get_mut(stack_id as usize).map(Box::as_mut)
+        {
+            stack.leave_tab(id);
+            self.dirty_headers
+                .extend_from_slice(&stack.applied.borrow());
+            self.dirty_stacks.push(stack_id);
+        }
+    }
+
+    pub(crate) fn report_tab_view_sizes(&mut self, id: NodeId) {
+        if let Some(tabs) = self.tab_views.get_mut(&id) {
+            tabs.report_sizes();
+        }
+    }
+
     // --- Split views (`crate::split`) -------------------------------------
 
     /// The split whose compact stack shows stack `id`'s pages, while it is
@@ -5396,7 +5494,7 @@ impl Mounter {
         else {
             return None;
         };
-        let split = stack.split?;
+        let split = stack.split()?;
         self.splits
             .get(&split)
             .filter(|s| s.collapsed)
@@ -5408,18 +5506,7 @@ impl Mounter {
     /// `split_view.rs` renders them so), each its wrapper's first stack.
     fn split_column_stacks(&self, id: NodeId, triple: bool) -> [Option<NodeId>; 3] {
         let mut columns = [None; 3];
-        let Some(container) = self.slot(id).map(|s| s.native.view().retain()) else {
-            return columns;
-        };
-        let Some(parent) = container.superview() else {
-            return columns;
-        };
-        let wrappers: Vec<Retained<UIView>> = parent
-            .subviews()
-            .iter()
-            .take_while(|v| !std::ptr::eq::<UIView>(&**v, &*container))
-            .filter(|v| v.tag() > 0 && self.slot(v.tag() as NodeId).is_some())
-            .collect();
+        let wrappers = self.controller_wrappers(id);
         let order: &[usize] = if triple { &[0, 1, 2] } else { &[0, 2] };
         for (wrapper, &column) in wrappers.iter().zip(order) {
             columns[column] = self.first_stack(wrapper);
@@ -5627,7 +5714,7 @@ impl Mounter {
                 Some(Slot {
                     native: Native::Stack(stack),
                     ..
-                }) => stack.split,
+                }) => stack.split(),
                 _ => None,
             }
         };
@@ -6351,7 +6438,7 @@ impl Mounter {
             if let Some(scroll) = view.downcast_ref::<UIScrollView>()
                 && scroll.isScrollEnabled()
                 && (scroll.contentSize().height > scroll.bounds().size.height
-                    || scroll.alwaysBounceVertical())
+                    || (scroll.bounces() && scroll.alwaysBounceVertical()))
             {
                 s.pan_scroll = Some(PanScroll {
                     view: scroll.retain(),
@@ -7116,29 +7203,14 @@ impl Mounter {
 
 impl Drop for Mounter {
     fn drop(&mut self) {
+        for tabs in self.tab_views.values_mut() {
+            tabs.release();
+        }
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
         // The link retains its target; invalidating breaks the cycle.
         self.frame_link.invalidate();
     }
-}
-
-/// The first scroll view in `view`'s subtree (breadth first).
-pub(crate) fn first_scroll_view(view: &UIView) -> Option<Retained<UIScrollView>> {
-    let mut queue = vec![view.retain()];
-    while !queue.is_empty() {
-        let mut next = Vec::new();
-        for v in queue {
-            for child in v.subviews().iter() {
-                if let Ok(scroll) = child.clone().downcast::<UIScrollView>() {
-                    return Some(scroll);
-                }
-                next.push(child);
-            }
-        }
-        queue = next;
-    }
-    None
 }
 
 /// Adds or removes a gesture recognizer.
@@ -7772,13 +7844,10 @@ fn disappear(
     );
 }
 
-/// The user asked for less motion: pages and dialogs come and go with
-/// UIKit's own motion, not through their `transitionShader`.
-/// What a split's native component shows: the view its controller's view
-/// fills ([`crate::split::SplitHost::holder`]).
-struct SplitHolder(Retained<UIView>);
+/// The native component's view, filled by its child controller.
+struct ControllerHolder(Retained<UIView>);
 
-impl crate::component::NativeComponent for SplitHolder {
+impl crate::component::NativeComponent for ControllerHolder {
     fn view(&self) -> &UIView {
         &self.0
     }
@@ -7796,6 +7865,8 @@ fn compact_top(split: &crate::split::SplitHost) -> Option<NodeId> {
         .map(|c| c.screen_id())
 }
 
+/// The user asked for less motion: pages and dialogs come and go with
+/// UIKit's own motion, not through their `transitionShader`.
 pub(crate) fn reduce_motion() -> bool {
     objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
 }

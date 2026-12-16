@@ -59,7 +59,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 pub use wsl::{
     BoxFuture, CloseFuture, WslConnectOptions, WslConnection, WslDistroEntry, WslEnvironment,
-    WslEnvironmentState, WslProgress, WslProvider,
+    WslEnvironmentState, WslProgress, WslProvider, WslTargetSnapshot,
 };
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -80,7 +80,6 @@ const CONTROL_METHODS: &[&str] = &[
     "respondBotChoice",
     "roomManage",
     "stop",
-    "stopComputerApp",
     "respond",
     "requestSystemPermission",
     "editQueue",
@@ -183,7 +182,6 @@ fn control_correlation(method: &str, input: &Value, owner: &ServiceOwner) -> Res
         "stop" => Some("runId"),
         "continueRun" => Some("sourceRunId"),
         "respond" | "requestSystemPermission" => Some("requestId"),
-        "stopComputerApp" => Some("operationId"),
         _ => None,
     };
     if let Some(key) = key {
@@ -2048,6 +2046,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {
@@ -2148,6 +2147,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {
@@ -2313,6 +2313,7 @@ mod tests {
         .unwrap();
         let root_connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session: root_session,
             source: source.clone(),
@@ -2336,6 +2337,7 @@ mod tests {
         .unwrap();
         let ui_connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session: ui_session,
             source: source.clone(),

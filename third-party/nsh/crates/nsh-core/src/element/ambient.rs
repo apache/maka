@@ -564,6 +564,13 @@ pub(crate) fn has_tab_bar() -> bool {
         .with_untracked(|e| matches!(e.os, Os::Ios | Os::Android) && e.tab_bar)
 }
 
+/// Whether the platform provides native Liquid Glass.
+pub fn has_liquid_glass() -> bool {
+    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
+        .expect("the core sets the environment")
+        .with_untracked(|e| e.liquid_glass)
+}
+
 /// [`os`] where an engine runs (its thread, while it runs Rust code),
 /// else `None`: for code that also runs outside an engine (a unit test of
 /// a component's model).

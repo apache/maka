@@ -25,7 +25,7 @@ import {
   roomInlineSegments,
   roomMemberId,
 } from '../../../workbench/app/roomMessage.ts';
-import type { AgentRoomMessage } from '../bridge';
+import type { AgentHistoryPage, AgentRoomMessage } from '../bridge';
 import type { RoomMember } from './sessions';
 
 export interface RoomReply {
@@ -86,6 +86,20 @@ export function mergeRoomParticipants(
   const members = new Map(previous.map((member) => [roomMemberId(member), member]));
   for (const member of current) members.set(roomMemberId(member), member);
   return [...members.values()];
+}
+
+type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
+
+export function refreshRoomWindow(loaded: RoomPage, page: RoomPage): RoomPage {
+  const first = page.items[0];
+  if (!first || !loaded.items.length || loaded.items[0].sequence >= first.sequence) return page;
+  const older = loaded.items.filter((item) => item.sequence < first.sequence);
+  return {
+    ...page,
+    items: [...older, ...page.items],
+    before: loaded.before,
+    participants: mergeRoomParticipants(loaded.participants ?? [], page.participants ?? []),
+  };
 }
 
 // A post is already in the Room even when an individual recipient rejected it.

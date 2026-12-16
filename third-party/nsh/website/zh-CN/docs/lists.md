@@ -755,6 +755,7 @@ list(move || messages.with(Vec::len), move |at| message_row(messages, at))
 
 | `viewabilityConfig` | Rust | 说明 |
 |---|---|---|
+| `viewportInset` | `Viewability { viewport_inset, .. }` | 沿滚动轴被浮层遮挡的点数（默认 0）。可见性和覆盖比例只按未遮挡的视口计算，不影响布局或滚动。 |
 | `itemVisibleThreshold` | `Viewability { item_visible_threshold, .. }` | 条目必须可见的比例，0 到 1。 |
 | `viewAreaCoverageThreshold` | `Viewability { view_area_coverage_threshold, .. }` | 条目必须覆盖视口的比例，0 到 1。 |
 | `minimumViewTime` | `.minimum_view_time(Duration)` | 条目保持可见多少毫秒后才被报告。 |

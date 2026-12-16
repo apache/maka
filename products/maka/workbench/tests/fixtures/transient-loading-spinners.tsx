@@ -140,7 +140,6 @@ function Fixture() {
       running: () => false,
     },
     projectMcp: { proposal: () => null, pending: () => false, error: () => '', notice: () => '' },
-    computerAccess: { snapshot: () => ({ entries: [] }) },
     checklist: { read: unused, watch: neverWatch },
     completion: { files: null, sessions: async () => [], skills: async () => ({ items: [] }) },
     attachments: {

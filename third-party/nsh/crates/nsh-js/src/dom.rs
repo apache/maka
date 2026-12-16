@@ -90,6 +90,8 @@ pub(crate) struct Dom {
     /// removes a dialog in `onOpenChange` or `onCancel`, and the platform reports
     /// `onDismiss` once it has gone (after its animation).
     dismissed: RefCell<Vec<(NodeId, JsValue)>>,
+    /// Transition callbacks of a JS-popped page, not the page or its children.
+    departing: RefCell<Vec<DepartingPage>>,
     /// How many dialog nodes are alive: a removal looks for their
     /// `onDismiss` handlers only when some are.
     dialogs: Cell<usize>,
@@ -125,6 +127,22 @@ struct Classes {
     shown: qjs::JSClassID,
     context: qjs::JSClassID,
     template: qjs::JSClassID,
+}
+
+struct DepartingPage {
+    id: NodeId,
+    start: JsValue,
+    end: JsValue,
+}
+
+impl DepartingPage {
+    fn free(self, cx: *mut JsContext) {
+        // SAFETY: owned duplicates, released outside the renderer borrow.
+        unsafe {
+            qjs::JS_FreeValue(cx, self.start);
+            qjs::JS_FreeValue(cx, self.end);
+        }
+    }
 }
 
 struct NodeData {
@@ -405,6 +423,7 @@ impl Dom {
             env_rtl: Cell::new(false),
             unshown_text: Cell::new(0),
             dismissed: RefCell::new(Vec::new()),
+            departing: RefCell::new(Vec::new()),
             dialogs: Cell::new(0),
             lazy_rows: Cell::new(false),
             pending_rows: RefCell::new(FxHashMap::default()),
@@ -421,6 +440,9 @@ impl Dom {
         if let Some(f) = self.merge_live.take() {
             // SAFETY: as above.
             unsafe { qjs::JS_FreeValue(raw, f) };
+        }
+        for page in self.departing.take() {
+            page.free(raw);
         }
         for (_, v) in self.dismissed.take() {
             // SAFETY: values the renderer owned.
@@ -1106,14 +1128,15 @@ pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue) {
     }
 }
 
-/// Screen `v`'s callback for a native pop (owned), if set.
+/// Take the native pop callback once. Its route removal is not a second,
+/// programmatic pop waiting for a closing transition.
 pub(crate) fn popped(cx: *mut JsContext, v: JsValue) -> JsValue {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return UNDEFINED;
     }
-    // SAFETY: a dup of what the node owns.
-    unsafe { qjs::JS_DupValue(cx, (*p).popped) }
+    // SAFETY: transfer the live node's owned callback to the caller.
+    unsafe { std::mem::replace(&mut (*p).popped, UNDEFINED) }
 }
 
 /// [`spread`] of `props` onto `node` without the keys `skip`.
@@ -1550,6 +1573,10 @@ fn insert_before(
     }
     unsafe { link_before(p, c, before_ptr) };
     if !was_attached {
+        // SAFETY: the parent now owns the attached node.
+        if unsafe { (*c).tag } == Some(Tag::Screen) {
+            forget_transition(cx, child_id);
+        }
         forget_dismissals(cx, child);
     }
     dom(cx).push(
@@ -1664,6 +1691,13 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
         return Ok(());
     }
     let (parent_id, child_id, owned) = unsafe { ((*p).id, (*c).id, (*c).object) };
+    // SAFETY: the parent still owns the child. Only the visible page can
+    // close, and a native dismissal has already taken its pop callback.
+    if unsafe {
+        (*c).tag == Some(Tag::Screen) && (*p).last_child == c && qjs::JS_IsFunction(cx, (*c).popped)
+    } {
+        keep_transition(cx, child_id);
+    }
     unsafe { unlink_node(c) };
     if dom(cx).dialogs.get() > 0 {
         keep_dismissals(cx, child);
@@ -1679,6 +1713,42 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
     pushed.and(terminated)
+}
+
+// A native animation can outlive both the JS route and a QuickJS collection.
+// Keep only its callbacks. As with dialogs, an offscreen removal may never
+// start a transition, so bound the number of outstanding pages.
+fn keep_transition(cx: *mut JsContext, id: NodeId) {
+    let start = handler(cx, id, EventKind::TransitionStart);
+    let end = handler(cx, id, EventKind::TransitionEnd);
+    if start.is_none() && end.is_none() {
+        return;
+    }
+    let evicted = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages.push(DepartingPage {
+            id,
+            start: start.unwrap_or(UNDEFINED),
+            end: end.unwrap_or(UNDEFINED),
+        });
+        (pages.len() > MAX_DISMISSED).then(|| pages.remove(0))
+    };
+    if let Some(page) = evicted {
+        page.free(cx);
+    }
+}
+
+pub(crate) fn forget_transition(cx: *mut JsContext, id: NodeId) {
+    let page = {
+        let mut pages = dom(cx).departing.borrow_mut();
+        pages
+            .iter()
+            .position(|p| p.id == id)
+            .map(|i| pages.remove(i))
+    };
+    if let Some(page) = page {
+        page.free(cx);
+    }
 }
 
 /// Hands the `onDismiss` handlers of the dialogs in detached subtree
@@ -6020,6 +6090,17 @@ pub(crate) fn handler(cx: *mut JsContext, id: NodeId, event: EventKind) -> Optio
     let d = dom(cx);
     let p = d.by_id(id);
     if p.is_null() {
+        if matches!(event, EventKind::TransitionStart | EventKind::TransitionEnd) {
+            let pages = d.departing.borrow();
+            let page = pages.iter().find(|p| p.id == id)?;
+            let value = if event == EventKind::TransitionStart {
+                page.start
+            } else {
+                page.end
+            };
+            // SAFETY: the renderer owns the callback through the closing end.
+            return unsafe { qjs::JS_IsFunction(cx, value).then(|| qjs::JS_DupValue(cx, value)) };
+        }
         // A removed dialog's dismissal: its handler, given away (owned).
         if event != EventKind::Dismiss {
             return None;

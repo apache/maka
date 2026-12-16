@@ -80,11 +80,10 @@ pub use session_tools::*;
 
 mod interaction;
 pub use interaction::*;
-mod computer_apps;
-pub use computer_apps::*;
 mod permissions;
 pub use maka_agent_facts::configuration::ModelSelection;
 pub use maka_agent_facts::message::WithdrawalResult;
+pub use maka_sandbox::workspace::HostCapabilities;
 pub use permissions::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -202,7 +201,7 @@ pub enum ToolResult {
     Json,
     /// A subscription that streams image data and can return JSON at completion.
     Image,
-    /// Session-owned Computer REPL output, retained with its original receipt.
+    /// Session-owned Computer output, retained with its original receipt.
     Computer,
 }
 
@@ -366,6 +365,8 @@ pub enum SessionKind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentCreate")]
 pub struct Create {
+    #[serde(default = "HostCapabilities::all")]
+    pub host_capabilities: HostCapabilities,
     /// Immutable memory privacy boundary; descendants inherit it.
     #[serde(default)]
     pub incognito: bool,
@@ -511,6 +512,8 @@ pub struct Workspace {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentMetadata")]
 pub struct Metadata {
+    #[serde(default)]
+    pub host_capabilities: Option<HostCapabilities>,
     /// Omission preserves the conversation's position in the catalog.
     #[serde(default)]
     pub pinned: Option<bool>,
@@ -949,6 +952,10 @@ pub struct DataSource {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSession")]
 pub struct Session {
+    #[serde(default)]
+    pub host_capabilities: HostCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<HostCapabilities>,
     #[serde(default)]
     pub incognito: bool,
     pub kind: SessionKind,
@@ -1406,9 +1413,6 @@ pub enum DeliveryPage {
     },
     Interactions {
         pending: PendingInteractions,
-    },
-    ComputerApps {
-        apps: ComputerApps,
     },
 }
 
@@ -2998,14 +3002,6 @@ pub fn contract() -> Contract {
                     method::<ContinueRun, ContinuationResult>(MethodMode::Mutation),
                 ),
                 ("stop".into(), method::<Stop, Stopped>(MethodMode::Mutation)),
-                (
-                    "computerApps".into(),
-                    method::<SessionRead, ComputerApps>(MethodMode::Query),
-                ),
-                (
-                    "stopComputerApp".into(),
-                    method::<StopComputerApp, Stopped>(MethodMode::Mutation),
-                ),
                 (
                     "markRead".into(),
                     method::<MarkRead, MarkReadResult>(MethodMode::Mutation),

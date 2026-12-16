@@ -289,6 +289,15 @@ pub struct ScheduledDetail {
     pub misfire: TaskMisfire,
     pub approved: bool,
     pub pending_fire: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_state: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_errors: u32,
+}
+fn is_zero_u32(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]

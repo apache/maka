@@ -33,7 +33,7 @@ declare module 'maka/host' {
   export interface MediaPick {
     readonly video: boolean;
     readonly name: string;
-    load(): Promise<{ name: string } | { duration: number; thumbnail: string }>;
+    load(): Promise<{ name: string } | { duration: number; thumbnail: string | null }>;
     encode(): Promise<Blob>;
     shareOriginal(): Promise<void>;
     dispose(): void;
@@ -44,6 +44,13 @@ declare module 'maka/host' {
       blobUrl: string,
       mimeType: string,
     ): Promise<{ readonly path: string; dispose(): void }>;
+    documentPreview(
+      mimeType: string,
+      name: string,
+    ): {
+      present(blobUrl: string): Promise<void>;
+      dispose(): void;
+    } | null;
     share(blobUrl: string, name: string): Promise<void>;
     scanAvailable(): Promise<boolean>;
     scanDocument(): Promise<File | null>;

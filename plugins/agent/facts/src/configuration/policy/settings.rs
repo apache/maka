@@ -67,12 +67,14 @@ pub struct MemoryPolicy {
 pub struct DecisionPolicy {
     pub recommend_tools: bool,
     pub recommend_skills: bool,
+    pub computer_risk: bool,
 }
 impl Default for DecisionPolicy {
     fn default() -> Self {
         Self {
             recommend_tools: true,
             recommend_skills: true,
+            computer_risk: false,
         }
     }
 }

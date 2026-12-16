@@ -409,6 +409,8 @@ impl Owner {
                     labels: vec![],
                     workspace: candidate.reference(),
                     permissions: input.permissions,
+                    host_capabilities: Default::default(),
+                    host_capability_ceiling: Some(Default::default()),
                     native_access_before_external: None,
                     boundary_revision: 0,
                 };

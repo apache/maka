@@ -2071,7 +2071,7 @@ function AutomationDetailPane(props: {
                 label={tr('Delete')}
                 icon="trash"
                 tone="danger"
-                disabled={props.pending() || Boolean(summary().pendingFire)}
+                disabled={props.pending()}
                 onPress={() => confirmDelete.set(true)}
               />
             </View>

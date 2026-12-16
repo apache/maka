@@ -19,7 +19,6 @@
 
 import { trimHostWhitespace } from '../../hostText';
 import {
-  Clipboard,
   createMotion,
   effect,
   LayoutAnimation,
@@ -35,7 +34,7 @@ import {
 import { Input } from 'nsh/base';
 import { tr } from '../../locale';
 import { sendPreview, type createConversationController } from '../../state/chat';
-import { showToast } from '../../state/hostPool';
+import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
@@ -174,6 +173,7 @@ export function ComposerPendingDock(props: {
   onExpandedChange: (expanded: boolean) => void;
   running: boolean;
   generation?: number;
+  dictating: boolean;
   onPreview: OnAttachmentPreview;
   focusComposer: () => void;
 }) {
@@ -218,16 +218,10 @@ export function ComposerPendingDock(props: {
     if (await ctrl.updateQueuedMessage(edit.messageId, edit.base.revision, edit.text))
       closeEditor();
   };
-  const copyEdit = async () => {
+  const copy = createTextCopy();
+  const copyEdit = () => {
     const edit = editing();
-    if (!edit) return;
-    try {
-      await Clipboard.writeText(edit.text);
-      showToast(tr('Copied'));
-    } catch (cause) {
-      console.warn('Could not copy queued message edit', cause);
-      showToast(tr('Could not copy the edit.'));
-    }
+    if (edit) void copy(edit.text, tr('Copied'));
   };
   const toggle = () => {
     hapticSelection();
@@ -334,8 +328,14 @@ export function ComposerPendingDock(props: {
                             >
                               <DockAction
                                 label={tr('Retry')}
-                                disabled={ctrl.sending() || props.generation === undefined}
-                                onPress={() => void ctrl.retryPendingSend(send().id)}
+                                disabled={
+                                  ctrl.sending() ||
+                                  props.generation === undefined ||
+                                  props.dictating
+                                }
+                                onPress={() => {
+                                  if (!props.dictating) void ctrl.retryPendingSend(send().id);
+                                }}
                               />
                             </If>
                             <DockAction
@@ -521,7 +521,7 @@ export function ComposerPendingDock(props: {
                             <DockAction label={tr('Keep my edit')} onPress={acceptLatest} />
                           </If>
                         </If>
-                        <DockAction label={tr('Copy edit')} onPress={() => void copyEdit()} />
+                        <DockAction label={tr('Copy edit')} onPress={copyEdit} />
                         <DockAction
                           label={tr('Cancel')}
                           disabled={ctrl.queueBusy()}

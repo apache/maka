@@ -29,7 +29,7 @@ import {
   windowSize,
 } from 'nsh';
 import { NavPage } from 'nsh/base';
-import { AppSettings } from 'nsh/mobile';
+import { AppSettings, hasLiquidGlass } from 'nsh/mobile';
 import { CodeScanner } from '../../CodeScanner';
 import {
   parseServerInviteLink,
@@ -137,9 +137,9 @@ export function ScanScreen(props: {
       );
       return;
     }
-    hapticNotification('success');
     const ticket = await startPairingFromUri(raw);
     if (ticket) {
+      hapticNotification('success');
       props.onTicketReady();
     } else {
       scanError.set(currentPairingError() ?? tr('Pairing link expired or invalid.'));
@@ -460,6 +460,7 @@ export function ScanScreen(props: {
 }
 
 function scannerGlassStyle(radius: number, interactive = false) {
+  if (hasLiquidGlass) return glassSurfaceStyle(radius, { interactive });
   return {
     ...glassSurfaceStyle(radius, { interactive }),
     backgroundColor: token('scanner-glass-bg'),
@@ -479,10 +480,12 @@ function ScannerButton(props: {
       accessibilityLabel={props.label}
       accessibilityState={{ pressed: props.selected }}
       onPress={props.onPress}
-      activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+      activeStyle={
+        hasLiquidGlass ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
+      }
       style={{
         ...scannerGlassStyle(22, true),
-        backgroundColor: token(props.selected ? 'glass-action-bg' : 'scanner-glass-bg'),
+        ...(!hasLiquidGlass && props.selected && { backgroundColor: token('glass-action-bg') }),
         minHeight: spacing.rowMinHeight,
         minWidth: spacing.rowMinHeight,
         paddingHorizontal: props.showLabel ? 16 : 0,

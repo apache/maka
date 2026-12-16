@@ -18,7 +18,8 @@
  */
 
 import { List, openUrl, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
-import { NavPage, TextView } from 'nsh/base';
+import { NavPage } from 'nsh/base';
+import { Markdown } from '../CodeBlockModal';
 import {
   MirrorBrowser,
   type MirrorTranscriptContext,
@@ -254,9 +255,8 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
                 {role() === 'assistant' ? tr('Assistant') : role()}
                 {time() != null ? ` · ${formatCompactTime(time()!)}` : ''}
               </Text>
-              <TextView
+              <Markdown
                 markdown={props.message().bodyText}
-                classes={{ codeBlockHeader: 'px-3 text-foreground' }}
                 selectable
                 styles={{
                   root: { color: token('foreground') },
@@ -464,7 +464,7 @@ export function ServerMirror(props: {
   };
   const mirrorTitle = () => {
     const id = props.session()?.rootId ?? props.rootId;
-    return id ? (hostById(id)?.hostName ?? tr('Offline mirror')) : tr('Search across computers');
+    return id ? (hostById(id)?.hostName ?? tr('Offline chats')) : tr('Search across computers');
   };
   return (
     <View
@@ -491,7 +491,7 @@ export function ServerMirror(props: {
         hostName={(id) => hostById(id)?.hostName ?? id}
         labels={() => ({
           title: mirrorTitle,
-          offline: tr('Offline mirror · Read only'),
+          offline: tr('Offline · Read-only'),
           synced: (timestamp: number) =>
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
           readOnly: (computer: string) => tr('{computer} is offline', { computer }),
@@ -505,10 +505,8 @@ export function ServerMirror(props: {
           clear: tr('Clear'),
           clearSearch: tr('Clear search'),
           next: tr('Load more'),
-          empty: tr('No mirrored conversations found.'),
-          tooLarge: tr(
-            'A message exceeds the mirror page limit. Open the live conversation to read it.',
-          ),
+          empty: tr('No offline chats found.'),
+          tooLarge: tr('This content is too large to view offline. Open the live chat.'),
           loadFailed: tr('Could not load offline conversations.'),
         })}
       />

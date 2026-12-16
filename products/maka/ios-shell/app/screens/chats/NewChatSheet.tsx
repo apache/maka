@@ -122,16 +122,17 @@ export function NewChatSheet(props: {
   const eligibleHosts = () =>
     connectedHosts().filter(({ connection }) => hasAgentEndpoint(connection));
   const eligible = (id: string) => eligibleHosts().some(({ host }) => host.rootId === id);
-  function edit<T>(field: Signal<T>) {
+  function edit<T>(field: Signal<T>, onChange?: () => void) {
     return (value: T) => {
       if (creating() || createdRoom() || field() === value) return;
       submission.set(null);
       field.set(value);
+      onChange?.();
     };
   }
-  const changeRoot = edit(targetRootId);
-  const changeMode = edit(modeIndex);
-  const changeWorkspace = edit(selectedWorkspaceId);
+  const changeRoot = edit(targetRootId, hapticSelection);
+  const changeMode = edit(modeIndex, hapticSelection);
+  const changeWorkspace = edit(selectedWorkspaceId, hapticSelection);
   const changeRole = (slug: string) => {
     if (creating() || createdRoom() || selectedRoleSlug() === slug) return;
     submission.set(null);
@@ -345,7 +346,6 @@ export function NewChatSheet(props: {
   };
   const finish = (created: ScopedSession) => {
     lastUsedRootId = created.rootId;
-    hapticNotification('success');
     reset();
     props.onCreated(created);
   };
@@ -433,10 +433,13 @@ export function NewChatSheet(props: {
           memberSessionIds: sessionIds,
         });
       }
+      if (props.open && activeHostInfo(rootId)?.generation === generation)
+        hapticNotification('success');
       finish(created);
     } catch (cause) {
       if (!createdRoom() && cause instanceof MutationRejected) submission.set(null);
-      hapticNotification('error');
+      if (props.open && activeHostInfo(rootId)?.generation === generation)
+        hapticNotification('error');
       error.set(cause instanceof Error ? cause.message : String(cause));
     } finally {
       creating.set(false);
@@ -491,7 +494,6 @@ export function NewChatSheet(props: {
               disabled={creating() || !!createdRoom()}
               onSelect={({ id }) => {
                 if (!eligible(id)) return;
-                hapticSelection();
                 changeRoot(id);
               }}
             >
@@ -560,10 +562,7 @@ export function NewChatSheet(props: {
             <SegmentedControl
               items={[{ title: tr('Chat') }, { title: tr('Room') }]}
               selectedIndex={modeIndex()}
-              onChange={({ index }) => {
-                hapticSelection();
-                changeMode(index);
-              }}
+              onChange={({ index }) => changeMode(index)}
               style={{ minHeight: spacing.rowMinHeight }}
             />
           </If>
@@ -592,10 +591,7 @@ export function NewChatSheet(props: {
                   }
                   divider={index() < workspaces().length - 1}
                   disabled={creating() || !!createdRoom()}
-                  onPress={() => {
-                    hapticSelection();
-                    changeWorkspace(w().id);
-                  }}
+                  onPress={() => changeWorkspace(w().id)}
                 />
               )}
             </Each>

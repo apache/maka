@@ -113,11 +113,13 @@ const head = { revision: '1', sessions: [shared] };
 
 function sessions(...rootIds) {
   const nsh = reactive();
-  const hosts = rootIds.map((rootId) => ({ rootId, hostName: rootId }));
+  nsh.lifecycle = nsh.signal('active');
+  const hosts = rootIds.map((rootId) => ({ rootId, hostName: rootId, peerId: rootId }));
   const connectedHosts = nsh.signal([]);
   const catalog = new Map();
   const lists = new Map();
   const bridge = {
+    takeSessionHead: async () => [],
     hasAgentEndpoint: Boolean,
     onWatchAvailability() {},
     watchHost(rootId, _generation, _key, method, _input, receive) {
@@ -138,6 +140,7 @@ function sessions(...rootIds) {
     '../bridge': bridge,
     './sessionCatalog': load('sessionCatalog', { '../bridge': bridge }),
     './hostPool': {
+      isBootstrapped: () => true,
       connectedHosts,
       savedHosts: () => hosts,
       scopedHosts: () => hosts,
@@ -150,6 +153,11 @@ function sessions(...rootIds) {
   store.startSessionsStore();
   return {
     store,
+    resume(sample) {
+      nsh.lifecycle.set('background');
+      bridge.takeSessionHead = async () => (Array.isArray(sample) ? sample : [sample]);
+      nsh.lifecycle.set('active');
+    },
     catalog,
     lists,
     connect: (generation) =>
@@ -211,4 +219,147 @@ test('running chats exclude only the owning computer’s bot, including deferred
     ['B', 'recent'],
     ['A', 'new'],
   ]);
+});
+
+test('an empty catalog is conclusive only after the first page arrives', async () => {
+  const { connect, lists, store } = sessions('B');
+  assert.equal(store.scopedCatalogComplete(), false, 'offline without a snapshot');
+  connect(1);
+  assert.equal(store.scopedCatalogComplete(), false, 'first page pending');
+  lists.get('B')({ revision: '1', sessions: [] });
+  await setImmediate();
+  assert.equal(store.scopedCatalogComplete(), true);
+});
+
+test('a failed next page keeps the catalog readable and can be retried on its host', async () => {
+  const { connect, lists, store } = sessions('B');
+  connect(1);
+  const first = { ...head, after: 'next' };
+  lists.get('B')(first);
+  await setImmediate();
+  assert.equal(store.scopedCatalogComplete(), false);
+  assert.equal(store.canLoadMoreSessions(), true);
+
+  const loading = store.loadMoreSessions();
+  lists.get('B')(Promise.reject(new Error('Page unavailable')));
+  await loading;
+  assert.equal(store.scopedSessionLoad().failed, true);
+  assert.deepEqual(store.hostSessionSync('B'), { kind: 'failed', error: 'Page unavailable' });
+  assert.deepEqual(
+    store.catalogSessions().map((row) => row.session.id),
+    ['same'],
+  );
+
+  store.retryHostSessions('B');
+  lists.get('B')(first);
+  await setImmediate();
+  lists.get('B')({ revision: '1', sessions: [{ id: 'older' }] });
+  await setImmediate();
+  assert.equal(store.scopedCatalogComplete(), true);
+  assert.equal(store.scopedSessionLoad().failed, false);
+  assert.deepEqual(
+    store.catalogSessions().map((row) => row.session.id),
+    ['same', 'older'],
+  );
+});
+
+test('a background catalog seeds a cold scene without replacing a newer live delivery', async () => {
+  const { store, resume, connect, catalog, running } = sessions('B');
+  const sample = { rootId: 'B', peerId: 'B', generation: null, page: head };
+  resume(sample);
+  await setImmediate();
+  assert.deepEqual(
+    store.catalogSessions().map(({ session }) => session.id),
+    ['same'],
+  );
+  connect(1);
+  catalog.get('B')(head);
+  resume({ ...sample, generation: 1, page: { revision: 'older', sessions: [] } });
+  catalog.get('B')({ revision: 'live', sessions: [{ id: 'fresh', activity: 'working' }] });
+  await setImmediate();
+  assert.deepEqual(running(), [['B', 'fresh']]);
+  resume({ ...sample, generation: 2 });
+  await setImmediate();
+  assert.deepEqual(running(), [['B', 'fresh']]);
+  resume({ ...sample, generation: 1 });
+  await setImmediate();
+  assert.deepEqual(running(), [['B', 'same']]);
+});
+
+test('each background head races only its own Host, retaining waiting activity', async () => {
+  const { connect, catalog, lists, resume, store } = sessions('A', 'B');
+  connect(1);
+  lists.get('A')(head);
+  lists.get('B')(head);
+  await setImmediate();
+  resume([
+    {
+      rootId: 'A',
+      peerId: 'A',
+      generation: 1,
+      page: { revision: 'old', sessions: [{ id: 'old', activity: 'working' }] },
+    },
+    {
+      rootId: 'B',
+      peerId: 'B',
+      generation: 1,
+      page: { revision: 'waiting', sessions: [{ id: 'approval', activity: 'waiting' }] },
+    },
+  ]);
+  catalog.get('A')({ revision: 'new', sessions: [{ id: 'new', activity: 'working' }] });
+  await setImmediate();
+  assert.deepEqual(
+    store
+      .catalogSessions()
+      .map(({ rootId, session }) => [rootId, session.id, session.activity])
+      .sort(),
+    [
+      ['A', 'new', 'working'],
+      ['B', 'approval', 'waiting'],
+    ],
+  );
+});
+
+test('completed background head stays visible while foreground refresh is pending', async () => {
+  const { connect, resume, store, lists } = sessions('B');
+  connect(1);
+  resume({
+    rootId: 'B',
+    peerId: 'B',
+    generation: 1,
+    page: { revision: 'background', sessions: [{ id: 'waiting', activity: 'waiting' }] },
+  });
+  await setImmediate();
+  assert.deepEqual(
+    store.catalogSessions().map(({ session }) => session.id),
+    ['waiting'],
+  );
+  lists.get('B')({ revision: 'foreground', sessions: [{ id: 'current', activity: 'working' }] });
+  await setImmediate();
+  assert.deepEqual(
+    store.catalogSessions().map(({ session }) => session.id),
+    ['current'],
+  );
+});
+
+test('a background head cannot truncate a paginated window during reconnect', async () => {
+  const { connect, resume, store, lists } = sessions('B');
+  const first = {
+    revision: '1',
+    sessions: Array.from({ length: 32 }, (_, i) => ({ id: String(i) })),
+    after: 'next',
+  };
+  connect(1);
+  lists.get('B')(first);
+  await setImmediate();
+  const loading = store.loadMoreSessions();
+  lists.get('B')({ revision: '1', sessions: [{ id: 'older' }], after: null });
+  await loading;
+  connect(2);
+  resume({ rootId: 'B', peerId: 'B', generation: 2, page: first });
+  await setImmediate();
+  assert.equal(store.catalogSessions().length, 33);
+  lists.get('B')(first);
+  await setImmediate();
+  assert.equal(store.catalogSessions().length, 33);
 });
