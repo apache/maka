@@ -2555,15 +2555,15 @@ fn flush_pending(surface: &Rc<Surface>) {
                 } else {
                     let window_gone = *window != nsh_core::ROOT_ID
                         && crate::app_window::root_view(surface, *window).is_none();
-                    let focused_elsewhere = wants_text(surface)
-                        || FOCUS.with(|f| {
-                            f.borrow().get(&surface.key()).is_some_and(|focus| {
-                                matches!(
-                                    focus.active_window,
-                                    Some(Some(active)) if active != *window
-                                )
-                            })
-                        });
+                    let focused_elsewhere = match FOCUS.with(|f| {
+                        f.borrow()
+                            .get(&surface.key())
+                            .and_then(|focus| focus.active_window)
+                    }) {
+                        Some(Some(active)) => active != *window,
+                        Some(None) => false,
+                        None => wants_text(surface),
+                    };
                     (false, window_gone || focused_elsewhere)
                 }
             }

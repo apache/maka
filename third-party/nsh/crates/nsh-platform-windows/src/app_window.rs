@@ -4108,7 +4108,83 @@ mod tests {
             result.lock().unwrap().clone(),
             Some(Err("pending input has no editable focus target".into()))
         );
+
+        // Multi-window case: background Window A retains a focused editable TextInput while
+        // foreground Window B (active_window == Some(Some(B))) has no focused input. Triggering
+        // F7 + `x` in Window B must still preserve `x` so `pause_input` rejects it rather than
+        // dropping it because of Window A's retained `FOCUS.view`.
+        app.resume_input();
+        let (hwnd_a, root_a) = make_test_window(surface, 70);
+        let (hwnd_b, _root_b) = make_test_window(surface, 71);
+        let input_a = NshView::new(72, ViewKind::Input);
+        input_a.insert_before(&root_a, None);
+        crate::text_input::create(surface, &input_a);
+        crate::text_input::config(surface, &input_a, &nsh_core::InputConfig::default());
+        crate::text_input::window_focus(surface, 70, true);
+        crate::text_input::focus(&input_a);
+        assert!(crate::text_input::wants_text(surface));
+
+        // Switch Win32 active window to Window B (which has no focused TextInput).
+        crate::text_input::window_focus(surface, 70, false);
+        crate::text_input::window_focus(surface, 71, true);
+        assert!(
+            crate::text_input::wants_text(surface),
+            "background Window A retains its focused TextInput"
+        );
+
+        {
+            let _root = enter(surface, 71);
+            assert!(crate::keymap::key(
+                surface,
+                &crate::input::KeyEvent {
+                    vk: VK_F7.0,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                },
+            ));
+            assert!(crate::text_input::is_armed(surface));
+            crate::text_input::char_input(surface, "x");
+        }
+        assert!(crate::text_input::has_pending(surface));
+
+        let multi_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let multi_slot = multi_result.clone();
+        app.pause_input(move |res| {
+            *multi_slot.lock().unwrap() = Some(res);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while multi_result.lock().unwrap().is_none() {
+            pump();
+            assert!(
+                Instant::now() < deadline,
+                "multi-window pause_input did not resolve"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            multi_result.lock().unwrap().clone(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some(String::new()),
+            "Window B's stranded char must not leak into background Window A's input"
+        );
+
         app.stop();
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
     }
 
     #[test]
