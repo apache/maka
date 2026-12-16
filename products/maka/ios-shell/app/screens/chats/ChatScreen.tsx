@@ -1313,7 +1313,13 @@ export function ChatScreen(
     const match = ctrl.models().find((model) => backendKey(model.selection) === id);
     if (match && match !== selectedModel()) {
       closeThinking();
-      if (await ctrl.selectModel(match.selection)) hapticSelection();
+      if (
+        (await ctrl.selectModel(match.selection)) === 'changed' &&
+        props.active() &&
+        selectedModel() &&
+        backendKey(selectedModel()!.selection) === id
+      )
+        hapticSelection();
     }
   };
 
@@ -1350,7 +1356,8 @@ export function ChatScreen(
   const preview = signal<ThinkingPreview | null>(null);
   const thinkingLevel = () => {
     const value = preview();
-    return value && value.context === thinkingContext() ? value.level : confirmedThinking();
+    const level = value && value.context === thinkingContext() ? value.level : confirmedThinking();
+    return thinkingStops().includes(level) ? level : null;
   };
   const canPickThinking = () => thinkingStops().length > 1;
   const thinkingAvailable = () => canPickThinking() && !compact();
@@ -1373,22 +1380,24 @@ export function ChatScreen(
     thinkingAvailable() &&
     !modelLocked() &&
     context === thinkingContext();
-  const previewThinking = (context: string, level: string | null) => {
-    if (!canEditThinking(context) || level === thinkingLevel()) return;
-    preview.set({ level, context, saving: false });
-    hapticSelection();
-  };
-  const commitThinking = async (context: string, level: string | null) => {
+  const changeThinking = async (
+    context: string,
+    level: string | null,
+    phase: 'preview' | 'commit',
+  ) => {
     if (!canEditThinking(context)) return;
+    const current = thinkingLevel();
+    if (phase === 'preview' && current === level) return;
+    hapticSelection(current, level);
     if (level === confirmedThinking()) {
       preview.set(null);
       return;
     }
+    const pending: ThinkingPreview = { level, context, saving: phase === 'commit' };
+    preview.set(pending);
+    if (!pending.saving) return;
     const selected = backend()!;
     const canonical = selectedModel()!.selection;
-    previewThinking(context, level);
-    const pending: ThinkingPreview = { level, context, saving: true };
-    preview.set(pending);
     try {
       if (selected.kind === 'model' && (level === null || isThinkingLevel(level))) {
         const { thinkingLevel: _, ...model } = selected;
@@ -1826,9 +1835,9 @@ export function ChatScreen(
   };
 
   const openFiles = () => {
+    if (!props.onOpenProjectFiles) return;
     closeSearch();
-    hapticSelection();
-    props.onOpenProjectFiles?.({
+    props.onOpenProjectFiles({
       ...props.item,
       session: ctrl.observation()?.session ?? props.item.session,
     });
@@ -2318,10 +2327,7 @@ export function ChatScreen(
         }
         return;
       case 'goal':
-        if (ctrl.goal.showEntry()) {
-          hapticSelection();
-          goalOpen.set(true);
-        }
+        if (ctrl.goal.showEntry()) goalOpen.set(true);
         return;
       case 'refresh':
         void ctrl.refreshAll();
@@ -4379,8 +4385,7 @@ export function ChatScreen(
                     disabled={modelLocked()}
                     maxHeight={Math.max(0, availableHeight() - composerHeight() - 12)}
                     horizontal={windowSize().width - left() - right() >= 560}
-                    onChange={(level) => previewThinking(context(), level)}
-                    onCommit={(level) => commitThinking(context(), level)}
+                    onChange={(level, phase) => void changeThinking(context(), level, phase)}
                     onClose={closeThinking}
                   />
                 )}

@@ -151,8 +151,8 @@ export function ReviewDetailScreen(props: {
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
     if (isResolvedRemotely() || busy() || (questions() && !draft.canSubmit())) return;
-    const result = await respondInboxItem(props.item, payload);
-    if (result) {
+    const result = await respondInboxItem(props.item, payload, props.active);
+    if (result && props.active()) {
       const request = req();
       if (request?.kind === 'question' || request?.kind === 'form') {
         props.onBack();

@@ -1588,8 +1588,9 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);
     // Its views keep their trees, but the window that showed them is gone:
-    // no view of it holds the keyboard focus any more.
+    // no view of it holds the keyboard focus or queued text input any more.
     crate::keyboard::forget_window(surface, window.id);
+    crate::text_input::forget_window(surface, window.id);
     window.view.clear_invalidate();
     // What it hosts does not go with its native window: web views close,
     // components' windows go back to the main window, hidden.
@@ -1811,7 +1812,7 @@ mod tests {
         // A newly created window detaches IME on its first WM_SETFOCUS when no
         // field is focused.
         let (hwnd_c, _root_c) = make_test_window(surface, 9);
-        crate::text_input::window_focus(surface, true);
+        crate::text_input::window_focus(surface, 9, true);
         assert!(!has_ime(hwnd_c), "new unfocused window C must detach IME");
 
         crate::text_input::stopped(surface);
@@ -1891,6 +1892,7 @@ mod tests {
 
         crate::text_input::start_ime_composition_for_test(surface, &input_a);
         let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            let _root = enter(surface, 20);
             assert!(crate::text_input::key(surface, &key_event(VK_RETURN.0)));
         });
         assert_eq!(log, vec![(hwnd_a, CPS_COMPLETE)]);
@@ -1898,6 +1900,7 @@ mod tests {
 
         crate::text_input::start_ime_composition_for_test(surface, &input_a);
         let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            let _root = enter(surface, 20);
             assert!(crate::text_input::key(surface, &key_event(VK_ESCAPE.0)));
         });
         assert_eq!(log, vec![(hwnd_a, CPS_CANCEL)]);
@@ -3795,5 +3798,473 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn multi_window_text_input_focus_is_scoped_to_active_window() {
+        use nsh_core::InputConfig;
+        use windows::Win32::UI::{
+            Input::{
+                Ime::{ImmGetContext, ImmReleaseContext},
+                KeyboardAndMouse::{VK_APPS, VK_BACK, VK_RETURN},
+            },
+            WindowsAndMessaging::WM_IME_STARTCOMPOSITION,
+        };
+
+        let key_event = |vk: u16| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let has_ime = |hwnd: HWND| -> bool {
+            // SAFETY: checks whether `hwnd` currently holds an associated IMC.
+            unsafe {
+                let himc = ImmGetContext(hwnd);
+                if himc.is_invalid() {
+                    return false;
+                }
+                let _ = ImmReleaseContext(hwnd, himc);
+                true
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = surface.hwnd();
+        let (hwnd_a, root_a) = make_test_window(surface, 50);
+        let (hwnd_b, _root_b) = make_test_window(surface, 51);
+
+        let input_a = NshView::new(52, ViewKind::Input);
+        input_a.insert_before(&root_a, None);
+        crate::text_input::create(surface, &input_a);
+        crate::text_input::config(surface, &input_a, &InputConfig::default());
+
+        // Focus input_a inside active Window A.
+        crate::text_input::window_focus(surface, 50, true);
+        crate::text_input::focus(&input_a);
+        assert!(has_ime(hwnd_a), "active Window A must attach IME");
+        assert!(has_ime(host), "host must attach IME for Window A");
+        assert!(!has_ime(hwnd_b), "inactive Window B must not attach IME");
+        {
+            let _root = enter(surface, 50);
+            crate::text_input::char_input(surface, "hi");
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi".to_string())
+        );
+
+        // Switch Win32 focus to Window B (e.g. Alt+Tab or titlebar click).
+        crate::text_input::window_focus(surface, 50, false);
+        crate::text_input::window_focus(surface, 51, true);
+        assert!(
+            !has_ime(hwnd_a) && !has_ime(hwnd_b) && !has_ime(host),
+            "switching focus to Window B must detach IME from background Window A"
+        );
+
+        // Keys, characters, IME, and context menu in Window B must not reach Window A's input.
+        {
+            let _root = enter(surface, 51);
+            crate::text_input::char_input(surface, "leak");
+            assert!(
+                !crate::text_input::key(surface, &key_event(VK_BACK.0)),
+                "Backspace in Window B must not hit Window A's input"
+            );
+            assert!(
+                !crate::text_input::key(surface, &key_event(VK_RETURN.0)),
+                "Return in Window B must not submit Window A's input"
+            );
+            assert!(
+                crate::text_input::ime(
+                    surface,
+                    hwnd_b,
+                    WM_IME_STARTCOMPOSITION,
+                    WPARAM(0),
+                    LPARAM(0)
+                )
+                .is_none(),
+                "IME messages on Window B must not route to Window A's input"
+            );
+            assert!(
+                !crate::keyboard::context_menu(surface, &key_event(VK_APPS.0)),
+                "context menu key in Window B must not open Window A's field menu"
+            );
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi".to_string()),
+            "Window B input must leave Window A's text untouched"
+        );
+
+        // Switching focus back to Window A re-attaches IME and resumes editing.
+        crate::text_input::window_focus(surface, 51, false);
+        crate::text_input::window_focus(surface, 50, true);
+        assert!(has_ime(hwnd_a) && has_ime(host));
+        assert!(!has_ime(hwnd_b));
+
+        // A stale WM_KILLFOCUS from Window B must not deactivate Window A.
+        crate::text_input::window_focus(surface, 51, false);
+        assert!(has_ime(hwnd_a) && has_ime(host));
+        {
+            let _root = enter(surface, 50);
+            crate::text_input::char_input(surface, "!");
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi!".to_string())
+        );
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn cross_window_armed_char_does_not_block_target_window_input() {
+        use nsh_core::{EventKind, InputConfig};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN};
+
+        let key_event = |vk: u16| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let (hwnd_a, _root_a) = make_test_window(surface, 70);
+        let (hwnd_b, root_b) = make_test_window(surface, 71);
+
+        let input_b = NshView::new(72, ViewKind::Input);
+        input_b
+            .state_mut()
+            .events
+            .set(EventKind::SubmitEditing, true);
+        input_b.insert_before(&root_b, None);
+        crate::text_input::create(surface, &input_b);
+        crate::text_input::config(surface, &input_b, &InputConfig::default());
+
+        // Arm the focus fence while behind the engine (as a shortcut in Window A
+        // opening Window B does) and queue a character from Window A before focus settles.
+        crate::text_input::arm_behind_for_test(surface);
+        {
+            let _root = enter(surface, 70);
+            crate::text_input::char_input(surface, "a");
+        }
+        assert!(crate::text_input::has_pending(surface));
+
+        // Engine catches up and focuses Window B's input: Window A's stale char
+        // must be dropped rather than head-of-line blocking Window B.
+        crate::text_input::clear_behind_for_test(surface);
+        crate::text_input::window_focus(surface, 71, true);
+        crate::text_input::focus(&input_b);
+        crate::text_input::engine_caught_up(surface);
+        assert!(
+            !crate::text_input::has_pending(surface),
+            "stale Window A char must not remain stuck at the head of pending"
+        );
+        assert!(
+            !crate::text_input::is_armed(surface),
+            "focus fence must disarm once Window B's input settles"
+        );
+
+        // Subsequent typing, Backspace, and Return in Window B must all work immediately.
+        {
+            let _root = enter(surface, 71);
+            crate::text_input::char_input(surface, "ok");
+            assert!(crate::input::key(surface, key_event(VK_BACK.0)));
+            assert!(crate::input::key(surface, key_event(VK_RETURN.0)));
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_b).map(|v| v.text),
+            Some("o".to_string()),
+            "Window A's stale char must not leak into Window B and Window B edits must apply"
+        );
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .any(|(id, kind, _)| *id == 72 && *kind == EventKind::SubmitEditing),
+            "Return in Window B must submit Window B's input"
+        );
+
+        // Also verify `forget_window` clears pending chars belonging to a closed window.
+        crate::text_input::arm_behind_for_test(surface);
+        {
+            let _root = enter(surface, 70);
+            crate::text_input::char_input(surface, "z");
+        }
+        assert!(crate::text_input::has_pending(surface));
+        crate::text_input::forget_window(surface, 70);
+        assert!(!crate::text_input::has_pending(surface));
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn same_window_stranded_char_after_shortcut_fails_pause_input() {
+        use std::{
+            sync::{Arc, Mutex},
+            time::{Duration, Instant},
+        };
+
+        use nsh_engine::{Bundle, EngineConfig};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::VK_F7,
+            WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW},
+        };
+
+        let code = nsh_bundler::compile_module(
+            "StrandedPauseInput.tsx",
+            r#"
+            import { View, keymap, mount, signal } from "nsh";
+            mount(() => {
+                const count = signal(0);
+                keymap.bind("f7", () => count.update(n => n + 1), { when: "always" });
+                return <View accessibilityLabel={`count:${count()}`} style={{ flex: 1 }} />;
+            });
+            "#,
+            &[],
+        )
+        .unwrap();
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        app.load_with_config(EngineConfig::new(Bundle::source(code)));
+        let surface = app.surface();
+
+        let pump = || {
+            let mut msg = MSG::default();
+            // SAFETY: drains queued messages on this test's UI thread.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+            surface.drain();
+        };
+
+        // Wait for the keymap to mount with no focused TextInput.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::keymap::key(
+            surface,
+            &crate::input::KeyEvent {
+                vk: VK_F7.0,
+                down: true,
+                repeat: false,
+                modifiers: Default::default(),
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            },
+        ) {
+            pump();
+            assert!(Instant::now() < deadline, "F7 keymap binding did not mount");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Queue a printable character in the same blurred window before the engine catches up.
+        assert!(crate::text_input::is_armed(surface));
+        crate::text_input::char_input(surface, "x");
+        assert!(crate::text_input::has_pending(surface));
+
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let slot = result.clone();
+        app.pause_input(move |res| {
+            *slot.lock().unwrap() = Some(res);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while result.lock().unwrap().is_none() {
+            pump();
+            assert!(Instant::now() < deadline, "pause_input did not resolve");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            result.lock().unwrap().clone(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+
+        // Multi-window case: background Window A retains a focused editable TextInput while
+        // foreground Window B (active_window == Some(Some(B))) has no focused input. Triggering
+        // F7 + `x` in Window B must still preserve `x` so `pause_input` rejects it rather than
+        // dropping it because of Window A's retained `FOCUS.view`.
+        app.resume_input();
+        let (hwnd_a, root_a) = make_test_window(surface, 70);
+        let (hwnd_b, _root_b) = make_test_window(surface, 71);
+        let input_a = NshView::new(72, ViewKind::Input);
+        input_a.insert_before(&root_a, None);
+        crate::text_input::create(surface, &input_a);
+        crate::text_input::config(surface, &input_a, &nsh_core::InputConfig::default());
+        crate::text_input::window_focus(surface, 70, true);
+        crate::text_input::focus(&input_a);
+        assert!(crate::text_input::wants_text(surface));
+
+        // Switch Win32 active window to Window B (which has no focused TextInput).
+        crate::text_input::window_focus(surface, 70, false);
+        crate::text_input::window_focus(surface, 71, true);
+        assert!(
+            crate::text_input::wants_text(surface),
+            "background Window A retains its focused TextInput"
+        );
+
+        {
+            let _root = enter(surface, 71);
+            assert!(crate::keymap::key(
+                surface,
+                &crate::input::KeyEvent {
+                    vk: VK_F7.0,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                },
+            ));
+            assert!(crate::text_input::is_armed(surface));
+            crate::text_input::char_input(surface, "x");
+        }
+        assert!(crate::text_input::has_pending(surface));
+
+        let multi_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let multi_slot = multi_result.clone();
+        app.pause_input(move |res| {
+            *multi_slot.lock().unwrap() = Some(res);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while multi_result.lock().unwrap().is_none() {
+            pump();
+            assert!(
+                Instant::now() < deadline,
+                "multi-window pause_input did not resolve"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            multi_result.lock().unwrap().clone(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some(String::new()),
+            "Window B's stranded char must not leak into background Window A's input"
+        );
+
+        app.stop();
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
+    fn programmatic_text_input_focus_reclaims_win32_focus_from_child_hwnd() {
+        use nsh_core::InputConfig;
+        use windows::{
+            Win32::UI::{
+                Input::KeyboardAndMouse::{GetFocus, SetFocus},
+                WindowsAndMessaging::{
+                    CreateWindowExW, SW_SHOW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE,
+                    WS_CHILD, WS_VISIBLE,
+                },
+            },
+            core::w,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = surface.hwnd();
+        // SAFETY: creates a child HWND owned by this test's host window.
+        let child = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                40,
+                40,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let input = NshView::new(60, ViewKind::Input);
+        input.insert_before(&surface.root, None);
+        crate::text_input::create(surface, &input);
+        crate::text_input::config(surface, &input, &InputConfig::default());
+
+        // Give the child HWND keyboard focus (as an embedded WebView2 child takes it).
+        // SAFETY: shows `host` and focuses `child` on this thread.
+        unsafe {
+            let _ = ShowWindow(host, SW_SHOW);
+            let _ = SetForegroundWindow(host);
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+
+        crate::text_input::focus(&input);
+        // SAFETY: plain query on this thread.
+        assert_eq!(
+            unsafe { GetFocus() },
+            host,
+            "programmatic TextInput focus must reclaim Win32 focus from a focused child HWND"
+        );
+
+        // Re-focusing an already focused TextInput after a child HWND stole Win32 focus
+        // must also reclaim Win32 focus.
+        // SAFETY: sets focus back to the child HWND.
+        unsafe {
+            let _ = SetFocus(Some(child));
+            assert_eq!(GetFocus(), child);
+        }
+        crate::text_input::focus(&input);
+        // SAFETY: plain query on this thread.
+        assert_eq!(
+            unsafe { GetFocus() },
+            host,
+            "re-focusing an already-focused TextInput must reclaim Win32 focus from child HWND"
+        );
+
+        crate::text_input::stopped(surface);
+        // SAFETY: destroys the child HWND owned by this test.
+        unsafe {
+            let _ = DestroyWindow(child);
+        }
     }
 }

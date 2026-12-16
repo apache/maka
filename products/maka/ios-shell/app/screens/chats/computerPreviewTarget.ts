@@ -22,7 +22,7 @@ import type {
   ComputerStageTarget,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 
-type Live = {
+export type Live = {
   stage: ComputerStageSnapshot;
   target: ComputerStageTarget;
   mode: 'follow' | 'selected' | 'pinned';
@@ -40,4 +40,25 @@ export function nextPreviewTarget(
   const target = retained || stage.targets.find((target) => target.id === stage.activeTargetId);
   if (!target?.id || !Number.isSafeInteger(target.revision)) return;
   return { stage, target, mode: retained ? prev!.mode : 'follow' };
+}
+
+export const targetKey = (target: ComputerStageTarget) =>
+  JSON.stringify([target.id, target.revision]);
+
+export function selectPreviewTarget(current: Live, id: string): Live | undefined {
+  const { stage, target, mode } = current;
+  if (id === 'pin:' + targetKey(target)) {
+    if (mode !== 'pinned') return { ...current, mode: 'pinned' };
+    return;
+  }
+  const follow = id === 'follow';
+  const next = stage.targets.find((t) =>
+    follow ? t.id === stage.activeTargetId : targetKey(t) === id,
+  );
+  if (!next || (next.id === target.id && (!follow || mode === 'follow'))) return;
+  return {
+    stage,
+    target: next,
+    mode: follow ? 'follow' : mode === 'pinned' ? 'pinned' : 'selected',
+  };
 }

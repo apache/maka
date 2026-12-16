@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, Clipboard, openUrl, signal, Text, View, token, untracked } from 'nsh';
+import { cleanup, effect, openUrl, signal, Text, View, token, untracked } from 'nsh';
 import { AlertDialog } from 'nsh/base';
 import type {
   CredentialStatus,
@@ -26,7 +26,7 @@ import type {
   SettingsProvider,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { showToast } from '../../state/hostPool';
-import { hapticSelection } from '../../state/preferences';
+import { createTextCopy } from '../../copyText';
 import { tr } from '../../locale';
 import { GroupRow, InsetGroup } from '../../ui';
 import {
@@ -60,6 +60,7 @@ export function ConnectionFormScreen(
     onChanged: () => void;
   },
 ) {
+  const copy = createTextCopy();
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
   const detail = signal<Awaited<ReturnType<typeof readConnection>> | null>(null);
@@ -423,17 +424,7 @@ export function ConnectionFormScreen(
               onPress={() => {
                 const code = login()?.userCode;
                 if (!code) return;
-                hapticSelection();
-                void Clipboard.writeText(code).then(
-                  (result) => {
-                    if (result === 'written') {
-                      showToast(tr('Copied'));
-                    } else if (result === 'failed') {
-                      showToast(tr('Copy code') + ' · ' + tr('Unavailable'));
-                    }
-                  },
-                  () => showToast(tr('Copy code') + ' · ' + tr('Unavailable')),
-                );
+                void copy(code, tr('Copied'));
               }}
             />
             <GroupRow

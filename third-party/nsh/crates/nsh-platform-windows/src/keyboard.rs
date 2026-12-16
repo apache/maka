@@ -990,10 +990,11 @@ pub(crate) fn context_menu(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> 
     if !opens_context_menu(event) {
         return false;
     }
-    if let Some(view) = focused_in(surface, surface.input_root().id()) {
+    let window = surface.input_root().id();
+    if let Some(view) = focused_in(surface, window) {
         return crate::input::show_context_menu(surface, &view);
     }
-    let Some(field) = crate::text_input::focused(surface) else {
+    let Some(field) = crate::text_input::focused_in(surface, window) else {
         return false;
     };
     if !crate::input::show_context_menu(surface, &field) {
