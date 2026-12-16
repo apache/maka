@@ -793,6 +793,22 @@ impl ServerConnection {
         Ok(())
     }
 
+    pub async fn server_update(&self, request: Value) -> Result<Value, ServerReadError> {
+        let client = self.active_client();
+        let url = client
+            .origin
+            .join("/api/v1/server/update")
+            .expect("static API path");
+        let request = client
+            .http
+            .post(url)
+            .bearer_auth(&*self.token)
+            .timeout(Duration::from_secs(90))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&request)?);
+        MakaServerReadClient::json(request).await
+    }
+
     pub async fn snapshot(&self) -> Result<ServerDirectorySnapshot, ServerReadError> {
         let token = self.token.clone();
         self.run_with_failover(move |c| {
