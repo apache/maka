@@ -630,6 +630,8 @@ export function SessionInspector(props: {
                       <LinkContextMenu
                         style={{ flex: 1, minWidth: 0 }}
                         url={() => (canCopyLink() ? link().copyTarget : undefined)}
+                        openUrl={() => (canCopyLink() ? link().openTarget : undefined)}
+                        sessionId={canCopyLink() ? link().targetSessionId : undefined}
                         onOpen={() => openAsset(link(), restoreFocus)}
                         onJump={props.jumpToAsset ? jump : undefined}
                         trigger={

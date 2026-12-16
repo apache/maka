@@ -24,8 +24,9 @@ import type {
   HistoryRowAddress,
   MessageOrigin,
 } from '../../../../packages/plugin-sdk/src/generated/runtime.ts';
-import type { TextViewBlock, TextViewDocument, TextViewInline } from 'nsh/base';
+import type { TextViewDocument, TextViewInline } from 'nsh/base';
 import { botChatHidesRow } from './botTranscriptCore.ts';
+import { visitDocumentLinks } from './documentLinks.ts';
 import { compareHistoryOrder, historyRowKey, messageBytes } from './history.ts';
 
 export type SessionAssetKind = 'Web page' | 'Image' | 'Media' | 'File';
@@ -381,30 +382,11 @@ function describeTarget(
 
 export function documentTargets(document: TextViewDocument): DocumentTarget[] {
   const targets: DocumentTarget[] = [];
-  function inlines(nodes: TextViewInline[]) {
-    for (const node of nodes) {
-      if (node.type === 'link')
-        targets.push(describeTarget(node.url, inlineLabel(node.content), node.title, false));
-      else if (node.type === 'image')
-        targets.push(describeTarget(node.src, node.alt ?? '', node.title, true));
-      if ('content' in node && node.content) inlines(node.content);
-    }
-  }
-  function blocks(nodes: TextViewBlock[]) {
-    for (const node of nodes) {
-      if (node.type === 'codeBlock') continue;
-      if ('content' in node && node.content) inlines(node.content);
-      if (node.type === 'details') inlines(node.summary);
-      if ('children' in node && node.children) blocks(node.children);
-      if (node.type === 'list') for (const item of node.items) blocks(item.children);
-      if (node.type === 'table') {
-        for (const cell of node.head) inlines(cell.content);
-        for (const row of node.rows ?? []) for (const cell of row) inlines(cell.content);
-      }
-    }
-  }
-  blocks(document.blocks);
-  for (const note of document.footnotes ?? []) blocks(note.children);
+  visitDocumentLinks(document, (node) => {
+    if (node.type === 'link')
+      targets.push(describeTarget(node.url, inlineLabel(node.content), node.title, false));
+    else targets.push(describeTarget(node.src, node.alt ?? '', node.title, true));
+  });
   return targets;
 }
 
