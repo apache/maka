@@ -102,6 +102,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   at UIKit’s live document end without relying on a selection from a JS snapshot.
 - **iOS keyboard:** Non-directional UIKit focus updates for pressable views
   and native buttons do not transfer the first responder away from an editor.
+  The iOS test agent also finds native controls in the active input accessory.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
