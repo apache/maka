@@ -39,6 +39,7 @@ mod logs;
 mod package;
 mod policy;
 mod query;
+pub(crate) mod remote_update;
 mod service;
 mod setup;
 mod store;

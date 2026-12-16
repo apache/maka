@@ -33,7 +33,7 @@ use maka_remote_transport::{
         MakaServerClient, MakaServerConfig, MirrorSessionCursor, MirrorSessionFilter,
         MirrorTranscriptCursor, PruneOrphansRequest, PublishConfig, RegisteredRootId,
         RestoreSessionRequest, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig,
-        StoragePolicyPreviewRequest, StoragePolicyUpdateRequest, WebAsset,
+        StoragePolicyPreviewRequest, StoragePolicyUpdateRequest, WebAsset, WebUi, WebUpdates,
     },
     server::RelayTls,
 };
@@ -909,7 +909,26 @@ impl ServerUp {
             limits: Default::default(),
             web_origins: self.web_origin,
             web_limits,
-            web_ui: self.web.then(embedded_web_assets),
+            web_ui: self.web.then(|| {
+                let build = maka_updater::BuildInfo::current();
+                WebUi {
+                    assets: embedded_web_assets(),
+                    version: build.version,
+                    updates: if build.channel == maka_updater::Channel::Dev
+                        || build.public_key.is_none()
+                    {
+                        WebUpdates::Development
+                    } else {
+                        WebUpdates::Standalone(|| {
+                            Box::pin(async {
+                                Ok(maka_updater::check(&maka_updater::BuildInfo::current())
+                                    .await?
+                                    .map(|update| update.version))
+                            })
+                        })
+                    },
+                }
+            }),
             allow_insecure_http: self.allow_insecure_http,
         })
         .await?;

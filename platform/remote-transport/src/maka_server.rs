@@ -59,6 +59,18 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub struct WebUi {
+    pub assets: &'static [WebAsset],
+    pub version: String,
+    pub updates: WebUpdates,
+}
+
+pub enum WebUpdates {
+    Builtin,
+    Development,
+    Standalone(fn() -> futures_util::future::BoxFuture<'static, Result<Option<String>>>),
+}
+
 pub struct MakaServerConfig {
     pub state_dir: PathBuf,
     pub relay_http: Option<SocketAddr>,
@@ -81,7 +93,7 @@ pub struct MakaServerConfig {
     pub web_origins: Vec<String>,
     pub web_limits: WebGatewayLimits,
     /// Optional embedded Web App static assets served on `/`.
-    pub web_ui: Option<&'static [WebAsset]>,
+    pub web_ui: Option<WebUi>,
     /// Allow plaintext HTTP control API and Web Gateway on non-loopback interfaces
     /// (for private encrypted networks such as Tailscale or WireGuard).
     pub allow_insecure_http: bool,
@@ -402,7 +414,7 @@ impl MakaServer {
             server_urls: server_urls.clone(),
             relay_urls: relay_urls.clone(),
             admin_token,
-            web_url: options.web_ui.map(|_| server_url.clone()),
+            web_url: options.web_ui.as_ref().map(|_| server_url.clone()),
         };
         let mut tasks = JoinSet::new();
         let notifications = webhook.map(|webhook| {
@@ -503,6 +515,7 @@ impl MakaServer {
                     }
                 }
                 api::Public {
+                    web_ui: options.web_ui,
                     server_url,
                     server_urls,
                     cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
@@ -515,7 +528,7 @@ impl MakaServer {
             }),
         });
         if let Some(listener) = http {
-            let allow_web_http = options.web_ui.is_some() || options.allow_insecure_http;
+            let allow_web_http = api.public.web_ui.is_some() || options.allow_insecure_http;
             let scope = if api_http_addr.is_some_and(|addr| addr.ip().is_loopback())
                 && api_https_addr.is_some()
             {
@@ -523,7 +536,7 @@ impl MakaServer {
             } else {
                 api::ListenerScope::External
             };
-            let router = api::router((*api).clone(), allow_web_http, options.web_ui, scope);
+            let router = api::router((*api).clone(), allow_web_http, scope);
             if let Some(addr) = api_http_addr
                 && addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
                 && let Some(v6_listener) = crate::network::bind_ipv6_companion(addr.port())
@@ -547,12 +560,7 @@ impl MakaServer {
             ));
         }
         if let Some(listener) = https {
-            let router = api::router(
-                (*api).clone(),
-                true,
-                options.web_ui,
-                api::ListenerScope::External,
-            );
+            let router = api::router((*api).clone(), true, api::ListenerScope::External);
             if let Some(addr) = api_https_addr
                 && addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
                 && let Some(v6_listener) = crate::network::bind_ipv6_companion(addr.port())

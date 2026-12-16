@@ -55,6 +55,7 @@ pub struct RootInfo {
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
+    pub update_supported: bool,
     pub admission: Option<String>,
     pub host_fs: bool,
     pub endpoints: Vec<String>,
@@ -87,6 +88,7 @@ impl RootInfo {
             connected: info.connected,
             connecting: info.connecting,
             mirrored: info.mirrored,
+            update_supported: info.update_supported,
             admission: info.admission,
             host_fs: matches!(info.kind, FleetRootKind::Local | FleetRootKind::Wsl)
                 && local_filesystem,
