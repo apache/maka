@@ -2303,10 +2303,7 @@ export function ChatScreen(
         computer.set(computer() ? null : previewRun());
         return;
       case 'family':
-        if (familyAvailable()) {
-          inputRef?.blur();
-          familyOpen.set(true);
-        }
+        if (familyAvailable()) familyOpen.set(true);
         return;
       case 'fork':
         return fork(null);
