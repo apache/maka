@@ -17,26 +17,24 @@
  * under the License.
  */
 
-import { Canvas, cleanup, Image, Text, View } from 'nsh';
+import { Canvas, cleanup, Each, If, Image, signal, Text, View } from 'nsh';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
 import {
   SettingsBody,
   SettingsButton,
   SettingsInput,
-  SettingsLede,
   SettingsProblem,
   SettingsRow,
   SettingsSection,
-  SettingsSwitchControl,
 } from '../../../../products/maka/workbench/app/SettingsPage';
 import { C, captionTextStyle, fontWeights } from '../../../../products/maka/workbench/app/ui';
+import { ChannelAccountActions, ChannelPairingsSections } from '../../../shared/ChannelSettingsKit';
 import type { WechatTranslator } from './i18n';
 import {
   accountBotId,
   accountDisplayLabel,
   accountStatusDisplay,
-  type FlattenedPairing,
   type WechatChannelAccount,
   type WechatSettingsStore,
 } from './state';
@@ -84,6 +82,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
   store.mount();
   cleanup(() => store.unmount());
 
+  const adding = signal(false);
   const qr = store.qrFlow;
   const isQrOpen = () => qr().status !== 'idle';
   const visibleAccounts = () => {
@@ -93,6 +92,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
     }
     return store.accounts();
   };
+  const showAddSection = () => isQrOpen() || adding() || visibleAccounts().length === 0;
   const qrStatusText = () => {
     const state = qr();
     switch (state.status) {
@@ -132,8 +132,6 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
 
   return (
     <SettingsBody>
-      <SettingsLede>{t('page.lede')}</SettingsLede>
-
       <If when={store.errorKey() !== null}>
         <SettingsProblem
           message={store.errorKey() ? t(store.errorKey()!) : ''}
@@ -141,30 +139,120 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
         />
       </If>
 
-      <SettingsAnchor id="wechat-qr-login">
-        <SettingsSection title={t('section.addAccount')}>
-          <SettingsInput
-            label={t('account.labelInput')}
-            placeholder={t('account.labelPlaceholder')}
-            value={store.labelDraft()}
-            disabled={store.busy() || isQrOpen()}
-            change={(value) => store.labelDraft.set(value)}
-          />
-          <SettingsRow
-            label={
-              store.installations().length > 0
-                ? t('account.installation', { name: store.installations()[0]!.name })
-                : t('account.noInstallation')
-            }
+      <SettingsAnchor id="wechat-accounts">
+        <If when={visibleAccounts().length > 0}>
+          <SettingsSection
+            title={t('section.accounts')}
             trailing={
-              <SettingsButton
-                label={t('account.addButton')}
-                disabled={store.busy() || store.installations().length === 0 || isQrOpen()}
-                onPress={() => void store.startNewAccountLogin()}
-              />
+              <If when={!showAddSection()}>
+                <SettingsButton
+                  label={t('section.addAccount')}
+                  disabled={store.busy() || isQrOpen()}
+                  onPress={() => adding.set(true)}
+                />
+              </If>
             }
-          />
-        </SettingsSection>
+          >
+            <Each<WechatChannelAccount> of={visibleAccounts()} key={(acc) => acc.id}>
+              {(item) => {
+                const acc = () => item();
+                const meta = () => statusMeta(acc(), t);
+                const confirming = () => store.confirmRemoveId() === acc().id;
+                const botId = () => accountBotId(acc(), store.botIds());
+                const desc = () => {
+                  const parts: string[] = [];
+                  if (botId()) parts.push(t('account.botId', { botId: botId()! }));
+                  parts.push(
+                    t('account.installation', {
+                      name: store.installationName(acc().installationId),
+                    }),
+                  );
+                  return parts.join(' · ');
+                };
+                return (
+                  <SettingsRow
+                    strongLabel
+                    label={accountDisplayLabel(acc(), t('account.defaultLabel'), store.botIds())}
+                    description={desc()}
+                    detail={
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontWeight: fontWeights.medium,
+                          color: meta().color,
+                        }}
+                      >
+                        {meta().label}
+                      </Text>
+                    }
+                    trailing={
+                      <ChannelAccountActions
+                        confirming={confirming}
+                        busy={store.busy}
+                        enabled={() => acc().enabled}
+                        primaryLabel={t('account.reloginButton')}
+                        primaryDisabled={() => store.busy() || isQrOpen()}
+                        onPrimary={() => void store.reloginAccount(acc())}
+                        toggleLabel={() =>
+                          acc().enabled ? t('account.disableButton') : t('account.enableButton')
+                        }
+                        onToggle={() => void store.toggleAccountEnabled(acc())}
+                        removeLabel={t('account.removeButton')}
+                        confirmRemoveLabel={t('account.confirmRemove')}
+                        cancelRemoveLabel={t('account.cancelRemove')}
+                        onRequestRemove={() => store.confirmRemoveId.set(acc().id)}
+                        onConfirmRemove={() => void store.removeAccount(acc())}
+                        onCancelRemove={() => store.confirmRemoveId.set(null)}
+                      />
+                    }
+                  />
+                );
+              }}
+            </Each>
+          </SettingsSection>
+        </If>
+      </SettingsAnchor>
+
+      <SettingsAnchor id="wechat-qr-login">
+        <If when={showAddSection()}>
+          <SettingsSection title={t('section.addAccount')}>
+            <SettingsInput
+              label={t('account.labelInput')}
+              placeholder={t('account.labelPlaceholder')}
+              value={store.labelDraft()}
+              disabled={store.busy() || isQrOpen()}
+              change={(value) => store.labelDraft.set(value)}
+            />
+            <SettingsRow
+              label={
+                store.installations().length > 0
+                  ? t('account.installation', { name: store.installations()[0]!.name })
+                  : t('account.noInstallation')
+              }
+              trailing={
+                <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
+                  <If when={adding() && visibleAccounts().length > 0 && !isQrOpen()}>
+                    <SettingsButton
+                      label={t('qr.cancelButton')}
+                      tone="quiet"
+                      disabled={store.busy()}
+                      onPress={() => adding.set(false)}
+                    />
+                  </If>
+                  <SettingsButton
+                    label={t('account.addButton')}
+                    tone="primary"
+                    disabled={store.busy() || store.installations().length === 0 || isQrOpen()}
+                    onPress={() => {
+                      adding.set(false);
+                      void store.startNewAccountLogin();
+                    }}
+                  />
+                </View>
+              }
+            />
+          </SettingsSection>
+        </If>
 
         <If when={isQrOpen()}>
           <SettingsSection title={t('section.qrLogin')} note={t('section.qrLoginNote')}>
@@ -241,223 +329,37 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
         </If>
       </SettingsAnchor>
 
-      <SettingsAnchor id="wechat-accounts">
-        <SettingsSection title={t('section.accounts')}>
-          <If when={visibleAccounts().length === 0}>
-            <SettingsRow label={t('account.empty')} tone="muted" />
-          </If>
-          <Each<WechatChannelAccount> of={visibleAccounts()} key={(acc) => acc.id}>
-            {(item) => {
-              const acc = () => item();
-              const meta = () => statusMeta(acc(), t);
-              const confirming = () => store.confirmRemoveId() === acc().id;
-              const botId = () => accountBotId(acc(), store.botIds());
-              const desc = () => {
-                const parts: string[] = [];
-                if (botId()) parts.push(t('account.botId', { botId: botId()! }));
-                parts.push(
-                  t('account.installation', {
-                    name: store.installationName(acc().installationId),
-                  }),
-                );
-                return parts.join(' · ');
-              };
-              return (
-                <SettingsRow
-                  strongLabel
-                  label={accountDisplayLabel(acc(), t('account.defaultLabel'), store.botIds())}
-                  description={desc()}
-                  detail={
-                    <Text
-                      style={{
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: meta().color,
-                      }}
-                    >
-                      {meta().label}
-                    </Text>
-                  }
-                  trailing={
-                    <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
-                      <If when={!confirming()}>
-                        <SettingsButton
-                          label={t('account.reloginButton')}
-                          disabled={store.busy() || isQrOpen()}
-                          onPress={() => void store.reloginAccount(acc())}
-                        />
-                        <SettingsButton
-                          label={
-                            acc().enabled ? t('account.disableButton') : t('account.enableButton')
-                          }
-                          disabled={store.busy()}
-                          onPress={() => void store.toggleAccountEnabled(acc())}
-                        />
-                        <SettingsButton
-                          label={t('account.removeButton')}
-                          tone="danger"
-                          disabled={store.busy()}
-                          onPress={() => store.confirmRemoveId.set(acc().id)}
-                        />
-                      </If>
-                      <If when={confirming()}>
-                        <SettingsButton
-                          label={t('account.confirmRemove')}
-                          tone="danger"
-                          disabled={store.busy()}
-                          onPress={() => void store.removeAccount(acc())}
-                        />
-                        <SettingsButton
-                          label={t('account.cancelRemove')}
-                          onPress={() => store.confirmRemoveId.set(null)}
-                        />
-                      </If>
-                    </View>
-                  }
-                />
-              );
-            }}
-          </Each>
-        </SettingsSection>
-      </SettingsAnchor>
-
-      <SettingsAnchor id="wechat-pairings">
-        <SettingsSection
-          title={t('section.pendingPairings')}
-          note={t('section.pendingPairingsNote')}
-        >
-          <If when={store.pendingPairings().length === 0}>
-            <SettingsRow label={t('pairing.emptyPending')} tone="muted" />
-          </If>
-          <Each<FlattenedPairing> of={store.pendingPairings()} key={(row) => row.key}>
-            {(entry) => (
-              <SettingsRow
-                strongLabel
-                label={t('pairing.senderLabel', { senderId: entry().pairing.senderId })}
-                description={t('pairing.accountMeta', {
-                  account: accountDisplayLabel(
-                    entry().account,
-                    t('account.defaultLabel'),
-                    store.botIds(),
-                  ),
-                  conversationId: entry().pairing.conversationId,
-                })}
-                trailing={
-                  <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
-                    <SettingsButton
-                      label={t('pairing.approveButton')}
-                      disabled={store.busy()}
-                      onPress={() =>
-                        void store.decidePairing(entry().account, entry().pairing, 'approved')
-                      }
-                    />
-                    <SettingsButton
-                      label={t('pairing.denyButton')}
-                      tone="danger"
-                      disabled={store.busy()}
-                      onPress={() =>
-                        void store.decidePairing(entry().account, entry().pairing, 'denied')
-                      }
-                    />
-                  </View>
-                }
-              />
-            )}
-          </Each>
-        </SettingsSection>
-
-        <SettingsSection title={t('section.reviewedPairings')}>
-          <If when={store.reviewedPairings().length === 0}>
-            <SettingsRow label={t('pairing.emptyReviewed')} tone="muted" />
-          </If>
-          <Each<FlattenedPairing> of={store.reviewedPairings()} key={(row) => row.key}>
-            {(entry) => {
-              const approved = () => entry().pairing.decision === 'approved';
-              return (
-                <SettingsRow
-                  label={t('pairing.senderLabel', { senderId: entry().pairing.senderId })}
-                  description={t('pairing.accountMeta', {
-                    account: accountDisplayLabel(
-                      entry().account,
-                      t('account.defaultLabel'),
-                      store.botIds(),
-                    ),
-                    conversationId: entry().pairing.conversationId,
-                  })}
-                  detail={
-                    <Text
-                      style={{
-                        ...captionTextStyle,
-                        fontWeight: fontWeights.medium,
-                        color: approved() ? C.success : C.muted,
-                      }}
-                    >
-                      {approved() ? t('pairing.approvedBadge') : t('pairing.deniedBadge')}
-                    </Text>
-                  }
-                  below={
-                    <If when={approved()}>
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          flexWrap: 'wrap',
-                          alignItems: 'center',
-                          columnGap: 12,
-                          rowGap: 6,
-                          paddingTop: 8,
-                        }}
-                      >
-                        <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
-                          <Text
-                            style={{
-                              ...captionTextStyle,
-                              fontWeight: fontWeights.medium,
-                              color: C.text,
-                            }}
-                          >
-                            {t('pairing.proactiveLabel')}
-                          </Text>
-                          <Text style={{ ...captionTextStyle, color: C.muted }}>
-                            {t('pairing.proactiveNote')}
-                          </Text>
-                        </View>
-                        <SettingsSwitchControl
-                          accessibilityLabel={t('pairing.proactiveAccessibility', {
-                            senderId: entry().pairing.senderId,
-                          })}
-                          checked={entry().pairing.proactiveEnabled === true}
-                          disabled={store.busy()}
-                          onChange={() =>
-                            void store.setPairingProactive(
-                              entry().account,
-                              entry().pairing,
-                              entry().pairing.proactiveEnabled !== true,
-                            )
-                          }
-                        />
-                      </View>
-                    </If>
-                  }
-                  trailing={
-                    <SettingsButton
-                      label={approved() ? t('pairing.revokeButton') : t('pairing.approveButton')}
-                      tone={approved() ? 'danger' : undefined}
-                      disabled={store.busy()}
-                      onPress={() =>
-                        void store.decidePairing(
-                          entry().account,
-                          entry().pairing,
-                          approved() ? 'denied' : 'approved',
-                        )
-                      }
-                    />
-                  }
-                />
-              );
-            }}
-          </Each>
-        </SettingsSection>
-      </SettingsAnchor>
+      <ChannelPairingsSections
+        anchorId="wechat-pairings"
+        pending={store.pendingPairings}
+        reviewed={store.reviewedPairings}
+        busy={store.busy}
+        pendingTitle={t('section.pendingPairings')}
+        reviewedTitle={t('section.reviewedPairings')}
+        senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
+        accountMeta={(entry) =>
+          t('pairing.accountMeta', {
+            account: accountDisplayLabel(entry.account, t('account.defaultLabel'), store.botIds()),
+            conversationId: entry.pairing.conversationId,
+          })
+        }
+        approveLabel={t('pairing.approveButton')}
+        denyLabel={t('pairing.denyButton')}
+        revokeLabel={t('pairing.revokeButton')}
+        approvedBadge={t('pairing.approvedBadge')}
+        deniedBadge={t('pairing.deniedBadge')}
+        proactiveLabel={t('pairing.proactiveLabel')}
+        proactiveNote={t('pairing.proactiveNote')}
+        proactiveAccessibility={(entry) =>
+          t('pairing.proactiveAccessibility', { senderId: entry.pairing.senderId })
+        }
+        onDecide={(account, pairing, decision) =>
+          void store.decidePairing(account, pairing, decision)
+        }
+        onToggleProactive={(account, pairing, enabled) =>
+          void store.setPairingProactive(account, pairing, enabled)
+        }
+      />
     </SettingsBody>
   );
 }
