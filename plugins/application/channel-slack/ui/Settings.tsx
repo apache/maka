@@ -155,7 +155,7 @@ export function SlackSettings(props: {
         />
 
         <SettingsAnchor id="slack-accounts" onReveal={() => accountsRevealed.set(true)}>
-          <If when={accountsRevealed() && store.accounts().length === 0}>
+          <If when={accountsRevealed() && !store.loading() && store.accounts().length === 0}>
             <SettingsSection title={t('section.accounts')}>
               <SettingsRow label={t('account.empty')} tone="muted" />
             </SettingsSection>

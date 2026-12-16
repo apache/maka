@@ -94,7 +94,9 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
     return store.accounts();
   };
   const showAddSection = () =>
-    isQrOpen() || adding() || (!store.loading() && visibleAccounts().length === 0);
+    (isQrOpen() && qr().isNewDraft) ||
+    adding() ||
+    (!store.loading() && visibleAccounts().length === 0);
   const qrStatusText = () => {
     const state = qr();
     switch (state.status) {
@@ -142,7 +144,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
       </If>
 
       <SettingsAnchor id="wechat-accounts" onReveal={() => accountsRevealed.set(true)}>
-        <If when={accountsRevealed() && visibleAccounts().length === 0}>
+        <If when={accountsRevealed() && !store.loading() && visibleAccounts().length === 0}>
           <SettingsSection title={t('section.accounts')}>
             <SettingsRow label={t('account.empty')} tone="muted" />
           </SettingsSection>
@@ -198,7 +200,10 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                         busy={store.busy}
                         primaryLabel={t('account.reloginButton')}
                         primaryDisabled={() => store.busy() || isQrOpen()}
-                        onPrimary={() => void store.reloginAccount(acc())}
+                        onPrimary={() => {
+                          adding.set(false);
+                          void store.reloginAccount(acc());
+                        }}
                         toggleLabel={() =>
                           acc().enabled ? t('account.disableButton') : t('account.enableButton')
                         }

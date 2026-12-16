@@ -71,7 +71,6 @@ import {
   floatingStyle,
   fontSizes,
   fontWeights,
-  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
@@ -656,8 +655,8 @@ function ModelMenu(props: {
         accessibilityLabel={tr('Choose reasoning effort')}
         style={{
           paddingHorizontal: 8,
-          paddingVertical: 6,
-          gap: 6,
+          paddingVertical: platform.idiom === 'terminal' ? 0 : 6,
+          gap: platform.idiom === 'terminal' ? 0 : 6,
         }}
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -677,8 +676,15 @@ function ModelMenu(props: {
             key={(choice: ModelChoice) => routeId(choice)}
           >
             {(item) => (
-              <View style={{ gap: 4 }}>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+              <View style={{ gap: platform.idiom === 'terminal' ? 0 : 4 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    columnGap: platform.idiom === 'terminal' ? 8 : 4,
+                    rowGap: platform.idiom === 'terminal' ? 0 : 4,
+                  }}
+                >
                   <Each<string> of={item().thinkingLevels} key={(level: string) => level}>
                     {(level) => {
                       const checked = () =>
@@ -686,6 +692,8 @@ function ModelMenu(props: {
                       const label = () => effortLabel(level());
                       return (
                         <Button
+                          surface="filled"
+                          fill={checked() ? C.cardRaised : C.card}
                           disabled={pending()}
                           accessibilityLabel={tr('Use effort {level}', { level: label() })}
                           selected={checked()}
@@ -700,16 +708,13 @@ function ModelMenu(props: {
                           })}
                           style={{
                             minHeight: platform.idiom === 'terminal' ? 16 : 26,
-                            paddingHorizontal: platform.idiom === 'terminal' ? 6 : 8,
+                            paddingHorizontal: 8,
                             borderRadius: radius(6),
                             justifyContent: 'center',
                             alignItems: 'center',
                             backgroundColor: checked() ? C.cardRaised : C.card,
                             borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                             borderColor: checked() ? C.accent : C.lineSoft,
-                          }}
-                          hoverStyle={{
-                            backgroundColor: layered(checked() ? C.cardRaised : C.card, 'hover'),
                           }}
                           focusVisibleStyle={quietFocusStyle()}
                           disabledStyle={saving() ? controlDisabledStyle : undefined}
@@ -752,8 +757,8 @@ function ModelMenu(props: {
                     style={{
                       ...menuRowStyle(),
                       minHeight: platform.idiom === 'terminal' ? 16 : 28,
-                      paddingHorizontal: 6,
-                      paddingVertical: 4,
+                      paddingHorizontal: platform.idiom === 'terminal' ? 8 : 6,
+                      paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
                     }}
                     focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
@@ -774,13 +779,26 @@ function ModelMenu(props: {
         </If>
       </View>
       <If when={speeds().length > 0}>
-        <View style={{ paddingHorizontal: 8, paddingVertical: 6, gap: 6 }}>
+        <View
+          style={{
+            paddingHorizontal: 8,
+            paddingVertical: platform.idiom === 'terminal' ? 0 : 6,
+            gap: platform.idiom === 'terminal' ? 0 : 6,
+          }}
+        >
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <Text style={[{ ...captionTextStyle, color: C.text, flex: 1 }, singleLineText]}>
               {tr('Speed')}
             </Text>
           </View>
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              columnGap: platform.idiom === 'terminal' ? 8 : 4,
+              rowGap: platform.idiom === 'terminal' ? 0 : 4,
+            }}
+          >
             <Each
               of={[
                 { value: '', title: tr('Default') },
@@ -792,6 +810,8 @@ function ModelMenu(props: {
                 const checked = () => (serviceTier(owner.backend()) ?? '') === choice().value;
                 return (
                   <Button
+                    surface="filled"
+                    fill={checked() ? C.cardRaised : C.card}
                     disabled={pending()}
                     selected={checked()}
                     accessibilityLabel={choice().title}
@@ -802,16 +822,13 @@ function ModelMenu(props: {
                     }}
                     style={{
                       minHeight: platform.idiom === 'terminal' ? 16 : 26,
-                      paddingHorizontal: platform.idiom === 'terminal' ? 6 : 8,
+                      paddingHorizontal: 8,
                       borderRadius: radius(6),
                       justifyContent: 'center',
                       alignItems: 'center',
                       backgroundColor: checked() ? C.cardRaised : C.card,
                       borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                       borderColor: checked() ? C.accent : C.lineSoft,
-                    }}
-                    hoverStyle={{
-                      backgroundColor: layered(checked() ? C.cardRaised : C.card, 'hover'),
                     }}
                     focusVisibleStyle={quietFocusStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
