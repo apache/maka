@@ -169,6 +169,35 @@ impl RootStore {
             .read(move |db| has_message_completions(db, &owner, &session, &recipient))
             .await
     }
+    pub async fn workers_with_message_completions(
+        &self,
+        owner: &str,
+        sessions: Vec<String>,
+        recipient: &str,
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        self.require_open()?;
+        if sessions.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let (owner, recipient) = (owner.to_owned(), recipient.to_owned());
+        self.log
+            .connection
+            .read(move |db| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db,
+                    rusqlite::TransactionBehavior::Deferred,
+                )?;
+                let mut matched = std::collections::BTreeSet::new();
+                for session in sessions {
+                    if has_message_completions(&tx, &owner, &session, &recipient)? {
+                        matched.insert(session);
+                    }
+                }
+                tx.commit()?;
+                Ok(matched)
+            })
+            .await
+    }
     /// Range scans read only outstanding subscriptions, bounded by count and bytes.
     pub async fn message_completions(
         &self,
@@ -557,6 +586,145 @@ mod tests {
             3,
             "entries after a full page of undecodable rows must still be reachable"
         );
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_sessions_and_worker_completions_queries_match_single_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = open_store(temp.path()).await;
+
+        assert!(
+            store
+                .get_sessions::<serde_json::Value>(Vec::new())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .workers_with_message_completions("s_", Vec::new(), "s_bot")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        for id in ["s_active", "s_archived"] {
+            store
+                .create_session(
+                    id,
+                    id,
+                    &json!({ "title": id, "parentSessionId": "s_bot" }),
+                    1000,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .set_session_archived::<serde_json::Value>("s_archived", true, 1001)
+            .await
+            .unwrap();
+
+        let batch = store
+            .get_sessions::<serde_json::Value>(vec![
+                "s_active".into(),
+                "s_archived".into(),
+                "s_missing".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(!batch["s_active"].archived);
+        assert!(batch["s_archived"].archived);
+        assert!(!batch.contains_key("s_missing"));
+
+        store
+            .register_message_completion("s_", "s_active", "m1", "s_bot", json!({}))
+            .await
+            .unwrap();
+        store
+            .register_message_completion("s_", "s_other_recipient", "m2", "s_other", json!({}))
+            .await
+            .unwrap();
+
+        let matched = store
+            .workers_with_message_completions(
+                "s_",
+                vec![
+                    "s_active".into(),
+                    "s_archived".into(),
+                    "s_other_recipient".into(),
+                ],
+                "s_bot",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matched,
+            std::collections::BTreeSet::from(["s_active".into()])
+        );
+
+        let namespace = maka_plugin_core::storage::Namespace::new(
+            "test.live.scan",
+            maka_plugin_core::scope::Scope::Profile,
+        )
+        .unwrap();
+        let mut writes = Vec::new();
+        for index in 0..70u32 {
+            writes.push(maka_plugin_core::storage::Mutation {
+                key: format!("watch/s_{index:03}"),
+                expected_revision: None,
+                data: maka_plugin_core::storage::Data::Present(json!({ "notified": null })),
+            });
+        }
+        let records = store.plugin_data_batch(&namespace, writes).await.unwrap();
+        let deletes: Vec<_> = records
+            .into_iter()
+            .take(68)
+            .enumerate()
+            .map(|(index, record)| maka_plugin_core::storage::Mutation {
+                key: format!("watch/s_{index:03}"),
+                expected_revision: Some(record.revision),
+                data: maka_plugin_core::storage::Data::Deleted,
+            })
+            .collect();
+        store.plugin_data_batch(&namespace, deletes).await.unwrap();
+
+        // Full scan includes tombstones (requiring multiple pages past 64 tombstones).
+        let raw_page = store
+            .plugin_data_scan(
+                &namespace,
+                maka_plugin_core::storage::Scan {
+                    prefix: "watch/".into(),
+                    after: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw_page.entries.len(), 64);
+        assert!(raw_page.next_after.is_some());
+
+        // Live scan uses plugin_data_live_keys and returns only the 2 live entries in 1 page.
+        let live_page = store
+            .plugin_data_live_scan(
+                &namespace,
+                maka_plugin_core::storage::Scan {
+                    prefix: "watch/".into(),
+                    after: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(live_page.next_after.is_none());
+        assert_eq!(
+            live_page
+                .entries
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["watch/s_068", "watch/s_069"]
+        );
+
         store.close().await.unwrap();
     }
 }

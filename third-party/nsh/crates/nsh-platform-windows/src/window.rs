@@ -783,6 +783,12 @@ pub(crate) fn in_background() -> bool {
     BACKGROUND.get()
 }
 
+/// Restores the thread-local background mode flag in unit tests.
+#[cfg(test)]
+pub(crate) fn set_in_background(bg: bool) -> bool {
+    BACKGROUND.replace(bg)
+}
+
 /// The window last focused by `set_foreground` in background mode, without
 /// filtering on `IsWindowVisible` (which returns `false` under non-interactive
 /// Windows test sessions even when `WS_VISIBLE` is set).
@@ -1681,6 +1687,17 @@ fn handle(
             WM_DESTROY => crate::popup::clear(surface, hwnd),
             _ => {}
         }
+    }
+    match msg {
+        WM_CANCELMODE | WM_DESTROY => crate::popup_menu::cancel_for_owner(hwnd),
+        WM_ACTIVATE
+            if !activation_active(wparam)
+                && !crate::popup_menu::is_menu_window(HWND(lparam.0 as _)) =>
+        {
+            crate::popup_menu::cancel_for_owner(hwnd);
+        }
+        WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup_menu::cancel(),
+        _ => {}
     }
     // What the app's window API asks of a top-level window: its limits,
     // policies and state.
