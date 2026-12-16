@@ -48,8 +48,8 @@ use objc2_ui_kit::{
     UINavigationBarAppearance, UINavigationController, UINavigationControllerDelegate,
     UINavigationItem, UINavigationItemLargeTitleDisplayMode, UIPresentationController, UIResponder,
     UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UISheetPresentationController,
-    UISheetPresentationControllerDelegate,
-    UISheetPresentationControllerDetent, UISheetPresentationControllerDetentIdentifierLarge,
+    UISheetPresentationControllerDelegate, UISheetPresentationControllerDetent,
+    UISheetPresentationControllerDetentIdentifierLarge,
     UISheetPresentationControllerDetentIdentifierMedium,
     UISheetPresentationControllerDetentResolutionContext, UIView, UIViewAutoresizing,
     UIViewController, UIViewControllerTransitionCoordinator,
@@ -349,12 +349,10 @@ impl ScreenController {
         };
         let followed = ivars.followed.borrow().as_ref().and_then(Weak::load);
         let was_tab = ivars.follows_tab.replace(tab);
-        let changed = followed.as_deref().map(std::ptr::from_ref)
-            != found.as_deref().map(std::ptr::from_ref);
+        let changed =
+            followed.as_deref().map(std::ptr::from_ref) != found.as_deref().map(std::ptr::from_ref);
         if was_tab != tab || changed {
-            if changed
-                && let Some(previous) = &followed
-            {
+            if changed && let Some(previous) = &followed {
                 adjust_scroll_insets(previous, false);
             }
             let mut edges = NSDirectionalRectEdge::Top;
@@ -2856,7 +2854,8 @@ impl StackHost {
         // and no longer owned by its NSH slot. Keep it through that hand-off.
         let pop_from = if top_changed && !pushing && !desired.is_empty() {
             current.lastObject().filter(|page| {
-                page.viewIfLoaded().is_some_and(|view| view.window().is_some())
+                page.viewIfLoaded()
+                    .is_some_and(|view| view.window().is_some())
             })
         } else {
             None

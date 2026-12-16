@@ -213,7 +213,12 @@ impl TabController {
                 root.setNeedsLayout();
             }
         }
-        if animated && matches!(*self.ivars().accessory.borrow(), Some(Accessory::Classic(_))) {
+        if animated
+            && matches!(
+                *self.ivars().accessory.borrow(),
+                Some(Accessory::Classic(_))
+            )
+        {
             let tabs = self.retain();
             let changes = RcBlock::new(move || tabs.sync_accessory(true));
             let tabs = self.retain();
@@ -599,7 +604,9 @@ impl TabHost {
             );
         }
         let mounted = self.controller.ivars().accessory.borrow().clone();
-        if !self.controller.respondsToSelector(sel!(setTabBarHidden:animated:))
+        if !self
+            .controller
+            .respondsToSelector(sel!(setTabBarHidden:animated:))
             && (self.controller.ivars().tab_bar_hidden.get() || mounted.is_none())
         {
             self.controller.set_classic_inset(0.0);
@@ -622,7 +629,10 @@ impl TabHost {
             let left = safe.left + 16.0;
             let frame = CGRect::new(
                 CGPoint::new(left, top - CLASSIC_CLEARANCE),
-                CGSize::new((size.width - left - safe.right - 16.0).max(0.0), CLASSIC_HEIGHT),
+                CGSize::new(
+                    (size.width - left - safe.right - 16.0).max(0.0),
+                    CLASSIC_HEIGHT,
+                ),
             );
             if view.frame() != frame {
                 view.setFrame(frame);

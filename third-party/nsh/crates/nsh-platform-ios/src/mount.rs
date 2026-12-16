@@ -5442,7 +5442,8 @@ impl Mounter {
                         {
                             stack.join_tab(id);
                             // A complete stack may join after its screens' first header pass.
-                            self.dirty_headers.extend_from_slice(&stack.applied.borrow());
+                            self.dirty_headers
+                                .extend_from_slice(&stack.applied.borrow());
                             controllers.push(Retained::into_super(Retained::into_super(
                                 stack.nav.clone(),
                             )));
@@ -5470,7 +5471,8 @@ impl Mounter {
         }) = self.views.get_mut(stack_id as usize).map(Box::as_mut)
         {
             stack.leave_tab(id);
-            self.dirty_headers.extend_from_slice(&stack.applied.borrow());
+            self.dirty_headers
+                .extend_from_slice(&stack.applied.borrow());
             self.dirty_stacks.push(stack_id);
         }
     }

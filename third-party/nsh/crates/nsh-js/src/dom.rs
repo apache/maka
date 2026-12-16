@@ -1694,9 +1694,7 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
     // SAFETY: the parent still owns the child. Only the visible page can
     // close, and a native dismissal has already taken its pop callback.
     if unsafe {
-        (*c).tag == Some(Tag::Screen)
-            && (*p).last_child == c
-            && qjs::JS_IsFunction(cx, (*c).popped)
+        (*c).tag == Some(Tag::Screen) && (*p).last_child == c && qjs::JS_IsFunction(cx, (*c).popped)
     } {
         keep_transition(cx, child_id);
     }

@@ -4452,11 +4452,19 @@ const report = (v) => text(String(v));
                 _ => None,
             })
             .unwrap();
-        host.dispatch_event(detail, EventKind::TransitionStart, &transition_payload(false));
+        host.dispatch_event(
+            detail,
+            EventKind::TransitionStart,
+            &transition_payload(false),
+        );
         host.eval_source("popDetail();").unwrap();
         host.collect_garbage();
         host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(false));
-        host.dispatch_event(detail, EventKind::TransitionStart, &transition_payload(true));
+        host.dispatch_event(
+            detail,
+            EventKind::TransitionStart,
+            &transition_payload(true),
+        );
         host.collect_garbage();
         host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
         assert_eq!(
