@@ -25,13 +25,15 @@ import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
 
-export function matchLabel(hit: SearchHit | null) {
+export function matchLabel(hit: SearchHit | null, hasEarlier: boolean) {
   return hit
     ? tr('Match {position} of {total}', {
         position: formatCount(hit.position),
         total: formatCount(hit.total),
       })
-    : tr('No matches');
+    : hasEarlier
+      ? tr('No matches yet')
+      : tr('No matches');
 }
 
 export function ChatSearchBar(props: {
@@ -88,9 +90,11 @@ export function ChatSearchBar(props: {
   cleanup(keymap.bind('mod+shift+g', () => move(-1), { when: 'always' }));
 
   const count = () =>
-    formatCount(props.hit?.position ?? 0) + ' / ' + formatCount(props.hit?.total ?? 0);
+    props.hit
+      ? formatCount(props.hit.position) + ' / ' + formatCount(props.hit.total)
+      : matchLabel(null, props.hasEarlier);
   const earlierTitle = () =>
-    props.busy ? tr('Loading…') : props.failed ? tr('Retry') : tr('Load earlier messages');
+    props.busy ? tr('Loading…') : props.failed ? tr('Retry') : tr('Search earlier messages');
   const button = {
     width: spacing.rowMinHeight,
     height: spacing.rowMinHeight,
@@ -166,7 +170,7 @@ export function ChatSearchBar(props: {
           <If when={hasQuery()}>
             <Text
               accessible
-              accessibilityLabel={matchLabel(props.hit)}
+              accessibilityLabel={matchLabel(props.hit, props.hasEarlier)}
               style={{
                 ...type.footnote,
                 fontVariant: ['tabular-nums'],

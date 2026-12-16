@@ -3680,7 +3680,7 @@ export function ChatScreen(
                   <If when={searchHit()?.rowKey === row().key}>
                     <View
                       accessible
-                      accessibilityLabel={matchLabel(searchHit())}
+                      accessibilityLabel={matchLabel(searchHit(), hasMoreBefore())}
                       accessibilityState={{ selected: true }}
                       style={{
                         pointerEvents: 'none',
