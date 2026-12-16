@@ -53,7 +53,8 @@ export function ChatSearchBar(props: {
   });
 
   const input = signal('');
-  const hasQuery = computed(() => !!input().trim());
+  const normalized = computed(() => input().trim().toLowerCase());
+  const hasQuery = () => !!normalized();
   const changeQuery = (value: string) => {
     if (!value.trim()) {
       pages?.abort();
@@ -61,7 +62,7 @@ export function ChatSearchBar(props: {
     }
     input.set(value);
   };
-  const search = computed(() => createChatSearch(input()));
+  const search = computed(() => createChatSearch(normalized()));
   let previous: ReturnType<typeof createChatSearch> | undefined;
   effect(() => {
     const index = search();
@@ -149,7 +150,7 @@ export function ChatSearchBar(props: {
               flex: 1,
               backgroundColor: 'transparent',
               color: token('glass-foreground'),
-              placeholderColor: token('glass-foreground'),
+              placeholderColor: token('glass-muted'),
             }}
           />
         </View>

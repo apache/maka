@@ -21,6 +21,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatSearch, transcriptInsets, type SearchRow } from '../app/state/chatSearch.ts';
 
+import { refreshRoomWindow } from '../app/state/roomDraft.ts';
+
 const turn = (key: string, text: string): SearchRow => ({
   kind: 'agent',
   key,
@@ -45,6 +47,42 @@ test('search reserves the safe area and measured bar once, even in a Room histor
     assert.equal(transcriptInsets({ ...options, searchHeight: 92 }).listTop, 163);
     assert.equal(transcriptInsets({ ...options, searchHeight: 0 }).listTop, 71);
   }
+});
+
+test('a Room refresh keeps the selected earlier hit, cursor and participants', () => {
+  const earlier = { id: 'older', sequence: 2, content: { text: 'needle' } };
+  const anchor = { id: 'anchor', sequence: 3, content: { text: 'needle' } };
+  const loaded = {
+    items: [earlier, anchor],
+    before: 'older',
+    participants: [{ sessionId: 'old' }, { sessionId: 'peer', name: 'before' }],
+  };
+  const rows = (items: typeof loaded.items) =>
+    items.map((item) => room(item.id, item.content.text));
+  const search = createChatSearch('needle');
+  search.update(rows(loaded.items));
+  assert.equal(search.move(-1)?.rowKey, 'older');
+  const page = refreshRoomWindow(loaded, {
+    items: [
+      { ...anchor, content: { text: 'edited' } },
+      { ...anchor, id: 'new', sequence: 4 },
+    ],
+    before: 'anchor',
+    participants: [{ sessionId: 'peer', name: 'after' }],
+  });
+  assert.equal(page.before, 'older');
+  assert.deepEqual(page.participants, [{ sessionId: 'old' }, { sessionId: 'peer', name: 'after' }]);
+  assert.deepEqual(
+    page.items.map((item) => item.id),
+    ['older', 'anchor', 'new'],
+  );
+  assert.deepEqual(search.update(rows(page.items)), {
+    key: 'older',
+    rowKey: 'older',
+    index: 0,
+    position: 1,
+    total: 2,
+  });
 });
 
 test('a long message with five occurrences is one stop, including in Room', () => {

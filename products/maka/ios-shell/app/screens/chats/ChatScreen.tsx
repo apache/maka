@@ -2027,14 +2027,15 @@ export function ChatScreen(
               alignSelf: 'flex-start',
               justifyContent: 'center',
             }}
-            onPress={() =>
-              items().length === 1
-                ? openSide(items()[0])
-                : sideList.set({
-                    kind: 'anchor',
-                    key: historyAddressKey(props.row.first.position),
-                  })
-            }
+            onPress={() => {
+              closeSearch();
+              if (items().length === 1) openSide(items()[0]);
+              else
+                sideList.set({
+                  kind: 'anchor',
+                  key: historyAddressKey(props.row.first.position),
+                });
+            }}
           >
             <View
               style={{
@@ -2343,6 +2344,7 @@ export function ChatScreen(
       openedTranscript = true;
       inputRef?.blur();
       cancelJump();
+      ctrl.cancelRoomJump();
       clearSections();
       pagingDrag = undefined;
       searching.set(true);
@@ -2686,7 +2688,7 @@ export function ChatScreen(
         if (plan && plan.kind !== 'none') firstUnread.set(plan.target);
         const place = () => {
           if (plan?.kind === 'place') {
-            if (plan.window) ctrl.roomWindow.set(plan.window);
+            if (plan.window) ctrl.setRoomWindow(plan.window);
             const destination = roomVisitDestination(transcript(), plan.target);
             const list = transcriptRef();
             if (destination.kind === 'message' && list) {
@@ -3015,7 +3017,10 @@ export function ChatScreen(
         sheet={sheet}
         selected={selectedReference()}
         onSelect={(id) => selectedReference.set(id)}
-        onShowAll={() => composerSheet.set('quotes')}
+        onShowAll={() => {
+          closeSearch();
+          composerSheet.set('quotes');
+        }}
         onLocate={mainDraft() && !side() ? locateQuote : undefined}
         disabled={sideDraft?.busy()}
         requireQuote={pending?.request.source.kind === 'tray'}
@@ -3672,6 +3677,25 @@ export function ChatScreen(
             <Each of={[item()]} key={(row) => row.key}>
               {(row) => (
                 <View>
+                  <If when={searchHit()?.rowKey === row().key}>
+                    <View
+                      accessible
+                      accessibilityLabel={matchLabel(searchHit())}
+                      accessibilityState={{ selected: true }}
+                      style={{
+                        pointerEvents: 'none',
+                        position: 'absolute',
+                        top: -5,
+                        bottom: -5,
+                        left: -6,
+                        right: -6,
+                        borderColor: token('glass-accent'),
+                        borderRadius: spacing.groupRadius,
+                        borderWidth: 2,
+                        borderLeftWidth: 4,
+                      }}
+                    />
+                  </If>
                   <If
                     when={row().kind === 'room'}
                     else={
@@ -3731,25 +3755,6 @@ export function ChatScreen(
                         onToggle={() => toggleUserMessage(row().key)}
                       />
                     </View>
-                  </If>
-                  <If when={searchHit()?.rowKey === row().key}>
-                    <View
-                      accessible
-                      accessibilityLabel={matchLabel(searchHit())}
-                      accessibilityState={{ selected: true }}
-                      style={{
-                        pointerEvents: 'none',
-                        position: 'absolute',
-                        top: -5,
-                        bottom: -5,
-                        left: -6,
-                        right: -6,
-                        borderColor: token('glass-accent'),
-                        borderRadius: spacing.groupRadius,
-                        borderWidth: 2,
-                        borderLeftWidth: 4,
-                      }}
-                    />
                   </If>
                 </View>
               )}

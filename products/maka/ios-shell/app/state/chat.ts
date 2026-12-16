@@ -75,6 +75,7 @@ import { type BoundaryPosition, locateRoomVisit, type RoomPlacement } from './ro
 import {
   historyRoomParticipants,
   mergeRoomParticipants,
+  refreshRoomWindow,
   roomAddress,
   roomReply,
   type RoomReply,
@@ -1384,10 +1385,17 @@ export function createConversationController(
 
   const jumping = signal(false);
   let jumpId = 0;
-  const leaveRoomWindow = () => {
+  const cancelRoomJump = () => {
     jumpId++;
     jumping.set(false);
-    roomWindow.set(null);
+  };
+  const setRoomWindow = (window: ReturnType<typeof roomWindow>) => {
+    earlierState.set(null);
+    roomWindow.set(window);
+  };
+  const leaveRoomWindow = () => {
+    cancelRoomJump();
+    setRoomWindow(null);
   };
   const openRoomWindow = async (anchor: string) => {
     if (jumping()) return false;
@@ -1402,7 +1410,7 @@ export function createConversationController(
     try {
       const page = await around(anchor);
       if (!current()) return false;
-      roomWindow.set({ anchor, page });
+      setRoomWindow({ anchor, page });
       return true;
     } catch (cause) {
       if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
@@ -1423,7 +1431,8 @@ export function createConversationController(
         const page = window.position
           ? await readRoomPage(window.position, null)
           : await around(window.anchor);
-        if (isCurrent(generation) && roomWindow() === window) roomWindow.set({ ...window, page });
+        if (isCurrent(generation) && roomWindow() === window)
+          roomWindow.set({ ...window, page: refreshRoomWindow(window.page, page) });
       }
     } catch (cause) {
       if (isCurrent(generation))
@@ -3110,7 +3119,9 @@ export function createConversationController(
     roomError,
     changeRoom,
     replyTo,
-    roomWindow,
+    roomWindow: () => roomWindow(),
+    setRoomWindow,
+    cancelRoomJump,
     jumping,
     beginRoomVisit,
     openRoomWindow,
