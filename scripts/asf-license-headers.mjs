@@ -237,6 +237,7 @@ export const exclusionRules = [
         'products/maka/workbench/app/Icon.tsx',
         'products/maka/workbench/app/lucide.ts',
         'products/maka/workbench/app/materialSymbols.ts',
+        'products/maka/workbench/app/pierreIcons.js',
         'products/maka/workbench/scripts/lucide.py',
         // OpenCode MIT adaptation; exact origin and full MIT text in LICENSE / docs/code-origin-audit.md.
         'plugins/agent/model/src/adapters/error/overflow.rs',
@@ -388,6 +389,10 @@ const reviewedProvenance = new Map([
   [
     'platform/sandbox/README.zh-CN.md',
     'Maka-authored sandbox documentation records attributed Codex source provenance.',
+  ],
+  [
+    'products/maka/workbench/scripts/pierre-icons.mjs',
+    'Maka-authored generator script that emits the upstream Pierre MIT attribution header into app/pierreIcons.js.',
   ],
   ['website/src/copy/en.ts', 'Website footer copy includes the ASF copyright statement.'],
   ['website/src/copy/zh-CN.ts', 'Website footer copy includes the ASF copyright statement.'],
