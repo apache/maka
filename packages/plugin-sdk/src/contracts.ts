@@ -53748,11 +53748,10 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
-                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source'],
+                    required: ['kind', 'source', 'startAt'],
                   },
                   {
                     type: 'object',
@@ -54705,11 +54704,10 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
-                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source'],
+                    required: ['kind', 'source', 'startAt'],
                   },
                   {
                     type: 'object',
@@ -55392,11 +55390,10 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
-                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source'],
+                    required: ['kind', 'source', 'startAt'],
                   },
                   {
                     type: 'object',
@@ -73557,11 +73554,10 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
-                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source'],
+                    required: ['kind', 'source', 'startAt'],
                   },
                   {
                     type: 'object',
@@ -74244,11 +74240,10 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
-                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source'],
+                    required: ['kind', 'source', 'startAt'],
                   },
                   {
                     type: 'object',

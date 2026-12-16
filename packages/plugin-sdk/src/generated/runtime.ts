@@ -2698,7 +2698,7 @@ export type Schedule =
       kind: 'script';
       source: string;
       everySeconds?: number;
-      startAt?: number;
+      startAt: number;
     }
   | {
       kind: 'once';

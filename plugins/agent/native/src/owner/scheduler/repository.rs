@@ -320,6 +320,51 @@ impl Scheduler {
             mutations.push(receipt);
         }
         let written = self.storage.batch(mutations).await.map_err(reason)?;
+        self.apply_commit_records(catalog, id, plan, written, ids, ready, delta);
+        Ok(())
+    }
+
+    pub(super) async fn commit_delete_with_retract(
+        self: &Arc<Self>,
+        store: &Arc<RootStore>,
+        prefix: &str,
+        catalog: &mut Catalog,
+        id: &str,
+        fire: maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+        receipt: Option<Mutation>,
+    ) -> Result<(), String> {
+        let delta = CountDelta {
+            old: PlanCountContribution::of(catalog.plans.get(id).map(|saved| &saved.plan)),
+            new: None,
+        };
+        let (mut mutations, ids, ready) = prepare_commit(catalog, id, None)?;
+        if let Some(receipt) = receipt {
+            mutations.push(receipt);
+        }
+        let writer = store.data_writer().map_err(reason)?;
+        let statement = AgentDeleteStatement {
+            scheduler: self.clone(),
+            writer: writer.clone(),
+            prefix: prefix.to_owned(),
+            fire,
+            mutations,
+        };
+        let written = writer.write(statement).await.map_err(reason)?;
+        self.apply_commit_records(catalog, id, None, written, ids, ready, delta);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_commit_records(
+        &self,
+        catalog: &mut Catalog,
+        id: &str,
+        plan: Option<Plan>,
+        written: Vec<maka_plugin_core::storage::Record>,
+        ids: Vec<String>,
+        ready: ReadyIndex,
+        delta: CountDelta,
+    ) {
         catalog.revision = Some(written[0].revision);
         catalog.ids = ids;
         catalog.ready_revision = Some(written[2].revision);
@@ -337,7 +382,6 @@ impl Scheduler {
         } else {
             catalog.plans.remove(id);
         }
-        Ok(())
     }
 }
 fn prepare_commit(
@@ -402,6 +446,78 @@ fn decode_saved(
         revision: record.revision,
         plan,
     }))
+}
+
+struct AgentDeleteStatement {
+    scheduler: Arc<Scheduler>,
+    writer: DataWriter,
+    prefix: String,
+    fire: maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+    mutations: Vec<Mutation>,
+}
+
+struct AgentDeleteCompletion {
+    scheduler: Arc<Scheduler>,
+    written: Vec<maka_plugin_core::storage::Record>,
+    wake_queue: bool,
+}
+
+impl Statement for AgentDeleteStatement {
+    type Value = AgentDeleteCompletion;
+    type Output = Vec<maka_plugin_core::storage::Record>;
+
+    fn execute(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<Prepared<AgentDeleteCompletion>, StoreError> {
+        let (session_id, identity, message_id) =
+            dispatch::fire_delivery_target(&self.prefix, &self.fire);
+        let retracted = maka_agent_state::queue::retract_pending_in_transaction(
+            connection,
+            &session_id,
+            &message_id,
+            maka_agent_state::queue::RequestId(identity),
+            maka_agent_facts::durable::UnixMillis(now() as i64),
+        )?;
+        let prepared = self
+            .scheduler
+            .storage
+            .prepare_statement(self.mutations.clone(), &self.writer)?
+            .execute(connection)?;
+        let (changed, notification) = if retracted {
+            (
+                true,
+                prepared
+                    .notification
+                    .with_topic(maka_event_log::CommitTopic::Queue)
+                    .with_sessions([session_id]),
+            )
+        } else {
+            (prepared.changed, prepared.notification)
+        };
+        Ok(Prepared {
+            value: AgentDeleteCompletion {
+                scheduler: self.scheduler.clone(),
+                written: prepared.value,
+                wake_queue: retracted,
+            },
+            changed,
+            notification,
+        })
+    }
+
+    fn committed(value: AgentDeleteCompletion) -> Vec<maka_plugin_core::storage::Record> {
+        if value.wake_queue
+            && let Some(owner) = value.scheduler.link.get().and_then(Weak::upgrade)
+        {
+            owner.wake_notify.notify_one();
+        }
+        value.written
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        ScheduleMutation::isolated_rejection(error)
+    }
 }
 
 pub(super) struct ScheduleMutation {

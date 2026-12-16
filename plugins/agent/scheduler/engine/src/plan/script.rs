@@ -27,30 +27,25 @@ const MAX_STATE_BYTES: usize = 65_536;
 pub struct ScriptPayload {
     #[serde(
         default,
-        deserialize_with = "summary",
+        deserialize_with = "stored_summary",
         skip_serializing_if = "Option::is_none"
     )]
     pub summary: Option<String>,
     #[serde(
         default,
-        deserialize_with = "data",
+        deserialize_with = "stored_data",
         skip_serializing_if = "Option::is_none"
     )]
     pub data: Option<Value>,
     #[serde(
         default,
-        deserialize_with = "dedupe_key",
+        deserialize_with = "stored_key",
         skip_serializing_if = "Option::is_none"
     )]
     pub dedupe_key: Option<String>,
 }
 
-fn summary<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    let Some(text) = Option::<String>::deserialize(d)
-        .map_err(|e| de::Error::custom(format!("invalid summary ({e})")))?
-    else {
-        return Ok(None);
-    };
+fn checked_summary<E: de::Error>(text: String) -> Result<Option<String>, E> {
     let text = text.trim();
     if text.len() > 4096 {
         return Err(de::Error::custom("summary exceeds 4096 UTF-8 bytes"));
@@ -58,15 +53,39 @@ fn summary<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> 
     Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
-fn data<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    let Some(mut value) = Option::<Value>::deserialize(d)? else {
+fn stored_summary<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let text =
+        String::deserialize(d).map_err(|e| de::Error::custom(format!("invalid summary ({e})")))?;
+    checked_summary(text)
+}
+
+fn output_summary<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let Some(text) = Option::<String>::deserialize(d)
+        .map_err(|e| de::Error::custom(format!("invalid summary ({e})")))?
+    else {
         return Ok(None);
     };
+    checked_summary(text)
+}
+
+fn checked_data<E: de::Error>(mut value: Value) -> Result<Value, E> {
     if value.to_string().len() > 16_384 {
         return Err(de::Error::custom("data exceeds 16384 JSON bytes"));
     }
     value.sort_all_objects();
-    Ok(Some(value))
+    Ok(value)
+}
+
+fn stored_data<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let value = Value::deserialize(d)?;
+    checked_data(value).map(Some)
+}
+
+fn output_data<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    checked_data(value).map(Some)
 }
 
 fn checked_key<E: de::Error>(key: String) -> Result<Option<String>, E> {
@@ -80,7 +99,7 @@ fn checked_key<E: de::Error>(key: String) -> Result<Option<String>, E> {
     Ok(Some(key.to_owned()))
 }
 
-fn dedupe_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+fn output_dedupe_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let Some(key) = Option::<String>::deserialize(d)
         .map_err(|e| de::Error::custom(format!("invalid dedupeKey ({e})")))?
     else {
@@ -158,11 +177,11 @@ impl<'de> Deserialize<'de> for ScriptOutcome {
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Output {
             trigger: bool,
-            #[serde(default, deserialize_with = "dedupe_key")]
+            #[serde(default, deserialize_with = "output_dedupe_key")]
             dedupe_key: Option<String>,
-            #[serde(default, deserialize_with = "summary")]
+            #[serde(default, deserialize_with = "output_summary")]
             summary: Option<String>,
-            #[serde(default, deserialize_with = "data")]
+            #[serde(default, deserialize_with = "output_data")]
             data: Option<Value>,
             #[serde(default)]
             state: StateUpdate,
@@ -236,18 +255,13 @@ mod tests {
         .expect_err("dedupeKey beyond 64 KiB must fail");
         assert!(err.to_string().contains("65536"), "{err}");
 
-        let default_script: Schedule = serde_json::from_value(json!({
-            "kind": "script",
-            "source": "return false;"
-        }))
-        .expect("script schedule should default startAt and everySeconds");
+        // Persisted ScriptPayload preserves historical explicit `"data": null` payloads verbatim.
+        let persisted_null_data: ScriptPayload =
+            serde_json::from_value(json!({ "data": null })).expect("persisted null data");
+        assert_eq!(persisted_null_data.data, Some(Value::Null));
         assert_eq!(
-            default_script,
-            Schedule::Script {
-                source: "return false;".into(),
-                every_seconds: 60,
-                start_at: 0,
-            }
+            serde_json::to_value(&persisted_null_data).unwrap(),
+            json!({ "data": null })
         );
 
         let mut plan = TaskPlan::<DummyEffect, ()>::create(
