@@ -2423,3 +2423,78 @@ test('createScanPublishScheduler bounds slow-RPC 1000x8 scan publishes to O(log 
     `expected linear cumulative sort input <= ${total * 5}, got ${cumulativePublishedItems}`,
   );
 });
+
+test('upsertSource with new ref producing identical mentions skips rebuild and does not flush deferred scan queue', () => {
+  const index = new SessionAssetIndex();
+  const makeBotMention = (label = 'Spec') =>
+    extractDocumentAssetMentions([{ target: 'docs/spec.md', label, kind: 'File' }], {
+      actor: 'assistant',
+      anchor: makeAnchor({
+        entryKey: 'bot/t1',
+        sourceKey: 'bot:t1:1:0',
+        sourceKind: 'bot',
+        turnId: 't1',
+        at: 1000,
+        order: 1,
+        botSequence: 1,
+        botIndex: 0,
+      }),
+      resolveTargetSessionId: () => 'bot-1',
+    });
+
+  index.upsertSource('bot:t1:1:0', { rev: 1 }, () => makeBotMention('Spec'));
+  const publishedBefore = index.list();
+  const assetBefore = publishedBefore[0];
+  assert.equal(publishedBefore.length, 1);
+
+  index.batch(
+    () => {
+      index.upsertSource('row:older-1', { id: 'older-1' }, () =>
+        extractDocumentAssetMentions(
+          [{ target: 'docs/older.pdf', label: 'older.pdf', kind: 'File' }],
+          {
+            actor: 'user',
+            anchor: makeAnchor({
+              entryKey: 'older-1',
+              sourceKey: 'row:older-1',
+              at: 500,
+              order: 2,
+            }),
+            resolveTargetSessionId: () => 'bot-1',
+          },
+        ),
+      );
+    },
+    { deferPublish: true },
+  );
+  assert.equal(index.hasPendingPublish(), true);
+  assert.equal(index.size(), 1);
+
+  const newRef = { rev: 2 };
+  const unchangedBatch = index.batch(() => {
+    const changed = index.upsertSource('bot:t1:1:0', newRef, () => makeBotMention('Spec'));
+    assert.equal(changed, false);
+  });
+  assert.equal(unchangedBatch, false);
+  assert.equal(index.list(), publishedBefore);
+  assert.equal(index.list()[0], assetBefore);
+  assert.equal(index.hasPendingPublish(), true);
+  assert.equal(index.size(), 1);
+
+  let extractCalls = 0;
+  const cachedHit = index.upsertSource('bot:t1:1:0', newRef, () => {
+    extractCalls += 1;
+    return makeBotMention('Spec');
+  });
+  assert.equal(cachedHit, false);
+  assert.equal(extractCalls, 0);
+  assert.equal(index.hasPendingPublish(), true);
+
+  const realChangeBatch = index.batch(() => {
+    index.upsertSource('bot:t1:1:0', { rev: 3 }, () => makeBotMention('Updated Spec'));
+  });
+  assert.equal(realChangeBatch, true);
+  assert.equal(index.hasPendingPublish(), false);
+  assert.equal(index.size(), 2);
+  assert.equal(index.list()[0].label, 'Updated Spec');
+});

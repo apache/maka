@@ -1279,6 +1279,34 @@ function sameHistoryAttachment(
   );
 }
 
+function sameMention(a: SessionAssetMention, b: SessionAssetMention): boolean {
+  if (a === b) return true;
+  return (
+    a.key === b.key &&
+    a.target === b.target &&
+    a.label === b.label &&
+    a.kind === b.kind &&
+    a.targetSessionId === b.targetSessionId &&
+    a.openTarget === b.openTarget &&
+    a.copyTarget === b.copyTarget &&
+    a.actor === b.actor &&
+    a.attachmentId === b.attachmentId &&
+    sameAnchor(a.anchor, b.anchor) &&
+    sameHistoryAttachment(a.historyAttachment, b.historyAttachment)
+  );
+}
+
+function sameMentionList(
+  a: readonly SessionAssetMention[] | undefined,
+  b: readonly SessionAssetMention[],
+): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!sameMention(a[i]!, b[i]!)) return false;
+  }
+  return true;
+}
+
 function sameSessionLink(a: SessionLink, b: SessionLink): boolean {
   if (a === b) return true;
   if (
@@ -1470,6 +1498,28 @@ export class SessionAssetIndex {
         grouped.set(mention.key, bucket);
       }
       bucket.push(mention);
+    }
+
+    if (!existing && grouped.size === 0) {
+      this.#emptyRefs.add(ref);
+      return false;
+    }
+
+    if (existing && existing.assetKeys.size === grouped.size) {
+      let unchanged = true;
+      for (const [assetKey, nextList] of grouped) {
+        if (
+          !existing.assetKeys.has(assetKey) ||
+          !sameMentionList(this.#assets.get(assetKey)?.bySource.get(sourceKey), nextList)
+        ) {
+          unchanged = false;
+          break;
+        }
+      }
+      if (unchanged) {
+        existing.ref = ref;
+        return false;
+      }
     }
 
     const touched = new Set<string>();
