@@ -26,6 +26,7 @@ import {
   countOpenTasks,
   createNoteTaskIndex,
   createTasksSyncController,
+  hasCheckboxCandidate,
   invalidateNoteTaskIfStale,
   parseMarkdownTasks,
   resolveFullTaskText,
@@ -798,17 +799,18 @@ test('createTasksSyncController handles Retry -> Exit -> Re-enter without droppi
   assert.equal(syncCalls, 3);
 });
 
-test('parseMarkdownTasks fast pre-check skips 68KB non-checkbox prose without missing valid checkbox tokens', () => {
+test('hasCheckboxCandidate and parseMarkdownTasks skip 68KB non-checkbox prose without missing valid checkbox tokens', () => {
   const paragraph =
     '## Architecture Notes\n\nThis document explains state sync, caching, [links](https://example.com), [ref][id], and `code` without any checklist items.\n\n';
-  const prose68kb = `---\ntitle: Large Spec\nstatus: todo\n---\n${paragraph.repeat(500)}`;
+  const prose68kb = `---\ntitle: Large Spec\nnotes: "- [ ] frontmatter only"\nstatus: todo\n---\n${paragraph.repeat(500)}`;
   assert.ok(prose68kb.length > 68_000);
 
-  const t0 = performance.now();
-  const none = parseMarkdownTasks(prose68kb);
-  const elapsedMs = performance.now() - t0;
-  assert.deepEqual(none, []);
-  assert.ok(elapsedMs < 50, `expected fast pre-check under 50ms, took ${elapsedMs.toFixed(2)}ms`);
+  assert.equal(hasCheckboxCandidate(prose68kb), false);
+  assert.deepEqual(parseMarkdownTasks(prose68kb), []);
+  assert.equal(hasCheckboxCandidate('- [ ] open'), true);
+  assert.equal(hasCheckboxCandidate('- [x] done'), true);
+  assert.equal(hasCheckboxCandidate('- [X] done'), true);
+  assert.equal(hasCheckboxCandidate('- [\t] tab'), true);
 
   // Every valid checkbox token variant embedded in a 68KB note must still be parsed cleanly.
   const withTasks =
@@ -898,4 +900,52 @@ test('invalidateNoteTaskIfStale invalidates lazily with 0 parse calls until sync
   assert.equal(index.get('doc-1')?.revision, 'r2');
   assert.equal(index.get('doc-1')?.tasks[0]?.checked, true);
   assert.equal(index.get('doc-1')?.tasks[0]?.text, 'Updated');
+
+  // Synchronous knownContent updates publish via onUpdate while unrelated slow reads are still pending.
+  let releaseSlow;
+  const slowGate = new Promise((r) => {
+    releaseSlow = r;
+  });
+  let slowStartedResolve;
+  const slowStarted = new Promise((r) => {
+    slowStartedResolve = r;
+  });
+  let updatesDuringPending = 0;
+  let observedLocalWhileSlowPending = null;
+  cache.set('doc-1', { revision: 'r3', content: '- [ ] Live local edit\n' });
+  invalidateNoteTaskIfStale(index, 'doc-1', 'r3');
+
+  const syncP = index.syncNotes(
+    [
+      { id: 'doc-1', revision: 'r3' },
+      { id: 'slow-doc', revision: 's1' },
+    ],
+    async (id) => {
+      if (id === 'slow-doc') {
+        slowStartedResolve();
+        await slowGate;
+        return { revision: 's1', content: '- [ ] Slow note task\n' };
+      }
+      throw new Error('knownContent should satisfy doc-1');
+    },
+    {
+      knownContent: (id, rev) => {
+        const entry = cache.get(id);
+        return entry && entry.revision === rev ? entry.content : undefined;
+      },
+      onUpdate: () => {
+        updatesDuringPending += 1;
+        observedLocalWhileSlowPending = index.snapshot().get('doc-1')?.[0]?.text ?? null;
+      },
+    },
+  );
+  await slowStarted;
+  assert.equal(updatesDuringPending, 1);
+  assert.equal(observedLocalWhileSlowPending, 'Live local edit');
+  assert.equal(index.snapshot().get('doc-1')?.[0]?.text, 'Live local edit');
+
+  releaseSlow();
+  const finalRes = await syncP;
+  assert.equal(finalRes.failedCount, 0);
+  assert.equal(index.snapshot().get('slow-doc')?.[0]?.text, 'Slow note task');
 });

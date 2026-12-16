@@ -211,6 +211,13 @@ function collectNodeText(node: MdastNodeLike): string {
   return out;
 }
 
+export function hasCheckboxCandidate(markdown: string): boolean {
+  if (!markdown) return false;
+  const withoutBom = markdown.startsWith('\uFEFF') ? markdown.slice(1) : markdown;
+  const { body } = splitFrontmatter(withoutBom);
+  return body.length > 0 && CHECKBOX_TOKEN_RE.test(body);
+}
+
 function scanMarkdownTasks(markdown: string, boundStrings: boolean): ParsedMarkdownTask[] {
   if (!markdown) return [];
 
@@ -668,6 +675,7 @@ export interface CachedNoteTasks {
 export interface NoteTaskSyncOptions {
   readonly concurrency?: number;
   readonly knownContent?: (id: string, revision: string) => string | undefined;
+  readonly onUpdate?: () => void;
   readonly signal?: AbortSignal;
 }
 
@@ -813,6 +821,11 @@ export function createNoteTaskIndex(
 
     if (dirty.length === 0) {
       return { changed, fetchedCount: 0, failedCount: 0, aborted: false, error: null };
+    }
+
+    // Publish synchronous knownContent updates immediately so slow reads of unrelated notes never block UI.
+    if (changed && !signal?.aborted) {
+      options.onUpdate?.();
     }
 
     const maxWorkers = Math.max(

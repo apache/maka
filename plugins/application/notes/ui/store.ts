@@ -526,6 +526,11 @@ export function createPersonalNotesStore(host: Host) {
           const cached = contentCache.get(id);
           return cached && cached.revision === revision ? cached.content : undefined;
         },
+        onUpdate: () => {
+          if (!abortSignal?.aborted && seq === taskSyncSeq) {
+            taskIndexVersion.set(taskIndexVersion() + 1);
+          }
+        },
       });
       if (abortSignal?.aborted || seq !== taskSyncSeq) return;
       if (result.changed) {
