@@ -28,7 +28,6 @@ import {
   lifecycle,
   List,
   network,
-  platform,
   reduceMotion,
   safeAreaInsets,
   Scroll,
@@ -47,17 +46,10 @@ import {
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
 import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { InputAccessoryView } from 'nsh/mobile';
-import {
-  approvalControls,
-  approvalDetail,
-  approvalOutcome,
-  interactionBadge,
-  interactionTitle,
-} from '../../approval';
+import { pendingRequests } from '../../approvalDeck';
 import {
   hostQuery,
   type AgentHistoryChunk,
-  type AgentInteractionRecord,
   type AgentObservation,
   type AgentRoomMessage,
   type AgentSession,
@@ -66,8 +58,8 @@ import {
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
+import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
-import { QuestionForm } from '../../ui/QuestionForm';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
@@ -124,7 +116,6 @@ import { spacing, type } from '../../theme/tokens';
 import {
   Button,
   ActionButton,
-  ApprovalCard,
   BannerNotice,
   glassSurfaceStyle,
   Icon,
@@ -642,74 +633,6 @@ function UserBubble(props: { children?: JSX.Element; onHeight?: (height: number)
   );
 }
 
-function InlineInteractionCard(props: {
-  record: AgentInteractionRecord;
-  hostName: string;
-  sessionTitle: string;
-  busy: boolean;
-  accepted?: boolean;
-  onRespond: (answer: Record<string, unknown>, kind: 'success' | 'warning') => void;
-}) {
-  const req = () => props.record.request;
-  const request = req();
-  if (request.kind === 'question') {
-    return (
-      <QuestionForm
-        questions={request.questions}
-        busy={props.busy}
-        submit={(answer) => props.onRespond(answer, 'success')}
-      />
-    );
-  }
-  if (request.kind === 'form' || request.kind === 'system_permission') {
-    return (
-      <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-        {tr('Review on Desktop')}
-      </Text>
-    );
-  }
-
-  const badge = () => interactionBadge(req().kind);
-  const title = () => interactionTitle(req(), props.sessionTitle);
-
-  const detail = () => approvalDetail(req());
-  const controls = () => approvalControls(req());
-
-  return (
-    <View
-      style={{
-        marginVertical: 8,
-        borderRadius: spacing.groupRadius,
-        borderCurve: 'continuous',
-        backgroundColor: token('inline-card'),
-        overflow: 'hidden',
-      }}
-    >
-      <ApprovalCard
-        badge={badge()}
-        inline
-        accepted={props.accepted}
-        sourceLine={savedHosts().length > 1 ? props.hostName + ' · ' + props.sessionTitle : ''}
-        title={title()}
-        detail={[detail().command, detail().permissions].filter(Boolean).join('\n')}
-        monospaceDetail={!detail().permissions}
-        busy={props.busy}
-        allowLabel={controls().primary?.label}
-        denyLabel={tr('Deny')}
-        onAllow={
-          controls().primary
-            ? () => props.onRespond(controls().primary!.answer, 'success')
-            : undefined
-        }
-        onDeny={controls().deny ? () => props.onRespond(controls().deny!, 'warning') : undefined}
-        onAllowSession={
-          controls().session ? () => props.onRespond(controls().session!, 'success') : undefined
-        }
-      />
-    </View>
-  );
-}
-
 export function ChatScreen(
   props: {
     item: ScopedSession;
@@ -751,20 +674,14 @@ export function ChatScreen(
     pending &&
     createSideDraft(pending.request, props.active, pending.onConnectionChanged, pending.onForked);
   const ctrl = createConversationController(rootId, props.item.session, props.active, !pending);
-  const feedback = approvalFeedback<{
-    record: AgentInteractionRecord;
-    index: number;
-    accepted: boolean;
-  }>();
-  const inlineInteractions = () => {
-    const pending = ctrl.pendingInteractions();
-    const settled = feedback.outcome();
-    if (!settled || pending.some(({ requestId }) => requestId === settled.record.requestId))
-      return pending;
-    const rows = [...pending];
-    rows.splice(settled.index, 0, settled.record);
-    return rows;
-  };
+  const feedback = approvalFeedback<ApprovalReceipt>();
+  const inlineInteractions = computed(() =>
+    pendingRequests(ctrl.pendingInteractions(), feedback.outcomes()),
+  );
+  const hasInteractions = () =>
+    inlineInteractions().length > 0 ||
+    feedback.outcome() !== null ||
+    ctrl.interactionError() !== null;
 
   const goalOpen = signal(false);
   effect(() => {
@@ -843,6 +760,10 @@ export function ChatScreen(
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
+  effect(() => {
+    generation();
+    feedback.clear();
+  });
   const moving = signal<number | null>(null);
   const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
   effect(() => {
@@ -1495,7 +1416,7 @@ export function ChatScreen(
   );
   const computer = signal<RunTarget | null>(null);
   const closeComputer = () => computer.set(null);
-  const previewRun = () =>
+  const inlineAvailable = () =>
     !pending &&
     lifecycle() === 'active' &&
     !isPairingModalOpen() &&
@@ -1511,7 +1432,10 @@ export function ChatScreen(
     !sideList() &&
     !thinkingOpen() &&
     !composerSheet() &&
-    moving() === null &&
+    moving() === null;
+  const previewRun = () =>
+    inlineAvailable() &&
+    !hasInteractions() &&
     activeHostInfo(rootId)?.endpoints.includes('computer')
       ? ctrl.runTarget()
       : null;
@@ -2899,7 +2823,7 @@ export function ChatScreen(
     const transcriptBottom = () => composerHeight() + bottomInset();
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
-      compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
+      compact() && !hasLivePreview() && !hasInteractions() ? 4 - transcriptGap : 8;
     const leadingButton = () =>
       ({
         ...glassSurfaceStyle(22, { interactive: true }),
@@ -3440,7 +3364,7 @@ export function ChatScreen(
                 ctrl.loading() &&
                 !ctrl.historyLoaded() &&
                 !hasLivePreview() &&
-                inlineInteractions().length === 0 &&
+                !hasInteractions() &&
                 !ctrl.error()
               }
             >
@@ -3590,29 +3514,44 @@ export function ChatScreen(
                 </View>
               </If>
 
-              {/* Inline Pending Approvals & Questions */}
-              <Each of={inlineInteractions()} key={(rec) => rec.requestId}>
-                {(rec, index) => (
-                  <InlineInteractionCard
-                    record={rec()}
-                    hostName={hostName()}
-                    sessionTitle={session().title}
-                    accepted={
-                      feedback.outcome()?.record.requestId === rec().requestId
-                        ? feedback.outcome()?.accepted
-                        : undefined
-                    }
-                    busy={Boolean(ctrl.busyInteractionIds()[rec().requestId])}
-                    onRespond={async (answer) => {
-                      const record = rec();
-                      const position = index();
-                      const result = await ctrl.respondInteraction(record.requestId, answer);
-                      const accepted = approvalOutcome(result?.outcome);
-                      if (accepted !== null) feedback.show({ record, index: position, accepted });
-                    }}
-                  />
+              <If when={ctrl.interactionError()}>
+                {(message) => (
+                  <View style={{ gap: 8 }}>
+                    <BannerNotice
+                      tone="warning"
+                      title={tr('Could not sync Pending')}
+                      detail={message()}
+                    />
+                    <ActionButton
+                      variant="secondary"
+                      title={tr('Retry')}
+                      disabled={!inlineAvailable()}
+                      onPress={() => void ctrl.loadInteractions()}
+                    />
+                  </View>
                 )}
-              </Each>
+              </If>
+              <ApprovalDeck
+                pending={inlineInteractions()}
+                receipts={feedback.outcomes()}
+                sourceLine={savedHosts().length > 1 ? hostName() + ' · ' + session().title : ''}
+                sessionTitle={session().title}
+                disabled={
+                  !inlineAvailable() || !!computer() || !!queueEditor() || !ctrl.interactionsReady()
+                }
+                submitting={ctrl.responding() !== null}
+                onRespond={async (record, answer) => {
+                  const connection = generation();
+                  const inline = inlineInteractions().length === 1 && !feedback.outcome();
+                  const accepted = await ctrl.respondInteraction(record, answer);
+                  if (accepted !== null && props.active() && generation() === connection)
+                    feedback.show({
+                      record,
+                      accepted,
+                      inline: inline && !inlineInteractions().length,
+                    });
+                }}
+              />
             </View>
           }
         >

@@ -18,6 +18,12 @@
  */
 
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import {
+  canSubmitInteraction,
+  type InteractionQueue,
+  matchingOutcome,
+  reconnectInteractions,
+} from '../approvalDeck';
 import { trimHostWhitespace } from '../hostText';
 import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
 import {
@@ -1229,9 +1235,21 @@ export function createConversationController(
       );
     });
   };
-  const pendingInteractions = signal<AgentInteractionRecord[]>([]);
+  const interactions = signal<InteractionQueue<AgentInteractionRecord>>({
+    rows: [],
+    sync: 'loading',
+    responding: null,
+  });
+  const pendingInteractions = computed(() => interactions().rows);
   const models = signal<AgentModelChoice[]>([]);
-  const busyInteractionIds = signal<Record<string, boolean>>({});
+  const responding = () => interactions().responding;
+  const interactionSync = () => interactions().sync;
+  const interactionError = () => {
+    const state = interactionSync();
+    return typeof state === 'object' ? state.error : null;
+  };
+  let interactionsAvailable = false;
+  let interactionRead = 0;
 
   const accumulator = new LivePreviewAccumulator();
   const livePreview = signal<LivePreviewSnapshot>(accumulator.publish());
@@ -1253,7 +1271,6 @@ export function createConversationController(
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
   let stopSubscription: HostWatch | undefined;
-  onWatchAvailability((available) => stopSubscription?.setAvailable(available), active);
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -1261,31 +1278,53 @@ export function createConversationController(
     stopSubscription = undefined;
   };
 
-  const loadInteractions = async () => {
+  const archived = () => lastObservation()?.session.archived ?? initialSession.archived;
+  const loadInteractions = async (head?: AgentOutput<'pendingInteractions'>) => {
+    const generation = activeGeneration;
+    if (!interactionsAvailable || !isCurrent(generation)) return;
+    const read = ++interactionRead;
+    if (archived()) {
+      interactions.set({ rows: [], sync: 'ready', responding: null });
+      return;
+    }
+    const current = () => read === interactionRead && isCurrent(generation);
     try {
-      const res = await hostQuery<AgentOutput<'pendingInteractions'>>(
-        'agent',
-        'pendingInteractions',
-        { sessionId },
-        rootId,
-      );
-      if (disposed) return;
+      const { entries } =
+        head ??
+        (await hostQuery<AgentOutput<'pendingInteractions'>>(
+          'agent',
+          'pendingInteractions',
+          { sessionId },
+          rootId,
+          generation,
+        ));
+      if (!current()) return;
+      const ids = new Set(entries.map(({ requestId }) => requestId));
+      interactions.update((queue) => ({
+        ...queue,
+        rows: queue.rows.filter((row) => ids.has(row.requestId)),
+      }));
       const records: AgentInteractionRecord[] = [];
-      for (const entry of res?.entries ?? []) {
+      for (const { requestId } of entries) {
         const rec = await hostQuery<AgentInteractionRecord | null>(
           'agent',
           'interaction',
-          { sessionId, requestId: entry.requestId },
+          { sessionId, requestId },
           rootId,
-        ).catch(() => null);
-        if (disposed) return;
-        if (rec && (rec.outcome === null || rec.outcome === undefined)) {
-          records.push(rec);
-        }
+          generation,
+        );
+        if (!current()) return;
+        if (rec && (rec.requestId !== requestId || rec.execution.sessionId !== sessionId))
+          throw new Error(tr('Request is unavailable'));
+        if (rec && rec.outcome === null) records.push(rec);
       }
-      if (!disposed) pendingInteractions.set(records);
-    } catch {
-      // Preserve last known interactions on transient query errors.
+      interactions.update((queue) => ({ ...queue, rows: records, sync: 'ready' }));
+    } catch (cause) {
+      if (current())
+        interactions.update((queue) => ({
+          ...queue,
+          sync: { error: cause instanceof Error ? cause.message : String(cause) },
+        }));
     }
   };
 
@@ -1671,6 +1710,7 @@ export function createConversationController(
             if (flight.dirty) continue;
             return null;
           }
+          const archiveChanged = archived() !== obs.session.archived;
           batch(() => {
             observed.set({ generation, value: obs });
             livePreview.set(accumulator.observe(obs));
@@ -1689,6 +1729,7 @@ export function createConversationController(
               advanceTip(generation, obs.through);
             }
           });
+          if (archiveChanged) void loadInteractions();
         }
         return isCurrent(generation) ? observation() : null;
       } finally {
@@ -1754,6 +1795,7 @@ export function createConversationController(
       input,
       (page) => {
         if (page.kind === 'interactions') {
+          if (!isCurrent(gen)) return;
           const { revision, entries } = page.pending;
           // A terminal run can leave the pending set without advancing the interaction head.
           const matches = (rows: { requestId: string }[]) =>
@@ -1763,7 +1805,8 @@ export function createConversationController(
             deliveredPending?.revision === revision && matches(deliveredPending.entries);
           deliveredPending = page.pending;
           if (!replay) refreshHostInbox(rootId);
-          if (!replay || !matches(pendingInteractions())) void loadInteractions();
+          if (!replay || !matches(pendingInteractions()) || interactionSync() !== 'ready')
+            void loadInteractions(page.pending);
           return;
         }
         applyWatchItem(page, gen, historyThrough);
@@ -1777,6 +1820,16 @@ export function createConversationController(
 
   const isCurrent = (generation: number) =>
     !disposed && activeHostInfo(rootId)?.generation === generation;
+
+  onWatchAvailability((available) => {
+    stopSubscription?.setAvailable(available);
+    if (interactionsAvailable === available) return;
+    interactionsAvailable = available;
+    if (!available) {
+      interactionRead++;
+      interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+    } else if (activeGeneration !== -1) void loadInteractions();
+  }, active);
 
   const applyQueue = (value: AgentQueue, generation: number) => {
     if (isRoom() || !isCurrent(generation) || !(value.revision >= (queue()?.revision ?? -1)))
@@ -2794,40 +2847,59 @@ export function createConversationController(
     return null;
   };
 
-  const respondInteraction = async (requestId: string, answer: Record<string, unknown>) => {
-    if (busyInteractionIds()[requestId]) return null;
-    busyInteractionIds.update((prev) => ({ ...prev, [requestId]: true }));
-    const generation = activeHostInfo(rootId)?.generation;
+  const respondInteraction = async (
+    record: AgentInteractionRecord,
+    answer: Record<string, unknown>,
+  ) => {
+    const generation = activeGeneration;
+    if (!active() || !isCurrent(generation) || !canSubmitInteraction(interactions(), record))
+      return null;
+    const { requestId } = record;
+    interactions.update((queue) => ({ ...queue, responding: record }));
+    const remove = () => {
+      interactions.update((queue) => ({
+        ...queue,
+        rows: queue.rows.filter((row) => row.requestId !== requestId),
+      }));
+      dismissInboxRequest(rootId, sessionId, requestId);
+    };
     try {
       const result = await hostMutate<AgentInteractionResult>(
         'agent',
         'respond',
         { sessionId, requestId, answer },
-        { rootId },
+        { rootId, generation },
       );
+      if (!isCurrent(generation)) return null;
       if (result.kind === 'rejected') {
-        void loadInteractions();
+        if (result.reason === 'closed') remove();
         throw approvalRejectionError(result.reason);
       }
-      if (activeHostInfo(rootId)?.generation === generation)
-        dismissInboxRequest(rootId, sessionId, requestId);
-      hapticNotification(approvalOutcome(result.record.outcome) === false ? 'warning' : 'success');
-      const hostName = hostById(rootId)?.hostName ?? rootId;
+      const outcome = matchingOutcome(record, result.record);
+      if (!outcome) throw new Error(tr('Request is unavailable'));
+      remove();
       refreshHostInbox(rootId);
-      await Promise.all([loadInteractions(), loadObserve(), refreshHostSessions(rootId, hostName)]);
-      return result.record;
+      void loadInteractions();
+      void loadObserve();
+      void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
+      if (!active()) return null;
+      const accepted = approvalOutcome(outcome);
+      hapticNotification(accepted === false ? 'warning' : 'success');
+      return accepted;
     } catch (cause) {
-      hapticNotification('error');
-      showToast(cause instanceof Error ? cause.message : String(cause));
+      if (isCurrent(generation)) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        interactions.update((queue) => ({ ...queue, sync: 'loading' }));
+        if (active()) {
+          hapticNotification('error');
+          showToast(message);
+        }
+        void loadInteractions();
+      }
       return null;
     } finally {
-      if (!disposed) {
-        busyInteractionIds.update((prev) => {
-          const next = { ...prev };
-          delete next[requestId];
-          return next;
-        });
-      }
+      if (!disposed && responding() === record)
+        interactions.update((queue) => ({ ...queue, responding: null }));
     }
   };
 
@@ -2900,15 +2972,13 @@ export function createConversationController(
   effect(() => {
     if (!enabled) return;
     const conn = activeHostInfo(rootId);
-    if (!conn) {
-      stopWatch();
-      activeGeneration = -1;
-      return;
-    }
-    const gen = conn.generation;
+    const gen = conn?.generation ?? -1;
     if (gen === activeGeneration) return;
     stopWatch();
     activeGeneration = gen;
+    interactionRead++;
+    interactions.update(reconnectInteractions);
+    if (!conn) return;
     accumulator.reconnect();
     void refreshAll().then(() => {
       if (!disposed && activeHostInfo(rootId)?.generation === gen) {
@@ -3114,7 +3184,10 @@ export function createConversationController(
     clearQueueError,
     pendingInteractions,
     models,
-    busyInteractionIds,
+    responding,
+    interactionError,
+    interactionsReady: () => interactionSync() === 'ready',
+    loadInteractions,
     livePreview,
     refreshAll: () => {
       stopSubscription?.retry();
