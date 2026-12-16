@@ -24,9 +24,8 @@ import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
   isCopyableLinkUrl,
-  DISK_LINK_NODE,
   linkFileActions,
-  partitionLinkMenus,
+  markdownFileMenu,
   performCopyLink,
 } from '../app/linkContextMenuLogic.ts';
 
@@ -255,26 +254,121 @@ test('disk menu items are link-only and disappear when link opening is disabled'
   );
 });
 
-test('mixed Markdown keeps HTTP and attachment menus separate from nested disk links', () => {
-  const link = (url) => ({ type: 'link', url, content: [{ type: 'code', code: 'source' }] });
-  const web = link('https://example.org');
-  const disk = link('file:///tmp/example');
-  const attachment = link('attachment:abc');
-  const paragraph = (content) => ({ type: 'paragraph', content });
-  const files = { blocks: [paragraph([disk, link('./report.csv')])] };
-  assert.equal(partitionLinkMenus(files, local), 'disk');
-  assert.equal(files.blocks[0].content[0], disk);
-  assert.equal(partitionLinkMenus({ blocks: [paragraph([web, attachment])] }, local), 'ordinary');
-  const cell = { content: [disk] };
-  const nested = { type: 'strong', content: [disk] };
-  const mixed = {
-    blocks: [paragraph([web, nested]), { type: 'table', head: [], rows: [[cell]] }],
-    footnotes: [{ children: [paragraph([attachment])] }],
-  };
-  assert.equal(partitionLinkMenus(mixed, local), 'mixed');
-  assert.equal(mixed.blocks[0].content[0], web);
-  assert.equal(mixed.footnotes[0].children[0].content[0], attachment);
-  for (const item of [nested, cell]) {
-    assert.deepEqual(item.content, [{ type: 'custom', name: DISK_LINK_NODE, content: [disk] }]);
+const desktop = { ...local, openWorkspaceFile: assert.fail };
+const link = (url) => ({ type: 'link', url, content: [{ type: 'code', code: 'source' }] });
+const paragraph = (...content) => ({ type: 'paragraph', content });
+
+test('plain prose and unlinked brackets skip parsing; code and images do not grant file actions', () => {
+  for (const text of [
+    undefined,
+    null,
+    '',
+    'Ordinary prose',
+    'Check [1] if x < y',
+    '1 > 0',
+    'src/a.ts',
+  ]) {
+    assert.equal(markdownFileMenu(desktop, text, assert.fail), 'none');
   }
+  assert.equal(
+    markdownFileMenu(desktop, '![chart](./chart.png)', () => ({
+      blocks: [paragraph({ type: 'image', src: './chart.png' })],
+    })),
+    'none',
+  );
+  assert.equal(
+    markdownFileMenu(desktop, '~~~\n[code](./test.ts)\n~~~', () => ({
+      blocks: [{ type: 'codeBlock', code: '[code](./test.ts)' }],
+    })),
+    'none',
+  );
+});
+
+test('a desktop message with only disk links offers the common file actions', () => {
+  const files = [link('file:///tmp/a.txt'), link('./src/b.ts:42')];
+  const parse = () => ({ blocks: [paragraph(...files)] });
+  const text = '[a](file:///tmp/a.txt) [b](./src/b.ts:42)';
+  assert.equal(markdownFileMenu(desktop, text, parse), 'openAndReveal');
+  assert.equal(markdownFileMenu(local, text, parse), 'reveal');
+  for (const source of [
+    '<file:///tmp/a.txt>',
+    '[a]\n\n[a]: file:///tmp/a.txt',
+    '<a href="file:///tmp/a.txt">a</a>',
+  ]) {
+    assert.equal(
+      markdownFileMenu(desktop, source, () => ({ blocks: [paragraph(files[0])] })),
+      'openAndReveal',
+    );
+  }
+});
+
+test('any non-disk link keeps the original menu for the entire Markdown view', () => {
+  const disk = link('file:///tmp/example');
+  for (const url of [
+    'https://example.org',
+    'attachment:abc',
+    'maka://session/s',
+    '#heading',
+    'file://other/tmp',
+  ]) {
+    const text = '[file](file:///tmp/example) [other](' + url + ')';
+    const other = link(url);
+    for (const document of [
+      { blocks: [paragraph(disk, other)] },
+      { blocks: [paragraph(other, disk)] },
+      { blocks: [paragraph(disk), { type: 'table', head: [], rows: [[{ content: [other] }]] }] },
+      { blocks: [paragraph(disk)], footnotes: [{ children: [paragraph(other)] }] },
+    ]) {
+      assert.equal(
+        markdownFileMenu(desktop, text, () => document),
+        'none',
+        url,
+      );
+    }
+  }
+});
+
+test('explicit directory links only reveal, including when sharing a menu with files', async () => {
+  for (const url of [
+    './docs/',
+    'file:///tmp/',
+    'C:\\Users\\a\\',
+    './docs/?x=1#top',
+    'file:///tmp%2F',
+  ]) {
+    const calls = [];
+    const path = { bytesBase64: 'ZG9jcw==' };
+    const host = {
+      ...desktop,
+      query: async (...args) => {
+        calls.push(args);
+        return path;
+      },
+      revealWorkspaceFile: async (...args) => {
+        calls.push(args);
+      },
+    };
+    const actions = linkFileActions(host, 'desktop', 's', url);
+    assert.equal(actions.openInDefaultApp, undefined, url);
+    await actions.reveal();
+    assert.deepEqual(calls, [
+      ['agent', 'resolveFileLink', { sessionId: 's', pathBytes: parseMarkdownLink(url).pathBytes }],
+      ['s', path],
+    ]);
+    const text = '[directory](' + url + ')';
+    assert.equal(
+      markdownFileMenu(desktop, text, () => ({ blocks: [paragraph(link(url))] })),
+      'reveal',
+    );
+    assert.equal(
+      markdownFileMenu(desktop, text + ' [file](./a.txt)', () => ({
+        blocks: [paragraph(link(url), link('./a.txt'))],
+      })),
+      'reveal',
+    );
+  }
+  assert.equal(
+    typeof linkFileActions(desktop, 'desktop', 's', 'file:///tmp/a.txt?q=/').openInDefaultApp,
+    'function',
+  );
 });

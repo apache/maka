@@ -48,10 +48,19 @@ export function diskFileActions(
 export function treeFileActions(
   host: Host,
   idiom: string,
-  sessionId: string | null,
+  activeSession: () => string | null,
   entry: TreeEntry,
 ): FileActions {
+  const sessionId = activeSession();
   if (!sessionId || entry.disabled || entry.id.startsWith('more:')) return {};
   const bytesBase64 = entry.folder ? entry.id.replace(/^dir:/, '') : entry.id;
-  return diskFileActions(host, idiom, sessionId, { bytesBase64 }, entry.folder);
+  const actions = diskFileActions(host, idiom, sessionId, { bytesBase64 }, entry.folder);
+  for (const key of ['reveal', 'openInDefaultApp'] as const) {
+    const action = actions[key];
+    if (action)
+      actions[key] = async () => {
+        if (activeSession() === sessionId) await action();
+      };
+  }
+  return actions;
 }

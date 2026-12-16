@@ -35,9 +35,8 @@ import { Menu, type MenuItem as NativeMenuItem } from 'nsh/desktop';
 import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
-  DISK_LINK_NODE,
   linkFileActions,
-  partitionLinkMenus,
+  markdownFileMenu,
   isCopyableLinkUrl,
   performCopyLink,
   type LinkMenuItemSpec,
@@ -118,15 +117,8 @@ export function MessageTextView(
   },
 ) {
   const host = useOptionalHost();
-  const [own, rest] = split(props, [
-    'sessionId',
-    'selection',
-    'streaming',
-    'canOpen',
-    'markdown',
-    'renderCustom',
-  ]);
-  const links = computed(() => {
+  const [own, rest] = split(props, ['sessionId', 'selection', 'streaming', 'canOpen', 'markdown']);
+  const fileMenu = computed(() => {
     if (
       !host ||
       !own.sessionId ||
@@ -134,17 +126,16 @@ export function MessageTextView(
       !localDesktop(host, platform.idiom) ||
       own.streaming
     )
-      return;
-    const text = own.markdown;
-    if (!text || (!text.includes(']') && !text.includes('<'))) return;
-    const document = TextView.parse(text, rest.options, rest.extensions);
-    const kind = partitionLinkMenus(document, host);
-    return kind === 'mixed' ? { kind, document } : { kind };
+      return 'none';
+    return markdownFileMenu(host, own.markdown, (text) =>
+      TextView.parse(text, rest.options, rest.extensions),
+    );
   });
-  const menu = (disk: boolean) => {
+  const menu = () => {
     const fileItems = [];
-    if (disk) {
-      if (host?.openWorkspaceFile)
+    const mode = fileMenu();
+    if (mode !== 'none') {
+      if (mode === 'openAndReveal')
         fileItems.push({ id: 'openInDefaultApp', label: tr('Open in default app') });
       fileItems.push({ id: 'reveal', label: revealLabel() });
     }
@@ -152,7 +143,8 @@ export function MessageTextView(
   };
   const select = (event: { id: string; url?: string | null }) => {
     if (event.id === 'reveal' || event.id === 'openInDefaultApp') {
-      if (own.canOpen === false) return;
+      const mode = fileMenu();
+      if (mode === 'none' || (event.id === 'openInDefaultApp' && mode !== 'openAndReveal')) return;
       const action = linkFileActions(host, platform.idiom, own.sessionId, event.url)[event.id];
       if (action) void runFileAction(event.id, action);
       return;
@@ -160,27 +152,7 @@ export function MessageTextView(
     handleTextViewLinkContextMenuSelect(event, { selection: own.selection });
   };
   return (
-    <TextView
-      {...rest}
-      markdown={links()?.document ? undefined : own.markdown}
-      document={links()?.document}
-      contextMenu={menu(links()?.kind === 'disk')}
-      onContextMenuSelect={select}
-      renderCustom={(node) =>
-        node.name === DISK_LINK_NODE && node.content ? (
-          <TextView
-            document={{ blocks: [{ type: 'paragraph', content: node.content }] }}
-            contextMenu={menu(true)}
-            onContextMenuSelect={select}
-            onLinkPress={rest.onLinkPress}
-            renderImage={rest.renderImage}
-            styles={rest.styles}
-          />
-        ) : (
-          own.renderCustom?.(node)
-        )
-      }
-    />
+    <TextView {...rest} markdown={own.markdown} contextMenu={menu()} onContextMenuSelect={select} />
   );
 }
 

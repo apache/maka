@@ -21,17 +21,13 @@ import type { TextViewBlock, TextViewDocument, TextViewInline } from 'nsh/base';
 
 export function visitDocumentLinks(
   document: TextViewDocument,
-  visit: (
-    node: Extract<TextViewInline, { type: 'link' | 'image' }>,
-    nodes: TextViewInline[],
-    index: number,
-  ) => void,
+  visit: (node: Extract<TextViewInline, { type: 'link' | 'image' }>) => void,
 ) {
   function inlines(nodes: TextViewInline[]) {
-    nodes.forEach((node, index) => {
-      if (node.type === 'link' || node.type === 'image') visit(node, nodes, index);
+    for (const node of nodes) {
+      if (node.type === 'link' || node.type === 'image') visit(node);
       if ('content' in node && node.content) inlines(node.content);
-    });
+    }
   }
   function blocks(nodes: TextViewBlock[]) {
     for (const node of nodes) {

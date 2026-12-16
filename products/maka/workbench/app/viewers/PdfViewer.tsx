@@ -1057,7 +1057,7 @@ export function PdfViewer(props: {
                 >
                   <Button
                     accessibilityLabel={tr('Reload PDF')}
-                    style={[controlStyle(), { paddingHorizontal: 12, paddingVertical: 6 }]}
+                    style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
                     hoverStyle={controlHoverStyle()}
                     activeStyle={quietActiveStyle()}
                     focusStyle={controlFocusStyle()}

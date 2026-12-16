@@ -40,11 +40,11 @@ test('tree file actions preserve opaque workspace paths and never launch a direc
       calls.push(['open', ...args]);
     },
   };
-  const actions = treeFileActions(desktop, 'desktop', 's', file);
+  const actions = treeFileActions(desktop, 'desktop', () => 's', file);
   await actions.openInDefaultApp();
   await actions.reveal();
   for (const id of [folder.id, 'dir:' + folder.id]) {
-    const directory = treeFileActions(desktop, 'desktop', 's', { ...folder, id });
+    const directory = treeFileActions(desktop, 'desktop', () => 's', { ...folder, id });
     assert.equal(directory.openInDefaultApp, undefined);
     await directory.reveal();
   }
@@ -62,9 +62,15 @@ test('disabled symlinks, unsupported entries, paging rows and inactive trees off
     { ...folder, disabled: true },
     { id: 'more::cursor', folder: false },
   ]) {
-    assert.deepEqual(treeFileActions(host, 'desktop', 's', entry), {});
+    assert.deepEqual(
+      treeFileActions(host, 'desktop', () => 's', entry),
+      {},
+    );
   }
-  assert.deepEqual(treeFileActions(host, 'desktop', null, file), {});
+  assert.deepEqual(
+    treeFileActions(host, 'desktop', () => null, file),
+    {},
+  );
 });
 
 test('only disk paths on local desktop get viewer and tree actions, with optional external open', () => {
@@ -75,7 +81,10 @@ test('only disk paths on local desktop get viewer and tree actions, with optiona
     [host, 'tablet'],
   ]) {
     for (const entry of [file, folder])
-      assert.deepEqual(treeFileActions(owner, idiom, 's', entry), {});
+      assert.deepEqual(
+        treeFileActions(owner, idiom, () => 's', entry),
+        {},
+      );
     assert.deepEqual(diskFileActions(owner, idiom, 's', { absolute: '/tmp/example' }), {});
   }
   assert.deepEqual(
@@ -87,4 +96,17 @@ test('only disk paths on local desktop get viewer and tree actions, with optiona
   });
   assert.equal(typeof revealOnly.reveal, 'function');
   assert.equal(revealOnly.openInDefaultApp, undefined);
+});
+
+test('a tree menu cannot act after deactivation or a session switch', async () => {
+  let session = 'source';
+  const activeSession = () => session;
+  const actions = treeFileActions(host, 'desktop', activeSession, file);
+  const directory = treeFileActions(host, 'desktop', activeSession, folder);
+  for (const next of [null, 'other']) {
+    session = next;
+    await actions.openInDefaultApp();
+    await actions.reveal();
+    await directory.reveal();
+  }
 });

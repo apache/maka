@@ -244,7 +244,7 @@ export function createWorkspaceFiles(
       return treeFileActions(
         host,
         platform.idiom,
-        options.active() ? options.sessionId() : null,
+        () => (options.active() ? options.sessionId() : null),
         entry,
       );
     },
