@@ -41,7 +41,7 @@ impl Service {
         let executable = arguments(deployment, role)?.map(quote).join(" ");
         let definition = if role == Role::Updater {
             format!(
-                "[Unit]\nDescription=Maka native update\n\n[Service]\nType=oneshot\nExecStart=:{executable}\nTimeoutStartSec=600\nTimeoutStopSec=45\nUMask=0077\n"
+                "[Unit]\nDescription=Maka native update\n\n[Service]\nType=oneshot\nExecStart=:{executable}\nTimeoutStartSec=960\nTimeoutStopSec=45\nUMask=0077\n"
             )
         } else {
             format!(
@@ -120,6 +120,17 @@ impl Service {
     }
 
     pub fn remove(&self) -> Result<(), HostError> {
+        self.unregister(true)
+    }
+
+    pub fn finish_update(&self) -> Result<(), HostError> {
+        if !self.path.try_exists()? && !self.path.with_extension("timer").try_exists()? {
+            return Ok(());
+        }
+        self.unregister(false)
+    }
+
+    fn unregister(&self, stop: bool) -> Result<(), HostError> {
         if self.role == Role::Updater {
             let timer = self.path.with_extension("timer");
             match timer.symlink_metadata() {
@@ -152,7 +163,9 @@ impl Service {
         if !fragment.trim().is_empty() && std::path::Path::new(fragment.trim()) != self.path {
             return Err("service definition location differs; restore its original XDG_CONFIG_HOME before cleanup".into());
         }
-        self.stop()?;
+        if stop {
+            self.stop()?;
+        }
         match self.path.symlink_metadata() {
             Ok(metadata) if metadata.is_file() => {
                 if self.role == Role::Host {
@@ -170,6 +183,13 @@ impl Service {
     }
 
     pub fn start(&self) -> Result<(), HostError> {
+        if self.role == Role::Updater {
+            checked(command(
+                "systemctl",
+                &["--user", "--no-block", "start", &self.unit],
+            )?)?;
+            return Ok(());
+        }
         checked(command(
             "systemctl",
             &["--user", "reset-failed", &self.unit],

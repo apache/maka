@@ -28,7 +28,7 @@ pub mod wsl;
 use futures_util::StreamExt as _;
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;
-use nsh_updater::install::Staged;
+use nsh_updater::install::{Installation as Package, Staged};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -40,7 +40,162 @@ use std::{
 use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
-pub use nsh_updater::install::{Installation, Staged as StagedUpdate};
+#[derive(Clone, Debug)]
+pub struct Installation {
+    package: Package,
+    root: PathBuf,
+    executable: PathBuf,
+    original: std::sync::Arc<same_file::Handle>,
+}
+
+impl Installation {
+    fn open(root: PathBuf, executable: &Path) -> Result<Self, Error> {
+        let package = Package::directory(&root, executable)
+            .ok_or_else(|| Error::NotInstallable("invalid installation directory".into()))?;
+        Ok(Self {
+            package,
+            root,
+            executable: executable.to_owned(),
+            original: std::sync::Arc::new(same_file::Handle::from_path(executable)?),
+        })
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.package.can_install()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn check_installable(&self) -> Result<(), Error> {
+        self.require_dedicated()?;
+        if !self.can_install() {
+            return Err(Error::NotInstallable(
+                "Read-only Maka installation. Update using the account that owns the installation."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_dedicated(&self) -> Result<(), Error> {
+        let root = self.root();
+        #[cfg(target_os = "macos")]
+        if root.extension().is_some_and(|ext| ext == "app") {
+            if !Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--deep"])
+                .arg(root)
+                .status()?
+                .success()
+            {
+                return Err(Error::NotInstallable(
+                    "Updates require an intact signed Maka.app bundle.".into(),
+                ));
+            }
+            return Ok(());
+        }
+        #[cfg(windows)]
+        let binaries = [
+            "maka.exe",
+            "maka-desktop-shell.exe",
+            "maka-python-worker.exe",
+            "maka-service.exe",
+        ];
+        #[cfg(not(windows))]
+        let binaries = ["maka", "maka-desktop-shell", "maka-python-worker"];
+        if !binaries.iter().all(|name| root.join(name).is_file()) {
+            return Err(Error::NotInstallable("Incomplete Maka installation. Install the full distribution in a dedicated directory.".into()));
+        }
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let packaged = binaries.contains(&name.as_ref())
+                || matches!(
+                    name.as_ref(),
+                    "LICENSE" | "NOTICE" | "DISCLAIMER" | "THIRD_PARTY_NOTICES.txt"
+                )
+                || (!cfg!(windows) && matches!(name.as_ref(), "maka.png" | "install.sh"))
+                || (cfg!(windows)
+                    && (matches!(
+                        name.as_ref(),
+                        "unins000.exe" | "unins000.dat" | "unins000.msg"
+                    ) || name.starts_with(".nsh-updater-old-")));
+            if !packaged || !entry.file_type()?.is_file() {
+                return Err(Error::NotInstallable("Mixed installation directory. Move Server state and other extra files outside the Maka installation before updating.".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<maka_event_log::root::FileLease, Error> {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(
+            self.root.file_name().ok_or_else(|| {
+                Error::NotInstallable("missing installation directory name".into())
+            })?,
+        );
+        name.push(".update.lock");
+        let lease = maka_event_log::root::FileLease::acquire(&self.root.with_file_name(name))
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    Error::NotInstallable(
+                        "Another update is committing this Maka installation.".into(),
+                    )
+                } else {
+                    Error::Io(error)
+                }
+            })?;
+        self.verify_identity()?;
+        Ok(lease)
+    }
+
+    fn verify_identity(&self) -> Result<(), Error> {
+        if *self.original != same_file::Handle::from_path(&self.executable)? {
+            return Err(Error::NotInstallable(
+                "installation changed; restart before updating".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct StagedUpdate {
+    installation: Installation,
+    staged: Staged,
+}
+
+pub struct LockedUpdate {
+    update: StagedUpdate,
+    lease: maka_event_log::root::FileLease,
+}
+
+impl StagedUpdate {
+    pub async fn lock(self) -> Result<LockedUpdate, Error> {
+        tokio::task::spawn_blocking(move || {
+            if !self.staged.scratch_dir().is_dir() {
+                return Err(Error::NotInstallable(
+                    "Staged update files are no longer on disk; download the update again.".into(),
+                ));
+            }
+            let lease = self.installation.lock()?;
+            self.installation.require_dedicated()?;
+            Ok(LockedUpdate {
+                update: self,
+                lease,
+            })
+        })
+        .await
+        .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+    }
+
+    fn replace(self) -> Result<PathBuf, Error> {
+        self.installation.require_dedicated()?;
+        self.staged.finish().map_err(Error::from)
+    }
+}
 
 /// Application identifier shared across desktop bundles and `latest.json`.
 pub const APP_ID: &str = "org.apache.maka.desktop";
@@ -473,8 +628,7 @@ fn installation_root_and_rel(exe: &Path) -> Result<(PathBuf, PathBuf), Error> {
 
 pub fn installation_for_executable(exe: &Path) -> Result<Installation, Error> {
     let (root, _) = installation_root_and_rel(exe)?;
-    Installation::directory(&root, exe)
-        .ok_or_else(|| Error::NotInstallable("installation directory is not valid".into()))
+    Installation::open(root, exe)
 }
 
 /// Resolves the current running process's self-updatable installation.
@@ -1075,36 +1229,65 @@ where
     Ok(final_path)
 }
 
-/// Unpacks and verifies `archive` beside `installation` without modifying
-/// the installed files yet. Runs blocking filesystem/codesign work off the
-/// async executor.
-pub async fn stage(installation: Installation, archive: PathBuf) -> Result<Staged, Error> {
-    tokio::task::spawn_blocking(move || installation.stage(&archive))
-        .await
-        .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
-        .map_err(Error::from)
-}
-
-/// Swaps a verified staged update into place off the async executor.
-pub async fn finish(staged: Staged) -> Result<PathBuf, Error> {
-    finish_with_guard(staged, ()).await
-}
-
-/// Swaps a verified staged update into place off the async executor while
-/// keeping `guard` (such as a `RootLease` or launch lock) alive inside the
-/// blocking thread until `staged.finish()` actually returns, even if the
-/// awaiting future is cancelled.
-pub async fn finish_with_guard<G: Send + 'static>(
-    staged: Staged,
-    guard: G,
-) -> Result<PathBuf, Error> {
+pub async fn unpack_host(
+    root: PathBuf,
+    binary: &'static str,
+    archive: PathBuf,
+) -> Result<Staged, Error> {
     tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        staged.finish()
+        let package = Package::directory(&root, &root.join(binary))
+            .ok_or_else(|| Error::NotInstallable("invalid Host archive layout".into()))?;
+        Ok(package.stage(&archive)?)
     })
     .await
     .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
-    .map_err(Error::from)
+}
+
+/// Unpacks and verifies `archive` beside `installation` without modifying
+/// the installed files yet. Runs blocking filesystem/codesign work off the
+/// async executor.
+pub async fn stage(installation: Installation, archive: PathBuf) -> Result<StagedUpdate, Error> {
+    tokio::task::spawn_blocking(move || {
+        let staged = installation.package.stage(&archive)?;
+        Ok(StagedUpdate {
+            installation,
+            staged,
+        })
+    })
+    .await
+    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+}
+
+/// Swaps a verified staged update into place off the async executor.
+pub async fn finish(staged: StagedUpdate) -> Result<PathBuf, Error> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = staged.installation.lock()?;
+        staged.replace()
+    })
+    .await
+    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+}
+
+impl LockedUpdate {
+    pub fn unlock(self) -> StagedUpdate {
+        self.update
+    }
+
+    /// Swaps a verified staged update into place off the async executor while
+    /// keeping `guard` (such as a `RootLease` or launch lock) alive inside the
+    /// blocking thread until `staged.finish()` actually returns, even if the
+    /// awaiting future is cancelled.
+    pub async fn finish_with_guard<G: Send + 'static>(self, guard: G) -> Result<PathBuf, Error> {
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let lease = self.lease;
+            lease.validate()?;
+            self.update.installation.verify_identity()?;
+            self.update.replace()
+        })
+        .await
+        .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+    }
 }
 
 /// Exclusive writer lease on a State Root held across installation file swaps
@@ -1707,25 +1890,70 @@ mod tests {
         assert!(install.can_install());
     }
 
-    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn shared_bin_directories_are_not_replaceable() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["maka", "maka-desktop-shell", "maka-python-worker"] {
+            std::fs::write(
+                dir.path()
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+                b"fixture",
+            )
+            .unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(dir.path().join("maka-service.exe"), b"fixture").unwrap();
+        let installation = installation_for_executable(
+            &dir.path()
+                .join(format!("maka{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
+        installation.require_dedicated().unwrap();
+        std::fs::write(dir.path().join("start-server.sh"), b"custom script").unwrap();
+        assert!(installation.require_dedicated().is_err());
+    }
+
+    #[test]
+    fn installation_rejects_concurrent_and_superseded_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Maka");
+        std::fs::create_dir(&root).unwrap();
+        let launcher = root.join("maka");
+        let shell = root.join("shell");
+        std::fs::write(&launcher, b"launcher").unwrap();
+        std::fs::write(&shell, b"shell").unwrap();
+        let server = Installation::open(root.clone(), &launcher).unwrap();
+        let desktop = Installation::open(root, &shell).unwrap();
+        let lease = server.lock().unwrap();
+        assert!(desktop.lock().is_err());
+        std::fs::rename(&shell, shell.with_extension("old")).unwrap();
+        std::fs::write(&shell, b"replacement").unwrap();
+        drop(lease);
+        assert!(matches!(desktop.lock(), Err(Error::NotInstallable(_))));
+    }
+
     #[tokio::test]
     async fn stage_and_finish_replaces_directory_from_tar_gz_archive() {
         use flate2::{Compression, write::GzEncoder};
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::env::consts::EXE_SUFFIX;
 
         let temp = tempfile::tempdir().unwrap();
         let installed = temp.path().join("maka");
         std::fs::create_dir_all(&installed).unwrap();
-        let exe = installed.join("maka-desktop-shell");
+        let exe = installed.join(format!("maka-desktop-shell{EXE_SUFFIX}"));
+        let cli = installed.join(format!("maka{EXE_SUFFIX}"));
         std::fs::write(&exe, b"#!/bin/sh\necho old\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(installed.join("maka"), b"#!/bin/sh\necho old-cli\n").unwrap();
-        std::fs::set_permissions(
-            installed.join("maka"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-
+        std::fs::write(&cli, b"#!/bin/sh\necho old-cli\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&exe, &cli] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        std::fs::write(installed.join("maka-service.exe"), b"service").unwrap();
         let archive_path = temp.path().join("maka-new.tar.gz");
         {
             let file = std::fs::File::create(&archive_path).unwrap();
@@ -1733,10 +1961,13 @@ mod tests {
             let mut builder = tar::Builder::new(encoder);
             for (name, bytes) in [
                 (
-                    "maka/maka-desktop-shell",
+                    format!("maka/maka-desktop-shell{EXE_SUFFIX}"),
                     b"#!/bin/sh\necho new\n".as_slice(),
                 ),
-                ("maka/maka", b"#!/bin/sh\necho new-cli\n".as_slice()),
+                (
+                    format!("maka/maka{EXE_SUFFIX}"),
+                    b"#!/bin/sh\necho new-cli\n".as_slice(),
+                ),
             ] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);
@@ -1747,15 +1978,43 @@ mod tests {
             builder.into_inner().unwrap().finish().unwrap();
         }
 
-        let install = Installation::directory(&installed, &exe).unwrap();
+        let install = Installation::open(installed.clone(), &exe).unwrap();
+        std::fs::write(
+            installed.join(format!("maka-python-worker{EXE_SUFFIX}")),
+            b"worker",
+        )
+        .unwrap();
+        let contender = stage(install.clone(), archive_path.clone()).await.unwrap();
+        let locked = stage(install.clone(), archive_path.clone())
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .unwrap();
+        assert!(matches!(
+            contender.lock().await,
+            Err(Error::NotInstallable(_))
+        ));
+        assert!(temp.path().join(".maka.update.lock").is_file());
+        let state = installed.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let db = state.join("server.sqlite");
+        std::fs::write(&db, b"live server data").unwrap();
+        assert!(matches!(
+            locked.finish_with_guard(()).await,
+            Err(Error::NotInstallable(_))
+        ));
+        assert_eq!(std::fs::read(&db).unwrap(), b"live server data");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho old\n");
+        std::fs::remove_dir_all(state).unwrap();
+
+        let stale = stage(install.clone(), archive_path.clone()).await.unwrap();
         let staged = stage(install, archive_path).await.unwrap();
         let replaced_exe = finish(staged).await.unwrap();
         assert_eq!(replaced_exe, exe);
+        assert!(matches!(finish(stale).await, Err(Error::NotInstallable(_))));
         assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho new\n");
-        assert_eq!(
-            std::fs::read(installed.join("maka")).unwrap(),
-            b"#!/bin/sh\necho new-cli\n"
-        );
+        assert_eq!(std::fs::read(&cli).unwrap(), b"#!/bin/sh\necho new-cli\n");
     }
 
     #[tokio::test]
