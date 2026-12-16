@@ -868,6 +868,7 @@ impl Browsers {
         .await?;
         tab.connect_metadata().await?;
         tab.refs.clear();
+        tab.observation = None;
         check_input(call.cancellation)?;
         tab.check_navigation(&url).await?;
         let result = tab.request("Page.navigate", json!({"url":url})).await?;
