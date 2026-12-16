@@ -341,3 +341,25 @@ test('completed background head stays visible while foreground refresh is pendin
     ['current'],
   );
 });
+
+test('a background head cannot truncate a paginated window during reconnect', async () => {
+  const { connect, resume, store, lists } = sessions('B');
+  const first = {
+    revision: '1',
+    sessions: Array.from({ length: 32 }, (_, i) => ({ id: String(i) })),
+    after: 'next',
+  };
+  connect(1);
+  lists.get('B')(first);
+  await setImmediate();
+  const loading = store.loadMoreSessions();
+  lists.get('B')({ revision: '1', sessions: [{ id: 'older' }], after: null });
+  await loading;
+  connect(2);
+  resume({ rootId: 'B', peerId: 'B', generation: 2, page: first });
+  await setImmediate();
+  assert.equal(store.catalogSessions().length, 33);
+  lists.get('B')(first);
+  await setImmediate();
+  assert.equal(store.catalogSessions().length, 33);
+});

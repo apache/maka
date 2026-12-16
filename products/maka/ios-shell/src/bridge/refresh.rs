@@ -142,9 +142,9 @@ impl Bridge {
     pub(super) async fn refresh_all(self: &Arc<Self>, cancel: &CancellationToken) -> bool {
         let any = Arc::new(AtomicBool::new(false));
         let completed = any.clone();
+        let mut tasks = tokio::task::JoinSet::new();
         let work = async {
             let targets = self.state.lock().await.refresh_targets();
-            let mut tasks = tokio::task::JoinSet::new();
             let mut targets = targets.into_iter();
             loop {
                 while tasks.len() < 4 {
@@ -175,6 +175,8 @@ impl Bridge {
         };
         let _ =
             tokio::time::timeout(Duration::from_secs(20), cancel.run_until_cancelled(work)).await;
+        // iOS may suspend us immediately after native completion.
+        tasks.shutdown().await;
         any.load(Ordering::Relaxed)
     }
 

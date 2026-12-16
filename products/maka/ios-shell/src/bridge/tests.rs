@@ -1773,7 +1773,7 @@ async fn background_refresh_keeps_fast_host_when_another_stalls_and_foreground_c
     }
     let cancel = CancellationToken::new();
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (work, ()) = tokio::join!(bridge.refresh_all(&cancel), async {
+        let (_, slow) = tokio::join!(bridge.refresh_all(&cancel), async {
             let ((_, slow), (method, mut fast)) = tokio::join!(
                 open_rpc(&fixtures[0].0, fixtures[0].1),
                 open_rpc(&fixtures[1].0, fixtures[1].1)
@@ -1794,9 +1794,9 @@ async fn background_refresh_keeps_fast_host_when_another_stalls_and_foreground_c
                 tokio::task::yield_now().await;
             }
             cancel.cancel();
-            drop(slow);
+            slow
         });
-        let _ = work;
+        drop(slow);
         let heads = bridge
             .dispatch("ios.takeSessionHead", json!({}))
             .await

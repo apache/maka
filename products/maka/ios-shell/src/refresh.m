@@ -20,7 +20,7 @@
 #import <BackgroundTasks/BackgroundTasks.h>
 #import <UIKit/UIKit.h>
 
-extern void maka_refresh_schedule(void);
+extern bool maka_refresh_eligible(bool awaitingUnlock);
 extern void maka_refresh_start(uint64_t ticket);
 extern void maka_refresh_cancel(void);
 
@@ -28,42 +28,41 @@ extern void maka_refresh_cancel(void);
 static BGAppRefreshTask *running;
 static uint64_t ticket;
 static NSString *identifier;
-static uint64_t submission;
+static bool expired;
+static bool awaitingUnlock;
+static bool submitted;
 
 void maka_refresh_finish(uint64_t run, bool success) {
     if (!running || run != ticket) return;
     BGAppRefreshTask *task = running;
     running = nil;
     task.expirationHandler = nil;
-    [task setTaskCompletedWithSuccess:success];
+    [task setTaskCompletedWithSuccess:success && !expired];
+    expired = false;
 }
 
 static void expire(uint64_t run) {
-    if (!running || run != ticket) return;
+    if (!running || run != ticket || expired) return;
+    expired = true;
+    // Rust completes the ticket once cancelled workers have dropped their calls.
     maka_refresh_cancel();
-    maka_refresh_finish(run, false);
 }
 
-void maka_refresh_submit(bool eligible) {
+static void schedule(void) {
     BGTaskScheduler *scheduler = BGTaskScheduler.sharedScheduler;
-    uint64_t requestID = ++submission;
-    if (!eligible) {
+    if (!maka_refresh_eligible(awaitingUnlock)) {
         [scheduler cancelTaskRequestWithIdentifier:identifier];
+        submitted = false;
         return;
     }
-    // A pending request is already eligible as soon as iOS chooses to run it.
-    [scheduler getPendingTaskRequestsWithCompletionHandler:^(NSArray<BGTaskRequest *> *requests) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (requestID != submission) return;
-            for (BGTaskRequest *request in requests)
-                if ([request.identifier isEqualToString:identifier]) return;
-            BGAppRefreshTaskRequest *request =
-                [[BGAppRefreshTaskRequest alloc] initWithIdentifier:identifier];
-            NSError *error = nil;
-            if (![scheduler submitTaskRequest:request error:&error])
-                NSLog(@"Session refresh scheduling failed (%ld)", (long)error.code);
-        });
-    }];
+    // Submit before returning to UIKit. Across launches the same ID replaces
+    // a pending request without pushing out an earliest start date.
+    if (submitted) return;
+    BGAppRefreshTaskRequest *request =
+        [[BGAppRefreshTaskRequest alloc] initWithIdentifier:identifier];
+    NSError *error = nil;
+    submitted = [scheduler submitTaskRequest:request error:&error];
+    if (!submitted) NSLog(@"Session refresh scheduling failed (%ld)", (long)error.code);
 }
 
 void maka_refresh_install(int (^attach)(void)) {
@@ -71,7 +70,8 @@ void maka_refresh_install(int (^attach)(void)) {
     BOOL registered = [BGTaskScheduler.sharedScheduler
         registerForTaskWithIdentifier:identifier usingQueue:dispatch_get_main_queue()
         launchHandler:^(BGTask *task) {
-            maka_refresh_schedule();
+            submitted = false;
+            schedule();
             if (running || UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) {
                 [task setTaskCompletedWithSuccess:NO];
                 return;
@@ -89,9 +89,11 @@ void maka_refresh_install(int (^attach)(void)) {
     NSOperationQueue *main = NSOperationQueue.mainQueue;
     if (!attach() && !UIApplication.sharedApplication.protectedDataAvailable) {
         // A launch before first unlock must still accept and finish the system task.
+        awaitingUnlock = true;
         __block id observer;
         observer = [center addObserverForName:UIApplicationProtectedDataDidBecomeAvailable
             object:nil queue:main usingBlock:^(__unused NSNotification *note) {
+                awaitingUnlock = false;
                 if (attach()) {
                     [NSNotificationCenter.defaultCenter removeObserver:observer];
                     observer = nil;
@@ -100,9 +102,9 @@ void maka_refresh_install(int (^attach)(void)) {
     }
     if (!registered) return;
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground)
-        maka_refresh_schedule();
+        schedule();
     [center addObserverForName:UIApplicationDidEnterBackgroundNotification
-        object:nil queue:main usingBlock:^(__unused NSNotification *note) { maka_refresh_schedule(); }];
+        object:nil queue:main usingBlock:^(__unused NSNotification *note) { schedule(); }];
     [center addObserverForName:UIApplicationWillEnterForegroundNotification
         object:nil queue:main usingBlock:^(__unused NSNotification *note) { expire(ticket); }];
 }

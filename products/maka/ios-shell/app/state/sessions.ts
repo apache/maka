@@ -1180,7 +1180,7 @@ export function startSessionsStore() {
           const window = sessionsByHost()[rootId];
           if (window?.kind === 'extending') continue;
           if (window?.kind === 'loadingHead') {
-            if (window.explicit) continue;
+            if (window.explicit || window.snapshot) continue;
             try {
               setWindow(rootId, {
                 ...window,

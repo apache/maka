@@ -30,7 +30,6 @@ thread_local! {
 
 unsafe extern "C" {
     fn maka_refresh_install(attach: &DynBlock<dyn Fn() -> i32>);
-    fn maka_refresh_submit(eligible: bool);
     fn maka_refresh_finish(ticket: u64, success: bool);
 }
 
@@ -72,21 +71,18 @@ pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle) 
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn maka_refresh_schedule() {
+extern "C" fn maka_refresh_eligible(awaiting_unlock: bool) -> bool {
     HOST.with(|slot| {
         let Some(host) = slot.get() else {
-            // SAFETY: the registered launch handler is on main. Preserve the next
-            // opportunity when a pending request woke us before first unlock.
-            unsafe { maka_refresh_submit(true) };
-            return;
+            return awaiting_unlock;
         };
-        let bridge = host.bridge.clone();
-        host.bridge.runtime.spawn(async move {
-            let eligible = bridge.state.lock().await.has_refresh_target();
-            // SAFETY: the scheduler is registered and only accessed on main.
-            DispatchQueue::main().exec_async(move || unsafe { maka_refresh_submit(eligible) });
-        });
-    });
+        // Never block UIKit on a busy bridge. The worker rechecks every
+        // binding before dialing, so contention costs at most a spare wake.
+        host.bridge
+            .state
+            .try_lock()
+            .map_or(true, |state| state.has_refresh_target())
+    })
 }
 
 #[unsafe(no_mangle)]
