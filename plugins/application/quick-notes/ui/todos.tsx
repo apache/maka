@@ -36,6 +36,7 @@ import { settingsValue } from '../../../../products/maka/workbench/app/settingsO
 import { getToastStore } from '../../../../products/maka/workbench/app/toastStore';
 import {
   appendDailyTask,
+  DailyNoteError,
   dailyNoteIdForDate,
   ensureDailyNote,
   formatLocalDate,
@@ -47,21 +48,22 @@ import {
   buildDualTaskGroups,
   createNoteTaskIndex,
   DEFAULT_TASK_SCAN_CONCURRENCY,
-  markNoteStatusWithRetry,
-  toggleTaskWithRetry,
+  markNoteDoneWithCas,
+  toggleTaskWithCas,
   type AggregatedCheckboxTask,
   type AggregatedNoteTask,
 } from '../../../shared/noteTasks.ts';
 import { matchOf } from '../../../shared/quick-search';
 import { noteFolder } from '../notes';
 import {
-  formatCheckboxTaskBotDraft,
-  formatTaskNoteBotDraft,
+  MAX_TODO_CAPTURE_LENGTH,
   resolveQuickTodoQuery,
   TODO_ADD_ID_PREFIX,
   TODO_CHECKBOX_ID_PREFIX,
   TODO_NOTE_ID_PREFIX,
   TODO_OPEN_TODAY_ID,
+  TODO_STATUS_WARNING_ID,
+  TODO_TOO_LONG_ID,
   todoCheckboxDetail,
   todoTaskNoteBadge,
   todoTaskNoteDetail,
@@ -90,18 +92,32 @@ function formatTaskStatusLabel(status: 'todo' | 'in-progress'): string {
   return status === 'in-progress' ? tr('In Progress') : tr('To Do');
 }
 
+function formatDailyError(reason: unknown): string {
+  if (reason instanceof DailyNoteError) {
+    if (reason.code === 'daily_note_conflict') {
+      return tr('Daily note changed concurrently — please try again.');
+    }
+    if (reason.code === 'daily_note_append_failed') {
+      return tr("Unable to add task to today's note.");
+    }
+    return tr('Task text cannot be empty.');
+  }
+  return reason instanceof Error ? reason.message : tr('Unable to save note.');
+}
+
 export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
   const { input, host } = props;
   const summaries = signal<readonly NoteSummary[]>([]);
   const indexVersion = signal(0);
+  const syncFailedCount = signal(0);
+  const syncError = signal<string | null>(null);
   const taskIndex = createNoteTaskIndex();
   const inFlightKeys = new Set<string>();
   let alive = true;
   let listSeq = 0;
-  let syncRunning = false;
-  let syncDirty = false;
   let addingTask = false;
   let openingToday = false;
+  let activeScanController: AbortController | null = null;
   let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
 
   useLocalDayClock(() => input.visible());
@@ -110,6 +126,17 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     const snap = currentDaySnapshot();
     return formatLocalDate(new Date(snap.now), snap.timeZone);
   });
+
+  const activePlan = computed(() => {
+    const command = todoEntry();
+    return {
+      command,
+      plan: resolveQuickTodoQuery(input.query(), command.keywords, input.activeEntry()),
+    };
+  });
+
+  // Defer vault-wide task scanning until the user enters the todos scope or types a todo keyword.
+  const scanActive = computed(() => input.visible() && activePlan().plan.isScoped);
 
   const readDoc = async (id: string): Promise<DailyNoteDocument | null> => {
     const res = await host.query('notes', 'read', { id });
@@ -183,40 +210,43 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     }
   };
 
-  const syncTaskIndex = async () => {
-    if (!alive) return;
-    if (syncRunning) {
-      syncDirty = true;
-      return;
-    }
-    syncRunning = true;
+  const refreshListAndTasks = async (abortSignal?: AbortSignal) => {
+    const seq = ++listSeq;
+    if (abortSignal?.aborted) return;
     try {
-      do {
-        syncDirty = false;
-        if (!alive) break;
-        const list = untracked(summaries);
-        const result = await taskIndex.syncNotes(list, readDoc, {
-          concurrency: DEFAULT_TASK_SCAN_CONCURRENCY,
-        });
-        if (alive && result.changed) {
-          indexVersion.set(untracked(indexVersion) + 1);
-        }
-      } while (syncDirty && alive);
-    } finally {
-      syncRunning = false;
+      const res = await host.query('notes', 'list', {});
+      if (!alive || abortSignal?.aborted || seq !== listSeq) return;
+      const list = res?.notes ?? [];
+      summaries.set(list);
+      const result = await taskIndex.syncNotes(list, readDoc, {
+        concurrency: DEFAULT_TASK_SCAN_CONCURRENCY,
+        signal: abortSignal,
+      });
+      if (!alive || abortSignal?.aborted || seq !== listSeq) return;
+      if (result.changed) {
+        indexVersion.set(untracked(indexVersion) + 1);
+      }
+      syncFailedCount.set(result.failedCount);
+      syncError.set(
+        result.failedCount > 0
+          ? result.error instanceof Error
+            ? result.error.message
+            : tr('Could not load tasks.')
+          : null,
+      );
+    } catch (reason) {
+      if (!alive || abortSignal?.aborted || seq !== listSeq) return;
+      syncFailedCount.set(0);
+      syncError.set(reason instanceof Error ? reason.message : tr('Could not load tasks.'));
+      input.report(reason);
     }
   };
 
-  const refreshListAndTasks = async () => {
-    const seq = ++listSeq;
-    try {
-      const res = await host.query('notes', 'list', {});
-      if (!alive || seq !== listSeq) return;
-      summaries.set(res?.notes ?? []);
-      await syncTaskIndex();
-    } catch (reason) {
-      if (alive && seq === listSeq) input.report(reason);
-    }
+  const startActiveScan = () => {
+    activeScanController?.abort();
+    const controller = new AbortController();
+    activeScanController = controller;
+    void refreshListAndTasks(controller.signal);
   };
 
   const openTodayNote = async () => {
@@ -251,7 +281,9 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         input.enter('todos', '');
       }
     } catch (reason) {
-      if (alive) input.report(reason);
+      if (alive) {
+        getToastStore().show({ tone: 'danger', message: formatDailyError(reason) });
+      }
     } finally {
       addingTask = false;
     }
@@ -261,10 +293,11 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     if (inFlightKeys.has(task.key)) return;
     inFlightKeys.add(task.key);
     try {
-      const res = await toggleTaskWithRetry(
+      const res = await toggleTaskWithCas(
         dailyClient,
         task.noteId,
-        { lineIndex: task.lineIndex, rawLine: task.rawLine },
+        task.noteRevision,
+        { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
         true,
       );
       if (!alive) return;
@@ -272,16 +305,15 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         upsertLocalDoc(res.note);
         getToastStore().show({ tone: 'info', message: tr('Marked task as done') });
       } else {
+        if (res.current) upsertLocalDoc(res.current);
         getToastStore().show({
           tone: 'warning',
           message:
             res.reason === 'conflict'
               ? tr('Note changed externally — refresh and try again.')
-              : res.reason === 'ambiguous'
-                ? tr('Multiple identical task lines changed — open the note to update it.')
-                : tr('Task line changed in the note — list refreshed.'),
+              : tr('Task line changed in the note — list refreshed.'),
         });
-        void refreshListAndTasks();
+        if (untracked(scanActive)) startActiveScan();
       }
     } catch (reason) {
       if (alive) input.report(reason);
@@ -294,20 +326,23 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     if (inFlightKeys.has(note.key)) return;
     inFlightKeys.add(note.key);
     try {
-      const res = await markNoteStatusWithRetry(dailyClient, note.noteId, 'done');
+      const res = await markNoteDoneWithCas(dailyClient, note.noteId, note.revision);
       if (!alive) return;
       if (res.ok) {
         upsertLocalDoc(res.note, 'done');
         getToastStore().show({ tone: 'info', message: tr('Marked note as done') });
       } else {
+        if (res.current) upsertLocalDoc(res.current);
         getToastStore().show({
           tone: 'warning',
           message:
-            res.reason === 'conflict'
-              ? tr('Note changed externally — refresh and try again.')
-              : tr('This note no longer exists.'),
+            res.reason === 'status_changed'
+              ? tr('Note status changed externally — list refreshed.')
+              : res.reason === 'conflict'
+                ? tr('Note changed externally — refresh and try again.')
+                : tr('This note no longer exists.'),
         });
-        void refreshListAndTasks();
+        if (untracked(scanActive)) startActiveScan();
       }
     } catch (reason) {
       if (alive) input.report(reason);
@@ -323,6 +358,8 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
 
   cleanup(() => {
     alive = false;
+    activeScanController?.abort();
+    activeScanController = null;
     const sub = watchSub;
     watchSub = null;
     void sub?.close().catch(() => undefined);
@@ -331,7 +368,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
   let watchRefreshRunning = false;
   let watchRefreshDirty = false;
   const scheduleWatchRefresh = () => {
-    if (!alive || !untracked(input.visible)) return;
+    if (!alive || !untracked(scanActive)) return;
     if (watchRefreshRunning) {
       watchRefreshDirty = true;
       return;
@@ -341,9 +378,12 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       try {
         do {
           watchRefreshDirty = false;
-          if (!alive || !untracked(input.visible)) break;
-          await refreshListAndTasks();
-        } while (watchRefreshDirty && alive && untracked(input.visible));
+          if (!alive || !untracked(scanActive)) break;
+          activeScanController?.abort();
+          const controller = new AbortController();
+          activeScanController = controller;
+          await refreshListAndTasks(controller.signal);
+        } while (watchRefreshDirty && alive && untracked(scanActive));
       } finally {
         watchRefreshRunning = false;
       }
@@ -383,25 +423,31 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         if (changed) {
           indexVersion.set(untracked(indexVersion) + 1);
         }
-        if (untracked(input.visible)) {
+        if (untracked(scanActive)) {
           scheduleWatchRefresh();
         }
       }
     } catch {
-      // Refresh on launcher open remains active if the watch stream closes.
+      // Refresh on entering todos scope remains active if the watch stream closes.
     }
   })();
 
   effect(() => {
-    if (input.visible()) {
-      void refreshListAndTasks();
+    if (!scanActive()) {
+      activeScanController?.abort();
+      activeScanController = null;
+      return;
     }
+    startActiveScan();
+    return () => {
+      activeScanController?.abort();
+      activeScanController = null;
+    };
   });
 
   const activeGroups = computed(() => {
     indexVersion();
-    const command = todoEntry();
-    const plan = resolveQuickTodoQuery(input.query(), command.keywords, input.activeEntry());
+    const { command, plan } = activePlan();
     const sourceNotes = summaries().map(toTaskSourceNote);
     const groups = buildDualTaskGroups(
       sourceNotes,
@@ -421,7 +467,36 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     const rows: QuickItem[] = [];
     const todayId = dailyNoteIdForDate(todayDate());
 
-    if (plan.captureText) {
+    if (plan.isScoped && (syncFailedCount() > 0 || syncError() !== null)) {
+      rows.push({
+        id: TODO_STATUS_WARNING_ID,
+        title:
+          syncFailedCount() > 0
+            ? tr('Could not load tasks from {count} notes.', { count: syncFailedCount() })
+            : tr('Could not load tasks.'),
+        detail: syncError() ?? undefined,
+        section: tr('Status'),
+        icon: 'note',
+        source: command.title,
+        action: tr('Retry'),
+        match: -1,
+        run: () => startActiveScan(),
+      });
+    }
+
+    if (plan.captureTooLong) {
+      rows.push({
+        id: TODO_TOO_LONG_ID,
+        title: tr('Task text is too long (max {max} characters)', {
+          max: MAX_TODO_CAPTURE_LENGTH,
+        }),
+        detail: todayId,
+        section: tr('Quick Add'),
+        icon: 'note',
+        source: command.title,
+        match: 0,
+      });
+    } else if (plan.captureText) {
       const text = plan.captureText;
       rows.push({
         id: TODO_ADD_ID_PREFIX + text,
@@ -482,7 +557,13 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
                 startsGroup: true,
                 title: tr('Send to Maka Bot'),
                 shortcut: 'mod+shift+enter',
-                run: () => sendDraftToBot(formatCheckboxTaskBotDraft(task)),
+                run: () =>
+                  sendDraftToBot(
+                    tr(
+                      'Work on task "{task}" from note "{title}" ({uri}). Please review the note and help move it forward.',
+                      { task: task.text, title: task.noteTitle, uri: task.noteUri },
+                    ),
+                  ),
               },
             ]
           : []),
@@ -543,7 +624,13 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
                 startsGroup: true,
                 title: tr('Send to Maka Bot'),
                 shortcut: 'mod+shift+enter',
-                run: () => sendDraftToBot(formatTaskNoteBotDraft(note)),
+                run: () =>
+                  sendDraftToBot(
+                    tr(
+                      'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
+                      { title: note.title, uri: note.uri },
+                    ),
+                  ),
               },
             ]
           : []),
@@ -563,7 +650,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       });
     });
 
-    if (plan.isScoped && !plan.captureText) {
+    if (plan.isScoped && !plan.captureText && !plan.captureTooLong) {
       const hasTasks =
         groups.todayTasks.length > 0 || groups.otherTasks.length > 0 || groups.taskNotes.length > 0;
       rows.push({
@@ -585,9 +672,18 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
   input.attach({
     entries: () => [todoEntry()],
     items,
-    emptyMessage: () => tr('No open tasks yet. Type to add one to today.'),
+    emptyMessage: () => {
+      if (syncFailedCount() > 0) {
+        return tr('Could not load tasks from {count} notes.', { count: syncFailedCount() });
+      }
+      if (syncError() !== null) {
+        return tr('Could not load tasks.');
+      }
+      return tr('No open tasks yet. Type to add one to today.');
+    },
     preview: (id: string): QuickPreview | undefined => {
       const { groups } = activeGroups();
+      if (id === TODO_STATUS_WARNING_ID || id === TODO_TOO_LONG_ID) return undefined;
       if (id.startsWith(TODO_ADD_ID_PREFIX)) {
         const taskText = id.slice(TODO_ADD_ID_PREFIX.length);
         return {

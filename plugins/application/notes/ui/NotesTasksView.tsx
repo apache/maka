@@ -33,12 +33,12 @@ import {
   stateLayer,
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
-import { appendDailyTask, normalizeTaskText } from '../../../shared/dailyNote.ts';
+import { appendDailyTask, DailyNoteError, normalizeTaskText } from '../../../shared/dailyNote.ts';
 import { extractNoteFilterFacets, formatPriorityBadge } from '../../../shared/noteMeta.ts';
 import {
   buildDualTaskGroups,
-  markNoteStatusWithRetry,
-  toggleTaskWithRetry,
+  markNoteDoneWithCas,
+  toggleTaskWithCas,
   type AggregatedCheckboxTask,
   type AggregatedNoteTask,
   type TaskCompletionFilter,
@@ -130,9 +130,28 @@ export function NotesTasksView(props: NotesTasksViewProps) {
   const query = signal('');
   const priorityFilter = signal<string | null>(null);
   const tagFilter = signal<string | null>(null);
+  const showAllTags = signal(false);
   const quickDraft = signal('');
   const addingTask = signal(false);
   const busyKeys = signal<ReadonlySet<string>>(new Set());
+
+  const visibleTags = computed(() => {
+    const all = facets().tags;
+    return showAllTags() ? all : all.slice(0, 8);
+  });
+
+  const formatDailyError = (reason: unknown): string => {
+    if (reason instanceof DailyNoteError) {
+      if (reason.code === 'daily_note_conflict') {
+        return tr('Daily note changed concurrently — please try again.');
+      }
+      if (reason.code === 'daily_note_append_failed') {
+        return tr("Unable to add task to today's note.");
+      }
+      return tr('Task text cannot be empty.');
+    }
+    return reason instanceof Error ? reason.message : tr('Unable to save note.');
+  };
 
   const setBusy = (key: string, busy: boolean) => {
     const next = new Set(busyKeys());
@@ -191,10 +210,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
       quickDraft.set('');
       toast.show({ tone: 'info', message: tr("Added to today's tasks") });
     } catch (reason) {
-      toast.show({
-        tone: 'danger',
-        message: reason instanceof Error ? reason.message : tr('Unable to save note.'),
-      });
+      toast.show({ tone: 'danger', message: formatDailyError(reason) });
     } finally {
       addingTask.set(false);
     }
@@ -204,19 +220,18 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     if (busyKeys().has(task.key)) return;
     setBusy(task.key, true);
     try {
-      const res = await toggleTaskWithRetry(
+      const res = await toggleTaskWithCas(
         store.dailyNoteClient,
         task.noteId,
-        { lineIndex: task.lineIndex, rawLine: task.rawLine },
+        task.noteRevision,
+        { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
         !task.checked,
       );
       if (!res.ok) {
         const message =
           res.reason === 'conflict'
             ? tr('Note changed externally — refresh and try again.')
-            : res.reason === 'ambiguous'
-              ? tr('Multiple identical task lines changed — open the note to update it.')
-              : tr('Task line changed in the note — list refreshed.');
+            : tr('Task line changed in the note — list refreshed.');
         toast.show({ tone: 'warning', message });
         refreshAll();
       }
@@ -234,17 +249,17 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     if (busyKeys().has(note.key)) return;
     setBusy(note.key, true);
     try {
-      const res = await markNoteStatusWithRetry(store.dailyNoteClient, note.noteId, 'done');
+      const res = await markNoteDoneWithCas(store.dailyNoteClient, note.noteId, note.revision);
       if (res.ok) {
         toast.show({ tone: 'info', message: tr('Marked note as done') });
       } else {
-        toast.show({
-          tone: 'warning',
-          message:
-            res.reason === 'conflict'
+        const message =
+          res.reason === 'status_changed'
+            ? tr('Note status changed externally — list refreshed.')
+            : res.reason === 'conflict'
               ? tr('Note changed externally — refresh and try again.')
-              : tr('This note no longer exists.'),
-        });
+              : tr('This note no longer exists.');
+        toast.show({ tone: 'warning', message });
         refreshAll();
       }
     } catch (reason) {
@@ -509,44 +524,25 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                 {tr('{count} open', { count: groups().totalOpenCount })}
               </Text>
             </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Button
-                accessibilityLabel={tr("Open today's note")}
-                onPress={props.onOpenToday}
-                style={{
-                  height: 26,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
-                  backgroundColor: C.card,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                }}
-              >
-                <Icon name="note" size={12} color={C.accentText} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Today')}</Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>{props.todayDate()}</Text>
-              </Button>
-              <Button
-                accessibilityLabel={tr('Refresh')}
-                tooltip={textTooltip(() => tr('Refresh'))}
-                onPress={refreshAll}
-                style={{
-                  width: 26,
-                  height: 26,
-                  borderRadius: radius(6),
-                  borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
-                  backgroundColor: C.card,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Icon name="refresh" size={12} color={C.secondary} />
-              </Button>
-            </View>
+            <Button
+              accessibilityLabel={tr("Open today's note")}
+              onPress={props.onOpenToday}
+              style={{
+                height: 26,
+                paddingHorizontal: 8,
+                borderRadius: radius(6),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.card,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+              }}
+            >
+              <Icon name="note" size={12} color={C.accentText} />
+              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Today')}</Text>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>{props.todayDate()}</Text>
+            </Button>
           </View>
 
           <View style={{ ...inputBoxStyle(), paddingHorizontal: 10, height: 34 }}>
@@ -688,7 +684,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                   );
                 }}
               </Each>
-              <Each of={facets().tags.slice(0, 8)} key={(opt) => `tag:${opt.value}`}>
+              <Each of={visibleTags()} key={(opt) => `tag:${opt.value}`}>
                 {(opt) => {
                   const active = () => tagFilter()?.toLowerCase() === opt().value.toLowerCase();
                   return (
@@ -710,6 +706,17 @@ export function NotesTasksView(props: NotesTasksViewProps) {
                   );
                 }}
               </Each>
+              <If when={facets().tags.length > 8}>
+                <Button
+                  accessibilityLabel={showAllTags() ? tr('Show less') : tr('Show more')}
+                  onPress={() => showAllTags.set(!showAllTags())}
+                  style={{ height: 22, paddingHorizontal: 6, justifyContent: 'center' }}
+                >
+                  <Text style={{ ...captionTextStyle, fontSize: 11, color: C.secondary }}>
+                    {showAllTags() ? tr('Show less') : `+${facets().tags.length - 8}`}
+                  </Text>
+                </Button>
+              </If>
               <If when={hasFilters()}>
                 <Button
                   accessibilityLabel={tr('Clear filters')}
@@ -725,13 +732,61 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           </If>
         </View>
 
+        <If when={store.taskIndexFailedCount() > 0 || store.taskIndexError() !== null}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              paddingVertical: 8,
+              paddingHorizontal: 10,
+              borderRadius: radius(8),
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+              backgroundColor: C.card,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <Icon name="warning" size={13} color={C.danger} />
+              <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+                {store.taskIndexFailedCount() > 0
+                  ? tr('Could not load tasks from {count} notes.', {
+                      count: store.taskIndexFailedCount(),
+                    })
+                  : tr('Could not load tasks.')}
+              </Text>
+            </View>
+            <Button
+              accessibilityLabel={tr('Retry')}
+              onPress={refreshAll}
+              style={{
+                height: 24,
+                paddingHorizontal: 8,
+                borderRadius: radius(6),
+                backgroundColor: stateLayer('selected'),
+                justifyContent: 'center',
+              }}
+            >
+              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
+            </Button>
+          </View>
+        </If>
+
         <If when={store.taskIndexLoading() && !hasAnyVisibleItems()}>
           <View style={{ paddingVertical: 24, alignItems: 'center' }}>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading tasks…')}</Text>
           </View>
         </If>
 
-        <If when={!store.taskIndexLoading() && !hasAnyVisibleItems()}>
+        <If
+          when={
+            !store.taskIndexLoading() &&
+            !hasAnyVisibleItems() &&
+            store.taskIndexFailedCount() === 0 &&
+            store.taskIndexError() === null
+          }
+        >
           <View
             style={{ paddingVertical: 32, paddingHorizontal: 16, alignItems: 'center', gap: 10 }}
           >

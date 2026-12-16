@@ -161,8 +161,9 @@ export function createPersonalNotesStore(host: Host) {
   const taskIndex = createNoteTaskIndex();
   const taskIndexVersion = signal(0);
   const taskIndexLoading = signal(false);
-  let taskSyncInFlight: Promise<void> | null = null;
-  let taskSyncQueued = false;
+  const taskIndexFailedCount = signal(0);
+  const taskIndexError = signal<string | null>(null);
+  let taskSyncSeq = 0;
   const assetDataUriCache = new Map<string, string>();
   const assetPlaybackUrlCache = new Map<string, string>();
   let activeVault: DraftVault = createDraftVault();
@@ -324,14 +325,12 @@ export function createPersonalNotesStore(host: Host) {
     return mapped;
   };
 
-  const readNoteRaw = async (id: string): Promise<NoteDocument | null> => {
-    const startEpoch = contentEpochOf(id);
+  const readNoteForTaskIndex = async (
+    id: string,
+  ): Promise<{ readonly revision: string; readonly content: string } | null> => {
     const res = await host.query('notes', 'read', { id });
     const doc = res?.note ?? null;
-    if (doc && contentEpochOf(doc.id) === startEpoch) {
-      contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
-    }
-    return doc;
+    return doc ? { revision: doc.revision, content: doc.content } : null;
   };
 
   const readNote = async (id: string): Promise<NoteDocument | null> => {
@@ -478,42 +477,48 @@ export function createPersonalNotesStore(host: Host) {
     notes.set(notes().filter((n) => n.id !== id));
   };
 
-  const syncTasks = async (options?: { concurrency?: number }): Promise<void> => {
-    if (taskSyncInFlight) {
-      taskSyncQueued = true;
-      return taskSyncInFlight;
-    }
+  const syncTasks = async (options?: {
+    concurrency?: number;
+    signal?: AbortSignal;
+  }): Promise<void> => {
+    const seq = ++taskSyncSeq;
+    const abortSignal = options?.signal;
+    if (abortSignal?.aborted) return;
     taskIndexLoading.set(true);
-    const run = (async () => {
-      try {
-        do {
-          taskSyncQueued = false;
-          await ready;
-          const result = await taskIndex.syncNotes(
-            notes(),
-            async (id) => {
-              const doc = await readNoteRaw(id);
-              return doc ? { revision: doc.revision, content: doc.content } : null;
-            },
-            {
-              concurrency: options?.concurrency ?? DEFAULT_TASK_SCAN_CONCURRENCY,
-              knownContent: (id, revision) => {
-                const cached = contentCache.get(id);
-                return cached && cached.revision === revision ? cached.content : undefined;
-              },
-            },
-          );
-          if (result.changed) {
-            taskIndexVersion.set(taskIndexVersion() + 1);
-          }
-        } while (taskSyncQueued);
-      } finally {
-        taskSyncInFlight = null;
+    try {
+      await ready;
+      if (abortSignal?.aborted || seq !== taskSyncSeq) return;
+      const result = await taskIndex.syncNotes(notes(), readNoteForTaskIndex, {
+        concurrency: options?.concurrency ?? DEFAULT_TASK_SCAN_CONCURRENCY,
+        signal: abortSignal,
+        knownContent: (id, revision) => {
+          const cached = contentCache.get(id);
+          return cached && cached.revision === revision ? cached.content : undefined;
+        },
+      });
+      if (abortSignal?.aborted || seq !== taskSyncSeq) return;
+      if (result.changed) {
+        taskIndexVersion.set(taskIndexVersion() + 1);
+      }
+      taskIndexFailedCount.set(result.failedCount);
+      taskIndexError.set(
+        result.failedCount > 0
+          ? result.error instanceof Error
+            ? result.error.message
+            : String(result.error ?? 'read_failed')
+          : null,
+      );
+    } catch (reason) {
+      if (abortSignal?.aborted || seq !== taskSyncSeq) return;
+      taskIndexFailedCount.set(1);
+      taskIndexError.set(
+        reason instanceof Error ? reason.message : String(reason ?? 'sync_failed'),
+      );
+    } finally {
+      if (seq === taskSyncSeq) {
         taskIndexLoading.set(false);
       }
-    })();
-    taskSyncInFlight = run;
-    return run;
+    }
   };
 
   const taskSnapshot = (): ReadonlyMap<string, readonly ParsedMarkdownTask[]> => {
@@ -850,6 +855,8 @@ export function createPersonalNotesStore(host: Host) {
     dailyNoteClient,
     taskIndexVersion,
     taskIndexLoading,
+    taskIndexFailedCount,
+    taskIndexError,
     taskSnapshot,
     syncTasks,
     createFolder,

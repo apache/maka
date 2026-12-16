@@ -17,8 +17,15 @@
  * under the License.
  */
 
+import remarkGfm from 'remark-gfm';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
 import { dailyNoteIdForDate, type DailyNoteClient, type DailyNoteDocument } from './dailyNote.ts';
-import { updateFrontmatterStatus } from './noteFrontmatter.ts';
+import {
+  extractFrontmatterStatus,
+  splitFrontmatter,
+  updateFrontmatterStatus,
+} from './noteFrontmatter.ts';
 import {
   normalizeNotePriority,
   normalizeNoteStatus,
@@ -28,24 +35,31 @@ import {
 
 export const DEFAULT_TASK_SCAN_CONCURRENCY = 6;
 
-export interface LineChunk {
-  readonly text: string;
-  readonly eol: string;
+const markdownParser = unified().use(remarkParse).use(remarkGfm);
+const CHECKBOX_OPEN_RE = /^((?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\])/;
+
+interface MdastNodeLike {
+  readonly type?: string;
+  readonly checked?: boolean | null;
+  readonly value?: string;
+  readonly position?: {
+    readonly start?: { readonly offset?: number; readonly line?: number };
+    readonly end?: { readonly offset?: number };
+  };
+  readonly children?: readonly MdastNodeLike[];
 }
 
 export interface ParsedMarkdownTask {
+  readonly checkboxOffset: number;
   readonly lineIndex: number;
   readonly checked: boolean;
   readonly text: string;
-  readonly indent: string;
   readonly depth: number;
-  readonly marker: '-' | '*' | '+';
   readonly rawLine: string;
-  readonly occurrenceIndex: number;
 }
 
 export interface TaskToggleTarget {
-  readonly lineIndex: number;
+  readonly checkboxOffset: number;
   readonly rawLine: string;
 }
 
@@ -54,16 +68,20 @@ export type ToggleTaskResult =
       readonly ok: true;
       readonly changed: boolean;
       readonly content: string;
-      readonly lineIndex: number;
+      readonly checkboxOffset: number;
     }
   | {
       readonly ok: false;
-      readonly reason: 'not_found' | 'ambiguous';
+      readonly reason: 'not_found';
     };
 
 export type TaskMutationResult =
   | { readonly ok: true; readonly note: DailyNoteDocument }
-  | { readonly ok: false; readonly reason: 'not_found' | 'ambiguous' | 'conflict' };
+  | {
+      readonly ok: false;
+      readonly reason: 'not_found' | 'conflict' | 'status_changed';
+      readonly current?: DailyNoteDocument;
+    };
 
 export type TaskCompletionFilter = 'open' | 'all' | 'done';
 
@@ -90,12 +108,10 @@ export interface AggregatedCheckboxTask {
   readonly notePriority?: string | null;
   readonly noteTags: readonly string[];
   readonly isToday: boolean;
+  readonly checkboxOffset: number;
   readonly lineIndex: number;
-  readonly occurrenceIndex: number;
   readonly rawLine: string;
-  readonly indent: string;
   readonly depth: number;
-  readonly marker: '-' | '*' | '+';
   readonly checked: boolean;
   readonly text: string;
 }
@@ -132,313 +148,205 @@ export interface DualTaskGroups {
   readonly totalOpenCount: number;
 }
 
-const CHECKBOX_LINE_RE = /^([ \t]*)([-*+])([ \t]+)\[([ xX])\]([ \t]+)(.*)$/;
-const TOGGLE_LINE_RE = /^([ \t]*[-*+][ \t]+\[)([ xX])(\][ \t]+.*)$/;
-const BACKTICK_FENCE_OPEN_RE = /^[ \t]*(`{3,})([^`]*)$/;
-const TILDE_FENCE_OPEN_RE = /^[ \t]*(~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^[ \t]*(`+|~+)[ \t]*$/;
+function countLineFeeds(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
 
-/** Split text into lines while preserving exact line endings (`\r\n`, `\n`, or empty). */
-export function splitLinesWithEol(text: string): LineChunk[] {
-  if (!text) return [];
-  const matches = text.match(/[^\r\n]*(?:\r?\n|$)/g) ?? [];
-  const out: LineChunk[] = [];
-  for (let i = 0; i < matches.length; i += 1) {
-    const chunk = matches[i]!;
-    if (i === matches.length - 1 && chunk === '') break;
-    if (chunk.endsWith('\r\n')) {
-      out.push({ text: chunk.slice(0, -2), eol: '\r\n' });
-    } else if (chunk.endsWith('\n')) {
-      out.push({ text: chunk.slice(0, -1), eol: '\n' });
-    } else {
-      out.push({ text: chunk, eol: '' });
-    }
+function collectNodeText(node: MdastNodeLike): string {
+  if (typeof node.value === 'string') return node.value;
+  if (!Array.isArray(node.children)) return '';
+  let out = '';
+  for (let i = 0; i < node.children.length; i += 1) {
+    out += collectNodeText(node.children[i]!);
   }
   return out;
 }
 
-function indentDepth(indent: string): number {
-  let width = 0;
-  for (let i = 0; i < indent.length; i += 1) {
-    width += indent[i] === '\t' ? 2 : 1;
-  }
-  return Math.floor(width / 2);
-}
-
-function findFrontmatterCloseLineIndex(lines: readonly LineChunk[]): number {
-  if (lines.length < 2) return -1;
-  const firstText = lines[0]!.text.replace(/^\uFEFF/, '');
-  if (firstText !== '---') return -1;
-  for (let i = 1; i < lines.length; i += 1) {
-    const clean = lines[i]!.text;
-    if (clean === '---' || clean === '...') {
-      return i;
-    }
-  }
-  return -1;
-}
-
-/**
- * Parse Markdown checkbox tasks (`- [ ]`, `- [x]`, `* [ ]`, `+ [ ]`, including indented
- * items) while strictly skipping YAML frontmatter and fenced code blocks (``` / ~~~).
- */
 export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
   if (!markdown) return [];
-  const lines = splitLinesWithEol(markdown);
-  if (lines.length === 0) return [];
 
-  const fmClose = findFrontmatterCloseLineIndex(lines);
-  const startLine = fmClose >= 0 ? fmClose + 1 : 0;
+  const bomLen = markdown.startsWith('\uFEFF') ? 1 : 0;
+  const withoutBom = bomLen ? markdown.slice(1) : markdown;
+  const { frontmatter, body } = splitFrontmatter(withoutBom);
+  const bodyOffset = bomLen + frontmatter.length;
+  const frontmatterLineCount = frontmatter ? countLineFeeds(frontmatter) : 0;
+  if (!body) return [];
 
-  let activeFence: { char: '`' | '~'; length: number } | null = null;
-  const rawLineCounts = new Map<string, number>();
+  const tree = markdownParser.parse(body) as unknown as MdastNodeLike;
   const tasks: ParsedMarkdownTask[] = [];
 
-  for (let i = startLine; i < lines.length; i += 1) {
-    const rawLine = i === 0 ? lines[i]!.text.replace(/^\uFEFF/, '') : lines[i]!.text;
-
-    if (activeFence !== null) {
-      const closeMatch = FENCE_CLOSE_RE.exec(rawLine);
-      if (closeMatch) {
-        const seq = closeMatch[1]!;
-        if (seq[0] === activeFence.char && seq.length >= activeFence.length) {
-          activeFence = null;
+  const walk = (node: MdastNodeLike, listDepth: number) => {
+    if (node.type === 'listItem' && typeof node.checked === 'boolean') {
+      const relStart = node.position?.start?.offset;
+      const relEnd = node.position?.end?.offset;
+      const relLine = node.position?.start?.line;
+      if (typeof relStart === 'number' && typeof relEnd === 'number') {
+        const absStart = bodyOffset + relStart;
+        const absEnd = bodyOffset + relEnd;
+        let lineEnd = absEnd;
+        for (let i = absStart; i < absEnd; i += 1) {
+          const code = markdown.charCodeAt(i);
+          if (code === 10 || code === 13) {
+            lineEnd = i;
+            break;
+          }
+        }
+        const rawLine = markdown.slice(absStart, lineEnd);
+        const match = CHECKBOX_OPEN_RE.exec(rawLine);
+        if (match) {
+          const checkboxOffset = absStart + match[1]!.length;
+          let text = rawLine.slice(match[0].length).trim();
+          if (!text && Array.isArray(node.children)) {
+            const firstPara = node.children.find((child) => child.type === 'paragraph');
+            if (firstPara)
+              text = collectNodeText(firstPara)
+                .replace(/\r\n|\r|\n/g, ' ')
+                .trim();
+          }
+          if (text) {
+            tasks.push({
+              checkboxOffset,
+              lineIndex: frontmatterLineCount + Math.max(0, (relLine ?? 1) - 1),
+              checked: node.checked,
+              text,
+              depth: Math.max(0, listDepth - 1),
+              rawLine,
+            });
+          }
         }
       }
-      continue;
     }
-
-    const btOpen = BACKTICK_FENCE_OPEN_RE.exec(rawLine);
-    if (btOpen) {
-      activeFence = { char: '`', length: btOpen[1]!.length };
-      continue;
+    if (Array.isArray(node.children)) {
+      const nextDepth = node.type === 'list' ? listDepth + 1 : listDepth;
+      for (let i = 0; i < node.children.length; i += 1) {
+        walk(node.children[i]!, nextDepth);
+      }
     }
-    const tildeOpen = TILDE_FENCE_OPEN_RE.exec(rawLine);
-    if (tildeOpen) {
-      activeFence = { char: '~', length: tildeOpen[1]!.length };
-      continue;
-    }
+  };
 
-    const match = CHECKBOX_LINE_RE.exec(rawLine);
-    if (!match) continue;
-    const text = match[6]!.trim();
-    if (!text) continue;
-
-    const indent = match[1]!;
-    const marker = match[2]! as '-' | '*' | '+';
-    const checkChar = match[4]!;
-    const occurrenceIndex = rawLineCounts.get(rawLine) ?? 0;
-    rawLineCounts.set(rawLine, occurrenceIndex + 1);
-
-    tasks.push({
-      lineIndex: i,
-      checked: checkChar === 'x' || checkChar === 'X',
-      text,
-      indent,
-      depth: indentDepth(indent),
-      marker,
-      rawLine,
-      occurrenceIndex,
-    });
-  }
-
+  walk(tree, 0);
   return tasks;
 }
 
-function replaceCheckboxChar(rawLine: string, checked: boolean): string | null {
-  const match = TOGGLE_LINE_RE.exec(rawLine);
+function canonicalCheckboxLine(rawLine: string, checked: boolean): string | null {
+  const match = CHECKBOX_OPEN_RE.exec(rawLine);
   if (!match) return null;
-  return `${match[1]}${checked ? 'x' : ' '}${match[3]}`;
+  return `${match[1]}${checked ? 'x' : ' '}${rawLine.slice(match[1]!.length + 1)}`;
 }
 
-function isAlreadyInDesiredState(
-  task: ParsedMarkdownTask,
-  desiredCanonicalLine: string,
-  nextChecked: boolean,
-): boolean {
-  return (
-    task.checked === nextChecked &&
-    replaceCheckboxChar(task.rawLine, nextChecked) === desiredCanonicalLine
-  );
-}
-
-/**
- * Safely toggle a specific checkbox task in Markdown while preserving exact indentation,
- * bullet marker, surrounding whitespace, and CRLF/LF line endings.
- * Guards against line-offset drift, duplicate-line ambiguity, and `[x]`/`[X]` idempotency.
- */
 export function toggleTaskInMarkdown(
   markdown: string,
   target: TaskToggleTarget,
   nextChecked: boolean,
 ): ToggleTaskResult {
-  const lines = splitLinesWithEol(markdown);
-  const tasks = parseMarkdownTasks(markdown);
-  const desiredLine = replaceCheckboxChar(target.rawLine, nextChecked);
-  if (desiredLine === null) {
+  const desiredCanonical = canonicalCheckboxLine(target.rawLine, nextChecked);
+  if (desiredCanonical === null) {
     return { ok: false, reason: 'not_found' };
   }
 
-  // 1. Exact line index + exact rawLine match.
-  let chosen = tasks.find(
-    (task) => task.lineIndex === target.lineIndex && task.rawLine === target.rawLine,
-  );
-
-  // 2. Idempotent check at the same line index (accepts both [x] and [X] for checked: true).
+  const tasks = parseMarkdownTasks(markdown);
+  const chosen = tasks.find((task) => task.checkboxOffset === target.checkboxOffset);
   if (!chosen) {
-    const alreadyAtLine = tasks.find(
-      (task) =>
-        task.lineIndex === target.lineIndex &&
-        isAlreadyInDesiredState(task, desiredLine, nextChecked),
-    );
-    if (alreadyAtLine) {
-      return { ok: true, changed: false, content: markdown, lineIndex: alreadyAtLine.lineIndex };
-    }
+    return { ok: false, reason: 'not_found' };
   }
 
-  // 3. Relocate by exact rawLine when lines shifted above/below (e.g. conflict retry).
-  if (!chosen) {
-    const exactMatches = tasks.filter((task) => task.rawLine === target.rawLine);
-    if (exactMatches.length === 1) {
-      chosen = exactMatches[0]!;
-    } else if (exactMatches.length > 1) {
-      return { ok: false, reason: 'ambiguous' };
-    }
-  }
-
-  // 4. Idempotent check across shifted lines when unambiguous (accepts [x] and [X]).
-  if (!chosen) {
-    const alreadyMatches = tasks.filter((task) =>
-      isAlreadyInDesiredState(task, desiredLine, nextChecked),
-    );
-    if (alreadyMatches.length === 1) {
-      return {
-        ok: true,
-        changed: false,
-        content: markdown,
-        lineIndex: alreadyMatches[0]!.lineIndex,
-      };
-    }
+  const sameOriginal = chosen.rawLine === target.rawLine;
+  const alreadyDesired =
+    chosen.checked === nextChecked &&
+    canonicalCheckboxLine(chosen.rawLine, nextChecked) === desiredCanonical;
+  if (!sameOriginal && !alreadyDesired) {
     return { ok: false, reason: 'not_found' };
   }
 
   if (chosen.checked === nextChecked) {
-    return { ok: true, changed: false, content: markdown, lineIndex: chosen.lineIndex };
+    return {
+      ok: true,
+      changed: false,
+      content: markdown,
+      checkboxOffset: chosen.checkboxOffset,
+    };
   }
 
-  const nextLine = replaceCheckboxChar(chosen.rawLine, nextChecked);
-  if (nextLine === null) {
-    return { ok: false, reason: 'not_found' };
-  }
-
-  const lineEntry = lines[chosen.lineIndex]!;
-  const hasBom = chosen.lineIndex === 0 && lineEntry.text.startsWith('\uFEFF');
-  const updatedText = hasBom ? `\uFEFF${nextLine}` : nextLine;
-  const nextLines = lines.map((entry, idx) =>
-    idx === chosen.lineIndex ? { text: updatedText, eol: entry.eol } : entry,
-  );
+  // Single-character offset splice preserves arbitrary CRLF, LF, isolated CR, and BOM verbatim.
+  const nextMark = nextChecked ? 'x' : ' ';
+  const content =
+    markdown.slice(0, chosen.checkboxOffset) + nextMark + markdown.slice(chosen.checkboxOffset + 1);
   return {
     ok: true,
     changed: true,
-    content: nextLines.map((entry) => entry.text + entry.eol).join(''),
-    lineIndex: chosen.lineIndex,
+    content,
+    checkboxOffset: chosen.checkboxOffset,
   };
 }
 
-// ---------------------------------------------------------------------------
-// Optimistic-lock mutations with single conflict retry
-// ---------------------------------------------------------------------------
-
-/**
- * Toggle a checkbox task in a note using optimistic concurrency (`expectedRevision`).
- * On `conflict`, re-locates the task in the latest revision and retries once.
- */
-export async function toggleTaskWithRetry(
+export async function toggleTaskWithCas(
   client: Pick<DailyNoteClient, 'read' | 'edit'>,
   noteId: string,
+  expectedRevision: string,
   target: TaskToggleTarget,
   nextChecked: boolean,
 ): Promise<TaskMutationResult> {
   const doc = await client.read(noteId);
   if (!doc) return { ok: false, reason: 'not_found' };
+  if (doc.revision !== expectedRevision) {
+    return { ok: false, reason: 'conflict', current: doc };
+  }
 
-  const attemptOne = toggleTaskInMarkdown(doc.content, target, nextChecked);
-  if (!attemptOne.ok) return { ok: false, reason: attemptOne.reason };
-  if (!attemptOne.changed) return { ok: true, note: doc };
+  const toggled = toggleTaskInMarkdown(doc.content, target, nextChecked);
+  if (!toggled.ok) return { ok: false, reason: toggled.reason };
+  if (!toggled.changed) return { ok: true, note: doc };
 
-  const editOne = await client.edit({
+  const editOut = await client.edit({
     id: noteId,
-    content: attemptOne.content,
-    expectedRevision: doc.revision,
+    content: toggled.content,
+    expectedRevision,
   });
 
-  if (editOne.kind === 'updated') return { ok: true, note: editOne.note };
-  if (editOne.kind === 'not_found') return { ok: false, reason: 'not_found' };
-
-  const latest = editOne.current ?? (await client.read(noteId));
-  if (!latest) return { ok: false, reason: 'not_found' };
-
-  const attemptTwo = toggleTaskInMarkdown(latest.content, target, nextChecked);
-  if (!attemptTwo.ok) return { ok: false, reason: attemptTwo.reason };
-  if (!attemptTwo.changed) return { ok: true, note: latest };
-
-  const editTwo = await client.edit({
-    id: noteId,
-    content: attemptTwo.content,
-    expectedRevision: latest.revision,
-  });
-
-  if (editTwo.kind === 'updated') return { ok: true, note: editTwo.note };
-  if (editTwo.kind === 'not_found') return { ok: false, reason: 'not_found' };
-  return { ok: false, reason: 'conflict' };
+  if (editOut.kind === 'updated') return { ok: true, note: editOut.note };
+  if (editOut.kind === 'conflict') {
+    return { ok: false, reason: 'conflict', current: editOut.current };
+  }
+  return { ok: false, reason: 'not_found' };
 }
 
-/**
- * Update a task note's frontmatter `status` (default `done`) using the shared
- * lossless frontmatter updater with optimistic concurrency and one conflict retry.
- */
-export async function markNoteStatusWithRetry(
+export async function markNoteDoneWithCas(
   client: Pick<DailyNoteClient, 'read' | 'edit'>,
   noteId: string,
-  nextStatus = 'done',
+  expectedRevision: string,
 ): Promise<TaskMutationResult> {
   const doc = await client.read(noteId);
   if (!doc) return { ok: false, reason: 'not_found' };
 
-  const nextContent = updateFrontmatterStatus(doc.content, nextStatus);
+  const currentStatus = normalizeNoteStatus(extractFrontmatterStatus(doc.content));
+  if (currentStatus === 'done') return { ok: true, note: doc };
+  // Never overwrite archived or non-task notes whose status changed concurrently.
+  if (currentStatus !== 'todo' && currentStatus !== 'in-progress') {
+    return { ok: false, reason: 'status_changed', current: doc };
+  }
+  if (doc.revision !== expectedRevision) {
+    return { ok: false, reason: 'conflict', current: doc };
+  }
+
+  const nextContent = updateFrontmatterStatus(doc.content, 'done');
   if (nextContent === doc.content) return { ok: true, note: doc };
 
-  const editOne = await client.edit({
+  const editOut = await client.edit({
     id: noteId,
     content: nextContent,
-    expectedRevision: doc.revision,
+    expectedRevision,
   });
 
-  if (editOne.kind === 'updated') return { ok: true, note: editOne.note };
-  if (editOne.kind === 'not_found') return { ok: false, reason: 'not_found' };
-
-  const latest = editOne.current ?? (await client.read(noteId));
-  if (!latest) return { ok: false, reason: 'not_found' };
-
-  const retryContent = updateFrontmatterStatus(latest.content, nextStatus);
-  if (retryContent === latest.content) return { ok: true, note: latest };
-
-  const editTwo = await client.edit({
-    id: noteId,
-    content: retryContent,
-    expectedRevision: latest.revision,
-  });
-
-  if (editTwo.kind === 'updated') return { ok: true, note: editTwo.note };
-  if (editTwo.kind === 'not_found') return { ok: false, reason: 'not_found' };
-  return { ok: false, reason: 'conflict' };
+  if (editOut.kind === 'updated') return { ok: true, note: editOut.note };
+  if (editOut.kind === 'conflict') {
+    return { ok: false, reason: 'conflict', current: editOut.current };
+  }
+  return { ok: false, reason: 'not_found' };
 }
 
-// ---------------------------------------------------------------------------
-// Dual-source aggregation, filtering, counting, and sorting
-// ---------------------------------------------------------------------------
-
-/** O(N) zero-allocation counter of open checkbox tasks + todo/in-progress task notes. */
 export function countOpenTasks(
   notes: readonly Pick<TaskSourceNote, 'id' | 'status'>[],
   tasksByNoteId: ReadonlyMap<string, readonly ParsedMarkdownTask[]>,
@@ -485,10 +393,6 @@ function matchesQueryTokens(haystacks: readonly string[], query: string): boolea
   return tokens.every((token) => joined.includes(token));
 }
 
-/**
- * Aggregate checkbox tasks (grouped into Today vs Other Notes) and task-status notes
- * (`status === 'todo' || status === 'in-progress'`) with filtering and deterministic ordering.
- */
 export function buildDualTaskGroups(
   notes: readonly TaskSourceNote[],
   tasksByNoteId: ReadonlyMap<string, readonly ParsedMarkdownTask[]>,
@@ -526,7 +430,7 @@ export function buildDualTaskGroups(
 
       const item: AggregatedCheckboxTask = {
         kind: 'checkbox',
-        key: `${note.id}:${task.lineIndex}:${task.occurrenceIndex}`,
+        key: `${note.id}:${task.checkboxOffset}`,
         noteId: note.id,
         noteTitle: note.title,
         noteUri: note.uri,
@@ -536,12 +440,10 @@ export function buildDualTaskGroups(
         notePriority: note.priority ?? null,
         noteTags: note.tags,
         isToday,
+        checkboxOffset: task.checkboxOffset,
         lineIndex: task.lineIndex,
-        occurrenceIndex: task.occurrenceIndex,
         rawLine: task.rawLine,
-        indent: task.indent,
         depth: task.depth,
-        marker: task.marker,
         checked: task.checked,
         text: task.text,
       };
@@ -574,7 +476,7 @@ export function buildDualTaskGroups(
     }
   }
 
-  todayTasks.sort((a, b) => a.lineIndex - b.lineIndex);
+  todayTasks.sort((a, b) => a.checkboxOffset - b.checkboxOffset);
 
   otherTasks.sort((a, b) => {
     const priDiff = prioritySortRank(a.notePriority) - prioritySortRank(b.notePriority);
@@ -582,7 +484,7 @@ export function buildDualTaskGroups(
     if (b.noteUpdatedAt !== a.noteUpdatedAt) return b.noteUpdatedAt - a.noteUpdatedAt;
     const idDiff = a.noteId.localeCompare(b.noteId);
     if (idDiff !== 0) return idDiff;
-    return a.lineIndex - b.lineIndex;
+    return a.checkboxOffset - b.checkboxOffset;
   });
 
   taskNotes.sort((a, b) => {
@@ -606,10 +508,6 @@ export function buildDualTaskGroups(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Incremental revision-keyed cache + per-note epoch guard + bounded sync
-// ---------------------------------------------------------------------------
-
 export interface CachedNoteTasks {
   readonly revision: string;
   readonly tasks: readonly ParsedMarkdownTask[];
@@ -618,6 +516,15 @@ export interface CachedNoteTasks {
 export interface NoteTaskSyncOptions {
   readonly concurrency?: number;
   readonly knownContent?: (id: string, revision: string) => string | undefined;
+  readonly signal?: AbortSignal;
+}
+
+export interface NoteTaskSyncResult {
+  readonly changed: boolean;
+  readonly fetchedCount: number;
+  readonly failedCount: number;
+  readonly aborted: boolean;
+  readonly error: unknown;
 }
 
 export interface NoteTaskIndex {
@@ -634,14 +541,9 @@ export interface NoteTaskIndex {
       id: string,
     ) => Promise<{ readonly revision: string; readonly content: string } | null>,
     options?: NoteTaskSyncOptions,
-  ): Promise<{ readonly changed: boolean; readonly fetchedCount: number }>;
+  ): Promise<NoteTaskSyncResult>;
 }
 
-/**
- * Incremental `Map<noteId, { revision, tasks }>` index with per-note monotonic epochs.
- * Skips unchanged revisions, isolates stale async reads per note without aborting
- * unrelated notes in the batch, prunes deleted notes, and bounds concurrent reads.
- */
 export function createNoteTaskIndex(): NoteTaskIndex {
   const cache = new Map<string, CachedNoteTasks>();
   const noteEpochs = new Map<string, number>();
@@ -710,8 +612,13 @@ export function createNoteTaskIndex(): NoteTaskIndex {
       id: string,
     ) => Promise<{ readonly revision: string; readonly content: string } | null>,
     options: NoteTaskSyncOptions = {},
-  ): Promise<{ readonly changed: boolean; readonly fetchedCount: number }> => {
+  ): Promise<NoteTaskSyncResult> => {
     const startClearEpoch = clearEpoch;
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return { changed: false, fetchedCount: 0, failedCount: 0, aborted: true, error: null };
+    }
+
     const activeIds = new Set(notes.map((n) => n.id));
     let changed = false;
 
@@ -739,7 +646,7 @@ export function createNoteTaskIndex(): NoteTaskIndex {
     }
 
     if (dirty.length === 0) {
-      return { changed, fetchedCount: 0 };
+      return { changed, fetchedCount: 0, failedCount: 0, aborted: false, error: null };
     }
 
     const maxWorkers = Math.max(
@@ -748,18 +655,20 @@ export function createNoteTaskIndex(): NoteTaskIndex {
     );
     let cursor = 0;
     let fetchedCount = 0;
+    let failedCount = 0;
+    let lastError: unknown = null;
 
     const worker = async () => {
       while (cursor < dirty.length) {
-        if (clearEpoch !== startClearEpoch) return;
+        if (clearEpoch !== startClearEpoch || signal?.aborted) return;
         const idx = cursor;
         cursor += 1;
         const target = dirty[idx]!;
         const startNoteEpoch = epochOf(target.id);
         try {
           const doc = await readNote(target.id);
-          if (clearEpoch !== startClearEpoch) return;
-          // Discard stale read only for this note; continue scanning remaining dirty notes.
+          if (clearEpoch !== startClearEpoch || signal?.aborted) return;
+          // Discard stale read for this note only so unrelated dirty notes keep scanning.
           if (epochOf(target.id) !== startNoteEpoch) continue;
           fetchedCount += 1;
           if (!doc) {
@@ -776,14 +685,22 @@ export function createNoteTaskIndex(): NoteTaskIndex {
             });
             changed = true;
           }
-        } catch {
-          // Isolate per-note read errors so one unreadable note never blocks the index.
+        } catch (reason) {
+          if (signal?.aborted) return;
+          failedCount += 1;
+          if (lastError === null) lastError = reason;
         }
       }
     };
 
     await Promise.all(Array.from({ length: maxWorkers }, () => worker()));
-    return { changed, fetchedCount };
+    return {
+      changed,
+      fetchedCount,
+      failedCount,
+      aborted: Boolean(signal?.aborted),
+      error: lastError,
+    };
   };
 
   return {

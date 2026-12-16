@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "标记任务为未完成",
   "Marked note as done": "已将笔记标记为已完成",
   "Marked task as done": "已将任务标记为已完成",
-  "Multiple identical task lines changed — open the note to update it.": "多条相同任务行发生变更，请打开笔记手动更新。",
   "No completed tasks yet": "暂无已完成任务",
   "No matching tasks": "没有匹配的任务",
   "No open tasks yet. Type to add one to today.": "暂无未完成任务，直接输入即可添加到今日待办。",
@@ -4730,5 +4729,12 @@
   "Tasks": "任务",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "请推进笔记《{title}》（{uri}）中的任务“{task}”，阅读相关上下文并继续处理。",
   "{count} open": "{count} 项待办",
-  "launcher.keywords.todo": "待办,任务"
+  "launcher.keywords.todo": "待办,任务",
+  "Could not load tasks from {count} notes.": "无法加载 {count} 篇笔记中的任务。",
+  "Could not load tasks.": "无法加载任务。",
+  "Daily note changed concurrently — please try again.": "今日笔记同时被修改，请重试。",
+  "Note status changed externally — list refreshed.": "笔记状态已被外部修改，已刷新列表。",
+  "Task text cannot be empty.": "任务内容不能为空。",
+  "Task text is too long (max {max} characters)": "任务内容过长（最多 {max} 个字符）",
+  "Unable to add task to today's note.": "无法向今日笔记添加任务。"
 }

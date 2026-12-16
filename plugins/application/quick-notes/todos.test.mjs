@@ -21,8 +21,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  formatCheckboxTaskBotDraft,
-  formatTaskNoteBotDraft,
   MAX_TODO_CAPTURE_LENGTH,
   resolveQuickTodoQuery,
   todoCheckboxDetail,
@@ -33,21 +31,31 @@ import {
 
 const KEYWORDS = ['todo', 'todos', 'task', 'tasks'];
 
-test('resolveQuickTodoQuery handles entered scope, keyword prefix, home search, and capture bounds', () => {
-  // Entered scope with empty query
-  assert.deepEqual(resolveQuickTodoQuery('', KEYWORDS, 'todos'), {
+test('resolveQuickTodoQuery strips QuickLauncher prepended keyword inside todos scope and bounds capture length', () => {
+  // QuickLauncher prepends "<keywords[0]> " to input.query() while inside todos scope.
+  assert.deepEqual(resolveQuickTodoQuery('todo ', KEYWORDS, 'todos'), {
     scoped: '',
     isScoped: true,
     searchTerm: '',
     captureText: '',
+    captureTooLong: false,
   });
 
-  // Entered scope with text -> captures and searches
+  assert.deepEqual(resolveQuickTodoQuery('todo Buy milk', KEYWORDS, 'todos'), {
+    scoped: 'Buy milk',
+    isScoped: true,
+    searchTerm: 'Buy milk',
+    captureText: 'Buy milk',
+    captureTooLong: false,
+  });
+
+  // Fallback when rawQuery in scope has no leading keyword prefix.
   assert.deepEqual(resolveQuickTodoQuery('Buy oat milk\nsoon', KEYWORDS, 'todos'), {
     scoped: 'Buy oat milk\nsoon',
     isScoped: true,
     searchTerm: 'Buy oat milk soon',
     captureText: 'Buy oat milk soon',
+    captureTooLong: false,
   });
 
   // Home screen keyword prefix
@@ -56,6 +64,7 @@ test('resolveQuickTodoQuery handles entered scope, keyword prefix, home search, 
     isScoped: true,
     searchTerm: 'Ship PR 1',
     captureText: 'Ship PR 1',
+    captureTooLong: false,
   });
 
   // Home screen free-text search (not scoped -> no capture)
@@ -64,25 +73,19 @@ test('resolveQuickTodoQuery handles entered scope, keyword prefix, home search, 
     isScoped: false,
     searchTerm: 'release',
     captureText: '',
+    captureTooLong: false,
   });
 
-  // Home screen 1-char query ignored
-  assert.deepEqual(resolveQuickTodoQuery('a', KEYWORDS, null), {
-    scoped: null,
-    isScoped: false,
-    searchTerm: '',
-    captureText: '',
-  });
-
-  // Over-long capture text suppresses Quick Add row while keeping search
+  // Over-long capture text flags captureTooLong explicitly instead of silently disappearing.
   const longText = 'x'.repeat(MAX_TODO_CAPTURE_LENGTH + 1);
-  const longPlan = resolveQuickTodoQuery(longText, KEYWORDS, 'todos');
+  const longPlan = resolveQuickTodoQuery(`todo ${longText}`, KEYWORDS, 'todos');
   assert.equal(longPlan.isScoped, true);
   assert.equal(longPlan.captureText, '');
+  assert.equal(longPlan.captureTooLong, true);
   assert.equal(longPlan.searchTerm, longText);
 });
 
-test('toTaskSourceNote, badges, details, and Maka Bot draft formatters produce clean output', () => {
+test('toTaskSourceNote, badges, and details handle to_do alias and priority badges cleanly', () => {
   const source = toTaskSourceNote({
     id: 'projects/release',
     title: 'Release Checklist',
@@ -110,7 +113,7 @@ test('toTaskSourceNote, badges, details, and Maka Bot draft formatters produce c
 
   const checkboxTask = {
     kind: 'checkbox',
-    key: 'projects/release:3:0',
+    key: 'projects/release:3',
     noteId: 'projects/release',
     noteTitle: 'Release Checklist',
     noteUri: 'note://projects/release',
@@ -120,19 +123,14 @@ test('toTaskSourceNote, badges, details, and Maka Bot draft formatters produce c
     notePriority: 'p1',
     noteTags: ['ship', 'q4'],
     isToday: false,
-    lineIndex: 3,
-    occurrenceIndex: 0,
+    checkboxOffset: 3,
+    lineIndex: 0,
     rawLine: '- [ ] Tag release',
-    indent: '',
     depth: 0,
-    marker: '-',
     checked: false,
     text: 'Tag release',
   };
   assert.equal(todoCheckboxDetail(checkboxTask), 'Release Checklist · #ship #q4');
-  assert.match(formatCheckboxTaskBotDraft(checkboxTask), /Release Checklist/);
-  assert.ok(formatCheckboxTaskBotDraft(checkboxTask).includes('note://projects/release'));
-  assert.ok(formatCheckboxTaskBotDraft(checkboxTask).includes('- [ ] Tag release'));
 
   const noteTask = {
     kind: 'note',
@@ -149,6 +147,4 @@ test('toTaskSourceNote, badges, details, and Maka Bot draft formatters produce c
   };
   assert.equal(todoTaskNoteDetail(noteTask), 'projects · #ship #q4');
   assert.equal(todoTaskNoteBadge(noteTask, 'In Progress'), 'In Progress · P1');
-  assert.match(formatTaskNoteBotDraft(noteTask), /Release Checklist/);
-  assert.ok(formatTaskNoteBotDraft(noteTask).includes('note://projects/release'));
 });

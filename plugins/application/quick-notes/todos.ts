@@ -32,12 +32,15 @@ export const TODO_CHECKBOX_ID_PREFIX = 'task:';
 export const TODO_NOTE_ID_PREFIX = 'note:';
 export const TODO_ADD_ID_PREFIX = 'add:';
 export const TODO_OPEN_TODAY_ID = 'open-today';
+export const TODO_STATUS_WARNING_ID = 'status-warning';
+export const TODO_TOO_LONG_ID = 'capture-too-long';
 
 export interface QuickTodoQueryPlan {
   readonly scoped: string | null;
   readonly isScoped: boolean;
   readonly searchTerm: string;
   readonly captureText: string;
+  readonly captureTooLong: boolean;
 }
 
 export function resolveQuickTodoQuery(
@@ -47,13 +50,14 @@ export function resolveQuickTodoQuery(
 ): QuickTodoQueryPlan {
   const inEntry = activeEntryId === 'todos';
   const afterKw = afterKeyword(rawQuery, keywords);
-  const scoped = inEntry ? rawQuery : afterKw;
+  // QuickLauncher prepends "<keywords[0]> " to query() when inside a tool scope.
+  const scoped = inEntry ? (afterKw ?? rawQuery) : afterKw;
   const isScoped = scoped !== null;
   const clean = normalizeTaskText(scoped ?? rawQuery);
   const searchTerm = isScoped ? clean : clean.length >= 2 ? clean : '';
-  const captureText =
-    isScoped && clean.length > 0 && clean.length <= MAX_TODO_CAPTURE_LENGTH ? clean : '';
-  return { scoped, isScoped, searchTerm, captureText };
+  const captureTooLong = isScoped && clean.length > MAX_TODO_CAPTURE_LENGTH;
+  const captureText = isScoped && clean.length > 0 && !captureTooLong ? clean : '';
+  return { scoped, isScoped, searchTerm, captureText, captureTooLong };
 }
 
 export function toTaskSourceNote(summary: {
@@ -110,12 +114,4 @@ export function todoTaskNoteDetail(note: AggregatedNoteTask): string | undefined
 export function todoTaskNoteBadge(note: AggregatedNoteTask, statusLabel: string): string {
   const pri = formatPriorityBadge(note.priority);
   return pri ? `${statusLabel} · ${pri}` : statusLabel;
-}
-
-export function formatCheckboxTaskBotDraft(task: AggregatedCheckboxTask): string {
-  return `Help me work on this task from note "${task.noteTitle}" (${task.noteUri}):\n\n- [ ] ${task.text}`;
-}
-
-export function formatTaskNoteBotDraft(note: AggregatedNoteTask): string {
-  return `Help me work on task note "${note.title}" (${note.uri}). Please read it and help move it forward.`;
 }

@@ -1013,14 +1013,17 @@ export function NotesStageView(props: {
       if (alive) openingToday.set(false);
     }
   };
-  const openTasksView = () => {
+  const openTasksView = async () => {
     switcherOpen.set(false);
     linksPopoverOpen.set(false);
     exportMenuOpen.set(false);
     sendMenuOpen.set(false);
     statusMenuOpen.set(false);
+    if (dirty() && incomingReview() === null) {
+      await docSession.flushSave();
+    }
+    if (!alive) return;
     stageMode.set('tasks');
-    void store.syncTasks();
   };
 
   const handleCreateFolder = async (path: string) => {
@@ -1924,10 +1927,13 @@ export function NotesStageView(props: {
   });
 
   effect(() => {
-    if (!stageProps.active()) return;
-    // Track notes revisions reactively so edits & watch updates re-sync only changed notes.
+    if (!stageProps.active() || stageMode() !== 'tasks') return;
     void store.notes();
-    void store.syncTasks();
+    const controller = new AbortController();
+    void store.syncTasks({ signal: controller.signal });
+    return () => {
+      controller.abort();
+    };
   });
 
   effect(() => {
@@ -1943,7 +1949,7 @@ export function NotesStageView(props: {
   });
 
   effect(() => {
-    if (!stageProps.active() || !sessionState().doc) return;
+    if (!stageProps.active() || stageMode() !== 'doc' || !sessionState().doc) return;
     const unbindSource = keymap.bind('mod+shift+m', () => toggleSourceMode());
     return () => {
       unbindSource();
@@ -1951,7 +1957,8 @@ export function NotesStageView(props: {
   });
 
   effect(() => {
-    if (!stageProps.active() || !sessionState().doc || sourceMode()) return;
+    if (!stageProps.active() || stageMode() !== 'doc' || !sessionState().doc || sourceMode())
+      return;
     const unbindQuote = keymap.bind('mod+l', () => quoteSelectionToAgent());
     const unbindFind = keymap.bind('mod+f', () => findOpen.set(true));
     const sidebarShowsOutline = stageProps.fullscreen() && sidebarOpen();
@@ -2137,7 +2144,7 @@ export function NotesStageView(props: {
                       isTasksSelected={() => stageMode() === 'tasks'}
                       openTaskCount={openTaskCount}
                       onOpenToday={() => void openTodayNote()}
-                      onOpenTasks={openTasksView}
+                      onOpenTasks={() => void openTasksView()}
                       isPersonalSelected={(id) =>
                         stageMode() === 'doc' &&
                         docMode() === 'personal' &&
@@ -2270,7 +2277,7 @@ export function NotesStageView(props: {
             tooltip={textTooltip(() => tr('Tasks'))}
             onPress={() => {
               if (stageMode() === 'tasks') stageMode.set('doc');
-              else openTasksView();
+              else void openTasksView();
             }}
             style={{
               height: 24,
@@ -2882,7 +2889,7 @@ export function NotesStageView(props: {
             isTasksSelected={() => stageMode() === 'tasks'}
             openTaskCount={openTaskCount}
             onOpenToday={() => void openTodayNote()}
-            onOpenTasks={openTasksView}
+            onOpenTasks={() => void openTasksView()}
             outline={() => (stageMode() === 'doc' && !sourceMode() ? outline() : [])}
             outgoingLinks={() => (stageMode() === 'doc' ? currentOutgoingLinks() : [])}
             backlinks={() => (stageMode() === 'doc' ? currentBacklinks() : [])}

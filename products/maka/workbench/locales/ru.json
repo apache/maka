@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "Отметить задачу невыполненной",
   "Marked note as done": "Заметка отмечена как выполненная",
   "Marked task as done": "Задача отмечена как выполненная",
-  "Multiple identical task lines changed — open the note to update it.": "Изменилось несколько одинаковых строк задач — откройте заметку для обновления.",
   "No completed tasks yet": "Выполненных задач пока нет",
   "No matching tasks": "Подходящих задач не найдено",
   "No open tasks yet. Type to add one to today.": "Открытых задач нет. Введите текст, чтобы добавить задачу на сегодня.",
@@ -4730,5 +4729,12 @@
   "Tasks": "Задачи",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "Поработай над задачей «{task}» из заметки «{title}» ({uri}). Изучи заметку и помоги продвинуть задачу.",
   "{count} open": "Открыто: {count}",
-  "launcher.keywords.todo": "задача,задачи,дела,список дел"
+  "launcher.keywords.todo": "задача,задачи,дела,список дел",
+  "Could not load tasks from {count} notes.": "Не удалось загрузить задачи из {count} заметок.",
+  "Could not load tasks.": "Не удалось загрузить задачи.",
+  "Daily note changed concurrently — please try again.": "Ежедневная заметка была изменена одновременно — повторите попытку.",
+  "Note status changed externally — list refreshed.": "Статус заметки изменился извне — список обновлён.",
+  "Task text cannot be empty.": "Текст задачи не может быть пустым.",
+  "Task text is too long (max {max} characters)": "Текст задачи слишком длинный (макс. {max} символов)",
+  "Unable to add task to today's note.": "Не удалось добавить задачу в сегодняшнюю заметку."
 }

@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "Marquer la tâche comme à faire",
   "Marked note as done": "Note marquée comme terminée",
   "Marked task as done": "Tâche marquée comme terminée",
-  "Multiple identical task lines changed — open the note to update it.": "Plusieurs lignes de tâche identiques ont changé — ouvrez la note pour la mettre à jour.",
   "No completed tasks yet": "Aucune tâche terminée pour le moment",
   "No matching tasks": "Aucune tâche correspondante",
   "No open tasks yet. Type to add one to today.": "Aucune tâche en cours. Saisissez un texte pour en ajouter une aujourd’hui.",
@@ -4730,5 +4729,12 @@
   "Tasks": "Tâches",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "Travaillez sur la tâche « {task} » de la note « {title} » ({uri}). Consultez la note et aidez à la faire avancer.",
   "{count} open": "{count} en cours",
-  "launcher.keywords.todo": "tâche,tâches,à faire"
+  "launcher.keywords.todo": "tâche,tâches,à faire",
+  "Could not load tasks from {count} notes.": "Impossible de charger les tâches de {count} notes.",
+  "Could not load tasks.": "Impossible de charger les tâches.",
+  "Daily note changed concurrently — please try again.": "La note du jour a été modifiée en parallèle — veuillez réessayer.",
+  "Note status changed externally — list refreshed.": "Le statut de la note a changé à l’extérieur — liste actualisée.",
+  "Task text cannot be empty.": "Le texte de la tâche ne peut pas être vide.",
+  "Task text is too long (max {max} characters)": "Le texte de la tâche est trop long ({max} caractères max.)",
+  "Unable to add task to today's note.": "Impossible d’ajouter la tâche à la note du jour."
 }

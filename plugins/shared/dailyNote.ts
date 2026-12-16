@@ -20,6 +20,21 @@
 const DAILY_NOTE_FOLDER = 'daily';
 const ISO_LOCAL_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+export type DailyNoteErrorCode =
+  | 'empty_task_text'
+  | 'daily_note_conflict'
+  | 'daily_note_append_failed';
+
+export class DailyNoteError extends Error {
+  readonly code: DailyNoteErrorCode;
+
+  constructor(code: DailyNoteErrorCode, message = code) {
+    super(message);
+    this.name = 'DailyNoteError';
+    this.code = code;
+  }
+}
+
 export interface DailyNoteDocument {
   readonly id: string;
   readonly title: string;
@@ -48,7 +63,6 @@ export interface DailyNoteClient {
   }): Promise<DailyNoteEditResult>;
 }
 
-/** Format a local calendar date as `YYYY-MM-DD` using the user's local timezone. */
 export function formatLocalDate(date: Date = new Date(), timeZone?: string): string {
   if (timeZone) {
     try {
@@ -65,7 +79,7 @@ export function formatLocalDate(date: Date = new Date(), timeZone?: string): str
         return `${y.padStart(4, '0')}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
       }
     } catch {
-      // Fall back to system local calendar fields.
+      // Invalid or unsupported timeZone on QuickJS Intl falls back to local clock fields.
     }
   }
   const year = String(date.getFullYear()).padStart(4, '0');
@@ -85,12 +99,10 @@ function resolveDateString(dateOrStr: Date | string = new Date()): string {
   return formatLocalDate(dateOrStr);
 }
 
-/** Return the canonical daily note ID (`daily/YYYY-MM-DD`) for a local date. */
 export function dailyNoteIdForDate(dateOrStr: Date | string = new Date()): string {
   return `${DAILY_NOTE_FOLDER}/${resolveDateString(dateOrStr)}`;
 }
 
-/** Minimal initial Markdown content for a new daily note matching Notes style. */
 export function dailyNoteTemplate(dateOrStr: Date | string = new Date()): string {
   return `# ${resolveDateString(dateOrStr)}\n\n`;
 }
@@ -114,10 +126,6 @@ export function isNoteAlreadyExistsError(reason: unknown): boolean {
   return false;
 }
 
-/**
- * Idempotently open or create today's daily note (`daily/YYYY-MM-DD`).
- * Gracefully recovers from concurrent creation races returning `notes_already_exists`.
- */
 export async function ensureDailyNote(
   client: Pick<DailyNoteClient, 'read' | 'create'>,
   dateOrStr: Date | string = new Date(),
@@ -148,15 +156,10 @@ export async function ensureDailyNote(
   }
 }
 
-/** Collapse line breaks and trim user input so appended checkboxes stay single-line. */
 export function normalizeTaskText(raw: string): string {
   return raw.replace(/\r\n|\r|\n/g, ' ').trim();
 }
 
-/**
- * Append a Markdown checkbox task (`- [ ] <text>`) to the end of a note while
- * preserving the document's existing line ending style (CRLF vs LF).
- */
 export function appendTaskToMarkdown(markdown: string, rawTaskText: string): string {
   const clean = normalizeTaskText(rawTaskText);
   if (!clean) return markdown;
@@ -173,10 +176,6 @@ export function appendTaskToMarkdown(markdown: string, rawTaskText: string): str
   return `${markdown}${eol}${taskLine}${eol}`;
 }
 
-/**
- * Append a new open checkbox task to today's daily note, creating the daily note first
- * if needed, and retrying once on optimistic-lock `conflict` or transient `not_found`.
- */
 export async function appendDailyTask(
   client: DailyNoteClient,
   rawTaskText: string,
@@ -184,7 +183,7 @@ export async function appendDailyTask(
 ): Promise<DailyNoteDocument> {
   const clean = normalizeTaskText(rawTaskText);
   if (!clean) {
-    throw new Error('Task text cannot be empty.');
+    throw new DailyNoteError('empty_task_text');
   }
 
   let { note } = await ensureDailyNote(client, dateOrStr);
@@ -208,10 +207,10 @@ export async function appendDailyTask(
     if (retry.kind === 'updated') {
       return retry.note;
     }
-    throw new Error('Daily note changed concurrently while adding task.');
+    throw new DailyNoteError('daily_note_conflict');
   }
 
-  // Handle the rare race where the daily note was deleted between read and edit.
+  // Daily note may have been deleted between read and edit.
   ({ note } = await ensureDailyNote(client, dateOrStr));
   editResult = await client.edit({
     id: note.id,
@@ -221,5 +220,5 @@ export async function appendDailyTask(
   if (editResult.kind === 'updated') {
     return editResult.note;
   }
-  throw new Error('Unable to append task to daily note.');
+  throw new DailyNoteError('daily_note_append_failed');
 }

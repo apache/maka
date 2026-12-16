@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "タスクを未完了に戻す",
   "Marked note as done": "ノートを完了にしました",
   "Marked task as done": "タスクを完了にしました",
-  "Multiple identical task lines changed — open the note to update it.": "同じ内容のタスク行が複数変更されました。ノートを開いて更新してください。",
   "No completed tasks yet": "完了したタスクはまだありません",
   "No matching tasks": "一致するタスクがありません",
   "No open tasks yet. Type to add one to today.": "未完了のタスクはありません。入力して今日に追加できます。",
@@ -4730,5 +4729,12 @@
   "Tasks": "タスク",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "ノート「{title}」（{uri}）のタスク「{task}」を進めてください。ノートを確認して次の対応をお願いします。",
   "{count} open": "未完了 {count} 件",
-  "launcher.keywords.todo": "タスク,やること,todo"
+  "launcher.keywords.todo": "タスク,やること,todo",
+  "Could not load tasks from {count} notes.": "{count} 件のノートからタスクを読み込めませんでした。",
+  "Could not load tasks.": "タスクを読み込めませんでした。",
+  "Daily note changed concurrently — please try again.": "今日のノートが同時に変更されました。もう一度お試しください。",
+  "Note status changed externally — list refreshed.": "ノートのステータスが外部で変更されたため一覧を更新しました。",
+  "Task text cannot be empty.": "タスクの内容を入力してください。",
+  "Task text is too long (max {max} characters)": "タスクが長すぎます（最大 {max} 文字）",
+  "Unable to add task to today's note.": "今日のノートにタスクを追加できませんでした。"
 }

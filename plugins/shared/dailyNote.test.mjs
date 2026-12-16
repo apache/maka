@@ -23,6 +23,7 @@ import assert from 'node:assert/strict';
 import {
   appendDailyTask,
   appendTaskToMarkdown,
+  DailyNoteError,
   dailyNoteIdForDate,
   dailyNoteTemplate,
   ensureDailyNote,
@@ -173,5 +174,8 @@ test('appendDailyTask creates daily note if missing and retries once on optimist
   assert.equal(editCalls, 2);
   assert.equal(updated.revision, 'rev-3');
   assert.equal(updated.content, '# 2026-12-15\n\n- [ ] Concurrent item\n- [ ] Ship PR 1\n');
-  await assert.rejects(() => appendDailyTask(client, '   ', '2026-12-15'), /cannot be empty/);
+  await assert.rejects(
+    () => appendDailyTask(client, '   ', '2026-12-15'),
+    (err) => err instanceof DailyNoteError && err.code === 'empty_task_text',
+  );
 });

@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "Segna attività come da fare",
   "Marked note as done": "Nota segnata come completata",
   "Marked task as done": "Attività segnata come completata",
-  "Multiple identical task lines changed — open the note to update it.": "Sono cambiate più righe di attività identiche — apri la nota per aggiornarla.",
   "No completed tasks yet": "Nessuna attività completata",
   "No matching tasks": "Nessuna attività corrispondente",
   "No open tasks yet. Type to add one to today.": "Nessuna attività aperta. Scrivi per aggiungerne una a oggi.",
@@ -4730,5 +4729,12 @@
   "Tasks": "Attività",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "Lavora sull’attività \"{task}\" dalla nota \"{title}\" ({uri}). Controlla la nota e aiutami a portarla avanti.",
   "{count} open": "{count} aperte",
-  "launcher.keywords.todo": "attività,da fare,compiti"
+  "launcher.keywords.todo": "attività,da fare,compiti",
+  "Could not load tasks from {count} notes.": "Impossibile caricare le attività da {count} note.",
+  "Could not load tasks.": "Impossibile caricare le attività.",
+  "Daily note changed concurrently — please try again.": "La nota giornaliera è stata modificata contemporaneamente — riprova.",
+  "Note status changed externally — list refreshed.": "Lo stato della nota è cambiato esternamente — elenco aggiornato.",
+  "Task text cannot be empty.": "Il testo dell’attività non può essere vuoto.",
+  "Task text is too long (max {max} characters)": "Testo dell’attività troppo lungo (max {max} caratteri)",
+  "Unable to add task to today's note.": "Impossibile aggiungere l’attività alla nota di oggi."
 }

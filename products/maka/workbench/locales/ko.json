@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "할 일을 미완료로 표시",
   "Marked note as done": "노트를 완료로 표시했습니다",
   "Marked task as done": "할 일을 완료로 표시했습니다",
-  "Multiple identical task lines changed — open the note to update it.": "동일한 할 일 줄이 여러 개 변경되었습니다. 노트를 열어 직접 수정하세요.",
   "No completed tasks yet": "완료된 할 일이 없습니다",
   "No matching tasks": "일치하는 할 일이 없습니다",
   "No open tasks yet. Type to add one to today.": "남은 할 일이 없습니다. 입력하여 오늘에 추가하세요.",
@@ -4730,5 +4729,12 @@
   "Tasks": "할 일",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "노트 \"{title}\"({uri})의 할 일 \"{task}\"을(를) 진행해 주세요. 노트를 확인하고 다음 단계를 도와주세요.",
   "{count} open": "미완료 {count}개",
-  "launcher.keywords.todo": "할일,할 일,작업,투두"
+  "launcher.keywords.todo": "할일,할 일,작업,투두",
+  "Could not load tasks from {count} notes.": "{count}개 노트의 할 일을 불러오지 못했습니다.",
+  "Could not load tasks.": "할 일을 불러오지 못했습니다.",
+  "Daily note changed concurrently — please try again.": "오늘 노트가 동시에 변경되었습니다. 다시 시도해 주세요.",
+  "Note status changed externally — list refreshed.": "노트 상태가 외부에서 변경되어 목록을 새로고침했습니다.",
+  "Task text cannot be empty.": "할 일 내용을 입력해 주세요.",
+  "Task text is too long (max {max} characters)": "할 일이 너무 깁니다(최대 {max}자)",
+  "Unable to add task to today's note.": "오늘 노트에 할 일을 추가할 수 없습니다."
 }

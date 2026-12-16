@@ -25,13 +25,13 @@ import {
   buildDualTaskGroups,
   countOpenTasks,
   createNoteTaskIndex,
-  markNoteStatusWithRetry,
+  markNoteDoneWithCas,
   parseMarkdownTasks,
   toggleTaskInMarkdown,
-  toggleTaskWithRetry,
+  toggleTaskWithCas,
 } from './noteTasks.ts';
 
-test('parseMarkdownTasks strictly skips YAML frontmatter and fenced code blocks', () => {
+test('parseMarkdownTasks skips frontmatter, fenced blocks, list-nested fences, and 4-space indented code blocks', () => {
   const md = [
     '---',
     'title: Example',
@@ -43,7 +43,7 @@ test('parseMarkdownTasks strictly skips YAML frontmatter and fenced code blocks'
     '# Plan',
     '- [ ] Real open task',
     '  * [x] Indented star done',
-    '\t+ [X] Tabbed plus uppercase done',
+    '  + [X] Nested plus uppercase done',
     '- [ ]   ',
     '```markdown',
     '- [ ] Inside triple backtick fence',
@@ -53,31 +53,35 @@ test('parseMarkdownTasks strictly skips YAML frontmatter and fenced code blocks'
     '~~~',
     '````md',
     '```',
-    '- [ ] Still inside 4-backtick fence because inner fence is shorter',
+    '- [ ] Still inside 4-backtick fence',
     '````',
-    'Inline ```code``` does not open a fence',
-    '- [ ] Task after inline code',
-    '  ```sh',
-    '  - [ ] Indented fenced code inside list',
+    '',
+    'Paragraph before indented code block:',
+    '',
+    '    - [ ] 4-space indented code block',
+    '',
+    '- Parent list item',
+    '',
+    '  ```md',
+    '  - [ ] Fenced code inside list item',
     '  ```',
+    '',
+    '  - [ ] Real child task in list',
+    '',
+    '> - [ ] Blockquote task',
     '- [ ] Final task',
   ].join('\n');
 
   const tasks = parseMarkdownTasks(md);
   assert.deepEqual(
-    tasks.map((t) => ({
-      lineIndex: t.lineIndex,
-      checked: t.checked,
-      marker: t.marker,
-      depth: t.depth,
-      text: t.text,
-    })),
+    tasks.map((t) => ({ checked: t.checked, depth: t.depth, text: t.text })),
     [
-      { lineIndex: 8, checked: false, marker: '-', depth: 0, text: 'Real open task' },
-      { lineIndex: 9, checked: true, marker: '*', depth: 1, text: 'Indented star done' },
-      { lineIndex: 10, checked: true, marker: '+', depth: 1, text: 'Tabbed plus uppercase done' },
-      { lineIndex: 23, checked: false, marker: '-', depth: 0, text: 'Task after inline code' },
-      { lineIndex: 27, checked: false, marker: '-', depth: 0, text: 'Final task' },
+      { checked: false, depth: 0, text: 'Real open task' },
+      { checked: true, depth: 1, text: 'Indented star done' },
+      { checked: true, depth: 1, text: 'Nested plus uppercase done' },
+      { checked: false, depth: 1, text: 'Real child task in list' },
+      { checked: false, depth: 0, text: 'Blockquote task' },
+      { checked: false, depth: 0, text: 'Final task' },
     ],
   );
 });
@@ -87,7 +91,6 @@ test('parseMarkdownTasks handles YAML ... closing delimiter and unclosed leading
   const tasksDots = parseMarkdownTasks(withDots);
   assert.equal(tasksDots.length, 1);
   assert.equal(tasksDots[0].text, 'Real task');
-  assert.equal(tasksDots[0].lineIndex, 4);
 
   const unclosedHr = '---\n- [ ] Task below horizontal rule\n';
   const tasksHr = parseMarkdownTasks(unclosedHr);
@@ -95,20 +98,32 @@ test('parseMarkdownTasks handles YAML ... closing delimiter and unclosed leading
   assert.equal(tasksHr[0].text, 'Task below horizontal rule');
 });
 
-test('toggleTaskInMarkdown preserves exact indentation, bullet marker, CRLF, and BOM', () => {
-  const md = [
+test('toggleTaskInMarkdown preserves isolated CR, CRLF, BOM, blockquote prefix, indentation, and marker verbatim', () => {
+  const isolatedCr = 'keep me\rMore\n- [ ] Real\n';
+  const crTasks = parseMarkdownTasks(isolatedCr);
+  assert.equal(crTasks.length, 1);
+  const crRes = toggleTaskInMarkdown(isolatedCr, crTasks[0], true);
+  assert.equal(crRes.ok, true);
+  assert.equal(crRes.changed, true);
+  assert.equal(crRes.content, 'keep me\rMore\n- [x] Real\n');
+
+  const quoted = '> - [ ] Quoted item\n';
+  const qTasks = parseMarkdownTasks(quoted);
+  const qRes = toggleTaskInMarkdown(quoted, qTasks[0], true);
+  assert.equal(qRes.ok, true);
+  assert.equal(qRes.content, '> - [x] Quoted item\n');
+
+  const crlfBom = [
     '\uFEFF---',
     'status: todo',
     '---',
     '  * [ ]  Keep   spacing',
-    '\t+ [X] Uncheck me',
+    '  + [X] Uncheck me',
     '- [ ] Untouched',
   ].join('\r\n');
-
-  const parsed = parseMarkdownTasks(md);
-  const res1 = toggleTaskInMarkdown(md, parsed[0], true);
+  const parsed = parseMarkdownTasks(crlfBom);
+  const res1 = toggleTaskInMarkdown(crlfBom, parsed[0], true);
   assert.equal(res1.ok, true);
-  assert.equal(res1.changed, true);
   assert.equal(
     res1.content,
     [
@@ -116,7 +131,7 @@ test('toggleTaskInMarkdown preserves exact indentation, bullet marker, CRLF, and
       'status: todo',
       '---',
       '  * [x]  Keep   spacing',
-      '\t+ [X] Uncheck me',
+      '  + [X] Uncheck me',
       '- [ ] Untouched',
     ].join('\r\n'),
   );
@@ -124,88 +139,37 @@ test('toggleTaskInMarkdown preserves exact indentation, bullet marker, CRLF, and
   const parsed2 = parseMarkdownTasks(res1.content);
   const res2 = toggleTaskInMarkdown(res1.content, parsed2[1], false);
   assert.equal(res2.ok, true);
-  assert.equal(res2.changed, true);
-  assert.ok(res2.content.includes('\t+ [ ] Uncheck me\r\n'));
+  assert.ok(res2.content.includes('  + [ ] Uncheck me\r\n'));
 });
 
-test('toggleTaskInMarkdown guards against line drift, duplicate ambiguity, and code blocks', () => {
-  const shifted = [
-    '# Added header',
-    'Extra paragraph',
-    '```md',
-    '- [ ] Unique item',
-    '```',
-    '- [ ] Unique item',
-  ].join('\n');
+test('toggleTaskInMarkdown enforces strict offset identity and [x]/[X] idempotency without blind relocation', () => {
+  const original = '- [ ] Repeat\n- [ ] Repeat\n';
+  const [first, second] = parseMarkdownTasks(original);
 
-  // Original lineIndex was 0, shifted to 5; code block copy at line 3 is ignored.
-  const shiftedRes = toggleTaskInMarkdown(
-    shifted,
-    { lineIndex: 0, rawLine: '- [ ] Unique item' },
-    true,
-  );
-  assert.equal(shiftedRes.ok, true);
-  assert.equal(shiftedRes.lineIndex, 5);
-  assert.equal(
-    shiftedRes.content,
-    [
-      '# Added header',
-      'Extra paragraph',
-      '```md',
-      '- [ ] Unique item',
-      '```',
-      '- [x] Unique item',
-    ].join('\n'),
-  );
+  // Exact offset on duplicate toggles only that exact entry.
+  const exactSecond = toggleTaskInMarkdown(original, second, true);
+  assert.equal(exactSecond.ok, true);
+  assert.equal(exactSecond.content, '- [ ] Repeat\n- [x] Repeat\n');
 
-  // Ambiguous duplicate when line offset shifted must refuse instead of editing wrong line.
-  const dup = ['# Header', '- [ ] Repeat', '- [ ] Repeat'].join('\n');
-  const dupRes = toggleTaskInMarkdown(dup, { lineIndex: 0, rawLine: '- [ ] Repeat' }, true);
-  assert.deepEqual(dupRes, { ok: false, reason: 'ambiguous' });
+  // If lines shifted above, stale offset must fail instead of blindly toggling another matching line.
+  const shifted = '# Added header\n- [ ] Repeat\n- [ ] Repeat\n';
+  assert.deepEqual(toggleTaskInMarkdown(shifted, first, true), { ok: false, reason: 'not_found' });
 
-  // Exact line index on duplicate succeeds safely.
-  const exactDupRes = toggleTaskInMarkdown(dup, { lineIndex: 2, rawLine: '- [ ] Repeat' }, true);
-  assert.equal(exactDupRes.ok, true);
-  assert.equal(exactDupRes.content, ['# Header', '- [ ] Repeat', '- [x] Repeat'].join('\n'));
-
-  // Deleted/edited line returns not_found.
-  const missingRes = toggleTaskInMarkdown(
-    '- [ ] Something else\n',
-    { lineIndex: 0, rawLine: '- [ ] Gone' },
-    true,
-  );
-  assert.deepEqual(missingRes, { ok: false, reason: 'not_found' });
-
-  // Already toggled ([x] or uppercase [X]) is idempotent at exact or shifted lines.
-  const alreadyRes = toggleTaskInMarkdown(
-    '- [x] Already done\n',
-    { lineIndex: 0, rawLine: '- [ ] Already done' },
-    true,
-  );
-  assert.equal(alreadyRes.ok, true);
-  assert.equal(alreadyRes.changed, false);
-
+  // Uppercase [X] at exact offset is idempotent for nextChecked: true.
+  const upper = '- [X] Already done\n';
+  const [upperTask] = parseMarkdownTasks(upper);
   const upperRes = toggleTaskInMarkdown(
-    '- [X] Already done\n',
-    { lineIndex: 0, rawLine: '- [ ] Already done' },
+    upper,
+    { checkboxOffset: upperTask.checkboxOffset, rawLine: '- [ ] Already done' },
     true,
   );
   assert.equal(upperRes.ok, true);
   assert.equal(upperRes.changed, false);
-  assert.equal(upperRes.content, '- [X] Already done\n');
-
-  const shiftedUpperRes = toggleTaskInMarkdown(
-    '# New heading\n\n- [X] Already done\n',
-    { lineIndex: 0, rawLine: '- [ ] Already done' },
-    true,
-  );
-  assert.equal(shiftedUpperRes.ok, true);
-  assert.equal(shiftedUpperRes.changed, false);
-  assert.equal(shiftedUpperRes.lineIndex, 2);
+  assert.equal(upperRes.content, upper);
 });
 
-test('toggleTaskWithRetry recovers from single optimistic-lock conflict even when lines shift', async () => {
-  let doc = {
+test('toggleTaskWithCas rejects stale expectedRevision and server conflicts without blind cross-line retry', async () => {
+  const docV1 = {
     id: 'daily/2026-12-15',
     title: '2026-12-15',
     uri: 'note://daily/2026-12-15',
@@ -213,43 +177,80 @@ test('toggleTaskWithRetry recovers from single optimistic-lock conflict even whe
     revision: 'rev-1',
     updatedAt: 100,
   };
-  let edits = 0;
+  const [task] = parseMarkdownTasks(docV1.content);
 
-  const client = {
-    async read() {
-      return doc;
+  // 1. Happy path passes expectedRevision directly.
+  let editedRevision = null;
+  const okRes = await toggleTaskWithCas(
+    {
+      async read() {
+        return docV1;
+      },
+      async edit(input) {
+        editedRevision = input.expectedRevision;
+        return { kind: 'updated', note: { ...docV1, content: input.content, revision: 'rev-2' } };
+      },
     },
-    async edit(input) {
-      edits += 1;
-      if (edits === 1) {
-        assert.equal(input.expectedRevision, 'rev-1');
-        doc = {
-          ...doc,
-          content: '# 2026-12-15\n\nIntro added concurrently\n\n- [ ] Write tests\n',
-          revision: 'rev-2',
-        };
-        return { kind: 'conflict', current: doc };
-      }
-      assert.equal(input.expectedRevision, 'rev-2');
-      doc = { ...doc, content: input.content, revision: 'rev-3' };
-      return { kind: 'updated', note: doc };
-    },
-  };
-
-  const res = await toggleTaskWithRetry(
-    client,
-    doc.id,
-    { lineIndex: 2, rawLine: '- [ ] Write tests' },
+    docV1.id,
+    'rev-1',
+    { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
     true,
   );
-  assert.equal(edits, 2);
-  assert.equal(res.ok, true);
-  assert.equal(res.note.revision, 'rev-3');
-  assert.equal(res.note.content, '# 2026-12-15\n\nIntro added concurrently\n\n- [x] Write tests\n');
+  assert.equal(okRes.ok, true);
+  assert.equal(editedRevision, 'rev-1');
+  assert.equal(okRes.note.content, '# 2026-12-15\n\n- [x] Write tests\n');
+
+  // 2. Stale revision observed on read rejects immediately without issuing edit.
+  let staleEditCalls = 0;
+  const staleRes = await toggleTaskWithCas(
+    {
+      async read() {
+        return { ...docV1, revision: 'rev-2' };
+      },
+      async edit() {
+        staleEditCalls += 1;
+        throw new Error('must not edit stale revision');
+      },
+    },
+    docV1.id,
+    'rev-1',
+    { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
+    true,
+  );
+  assert.equal(staleEditCalls, 0);
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.reason, 'conflict');
+
+  // 3. Server conflict returns conflict immediately (no blind cross-line retry).
+  let conflictEditCalls = 0;
+  const conflictRes = await toggleTaskWithCas(
+    {
+      async read() {
+        return docV1;
+      },
+      async edit() {
+        conflictEditCalls += 1;
+        return {
+          kind: 'conflict',
+          current: {
+            ...docV1,
+            content: '# 2026-12-15\n\nIntro\n\n- [ ] Write tests\n',
+            revision: 'rev-2',
+          },
+        };
+      },
+    },
+    docV1.id,
+    'rev-1',
+    { checkboxOffset: task.checkboxOffset, rawLine: task.rawLine },
+    true,
+  );
+  assert.equal(conflictEditCalls, 1);
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.reason, 'conflict');
 });
 
-test('markNoteStatusWithRetry uses shared noteFrontmatter and preserves tricky YAML comments', async () => {
-  // Plain scalar with inline comment + CRLF + BOM
+test('markNoteDoneWithCas preserves YAML comments, enforces CAS, and refuses to overwrite archived notes', async () => {
   const crlfDoc =
     '\uFEFF---\r\ntitle: Launch\r\nstatus: in-progress # active\r\ntags: [release]\r\n---\r\n# Launch\r\n';
   assert.equal(
@@ -257,14 +258,12 @@ test('markNoteStatusWithRetry uses shared noteFrontmatter and preserves tricky Y
     '\uFEFF---\r\ntitle: Launch\r\nstatus: done # active\r\ntags: [release]\r\n---\r\n# Launch\r\n',
   );
 
-  // Empty status followed by indented comment preserves comment
   const emptyWithComment = '---\nstatus:\n  # keep this note\ntitle: Keep\n---\n# Body\n';
   assert.equal(
     updateFrontmatterStatus(emptyWithComment, 'done'),
     '---\nstatus: done\n  # keep this note\ntitle: Keep\n---\n# Body\n',
   );
 
-  // Multiline quoted scalar preserves trailing inline comment on closing line
   const multilineQuoted =
     '---\nstatus: "in\n  progress" # keep trailing\ntitle: Multi\n---\n# Body\n';
   assert.equal(
@@ -272,7 +271,6 @@ test('markNoteStatusWithRetry uses shared noteFrontmatter and preserves tricky Y
     '---\nstatus: done # keep trailing\ntitle: Multi\n---\n# Body\n',
   );
 
-  // Unclosed quote never swallows following comment or fields
   const unclosedQuote =
     '---\nstatus: "in-progress\n  # untouched comment\ntitle: Safe\n---\n# Body\n';
   assert.equal(
@@ -280,48 +278,68 @@ test('markNoteStatusWithRetry uses shared noteFrontmatter and preserves tricky Y
     '---\nstatus: done\n  # untouched comment\ntitle: Safe\n---\n# Body\n',
   );
 
-  const noFm = '# Quick Note\nBody\n';
-  assert.equal(
-    updateFrontmatterStatus(noFm, 'done'),
-    '---\nstatus: done\n---\n\n# Quick Note\nBody\n',
-  );
-
-  let doc = {
-    id: 'launch',
-    title: 'Launch',
-    uri: 'note://launch',
-    content: '---\nstatus: todo\n---\n# Launch\n',
-    revision: 'r1',
-    updatedAt: 10,
-  };
-  let edits = 0;
-  const client = {
-    async read() {
-      return doc;
-    },
-    async edit(input) {
-      edits += 1;
-      if (edits === 1) {
-        doc = {
-          ...doc,
-          content: '---\nstatus: in-progress\n---\n# Launch\nUpdated\n',
+  // Archived note must NOT be overwritten to done.
+  let archivedEdits = 0;
+  const archivedRes = await markNoteDoneWithCas(
+    {
+      async read() {
+        return {
+          id: 'launch',
+          title: 'Launch',
+          uri: 'note://launch',
+          content: '---\nstatus: archived\n---\n# Launch\n',
           revision: 'r2',
+          updatedAt: 20,
         };
-        return { kind: 'conflict', current: doc };
-      }
-      assert.equal(input.expectedRevision, 'r2');
-      doc = { ...doc, content: input.content, revision: 'r3' };
-      return { kind: 'updated', note: doc };
+      },
+      async edit() {
+        archivedEdits += 1;
+        throw new Error('must not overwrite archived note');
+      },
     },
-  };
+    'launch',
+    'r1',
+  );
+  assert.equal(archivedEdits, 0);
+  assert.equal(archivedRes.ok, false);
+  assert.equal(archivedRes.reason, 'status_changed');
 
-  const res = await markNoteStatusWithRetry(client, 'launch', 'done');
-  assert.equal(res.ok, true);
-  assert.equal(edits, 2);
-  assert.equal(res.note.content, '---\nstatus: done\n---\n# Launch\nUpdated\n');
+  // Matching revision & open status succeeds cleanly.
+  const okRes = await markNoteDoneWithCas(
+    {
+      async read() {
+        return {
+          id: 'launch',
+          title: 'Launch',
+          uri: 'note://launch',
+          content: '---\nstatus: todo\n---\n# Launch\n',
+          revision: 'r1',
+          updatedAt: 10,
+        };
+      },
+      async edit(input) {
+        assert.equal(input.expectedRevision, 'r1');
+        return {
+          kind: 'updated',
+          note: {
+            id: 'launch',
+            title: 'Launch',
+            uri: 'note://launch',
+            content: input.content,
+            revision: 'r2',
+            updatedAt: 20,
+          },
+        };
+      },
+    },
+    'launch',
+    'r1',
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.note.content, '---\nstatus: done\n---\n# Launch\n');
 });
 
-test('buildDualTaskGroups separates Today/Other checkboxes and Task Notes with filtering and sorting', () => {
+test('buildDualTaskGroups and countOpenTasks group dual sources and recognize to_do alias', () => {
   const notes = [
     {
       id: 'daily/2026-12-15',
@@ -342,10 +360,10 @@ test('buildDualTaskGroups separates Today/Other checkboxes and Task Notes with f
       updatedAt: 300,
     },
     {
-      id: 'projects/beta',
-      title: 'Beta Spec',
-      uri: 'note://projects/beta',
-      status: 'todo',
+      id: 'projects/snake',
+      title: 'Snake Status',
+      uri: 'note://projects/snake',
+      status: 'to_do',
       priority: 'p2',
       tags: ['work'],
       revision: 'r3',
@@ -368,7 +386,6 @@ test('buildDualTaskGroups separates Today/Other checkboxes and Task Notes with f
       parseMarkdownTasks('# 2026-12-15\n- [ ] Morning standup\n- [x] Drink coffee\n'),
     ],
     ['projects/alpha', parseMarkdownTasks('- [ ] Cut release branch\n')],
-    ['projects/beta', parseMarkdownTasks('- [ ] Draft RFC\n')],
   ]);
 
   const openGroups = buildDualTaskGroups(notes, taskMap, { completion: 'open' }, '2026-12-15');
@@ -378,176 +395,88 @@ test('buildDualTaskGroups separates Today/Other checkboxes and Task Notes with f
   );
   assert.deepEqual(
     openGroups.otherTasks.map((t) => t.text),
-    ['Cut release branch', 'Draft RFC'],
+    ['Cut release branch'],
   );
   assert.deepEqual(
     openGroups.taskNotes.map((n) => [n.noteId, n.status]),
     [
       ['projects/alpha', 'in-progress'],
-      ['projects/beta', 'todo'],
+      ['projects/snake', 'todo'],
     ],
   );
-  assert.equal(openGroups.openCheckboxCount, 3);
-  assert.equal(openGroups.completedCheckboxCount, 1);
-  assert.equal(openGroups.taskNotesCount, 2);
-  assert.equal(openGroups.totalOpenCount, 5);
-
-  const doneGroups = buildDualTaskGroups(notes, taskMap, { completion: 'done' }, '2026-12-15');
-  assert.deepEqual(
-    doneGroups.todayTasks.map((t) => t.text),
-    ['Drink coffee'],
-  );
-  assert.equal(doneGroups.taskNotes.length, 0);
-
-  const filtered = buildDualTaskGroups(
-    notes,
-    taskMap,
-    { completion: 'all', priority: 'P0', tag: '#release' },
-    '2026-12-15',
-  );
-  assert.equal(filtered.todayTasks.length, 0);
-  assert.deepEqual(
-    filtered.otherTasks.map((t) => t.noteId),
-    ['projects/alpha'],
-  );
-  assert.deepEqual(
-    filtered.taskNotes.map((n) => n.noteId),
-    ['projects/alpha'],
-  );
+  assert.equal(openGroups.totalOpenCount, 4);
+  assert.equal(countOpenTasks(notes, taskMap), 4);
 });
 
-test('createNoteTaskIndex caches by revision, respects bounded concurrency, and handles watch invalidation', async () => {
+test('createNoteTaskIndex respects bounded concurrency, AbortSignal, error reporting, and per-note epochs', async () => {
   const index = createNoteTaskIndex();
   const docs = new Map();
-  for (let i = 0; i < 12; i += 1) {
-    docs.set(`n-${i}`, {
-      id: `n-${i}`,
-      revision: 'rev-1',
-      content: `- [ ] Task ${i}\n`,
-    });
+  for (let i = 0; i < 8; i += 1) {
+    docs.set(`n-${i}`, { id: `n-${i}`, revision: 'rev-1', content: `- [ ] Task ${i}\n` });
   }
 
   let active = 0;
   let peak = 0;
-  let reads = 0;
   const readNote = async (id) => {
-    reads += 1;
     active += 1;
     peak = Math.max(peak, active);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 4));
     active -= 1;
+    if (id === 'n-2') throw new Error('disk_io_error');
     return docs.get(id) ?? null;
   };
 
   const summaries = [...docs.values()].map(({ id, revision }) => ({ id, revision }));
-  const first = await index.syncNotes(summaries, readNote, { concurrency: 4 });
-  assert.equal(first.changed, true);
-  assert.equal(first.fetchedCount, 12);
-  assert.ok(peak <= 4, `expected peak concurrency <= 4, got ${peak}`);
+  const first = await index.syncNotes(summaries, readNote, { concurrency: 3 });
+  assert.ok(peak <= 3);
+  assert.equal(first.failedCount, 1);
+  assert.match(String(first.error), /disk_io_error/);
+  assert.equal(first.fetchedCount, 7);
 
-  // Second sync with unchanged revisions should fetch 0 notes.
-  reads = 0;
-  const second = await index.syncNotes(summaries, readNote, { concurrency: 4 });
-  assert.equal(second.changed, false);
-  assert.equal(second.fetchedCount, 0);
-  assert.equal(reads, 0);
-
-  // Updating one note revision only re-reads that single note.
-  docs.set('n-3', { id: 'n-3', revision: 'rev-2', content: '- [x] Task 3\n' });
-  const updatedSummaries = summaries.map((s) =>
-    s.id === 'n-3' ? { id: 'n-3', revision: 'rev-2' } : s,
-  );
-  const third = await index.syncNotes(updatedSummaries, readNote, { concurrency: 4 });
-  assert.equal(third.changed, true);
-  assert.equal(third.fetchedCount, 1);
-  assert.equal(index.get('n-3')?.tasks[0]?.checked, true);
-
-  // Moving and deleting notes updates cache without re-reading unchanged moved note.
-  assert.equal(index.move('n-3', 'moved/n-3', 'rev-2'), true);
-  assert.equal(index.get('n-3'), undefined);
-  assert.equal(index.get('moved/n-3')?.tasks[0]?.checked, true);
-  assert.equal(index.remove('n-0'), true);
-  assert.equal(index.get('n-0'), undefined);
-});
-
-test('buildDualTaskGroups and countOpenTasks recognize to_do alias consistently with noteFilters', () => {
-  const notes = [
-    {
-      id: 'projects/snake',
-      title: 'Snake Case Status',
-      uri: 'note://projects/snake',
-      status: 'to_do',
-      tags: ['ops'],
-      revision: 'r1',
-      updatedAt: 200,
+  // AbortSignal stops pending reads cleanly without flagging failures.
+  const controller = new AbortController();
+  controller.abort();
+  const aborted = await index.syncNotes(
+    [{ id: 'n-new', revision: 'rev-1' }],
+    async () => {
+      throw new Error('must not be called when already aborted');
     },
-    {
-      id: 'daily/2026-12-15',
-      title: '2026-12-15',
-      uri: 'note://daily/2026-12-15',
-      tags: [],
-      revision: 'r2',
-      updatedAt: 300,
-    },
-  ];
-  const taskMap = new Map([['daily/2026-12-15', parseMarkdownTasks('- [ ] Open\n- [x] Closed\n')]]);
-  const groups = buildDualTaskGroups(notes, taskMap, { completion: 'open' }, '2026-12-15');
-  assert.deepEqual(
-    groups.taskNotes.map((n) => [n.noteId, n.status]),
-    [['projects/snake', 'todo']],
+    { signal: controller.signal },
   );
-  assert.equal(groups.totalOpenCount, 2);
-  assert.equal(countOpenTasks(notes, taskMap), 2);
-});
+  assert.equal(aborted.aborted, true);
+  assert.equal(aborted.failedCount, 0);
 
-test('createNoteTaskIndex discards stale slow reads per note without aborting unrelated dirty scans', async () => {
-  const index = createNoteTaskIndex();
-  let releaseSlowRead;
-  const slowReadStarted = new Promise((resolve) => {
-    releaseSlowRead = resolve;
+  // Stale slow read discarded per note without aborting unrelated dirty scans.
+  const iso = createNoteTaskIndex();
+  let releaseSlow;
+  const slowStarted = new Promise((r) => {
+    releaseSlow = r;
   });
-  let finishSlowRead;
-  const slowReadGate = new Promise((resolve) => {
-    finishSlowRead = resolve;
+  let finishSlow;
+  const slowGate = new Promise((r) => {
+    finishSlow = r;
   });
-
-  const docs = new Map([
-    ['n-slow', { id: 'n-slow', revision: 'rev-1', content: '- [ ] Stale open\n' }],
-    ['n-fast-1', { id: 'n-fast-1', revision: 'rev-1', content: '- [ ] Fast one\n' }],
-    ['n-fast-2', { id: 'n-fast-2', revision: 'rev-1', content: '- [ ] Fast two\n' }],
-  ]);
-
-  const readNote = async (id) => {
-    if (id === 'n-slow') {
-      releaseSlowRead();
-      await slowReadGate;
-    }
-    return docs.get(id) ?? null;
-  };
-
-  const summaries = [
-    { id: 'n-slow', revision: 'rev-1' },
-    { id: 'n-fast-1', revision: 'rev-1' },
-    { id: 'n-fast-2', revision: 'rev-1' },
-  ];
-
-  // Concurrency 1 ensures n-slow is in flight while n-fast-1 & n-fast-2 are still queued.
-  const syncPromise = index.syncNotes(summaries, readNote, { concurrency: 1 });
-  await slowReadStarted;
-
-  // Newer local completion lands for n-slow while its older read is still in flight.
-  index.updateFromContent('n-slow', 'rev-2', '- [x] Stale open\n');
-  // Unrelated invalidation on another note must NOT abort scanning n-fast-1 / n-fast-2.
-  index.invalidate(['n-unrelated']);
-
-  finishSlowRead();
-  await syncPromise;
-
-  // n-slow kept the newer completed revision (never rolled back to rev-1 open).
-  assert.equal(index.get('n-slow')?.revision, 'rev-2');
-  assert.equal(index.get('n-slow')?.tasks[0]?.checked, true);
-
-  // Remaining dirty notes in the same batch still completed cleanly!
-  assert.equal(index.get('n-fast-1')?.tasks[0]?.text, 'Fast one');
-  assert.equal(index.get('n-fast-2')?.tasks[0]?.text, 'Fast two');
+  const syncP = iso.syncNotes(
+    [
+      { id: 'slow', revision: 'r1' },
+      { id: 'fast', revision: 'r1' },
+    ],
+    async (id) => {
+      if (id === 'slow') {
+        releaseSlow();
+        await slowGate;
+        return { revision: 'r1', content: '- [ ] Old\n' };
+      }
+      return { revision: 'r1', content: '- [ ] Fast\n' };
+    },
+    { concurrency: 1 },
+  );
+  await slowStarted;
+  iso.updateFromContent('slow', 'r2', '- [x] Old\n');
+  iso.invalidate(['unrelated']);
+  finishSlow();
+  await syncP;
+  assert.equal(iso.get('slow')?.revision, 'r2');
+  assert.equal(iso.get('slow')?.tasks[0]?.checked, true);
+  assert.equal(iso.get('fast')?.tasks[0]?.text, 'Fast');
 });

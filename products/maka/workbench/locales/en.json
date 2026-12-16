@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "Mark task as incomplete",
   "Marked note as done": "Marked note as done",
   "Marked task as done": "Marked task as done",
-  "Multiple identical task lines changed — open the note to update it.": "Multiple identical task lines changed — open the note to update it.",
   "No completed tasks yet": "No completed tasks yet",
   "No matching tasks": "No matching tasks",
   "No open tasks yet. Type to add one to today.": "No open tasks yet. Type to add one to today.",
@@ -4730,5 +4729,12 @@
   "Tasks": "Tasks",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.",
   "{count} open": "{count} open",
-  "launcher.keywords.todo": "todo,todos,task,tasks"
+  "launcher.keywords.todo": "todo,todos,task,tasks",
+  "Could not load tasks from {count} notes.": "Could not load tasks from {count} notes.",
+  "Could not load tasks.": "Could not load tasks.",
+  "Daily note changed concurrently — please try again.": "Daily note changed concurrently — please try again.",
+  "Note status changed externally — list refreshed.": "Note status changed externally — list refreshed.",
+  "Task text cannot be empty.": "Task text cannot be empty.",
+  "Task text is too long (max {max} characters)": "Task text is too long (max {max} characters)",
+  "Unable to add task to today's note.": "Unable to add task to today's note."
 }

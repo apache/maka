@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "Aufgabe als offen markieren",
   "Marked note as done": "Notiz als erledigt markiert",
   "Marked task as done": "Aufgabe als erledigt markiert",
-  "Multiple identical task lines changed — open the note to update it.": "Mehrere identische Aufgabenzeilen wurden geändert — öffnen Sie die Notiz zum Aktualisieren.",
   "No completed tasks yet": "Noch keine erledigten Aufgaben",
   "No matching tasks": "Keine passenden Aufgaben",
   "No open tasks yet. Type to add one to today.": "Keine offenen Aufgaben. Tippen Sie, um heute eine hinzuzufügen.",
@@ -4730,5 +4729,12 @@
   "Tasks": "Aufgaben",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "Bearbeite die Aufgabe „{task}“ aus der Notiz „{title}“ ({uri}). Bitte lies die Notiz und bringe sie voran.",
   "{count} open": "{count} offen",
-  "launcher.keywords.todo": "aufgabe,aufgaben,erledigen"
+  "launcher.keywords.todo": "aufgabe,aufgaben,erledigen",
+  "Could not load tasks from {count} notes.": "Aufgaben aus {count} Notizen konnten nicht geladen werden.",
+  "Could not load tasks.": "Aufgaben konnten nicht geladen werden.",
+  "Daily note changed concurrently — please try again.": "Die Tagesnotiz wurde gleichzeitig geändert — bitte erneut versuchen.",
+  "Note status changed externally — list refreshed.": "Notizstatus wurde extern geändert — Liste aktualisiert.",
+  "Task text cannot be empty.": "Der Aufgabentext darf nicht leer sein.",
+  "Task text is too long (max {max} characters)": "Aufgabentext zu lang (max. {max} Zeichen)",
+  "Unable to add task to today's note.": "Aufgabe konnte der heutigen Notiz nicht hinzugefügt werden."
 }

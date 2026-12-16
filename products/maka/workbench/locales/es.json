@@ -4716,7 +4716,6 @@
   "Mark task as incomplete": "Marcar tarea como pendiente",
   "Marked note as done": "Nota marcada como completada",
   "Marked task as done": "Tarea marcada como hecha",
-  "Multiple identical task lines changed — open the note to update it.": "Cambiaron varias líneas de tarea idénticas; abre la nota para actualizarla.",
   "No completed tasks yet": "Aún no hay tareas completadas",
   "No matching tasks": "No hay tareas coincidentes",
   "No open tasks yet. Type to add one to today.": "No hay tareas pendientes. Escribe para añadir una a hoy.",
@@ -4730,5 +4729,12 @@
   "Tasks": "Tareas",
   "Work on task \"{task}\" from note \"{title}\" ({uri}). Please review the note and help move it forward.": "Trabaja en la tarea \"{task}\" de la nota \"{title}\" ({uri}). Revisa la nota y ayúdame a avanzarla.",
   "{count} open": "{count} pendientes",
-  "launcher.keywords.todo": "tarea,tareas,pendiente,pendientes"
+  "launcher.keywords.todo": "tarea,tareas,pendiente,pendientes",
+  "Could not load tasks from {count} notes.": "No se pudieron cargar las tareas de {count} notas.",
+  "Could not load tasks.": "No se pudieron cargar las tareas.",
+  "Daily note changed concurrently — please try again.": "La nota diaria cambió al mismo tiempo; inténtalo de nuevo.",
+  "Note status changed externally — list refreshed.": "El estado de la nota cambió externamente; lista actualizada.",
+  "Task text cannot be empty.": "El texto de la tarea no puede estar vacío.",
+  "Task text is too long (max {max} characters)": "El texto de la tarea es demasiado largo (máx. {max} caracteres)",
+  "Unable to add task to today's note.": "No se pudo añadir la tarea a la nota de hoy."
 }
