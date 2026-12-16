@@ -454,13 +454,15 @@ mod tests {
     fn materialized_local_file_path_omits_windows_verbatim_prefix() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut dir = None;
-        let (_file, path, utf8) =
+        let (file, path, utf8) =
             create_local_file(&mut dir, root.path(), 0, "report.pdf").expect("create_local_file");
         assert!(
             !utf8.starts_with(r"\\?\"),
             "materialized attachment path must not contain Windows verbatim prefix: {utf8}"
         );
         assert!(path.is_file());
+        assert!(std::path::Path::new(&utf8).is_file());
+        drop(file);
         if let Some(materialized) = dir.as_deref() {
             remove_materialized_dir(materialized).expect("cleanup");
         }

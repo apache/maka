@@ -1959,6 +1959,8 @@ mod private_path_protection_tests {
     fn normalizes_resolved_private_paths_for_sandbox_intersection() {
         let dir = tempfile::tempdir().expect("tempdir");
         let resolved = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let private_policy =
+            maka_sandbox::canonical_policy_path(dir.path()).expect("canonical private policy path");
         let protection =
             build_private_path_protection([resolved]).expect("normalize resolved private path");
 
@@ -1969,7 +1971,7 @@ mod private_path_protection_tests {
             filesystem: maka_sandbox::filesystem::Policy {
                 default: maka_sandbox::filesystem::Access::Read,
                 rules: vec![maka_sandbox::filesystem::Rule::subtree(
-                    workspace_policy,
+                    workspace_policy.clone(),
                     maka_sandbox::filesystem::Access::Write,
                 )],
                 deny_globs: vec![],
@@ -1982,6 +1984,7 @@ mod private_path_protection_tests {
         let maka_sandbox::Sandbox::Managed { filesystem, .. } = intersected else {
             panic!("expected managed sandbox");
         };
+        assert!(!filesystem.rules.is_empty());
         assert!(
             filesystem.rules.iter().all(|rule| {
                 !rule
@@ -1990,6 +1993,23 @@ mod private_path_protection_tests {
                     .is_some_and(|text| text.starts_with(r"\\?\"))
             }),
             "policy rules must not retain Windows verbatim prefixes"
+        );
+        let compiled = filesystem.compile().expect("compile intersected policy");
+        assert_eq!(
+            compiled.access(&private_policy),
+            maka_sandbox::filesystem::Access::Deny
+        );
+        assert_eq!(
+            compiled.access(&private_policy.join("secret.txt")),
+            maka_sandbox::filesystem::Access::Deny
+        );
+        assert_eq!(
+            compiled.access(&workspace_policy),
+            maka_sandbox::filesystem::Access::Write
+        );
+        assert_eq!(
+            compiled.access(&workspace_policy.join("work.txt")),
+            maka_sandbox::filesystem::Access::Write
         );
     }
 }
