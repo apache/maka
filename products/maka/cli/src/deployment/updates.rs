@@ -523,6 +523,7 @@ mod tests {
                         size: None,
                         notes: None,
                         highlights: None,
+                        highlights_localized: None,
                         release_url: None,
                     },
                     when_idle: true,
