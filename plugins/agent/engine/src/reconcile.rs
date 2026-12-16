@@ -939,6 +939,11 @@ fn fence_state(view: &RunView, now: UnixMillis, complete_at_budget: bool) -> (bo
     (finish, interrupted_fence, fenced)
 }
 
+pub(crate) fn interruption_fenced(view: &RunView, at: UnixMillis) -> bool {
+    let (_, interrupted, _) = fence_state(view, at, false);
+    interrupted
+}
+
 /// Additional plain tool acceptances eligible to batch behind `first` in the
 /// same `Action::Accept` publish. Restricted to the normal non-recovery,
 /// non-fenced path, and stops (`break`) at the first following unaccepted tool

@@ -85,6 +85,7 @@ impl Engine {
         &self,
         view: &RunView,
         activation: &str,
+        at: UnixMillis,
         history: Option<&dyn HistoricalCellPort>,
     ) -> Result<Option<LostReturns>, RunError> {
         let Some(task) = view.external.as_ref().filter(|task| {
@@ -142,6 +143,7 @@ impl Engine {
         if !view.can_interrupt_host_calls(&calls) {
             return Ok(None);
         }
+        let fenced = reconcile::interruption_fenced(view, at);
         let mut facts = Vec::new();
         let mut contents = Vec::new();
         for cell in view.cells.values() {
@@ -157,7 +159,7 @@ impl Engine {
                 }
                 CellStatus::Completed {
                     accepted: false, ..
-                } => return Ok(None),
+                } if !fenced || cell.has_unsettled_effects() => return Ok(None),
                 _ if cell.vm_uncertainty.is_some() => return Ok(None),
                 _ => {}
             }
@@ -188,7 +190,7 @@ impl Engine {
         let Some(LostReturns {
             mut facts,
             contents,
-        }) = self.lost_returns(view, activation, None).await?
+        }) = self.lost_returns(view, activation, at, None).await?
         else {
             return Ok(None);
         };
@@ -224,8 +226,9 @@ impl Engine {
             if view.terminal.is_none() {
                 return Ok(true);
             }
-            let Some(LostReturns { facts, contents }) =
-                self.lost_returns(view, activation, Some(history)).await?
+            let Some(LostReturns { facts, contents }) = self
+                .lost_returns(view, activation, at, Some(history))
+                .await?
             else {
                 return Ok(true);
             };

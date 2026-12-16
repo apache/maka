@@ -355,20 +355,7 @@ impl Engine {
                 continue;
             }
             let mut source_blocker = None;
-            if !probe_original
-                && (view.stopped
-                    || view.cancelled_by_risk
-                    || view
-                        .spec
-                        .budget
-                        .deadline
-                        .is_some_and(|deadline| at >= deadline)
-                    || view
-                        .spec
-                        .budget
-                        .tokens
-                        .is_some_and(|limit| view.tokens >= limit))
-            {
+            if !probe_original && reconcile::interruption_fenced(&view, at) {
                 // Without ports, only canonical evidence can be drained. A Cell
                 // needing physical observation remains explicitly unavailable.
                 let complete_at_budget = self.complete_at_budget(&view, at).await?;

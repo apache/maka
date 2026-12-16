@@ -4782,9 +4782,16 @@ enum ChildGap {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PairState {
+    Active,
+    Stopped,
+    FailedAfterStop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Startup {
     AdmittedChild(ChildGap),
-    MixedPair,
+    MixedPair(PairState),
     FailedBound(Option<ChildGap>),
     AdmittedOnly,
     Active,
@@ -4797,7 +4804,7 @@ impl Startup {
     fn child_gap(self) -> Option<ChildGap> {
         match self {
             Self::AdmittedChild(gap) => Some(gap),
-            Self::MixedPair => Some(ChildGap::Service),
+            Self::MixedPair(_) => Some(ChildGap::Service),
             Self::FailedBound(gap) => gap,
             _ => None,
         }
@@ -4806,7 +4813,24 @@ impl Startup {
     fn historical(self) -> bool {
         matches!(
             self,
-            Self::Failed | Self::FailedThenCleaned | Self::FailedBound(_)
+            Self::Failed
+                | Self::FailedThenCleaned
+                | Self::FailedBound(_)
+                | Self::MixedPair(PairState::FailedAfterStop)
+        )
+    }
+
+    fn stopped(self) -> bool {
+        matches!(
+            self,
+            Self::Stopped | Self::MixedPair(PairState::Stopped | PairState::FailedAfterStop)
+        )
+    }
+
+    fn cleanup_before_restart(self) -> bool {
+        matches!(
+            self,
+            Self::AdmittedOnly | Self::FailedThenCleaned | Self::MixedPair(PairState::Stopped)
         )
     }
 }
@@ -4863,6 +4887,25 @@ async fn append_bridge_fixture(
     let run: RunId = serde_json::from_value(run.clone()).unwrap();
     let view = state.frontier(run).await.unwrap();
     let at = UnixMillis(jiff::Timestamp::now().as_millisecond());
+    let task = view.external.as_ref().unwrap();
+    let stop = || {
+        Change::new(
+            Fact::StopRequested {
+                diagnostic: "stop during startup".into(),
+                requester: StopRequester::User,
+            },
+            at,
+        )
+    };
+    let cleanup = || {
+        Change::new(
+            Fact::ExternalTaskCleanupObserved {
+                task: task.task,
+                cleanup: OperationCleanup::Confirmed,
+            },
+            at,
+        )
+    };
     if !view.cells.is_empty() {
         let first = view.cells.values().next().unwrap();
         let cell = first.id;
@@ -4937,7 +4980,7 @@ async fn append_bridge_fixture(
                     .map(|event| Change::new(Fact::Cell { event }, at)),
             );
         }
-        if startup == Startup::MixedPair {
+        if matches!(startup, Startup::MixedPair(_)) {
             use maka_agent_facts::cells::{CellObservation, SessionPublication};
             let second = view.cells.values().nth(1).unwrap().id;
             let result = ContentBlob::json(&CellObservation::Completed {
@@ -4957,6 +5000,12 @@ async fn append_bridge_fixture(
             };
             changes.push(Change::new(Fact::Cell { event }, at));
             contents.extend([result, value]);
+            if startup.stopped() {
+                changes.push(stop());
+            }
+            if startup.cleanup_before_restart() {
+                changes.push(cleanup());
+            }
         }
         if startup.historical() {
             changes.extend(failed_bridge(cell, at));
@@ -5006,7 +5055,6 @@ async fn append_bridge_fixture(
         }
         return store.shutdown().await.map_err(|e| e.to_string());
     }
-    let task = view.external.as_ref().unwrap();
     let binding: TaskDescriptor<Value> = serde_json::from_slice(
         &state
             .content(run, task.binding.clone().unwrap())
@@ -5076,14 +5124,8 @@ async fn append_bridge_fixture(
             at,
         ));
     }
-    if startup == Startup::Stopped {
-        changes.push(Change::new(
-            Fact::StopRequested {
-                diagnostic: "stop during startup".into(),
-                requester: StopRequester::User,
-            },
-            at,
-        ));
+    if startup.stopped() {
+        changes.push(stop());
     }
     if matches!(startup, Startup::Failed | Startup::FailedThenCleaned) {
         changes.extend(failed_bridge(cell, at));
@@ -5099,21 +5141,8 @@ async fn append_bridge_fixture(
         .await
         .unwrap();
     drop(claim);
-    if matches!(startup, Startup::AdmittedOnly | Startup::FailedThenCleaned) {
-        state
-            .observe(
-                run,
-                vec![Change::new(
-                    Fact::ExternalTaskCleanupObserved {
-                        task: task.task,
-                        cleanup: OperationCleanup::Confirmed,
-                    },
-                    at,
-                )],
-                vec![],
-            )
-            .await
-            .unwrap();
+    if startup.cleanup_before_restart() {
+        state.observe(run, vec![cleanup()], vec![]).await.unwrap();
     }
     if matches!(startup, Startup::Failed | Startup::FailedThenCleaned) {
         assert!(state.frontier(run).await.unwrap().blocks_followup());
@@ -5168,7 +5197,7 @@ fn check_bound_cells(
                 .count(),
             1
         );
-        if startup == Startup::MixedPair && child.unwrap()["cell"] != cell {
+        if matches!(startup, Startup::MixedPair(_)) && child.unwrap()["cell"] != cell {
             let one = |kind| {
                 let mut matching = events(kind);
                 let event = matching.next().unwrap();
@@ -5177,6 +5206,19 @@ fn check_bound_cells(
                 event
             };
             let draft = one("completed");
+            if startup.stopped() {
+                for kind in [
+                    "result_accepted",
+                    "session_value_published",
+                    "loaded_tools_published",
+                ] {
+                    assert!(
+                        events(kind).next().is_none(),
+                        "unexpected {kind} after Stop"
+                    );
+                }
+                continue;
+            }
             let accepted = one("result_accepted");
             let value = one("session_value_published");
             let tools = one("loaded_tools_published");
@@ -5261,7 +5303,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
         sdk.close().await?;
         rig.clients.pop();
         rig.hosts[0].sigkill().await?;
-        if matches!(startup, Startup::AdmittedOnly | Startup::FailedThenCleaned) {
+        if startup.cleanup_before_restart() {
             rig.transcript(pid).await?;
         }
         if automatic {
@@ -5280,7 +5322,11 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
                 .iter()
                 .any(|f| f["kind"] == "external_task_cleanup_observed"
                     && f["cleanup"]["kind"] == "confirmed"),
-            automatic || startup == Startup::FailedThenCleaned
+            startup.cleanup_before_restart()
+        );
+        assert_eq!(
+            before.iter().any(|f| f["kind"] == "stop_requested"),
+            startup.stopped()
         );
         assert_eq!(
             before.iter().any(|f| f["kind"] == "run_terminated"),
@@ -5347,7 +5393,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
             &recovery,
             &session,
             &run,
-            if startup == Startup::Stopped {
+            if startup.stopped() && !historical {
                 "cancelled"
             } else {
                 "failed"
@@ -5416,7 +5462,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
             };
             assert!(text.contains(name), "{text}");
         }
-        if startup == Startup::MixedPair {
+        if matches!(startup, Startup::MixedPair(_)) {
             assert!(text.contains("cell_completed"), "{text}");
         }
         if automatic {
@@ -5500,7 +5546,8 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
         assert_eq!(
             facts.iter().any(|f| f["kind"] == "cell"
                 && (f["event"]["kind"] == "interrupted"
-                    || (startup == Startup::MixedPair && f["event"]["kind"] == "completed"))
+                    || (matches!(startup, Startup::MixedPair(_))
+                        && f["event"]["kind"] == "completed"))
                 && f["event"]["cell"] == facts[lost]["event"]["cell"]),
             !automatic
         );
@@ -5601,7 +5648,17 @@ async fn lost_bridge_repairs_failed_bound_cell() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_bridge_accepts_completed_peer_before_recovery_failure() {
-    lost_bridge_case("ACP-pair", Startup::MixedPair).await;
+    lost_bridge_case("ACP-pair", Startup::MixedPair(PairState::Active)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_settles_stopped_pair_without_publishing_draft() {
+    lost_bridge_case("ACP-pair", Startup::MixedPair(PairState::Stopped)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_stopped_pair_without_publishing_draft() {
+    lost_bridge_case("ACP-pair", Startup::MixedPair(PairState::FailedAfterStop)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
