@@ -20,8 +20,10 @@
 import { trimHostWhitespace } from '../../hostText';
 import {
   computed,
+  createAnimatedValue,
   effect,
   fontScale,
+  reduceMotion,
   Image,
   Scroll,
   signal,
@@ -54,7 +56,7 @@ import {
 } from '../../state/chat';
 import { openChatLink, showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
-import { spacing, type } from '../../theme/tokens';
+import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
@@ -551,7 +553,17 @@ export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['qu
   );
 }
 
-export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void }) {
+export function QuoteReturnButton(props: {
+  latest: 'absent' | 'arrow' | 'unread';
+  seeking: boolean;
+  onPress: () => void;
+}) {
+  const offset = createAnimatedValue(0);
+  effect(() => {
+    const x = props.latest === 'arrow' ? 16 : 0;
+    if (props.latest === 'absent' || reduceMotion()) offset.set(x);
+    else void offset.timing(x, { duration: motion.normal, easing: 'easeOut' });
+  });
   return (
     <Button
       accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
@@ -561,6 +573,7 @@ export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void
       }
       style={{
         ...glassSurfaceStyle(22, { interactive: true }),
+        transform: [{ translateX: offset }],
         width: 44,
         height: 44,
         alignItems: 'center',
