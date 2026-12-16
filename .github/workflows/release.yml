@@ -200,6 +200,7 @@ jobs:
         with:
           node-version: "26"
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
       - id: verify-updater-key
         name: Verify updater signing keypair matches built artifacts
@@ -223,41 +224,6 @@ jobs:
               throw new Error("MAKA_RELEASE_UPDATE_PUBLIC_KEY does not match MAKA_UPDATE_PUBLIC_KEY in the release environment");
             }
           '
-
-      - name: Upgrade npm for OIDC Trusted Publishing
-        if: inputs.publish_npm
-        run: npm install --global --no-audit --no-fund npm@latest
-
-      - name: Download release npm platform packages
-        if: inputs.publish_npm
-        uses: actions/download-artifact@v8
-        with:
-          pattern: release-npm-*
-          path: npm-dist
-          merge-multiple: true
-
-      - name: Pack @maka-agent/cli launcher and maka-agent alias
-        if: inputs.publish_npm
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          node scripts/rust/package-nightly.mjs pack-npm-launchers \
-            --channel release \
-            --version "$VERSION" \
-            --output npm-dist \
-            --tag latest
-
-      - id: publish-npm
-        name: Publish packages under the @latest tag via npm Trusted Publishing (OIDC)
-        if: inputs.publish_npm
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          node scripts/rust/package-nightly.mjs publish-npm \
-            --dir npm-dist \
-            --version "$VERSION" \
-            --tag latest \
-            --provenance
 
       - name: Download release platform artifacts
         if: inputs.publish_release
@@ -309,6 +275,9 @@ jobs:
           fi
           key_path="$signing/AuthKey_Maka.p8"
           printf '%s' "$APPLE_API_KEY_CONTENT" > "$key_path"
+          # Restore standard umask before extracting and repacking Maka.app so
+          # bundle directories and executables keep 0755/0644 permissions.
+          umask 022
           # Avoid HTTP/3 UDP 443 ticket delivery stalls on macOS runners.
           echo 'block return out quick proto udp from any to any port 443' | sudo pfctl -f - || true
           sudo pfctl -E || true
@@ -339,6 +308,41 @@ jobs:
             rm -rf "$signing"
             exit "$result"
           fi
+
+      - name: Install pinned npm for OIDC Trusted Publishing
+        if: inputs.publish_npm
+        run: npm install --global --no-audit --no-fund npm@12.2.1
+
+      - name: Download release npm platform packages
+        if: inputs.publish_npm
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-npm-*
+          path: npm-dist
+          merge-multiple: true
+
+      - name: Pack @maka-agent/cli launcher and maka-agent alias
+        if: inputs.publish_npm
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node scripts/rust/package-nightly.mjs pack-npm-launchers \
+            --channel release \
+            --version "$VERSION" \
+            --output npm-dist \
+            --tag latest
+
+      - id: publish-npm
+        name: Publish packages under the @latest tag via npm Trusted Publishing (OIDC)
+        if: inputs.publish_npm
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node scripts/rust/package-nightly.mjs publish-npm \
+            --dir npm-dist \
+            --version "$VERSION" \
+            --tag latest \
+            --provenance
 
       - name: Include installer script and ASF DISCLAIMER
         if: inputs.publish_release

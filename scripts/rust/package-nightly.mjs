@@ -451,6 +451,23 @@ async function createMacDmg(appBundlePath, dmgPath, volumeName = 'Maka Nightly')
   }
 }
 
+function signMacDmg(dmgPath, identity) {
+  execFileSync(
+    '/usr/bin/codesign',
+    [
+      '--force',
+      '--sign',
+      identity,
+      '--timestamp',
+      '--identifier',
+      'org.apache.maka.desktop.dmg',
+      dmgPath,
+    ],
+    { stdio: 'inherit' },
+  );
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', dmgPath], { stdio: 'inherit' });
+}
+
 function notarizeAndStapleMac(dmgPath, appBundlePath, env = process.env) {
   const key = env.APPLE_API_KEY;
   const keyId = env.APPLE_API_KEY_ID;
@@ -492,6 +509,7 @@ export async function signMacReleaseArtifacts({
   requireNotarization = false,
   signBundle = signDesktopBundle,
   createDmg = createMacDmg,
+  signDmg = signMacDmg,
   notarize = notarizeAndStapleMac,
   env = process.env,
   platform = process.platform,
@@ -545,6 +563,7 @@ export async function signMacReleaseArtifacts({
     const stagedDmg = join(stage, installerName);
     const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
     await createDmg(appPath, stagedDmg, volumeName);
+    await signDmg(stagedDmg, identity);
     const notarized = hasAllNotary ? notarize(stagedDmg, appPath, env) : false;
     if (requireNotarization && !notarized) {
       throw new Error('macOS notarization did not complete');
@@ -614,6 +633,10 @@ export async function packageNightly({
         const dmgPath = join(outDir, installerName);
         const volumeName = channel === 'release' ? 'Maka ' + version : 'Maka Nightly';
         await createMacDmg(appPath, dmgPath, volumeName);
+        const dmgIdentity = process.env.MAKA_CODESIGN_IDENTITY?.trim();
+        if (dmgIdentity && /Developer ID/u.test(dmgIdentity)) {
+          signMacDmg(dmgPath, dmgIdentity);
+        }
         notarizeAndStapleMac(dmgPath, appPath);
         produced.push(dmgPath);
       }

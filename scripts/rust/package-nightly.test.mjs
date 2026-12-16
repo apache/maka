@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -530,8 +530,12 @@ test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atom
   const outDir = join(dir, 'dist');
   await mkdir(join(srcStage, 'Maka.app/Contents/MacOS'), { recursive: true });
   await mkdir(outDir, { recursive: true });
-  await writeFile(join(srcStage, 'Maka.app/Contents/MacOS/maka'), 'unsigned');
+  const makaBin = join(srcStage, 'Maka.app/Contents/MacOS/maka');
+  await writeFile(makaBin, 'unsigned');
+  await chmod(makaBin, 0o755);
   const tarPath = join(outDir, 'Maka-0.4.0-macos-arm64.tar.gz');
+  const dmgPath = join(outDir, 'Maka-0.4.0-macos-arm64.dmg');
+  await writeFile(dmgPath, 'unsigned-dmg');
   execFileSync('/usr/bin/tar', ['-czf', tarPath, '-C', srcStage, 'Maka.app']);
 
   const calls = [];
@@ -548,17 +552,30 @@ test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atom
     },
     signBundle: async (appPath, opts) => {
       calls.push(['sign', opts.identity, opts.executables]);
-      await writeFile(join(appPath, 'Contents/MacOS/maka'), 'signed-and-stapled');
+      await writeFile(join(appPath, 'Contents/MacOS/maka'), 'signed-only');
+      await chmod(join(appPath, 'Contents/MacOS/maka'), 0o755);
     },
-    createDmg: async (_appPath, dmgPath, volumeName) => {
+    createDmg: async (_appPath, stagedDmgPath, volumeName) => {
       calls.push(['dmg', volumeName]);
-      await writeFile(dmgPath, 'signed-dmg-bytes');
+      await writeFile(stagedDmgPath, 'unsigned-rebuilt-dmg');
     },
-    notarize: (dmgPath, appPath) => {
+    signDmg: async (stagedDmgPath, identity) => {
+      calls.push(['signDmg', identity, stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg')]);
+      await writeFile(stagedDmgPath, 'signed-dmg-bytes');
+    },
+    notarize: (stagedDmgPath, appPath) => {
       calls.push([
         'notarize',
-        dmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg'),
+        stagedDmgPath.endsWith('Maka-0.4.0-macos-arm64.dmg'),
         appPath.endsWith('Maka.app'),
+      ]);
+      // Simulate stapler writing offline tickets to both DMG and Maka.app.
+      execFileSync('/bin/sh', [
+        '-c',
+        'printf "stapled-dmg" > "$1" && printf "stapled-ticket" > "$2/Contents/CodeResources.ticket"',
+        '--',
+        stagedDmgPath,
+        appPath,
       ]);
       return true;
     },
@@ -572,14 +589,22 @@ test('signMacReleaseArtifacts extracts, signs, rebuilds DMG, notarizes, and atom
       ['maka', 'maka-python-worker'],
     ],
     ['dmg', 'Maka 0.4.0'],
+    ['signDmg', 'Developer ID Application: Apache Software Foundation (TEST)', true],
     ['notarize', true, true],
   ]);
 
+  assert.equal(await readFile(result.installerPath, 'utf8'), 'stapled-dmg');
   const verifyDir = join(dir, 'verify');
   await mkdir(verifyDir, { recursive: true });
   execFileSync('/usr/bin/tar', ['-xzf', result.archivePath, '-C', verifyDir]);
-  const content = execFileSync('cat', [join(verifyDir, 'Maka.app/Contents/MacOS/maka')], {
-    encoding: 'utf8',
-  });
-  assert.equal(content, 'signed-and-stapled');
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/MacOS/maka'), 'utf8'),
+    'signed-only',
+  );
+  assert.equal(
+    await readFile(join(verifyDir, 'Maka.app/Contents/CodeResources.ticket'), 'utf8'),
+    'stapled-ticket',
+  );
+  assert.equal((await stat(join(verifyDir, 'Maka.app'))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(verifyDir, 'Maka.app/Contents/MacOS/maka'))).mode & 0o777, 0o755);
 });
