@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, platform, signal, Text, untracked, View, type JSX } from 'nsh';
-import { ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { ContextMenu, MenuItem } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
@@ -30,7 +30,7 @@ import { formatBotMessagePlainText } from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
-import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
+import { MessageTextView } from './LinkContextMenu';
 import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
 import { isValidMessageTimestamp } from './messageTimeCore';
@@ -246,7 +246,7 @@ export function BotReply(props: {
                                     })
                                   }
                                 >
-                                  <TextView
+                                  <MessageTextView
                                     ref={toc ? (node) => toc.onRef(node) : undefined}
                                     onHeadingsChange={
                                       toc ? (event) => toc.onHeadingsChange(event) : undefined
@@ -299,10 +299,8 @@ export function BotReply(props: {
                                     contentStyle={{ rowGap: 16 }}
                                     options={{ preserveLineBreaks: true }}
                                     labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
-                                    contextMenu={textViewLinkContextMenu({ selection })}
-                                    onContextMenuSelect={(event) =>
-                                      handleTextViewLinkContextMenuSelect(event, { selection })
-                                    }
+                                    sessionId={props.sessionId}
+                                    selection={selection}
                                     onScrollIntent={props.userScroll}
                                     onLinkPress={(event) => {
                                       const target = event.target;

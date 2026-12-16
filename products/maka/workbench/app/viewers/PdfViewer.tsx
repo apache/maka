@@ -35,6 +35,8 @@ import { Input } from 'nsh/base';
 import { InlineCallout } from '../Feedback';
 import type { FileView } from '../host';
 import { Icon } from '../Icon';
+import type { FileActions } from '../fileActions';
+import { fileActionItems, revealLabel, runFileAction } from '../FileActionMenu';
 import { tr } from '../locale';
 import { hasOpenModalSurface } from '../ModalDialog';
 import { formatCount } from '../numberFormat';
@@ -79,15 +81,13 @@ export type PdfViewerModelState =
   | { kind: 'loading' }
   | { kind: string };
 
-export type PdfViewerModel = {
+export type PdfViewerModel = FileActions & {
   target: { title: string };
   externalPath?: string;
   state?: () => PdfViewerModelState;
   stale(): boolean;
   revision(): number;
   refresh(): void;
-  reveal?: () => Promise<void>;
-  openInDefaultApp?: () => Promise<void>;
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
@@ -183,6 +183,25 @@ function ExternalPathLabel(props: { path?: string }) {
   );
 }
 
+function PdfFileActions(props: { model: PdfViewerModel }) {
+  return (
+    <Each of={fileActionItems(props.model)} key={(item) => item.id}>
+      {(item) => (
+        <Button
+          accessibilityLabel={item().label}
+          style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
+          hoverStyle={controlHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={controlFocusStyle()}
+          onPress={() => item().onSelect()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{item().label}</Text>
+        </Button>
+      )}
+    </Each>
+  );
+}
+
 function PdfSummaryCard(props: {
   model: PdfViewerModel;
   pdf: () => PdfFileView;
@@ -264,34 +283,7 @@ function PdfSummaryCard(props: {
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reload')}</Text>
               </Button>
             </If>
-            <If when={Boolean(props.model.openInDefaultApp)}>
-              <Button
-                accessibilityLabel={tr('Open in default app')}
-                style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
-                hoverStyle={controlHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={controlFocusStyle()}
-                onPress={() => void props.model.openInDefaultApp?.()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {tr('Open in default app')}
-                </Text>
-              </Button>
-            </If>
-            <If when={Boolean(props.model.reveal)}>
-              <Button
-                accessibilityLabel={tr('Reveal in file manager')}
-                style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
-                hoverStyle={controlHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={controlFocusStyle()}
-                onPress={() => void props.model.reveal?.()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.text }}>
-                  {tr('Reveal in file manager')}
-                </Text>
-              </Button>
-            </If>
+            <PdfFileActions model={props.model} />
           </View>
         </View>
       </View>
@@ -856,15 +848,15 @@ export function PdfViewer(props: {
               <If when={Boolean(model.reveal)}>
                 <ToolbarIconButton
                   icon="folder"
-                  label={tr('Reveal in file manager')}
-                  onPress={() => void model.reveal?.()}
+                  label={revealLabel()}
+                  onPress={() => void runFileAction('reveal', model.reveal!)}
                 />
               </If>
               <If when={Boolean(model.openInDefaultApp)}>
                 <ToolbarIconButton
                   icon="expand"
                   label={tr('Open in default app')}
-                  onPress={() => void model.openInDefaultApp?.()}
+                  onPress={() => void runFileAction('openInDefaultApp', model.openInDefaultApp!)}
                 />
               </If>
             </View>
@@ -1054,10 +1046,18 @@ export function PdfViewer(props: {
                 >
                   {errorCopy(activeError()!).text}
                 </Text>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    justifyContent: 'center',
+                  }}
+                >
                   <Button
                     accessibilityLabel={tr('Reload PDF')}
-                    style={[controlStyle(), { paddingHorizontal: 12, paddingVertical: 6 }]}
+                    style={[controlStyle(), { paddingHorizontal: 10, paddingVertical: 5 }]}
                     hoverStyle={controlHoverStyle()}
                     activeStyle={quietActiveStyle()}
                     focusStyle={controlFocusStyle()}
@@ -1065,20 +1065,7 @@ export function PdfViewer(props: {
                   >
                     <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reload')}</Text>
                   </Button>
-                  <If when={Boolean(model.openInDefaultApp)}>
-                    <Button
-                      accessibilityLabel={tr('Open in default app')}
-                      style={[controlStyle(), { paddingHorizontal: 12, paddingVertical: 6 }]}
-                      hoverStyle={controlHoverStyle()}
-                      activeStyle={quietActiveStyle()}
-                      focusStyle={controlFocusStyle()}
-                      onPress={() => void model.openInDefaultApp?.()}
-                    >
-                      <Text style={{ ...captionTextStyle, color: C.text }}>
-                        {tr('Open in default app')}
-                      </Text>
-                    </Button>
-                  </If>
+                  <PdfFileActions model={model} />
                 </View>
               </View>
             </If>

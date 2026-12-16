@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
+import { batch, cleanup, computed, effect, platform, signal, untracked } from 'nsh';
 import type { Host } from './host';
 import type {
   AgentFileEntry,
@@ -28,7 +28,8 @@ import type {
 type FileReadPath = ServiceMethods['agent']['readFile']['input']['path'];
 type DiskFileReadPath = ServiceMethods['agent']['resolveRevealTarget']['input']['path'];
 import { basenameLabel, parentPathOf } from './reviewState';
-import type { TreeItem } from 'nsh/base';
+import type { TreeEntry, TreeItem } from 'nsh/base';
+import { treeFileActions } from './fileActions';
 import { pathTree } from './fileTreePaths';
 import { watchDirectory } from './workspaceDirectory';
 import { createText, errorText } from './text';
@@ -239,6 +240,14 @@ export function createWorkspaceFiles(
     sessionId: options.sessionId,
     query,
     open,
+    actions(entry: TreeEntry) {
+      return treeFileActions(
+        host,
+        platform.idiom,
+        () => (options.active() ? options.sessionId() : null),
+        entry,
+      );
+    },
     note: (id: string) => (filtering() ? undefined : browse().notes.get(id)),
     items: () => (filtering() ? results().items : browse().items),
     expanded: () =>
