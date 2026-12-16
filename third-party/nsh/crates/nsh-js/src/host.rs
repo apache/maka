@@ -688,7 +688,18 @@ impl Host {
                 let raw = cx.as_raw().as_ptr();
                 // Nodes hold their handlers natively: check before allocating
                 // JS payload objects for unhandled events.
-                let Some(handler) = crate::dom::handler(raw, id, event) else {
+                let handler = crate::dom::handler(raw, id, event);
+                // An interrupted push can still send its opening end after
+                // removal. Only the closing end retires the callbacks.
+                if event == EventKind::TransitionEnd
+                    && let EventPayload::Map(fields) = payload
+                    && fields.iter().any(|(key, value)| {
+                        *key == "closing" && matches!(value, PayloadValue::Bool(true))
+                    })
+                {
+                    crate::dom::forget_transition(raw, id);
+                }
+                let Some(handler) = handler else {
                     return;
                 };
                 // SAFETY: an owned function value of this context.
@@ -4404,6 +4415,59 @@ const report = (v) => text(String(v));
             .count();
         assert_eq!(created, 1);
         assert!(host.fatal().is_none());
+    }
+
+    #[test]
+    fn a_popped_page_hears_its_interrupted_push_and_closing_transition_across_gc() {
+        use nsh_core::navigation::transition_payload;
+
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![nsh_base::registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"import { component, text } from "nsh:rt";
+            import { mount } from "nsh";
+            import { createNavStack, NavPage, NavStack } from "nsh/base";
+            const nav = createNavStack(["root", "detail"]);
+            globalThis.popDetail = () => nav.pop();
+            mount(() => component(NavStack, {
+                state: nav,
+                children: route => component(NavPage, {
+                    onTransitionStart: e => text(route + ":start:" + e.closing),
+                    onTransitionEnd: e => text(route + ":end:" + e.closing),
+                }),
+            }));"#,
+        )
+        .unwrap();
+        let detail = ops(&host)
+            .into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::Screen,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.dispatch_event(detail, EventKind::TransitionStart, &transition_payload(false));
+        host.eval_source("popDetail();").unwrap();
+        host.collect_garbage();
+        host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(false));
+        host.dispatch_event(detail, EventKind::TransitionStart, &transition_payload(true));
+        host.collect_garbage();
+        host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
+        assert_eq!(
+            reported(&host),
+            [
+                "detail:start:false",
+                "detail:end:false",
+                "detail:start:true",
+                "detail:end:true",
+            ]
+        );
     }
 
     #[test]

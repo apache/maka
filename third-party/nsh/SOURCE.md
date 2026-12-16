@@ -206,6 +206,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **Page transition events:** An iOS programmatic pop captures the outgoing
+  controller before UIKit changes the stack. The JS renderer keeps a removed
+  page's transition callbacks through its closing end, including when a
+  running opening transition ends after the route was removed.
 - **iOS tabs and glass:** `nsh/mobile` adds `TabView`, a `UITabBarController`
   hosting existing navigation stacks. On iOS 26 it follows scroll minimization
   and `UITabAccessory` placement traits; older systems host the accessory

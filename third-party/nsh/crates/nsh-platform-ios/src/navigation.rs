@@ -1142,6 +1142,8 @@ pub(crate) struct NavIvars {
     /// on screen; one off screen leaves it to its next showing, whose end
     /// then comes as late.
     settles_in: Cell<f64>,
+    /// The outgoing page of a programmatic pop, until UIKit calls willShow.
+    pop_from: RefCell<Option<Retained<UIViewController>>>,
 }
 
 /// The recognizers of `nav`'s swipe back: the screen edge's and, since
@@ -1595,6 +1597,7 @@ impl NavController {
             applying: Cell::new(false),
             compensating: Cell::new(false),
             settles_in: Cell::new(0.0),
+            pop_from: RefCell::new(None),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -2497,9 +2500,8 @@ impl StackDelegate {
     ///
     /// What `willShow` sees differs by how the screens change, so the
     /// page and the moment of the end are not read off one state:
-    /// - an animated `setViewControllers` that pops still lists the page
-    ///   that leaves, below which `controller` sits: the page on top
-    ///   closes when `controller` is below it, or when it is gone;
+    /// - a programmatic pop captures its outgoing page before UIKit mutates
+    ///   the stack. A native back action instead uses the last shown page;
     /// - a change without UIKit's animation (a fade, a shared-element
     ///   move, a shader) has no coordinator: its end comes once the
     ///   motion `reconcile` ran is over (`settles_in`);
@@ -2507,31 +2509,32 @@ impl StackDelegate {
     ///   that stays, with the coordinator cancelled: the completion of
     ///   the first call already tells the cancel.
     fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
-        let settles_in = nav
-            .downcast_ref::<NavController>()
-            .map_or(0.0, |n| n.ivars().settles_in.replace(0.0));
-        let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+        let native = nav.downcast_ref::<NavController>();
+        let settles_in = native.map_or(0.0, |n| n.ivars().settles_in.replace(0.0));
+        let pop_from = native.and_then(|n| n.ivars().pop_from.take());
         let coordinator = nav.transitionCoordinator();
-        if coordinator.as_ref().is_some_and(|c| c.isCancelled())
-            || previous
-                .as_ref()
-                .is_some_and(|p| std::ptr::eq::<UIViewController>(&**p, controller))
-        {
+        if coordinator.as_ref().is_some_and(|c| c.isCancelled()) {
             return;
         }
-        let shown = nav.viewControllers();
-        let index = |c: &UIViewController| {
-            shown
-                .iter()
-                .position(|s| std::ptr::eq::<UIViewController>(&*s, c))
-        };
-        let closing = previous.as_ref().is_some_and(|p| match index(p) {
-            None => true,
-            Some(top) => index(controller).is_some_and(|below| below < top),
-        });
-        let page: Retained<UIViewController> = match previous.filter(|_| closing) {
-            Some(leaving) => leaving,
-            None => controller.retain(),
+        let (page, closing) = if let Some(leaving) = pop_from {
+            (leaving, true)
+        } else {
+            let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+            if previous
+                .as_deref()
+                .is_some_and(|p| std::ptr::eq(p, controller))
+            {
+                return;
+            }
+            let shown = nav.viewControllers();
+            let index = |c: &UIViewController| shown.iter().position(|s| std::ptr::eq(&*s, c));
+            match previous.filter(|p| match index(p) {
+                None => true,
+                Some(top) => index(controller).is_some_and(|below| below < top),
+            }) {
+                Some(leaving) => (leaving, true),
+                None => (controller.retain(), false),
+            }
         };
         // A change made before the motion of the last one was over: that
         // one ends now, before this one starts.
@@ -2849,6 +2852,16 @@ impl StackHost {
             _ => 0.0,
         };
         self.nav.ivars().settles_in.set(settles_in);
+        // By willShow the old top may already be absent from viewControllers
+        // and no longer owned by its NSH slot. Keep it through that hand-off.
+        let pop_from = if top_changed && !pushing && !desired.is_empty() {
+            current.lastObject().filter(|page| {
+                page.viewIfLoaded().is_some_and(|view| view.window().is_some())
+            })
+        } else {
+            None
+        };
+        self.nav.ivars().pop_from.replace(pop_from);
         if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
             fade.setDuration(FADE_SECONDS);
