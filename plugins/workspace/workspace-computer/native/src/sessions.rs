@@ -64,21 +64,24 @@ pub(super) enum State {
         run: Arc<Live>,
         authority: Arc<preview::Authority>,
     },
-    Finished(PreviewSnapshot),
+    Finished {
+        snapshot: PreviewSnapshot,
+        floor: maka_sandbox::Sandbox,
+    },
     Stopped,
 }
 impl Epoch {
     pub fn phase(&self) -> StagePhase {
         match *self.state.lock().unwrap() {
             State::Live { .. } => StagePhase::Live,
-            State::Finished(_) => StagePhase::Finished,
+            State::Finished { .. } => StagePhase::Finished,
             State::Stopped => StagePhase::Stopped,
         }
     }
     pub fn snapshot(&self) -> PreviewSnapshot {
         match &*self.state.lock().unwrap() {
             State::Live { .. } => self.preview.snapshot(),
-            State::Finished(snapshot) => snapshot.clone(),
+            State::Finished { snapshot, .. } => snapshot.clone(),
             State::Stopped => PreviewSnapshot {
                 revision: 0,
                 active_target: None,
@@ -133,11 +136,14 @@ impl Epoch {
     }
     fn end(&self, finished: bool) {
         let mut state = self.state.lock().unwrap();
-        if let State::Live { run, .. } = &*state {
-            run.stop.cancel()
-        } else if finished {
-            return;
-        }
+        let floor = match &*state {
+            State::Live { run, authority } => {
+                run.stop.cancel();
+                Some(authority.floor.clone())
+            }
+            State::Finished { .. } if finished => return,
+            _ => None,
+        };
         let mut frames = self.frames.lock().unwrap();
         *state = if finished {
             let mut snapshot = self.preview.snapshot();
@@ -145,8 +151,10 @@ impl Epoch {
                 .targets
                 .retain(|t| frames.get(&t.id).is_some_and(|f| f.revision == t.revision));
             frames.retain(|id, _| snapshot.targets.iter().any(|t| t.id == *id));
-            snapshot.active_target = snapshot.targets.last().map(|t| t.id.clone());
-            State::Finished(snapshot)
+            State::Finished {
+                snapshot,
+                floor: floor.expect("live epoch carries authority floor"),
+            }
         } else {
             frames.clear();
             State::Stopped
@@ -172,23 +180,45 @@ impl Epoch {
         if config.permission_basis() != self.basis {
             return Ok(false);
         }
+        let (snapshot, finished_floor) = {
+            let state = self.state.lock().unwrap();
+            match &*state {
+                State::Live { .. } => (self.preview.snapshot(), None),
+                State::Finished { snapshot, floor } => (snapshot.clone(), Some(floor.clone())),
+                State::Stopped => (
+                    PreviewSnapshot {
+                        revision: 0,
+                        active_target: None,
+                        targets: vec![],
+                    },
+                    None,
+                ),
+            }
+        };
         use maka_computer_use::{BrowserAttachmentOrigin, preview::PreviewKind};
-        for t in self.snapshot().targets {
+        for t in snapshot.targets {
             match t.kind {
                 PreviewKind::App if !config.host_capabilities.desktop => return Ok(false),
                 PreviewKind::Tab(_) if !config.host_capabilities.browser => return Ok(false),
-                PreviewKind::Tab(BrowserAttachmentOrigin::Site(origin))
-                    if self.phase() == StagePhase::Finished =>
-                {
-                    let store = maka_agent_state::interactions::InteractionsStore::new(
-                        owner.store.data_writer().map_err(failed)?,
-                    );
-                    let grant = store
-                        .client_capability_grant(session, &browser_access::target(origin))
-                        .await
-                        .map_err(failed)?;
-                    if grant.is_none_or(|grant| grant.basis != Some(self.basis)) {
-                        return Ok(false);
+                PreviewKind::Tab(BrowserAttachmentOrigin::Site(origin)) => {
+                    if let Some(floor) = &finished_floor {
+                        if browser_access::network_allowed(&browser_access::ceiling(floor), &origin)
+                            .is_err()
+                        {
+                            return Ok(false);
+                        }
+                        if !access::full_access(config.permissions.access, floor) {
+                            let store = maka_agent_state::interactions::InteractionsStore::new(
+                                owner.store.data_writer().map_err(failed)?,
+                            );
+                            let grant = store
+                                .client_capability_grant(session, &browser_access::target(origin))
+                                .await
+                                .map_err(failed)?;
+                            if grant.is_none_or(|grant| grant.basis != Some(self.basis)) {
+                                return Ok(false);
+                            }
+                        }
                     }
                 }
                 _ => {}

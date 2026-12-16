@@ -107294,7 +107294,7 @@ export const contracts: {
             type: 'object',
             additionalProperties: false,
             properties: {
-              tab: {
+              target: {
                 type: ['string', 'null'],
                 description:
                   'Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.',

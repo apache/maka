@@ -198,7 +198,7 @@ impl Browsers {
             unreachable!()
         };
         self.active_tab = Some(id);
-        Ok(json!({"tab":self.active_tab,"id":bound["id"]}))
+        Ok(json!({"target":self.active_tab,"id":bound["id"]}))
     }
 
     async fn release_step_tab(
@@ -269,7 +269,7 @@ impl Browsers {
         call: BrowserCall<'_>,
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
-        if let Some(tab) = request.tab.take() {
+        if let Some(tab) = request.target.take() {
             if !self.targets.contains_key(&tab) {
                 return Err(failed("Tab is not attached"));
             }
