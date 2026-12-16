@@ -137,9 +137,9 @@ export function ScanScreen(props: {
       );
       return;
     }
-    hapticNotification('success');
     const ticket = await startPairingFromUri(raw);
     if (ticket) {
+      hapticNotification('success');
       props.onTicketReady();
     } else {
       scanError.set(currentPairingError() ?? tr('Pairing link expired or invalid.'));

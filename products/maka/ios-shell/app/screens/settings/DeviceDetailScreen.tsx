@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Clipboard, safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
+import { safeAreaInsets, Scroll, signal, Text, View, token, type JSX } from 'nsh';
 import { AlertDialog, Input, NavPage } from 'nsh/base';
 import { pathLabel } from '../../bridge';
 import { tr } from '../../locale';
@@ -41,10 +41,10 @@ import {
   removeSavedHost,
   retrySavedHostNow,
   renameSavedHost,
-  showToast,
 } from '../../state/hostPool';
+import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
-import { spacing, type } from '../../theme/tokens';
+import { type } from '../../theme/tokens';
 import {
   ActionButton,
   BannerNotice,
@@ -99,12 +99,9 @@ export function DeviceDetailScreen(props: {
       .filter(Boolean)
       .join(' · ');
   };
-  const copyText = (value: string, label: string) => {
-    if (!value) return;
-    hapticSelection();
-    void Clipboard.writeText(value);
-    showToast(tr('{label} copied', { label }));
-  };
+  const copy = createTextCopy();
+  const copyText = (value: string, label: string) =>
+    void copy(value, tr('{label} copied', { label }));
 
   const handleConnect = async (withRelayToken = false) => {
     busy.set(true);

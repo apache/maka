@@ -68,7 +68,7 @@ import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
-import { hapticNotification, hapticSelection } from './preferences';
+import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
   listHostModels,
   manageRoom,
@@ -129,6 +129,8 @@ import {
   takeAttachmentSnapshot,
   type ReadyAttachment,
 } from './attachments';
+
+import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
 export { conversationKey };
 
@@ -892,13 +894,13 @@ export async function sendDraft(
   rootId: string,
   sessionId: string,
   backend: AgentBackendPreference | null,
-  delivery: SendDelivery = 'steer',
+  active: () => boolean,
 ): Promise<boolean> {
   const snapshot = captureDraft(rootId, sessionId);
   if (!snapshot || getDraft(rootId, sessionId).sending || !hasContent(snapshot)) return false;
   updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
-  const fail = (message: string) => {
-    hapticNotification('error');
+  const fail = (message: string, kind: 'error' | 'warning' = 'error') => {
+    if (active()) hapticNotification(kind);
     showToast(message);
     return false;
   };
@@ -917,20 +919,18 @@ export async function sendDraft(
         false,
         snapshot,
         { backend: selected, expectedRunId: null },
-        delivery,
+        'steer',
         crypto.randomUUID(),
       );
     } catch (cause) {
       console.warn('Could not confirm send result', cause);
-      return fail(
-        cause instanceof MutationNotSubmitted
-          ? tr('Could not send the message.')
-          : unconfirmedSend(),
-      );
+      return cause instanceof MutationNotSubmitted
+        ? fail(tr('Could not send the message.'))
+        : fail(unconfirmedSend(), 'warning');
     }
     if (result.kind === 'rejected') return fail(tr('Could not send the message.'));
     consumeDraft(rootId, sessionId, snapshot);
-    hapticSelection();
+    if (active()) hapticImpact();
     void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
     return true;
   } catch (cause) {
@@ -1058,7 +1058,7 @@ export function createConversationController(
   };
   const loadingEarlier = () => currentEarlierState()?.kind === 'loading';
   const earlierFailed = () => currentEarlierState()?.kind === 'failed';
-  const modelSelection = signal<{ generation: number; done: Promise<boolean> } | null>(null);
+  const modelSelection = signal<ReturnType<typeof pendingModelSelection> | null>(null);
   const selectingModel = () => {
     const pending = modelSelection();
     return pending?.generation === activeHostInfo(rootId)?.generation ? pending : null;
@@ -2241,14 +2241,16 @@ export function createConversationController(
     const content = room ? { ...snapshot, quotes: [], links: [] } : snapshot;
     if (sending() || !hasContent(content)) return false;
     error.set(null);
+    const connection = activeHostInfo(rootId);
+    const foreground = () =>
+      !disposed && active() && activeHostInfo(rootId)?.generation === connection?.generation;
     const failPreflight = (message: string) => {
-      hapticNotification('error');
+      if (foreground()) hapticNotification('error');
       if (!disposed && retryId === undefined) error.set(message);
       showToast(message);
       return false;
     };
 
-    const connection = activeHostInfo(rootId);
     if (!connection) return failPreflight(tr('Computer is offline'));
     const { generation } = connection;
     updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
@@ -2288,7 +2290,7 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail })) hapticNotification('error');
+        if (keep({ ...send, state: 'failed', detail }) && foreground()) hapticNotification('error');
         return false;
       };
 
@@ -2351,7 +2353,10 @@ export function createConversationController(
           cause instanceof MutationRejected ||
           (!pending && cause instanceof MutationNotSubmitted)
         ) {
-          if (settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }))
+          if (
+            settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }) &&
+            foreground()
+          )
             hapticNotification('error');
         } else {
           if (
@@ -2361,7 +2366,8 @@ export function createConversationController(
               detail: unconfirmedSend(),
               messageId: preparedMessageId,
               attempt,
-            })
+            }) &&
+            foreground()
           )
             hapticNotification('warning');
         }
@@ -2369,11 +2375,12 @@ export function createConversationController(
       }
       const terminal = settledSend(send, startsRun, result);
       if (terminal.state === 'failed') {
-        if (settle(terminal)) hapticNotification('error');
+        if (settle(terminal) && foreground()) hapticNotification('error');
         return false;
       }
+      // The watch may have settled the optimistic row before the send receipt.
       settle(terminal);
-      hapticSelection();
+      if (foreground()) hapticImpact();
       if (isCurrent(generation)) {
         void loadObserve();
         void loadHistory();
@@ -2695,8 +2702,8 @@ export function createConversationController(
       if (receipt.kind === 'rejected') {
         if (verifiedContinuation()?.runId === source.runId) verifiedContinuation.set(null);
         showToast(tr(continuationRejected[receipt.reason]));
-        hapticNotification('error');
-      } else hapticSelection();
+        if (active()) hapticNotification('error');
+      } else if (active()) hapticSelection();
       void loadHistory();
       void refreshQueue(source.generation);
       await loadObserve();
@@ -2711,18 +2718,18 @@ export function createConversationController(
             : tr('Could not continue the reply. Try again.'),
         );
         if (unknown) {
-          hapticNotification('warning');
+          if (active()) hapticNotification('warning');
           void loadHistory();
           void refreshQueue(source.generation);
           await loadObserve();
-        } else hapticNotification('error');
+        } else if (active()) hapticNotification('error');
       }
     } finally {
       if (continuationRequest()?.source === source) continuationRequest.set(null);
     }
   };
 
-  const selectModel = (backend: AgentBackendPreference) => {
+  const selectModel = async (backend: AgentBackendPreference): Promise<ModelSelectionResult> => {
     const generation = activeHostInfo(rootId)?.generation;
     if (
       disposed ||
@@ -2732,25 +2739,25 @@ export function createConversationController(
       sending() ||
       continueRequestBusy()
     )
-      return;
+      return 'failed';
     const alreadySelected = () => {
       const chosen = selectedBackend();
       return chosen !== null && backendKey(chosen) === backendKey(backend);
     };
-    if (alreadySelected()) return;
-    const done = (async () => {
+    if (alreadySelected()) return 'unchanged';
+    const done = (async (): Promise<ModelSelectionResult> => {
       try {
         if (!observation()) await loadObserve(false);
-        if (disposed || activeHostInfo(rootId)?.generation !== generation) return false;
+        if (!isCurrent(generation)) return 'failed';
         if (!observation()) throw new Error(error() ?? tr('Select model'));
-        if (alreadySelected()) return true;
+        if (alreadySelected()) return 'unchanged';
         const result = await hostMutate<AgentMetadataResult>(
           'agent',
           'selectBackend',
           { sessionId, backend },
           { rootId, generation },
         );
-        if (disposed || activeHostInfo(rootId)?.generation !== generation) return false;
+        if (!isCurrent(generation)) return 'failed';
         if (result.kind !== 'committed')
           throw new Error(tr('Could not change the model.'), { cause: result.kind });
         const current = observation()!;
@@ -2761,18 +2768,20 @@ export function createConversationController(
           });
           void loadObserve();
         }
-        return true;
+        return 'changed';
       } catch (cause) {
-        if (!disposed && activeHostInfo(rootId)?.generation === generation) {
+        if (isCurrent(generation))
           showToast(cause instanceof Error ? cause.message : String(cause));
-        }
-        return false;
-      } finally {
-        if (modelSelection()?.generation === generation) modelSelection.set(null);
+        return 'failed';
       }
     })();
-    modelSelection.set({ generation, done });
-    return done;
+    const pending = pendingModelSelection(generation, done);
+    modelSelection.set(pending);
+    try {
+      return await done;
+    } finally {
+      if (modelSelection() === pending) modelSelection.set(null);
+    }
   };
 
   const queueOperation = signal<{ generation: number; through?: number } | null>(null);
@@ -2821,7 +2830,7 @@ export function createConversationController(
       if (!isCurrent(generation)) return false;
       if (result.kind === 'committed') {
         committed = result.revision;
-        hapticSelection();
+        if (active() && committed !== expectedRevision) hapticSelection();
         return true;
       }
       reportQueueError(

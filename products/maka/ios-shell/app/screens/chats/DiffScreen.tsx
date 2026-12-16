@@ -114,9 +114,11 @@ export function DiffScreen(props: {
           onLineNumberPress={
             props.canQuote
               ? ({ line }) => {
-                  hapticSelection();
                   const lineNum = line.number;
                   const side: 'old' | 'new' = line.side === 'old' ? 'old' : 'new';
+                  const current = selectedLine();
+                  if (current?.side === side && current.line === lineNum) return;
+                  hapticSelection();
                   selectedLine.set({
                     side,
                     line: lineNum,

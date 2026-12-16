@@ -20,7 +20,6 @@
 import { cleanup, fontScale, reduceMotion, signal, Text, View, token, windowSize } from 'nsh';
 import { spacing, type } from '../theme/tokens';
 import { tr } from '../locale';
-import { hapticImpact } from '../state/preferences';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
 import { StatusDot } from './StatusDot';
@@ -61,7 +60,6 @@ export function ApprovalButton(props: {
       disabled={props.busy}
       onPress={() => {
         if (props.busy) return;
-        hapticImpact('light');
         props.onPress();
       }}
       class={
