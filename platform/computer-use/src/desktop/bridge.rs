@@ -311,16 +311,10 @@ mod server {
         fn authorize(&self, _: PreviewSubject, _: CancellationToken) -> crate::AuthorizationFuture {
             Box::pin(async { Ok(()) })
         }
-        fn browser_effect_scope(&self) -> Option<Arc<dyn crate::BrowserEffectScope>> {
-            None
-        }
     }
     impl preview::ForegroundAuthority for AdmittedPreview {
         fn authorize(&self, _: PreviewSubject, _: CancellationToken) -> crate::AuthorizationFuture {
             Box::pin(async { Ok(()) })
-        }
-        fn browser_effect_scope(&self) -> Option<Arc<dyn crate::BrowserEffectScope>> {
-            None
         }
     }
     async fn handle(
