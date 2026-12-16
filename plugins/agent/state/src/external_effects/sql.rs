@@ -384,68 +384,6 @@ fn signed(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("external effect integer exceeds SQLite range"))
 }
 
-pub(crate) fn native_source_pending(
-    c: &Connection,
-    execution: &ExecutionIdentity,
-    key: &ExternalEffectKey,
-    reference: &RecoveryRef,
-) -> Result<bool, StoreError> {
-    let (version,bytes,task,stopped,terminal):(u32,Vec<u8>,Option<String>,bool,Option<String>)=c.query_row(
-        "SELECT s.schema_version,maka_content_bytes(c.payload,c.encoding),r.external,r.stopped,r.terminal FROM agent_run_specs s JOIN contents c ON c.id=s.spec_content_id JOIN agent_runs r ON r.run=s.run WHERE s.run=?",
-        [execution.run_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))
-    )?;
-    let spec: RunSpec = serde_json::from_slice(&bytes)?;
-    if version != SCHEMA_VERSION
-        || spec.schema_version != version
-        || spec.session_id != execution.session_id
-        || spec.turn_id != execution.turn_id
-        || !matches!(spec.origin, RunOrigin::Local)
-        || !matches!(spec.backend, BackendSpec::Executor { .. })
-    {
-        return Err(invalid(
-            "external native source does not belong to the original local executor Run",
-        ));
-    }
-    let task: crate::fold::ExternalTask = serde_json::from_str(
-        &task.ok_or_else(|| invalid("external native source has no original task"))?,
-    )?;
-    if task.task != key.task || !task.admitted {
-        return Err(invalid(
-            "external native source does not belong to an admitted task",
-        ));
-    }
-    let effect = read_original(c, execution.run_id, key)?;
-    let descriptor = read_descriptor(c, execution.run_id, key, &effect.descriptor)?;
-    if descriptor.execution != *execution
-        || !effect.admitted
-        || effect.reference.as_ref() != Some(reference)
-    {
-        return Err(invalid(
-            "external native source differs from the bound original Host call",
-        ));
-    }
-    reference.validate().map_err(|e| invalid(e.to_string()))?;
-    Ok(!stopped
-        && terminal.is_none()
-        && task.closed.is_none()
-        && !effect.known()
-        && !effect.ended_unknown())
-}
-
-pub(crate) fn verify_native_source(
-    c: &Connection,
-    execution: &ExecutionIdentity,
-    key: &ExternalEffectKey,
-    reference: &RecoveryRef,
-) -> Result<String, StoreError> {
-    if !native_source_pending(c, execution, key, reference)? {
-        return Err(invalid(
-            "external native source is no longer an active original operation",
-        ));
-    }
-    Ok(format!("external:{}:{}", key.task, key.operation))
-}
-
 fn read_task_source(
     c: &Connection,
     run: RunId,

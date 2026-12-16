@@ -18,6 +18,7 @@
  */
 
 use super::*;
+use maka_agent_facts::configuration::Patch;
 use maka_agent_facts::tool_call::ToolRejection;
 use maka_agent_facts::tools::*;
 use maka_agent_facts::{
@@ -36,7 +37,8 @@ enum Input {
     Create {
         title: String,
         intent_body: String,
-        schedule: TaskSchedule,
+        schedule: ToolSchedule,
+        #[serde(default = "default_timezone")]
         timezone: String,
         #[serde(default)]
         misfire: TaskMisfire,
@@ -48,6 +50,22 @@ enum Input {
         worker_tools: Option<DiscoveryWorkerTools>,
         max_fires: Option<u32>,
         expires_at: Option<i64>,
+    },
+    Get {
+        task_id: String,
+    },
+    Update {
+        task_id: String,
+        revision: u64,
+        title: Option<String>,
+        intent_body: Option<String>,
+        schedule: Option<ToolSchedule>,
+        timezone: Option<String>,
+        misfire: Option<TaskMisfire>,
+        #[serde(default)]
+        max_fires: Patch<u32>,
+        #[serde(default)]
+        expires_at: Patch<i64>,
     },
     List {
         after: Option<String>,
@@ -70,6 +88,89 @@ enum Input {
         state: Option<Value>,
     },
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum ToolSchedule {
+    Script {
+        source: String,
+        #[serde(default = "default_script_interval")]
+        every_seconds: u32,
+        /// Optional Unix ms start timestamp. Omit to run the first check immediately; pass 0 for Unix-epoch alignment.
+        start_at: Option<i64>,
+    },
+    Once {
+        run_at: i64,
+    },
+    Interval {
+        every_seconds: u32,
+        start_at: i64,
+        #[serde(default)]
+        cadence: maka_scheduler::schedule::IntervalCadence,
+    },
+    Calendar {
+        recurrence: maka_scheduler::schedule::Recurrence,
+        anchor_at: i64,
+    },
+    Cron {
+        expression: String,
+        start_at: i64,
+    },
+}
+fn default_script_interval() -> u32 {
+    60
+}
+impl ToolSchedule {
+    fn into_schedule(self, now: i64) -> TaskSchedule {
+        match self {
+            Self::Script {
+                source,
+                every_seconds,
+                start_at,
+            } => TaskSchedule::Script {
+                source,
+                every_seconds,
+                start_at: start_at.unwrap_or_else(|| now.saturating_add(1)),
+            },
+            Self::Once { run_at } => TaskSchedule::Once { run_at },
+            Self::Interval {
+                every_seconds,
+                start_at,
+                cadence,
+            } => TaskSchedule::Interval {
+                every_seconds,
+                start_at,
+                cadence,
+            },
+            Self::Calendar {
+                recurrence,
+                anchor_at,
+            } => TaskSchedule::Calendar {
+                recurrence,
+                anchor_at,
+            },
+            Self::Cron {
+                expression,
+                start_at,
+            } => TaskSchedule::Cron {
+                expression,
+                start_at,
+            },
+        }
+    }
+}
+fn default_timezone() -> String {
+    "UTC".into()
+}
+fn agent_can_access_plan(is_bot: bool, session_id: &str, plan: &Plan) -> bool {
+    is_bot
+        || (matches!(&plan.task.created_by, Creator::Agent { session_id: creator } if creator == session_id)
+            && plan.task.effect.target().session_id == session_id)
+}
 #[derive(Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Target {
@@ -86,10 +187,10 @@ impl Scheduler {
                     "Manage automations for this conversation (or across conversations when called from the Bot). Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
                     "Use a time schedule or a Code Mode script. Scripts run async JavaScript with the conversation's sandboxed tools (tools.Read, tools.Write, tools.Edit, tools.ApplyPatch, tools.Shell, tools.WebFetch, tools.SessionList, tools.SessionRead, tools.Recall, tools.RecallMore, and permitted tools.mcp__* listed in ALL_TOOLS) and default to 60-second checks. ",
-                    "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Boolean checks fire on the first true and rearm on false. A true keyed check fires when its key differs from the last fired key, even across false checks. Summary and data accompany the message. Use text(...) for diagnostic output. ",
-                    "Read previous JSON state with load(\"state\"). Update it via the returned state field or store(\"state\", value); omit state to keep it or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task). ",
+                    "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Without dedupeKey, boolean checks fire on the first true and rearm only after a false check. With dedupeKey (string up to 64 KiB; empty/null omitted), a true check fires whenever dedupeKey differs from the last fired key, even on consecutive true checks or across false checks—use an event-specific key (e.g. commit SHA, comment ID, or state fingerprint), not a static constant (a static key fires once and never again). Summary and data accompany the message. Use text(...) for diagnostic output. ",
+                    "Use state for the persisted JSON cursor/snapshot (up to 64 KiB): read it with load(\"state\"), update it via the returned state field or store(\"state\", value), omit state to keep it, or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task); pass a synthetic prior state to test the trigger: true branch (including dedupeKey, summary, and data) before creating the task. ",
                     "A new discovery plan waits for user approval. While handling an approved discovery's report, the Bot can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
-                    "Times are Unix milliseconds and timezone is an IANA name. List returns tasks and revisions.",
+                    "Times are Unix milliseconds; timezone is an IANA name (defaults to UTC) and script startAt is optional (omit to run the first check immediately and repeat every everySeconds; pass a future Unix ms timestamp to delay, or 0 for epoch alignment). List orders active and errored tasks first with revisions; pass nextCursor back as after (if automations change mid-pagination, list returns scheduler_list_changed and should be restarted without after). Use mode get to inspect full task details including script source, scriptState, lastDedupeKey, consecutiveErrors, and runs; use mode update to patch an existing task in place while preserving scriptState.",
                 ).into(),
                 input_schema: serde_json::to_value(schemars::schema_for!(ToolRequest<Input>)).expect("task tool schema"),
                 output_schema: None, freeform: None },
@@ -149,6 +250,23 @@ impl ToolPreparer for Scheduler {
                     } else {
                         Text::for_locales(|locale| {
                             maka_agent_facts::i18n::tool_title::create_automation(locale).to_owned()
+                        })
+                    }
+                }
+                Input::Get { .. } => Text::for_locales(|locale| {
+                    maka_agent_facts::i18n::tool_title::get_automation(locale).to_owned()
+                }),
+                Input::Update { title, .. } => {
+                    if let Some(title) = title.as_deref().and_then(Text::single_line) {
+                        let title = title.fallback;
+                        Text::for_locales(|locale| {
+                            maka_agent_facts::i18n::tool_title::update_automation_titled(
+                                locale, &title,
+                            )
+                        })
+                    } else {
+                        Text::for_locales(|locale| {
+                            maka_agent_facts::i18n::tool_title::update_automation(locale).to_owned()
                         })
                     }
                 }
@@ -358,285 +476,427 @@ impl Owner {
                 .await;
         }
         let result: Result<Value, String> = async {
-        let identity = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(&context.execution, &context.operation_id)).map_err(reason)?,
-        ));
-        let key = format!("tool:{identity}");
-        let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&input).map_err(reason)?));
-        if let Some(record) = self
-            .scheduler
-            .storage
-            .read(key.clone())
-            .await
-            .map_err(reason)?
-        {
-            let receipt = record.data.value().ok_or("scheduler_receipt_invalid")?;
-            if receipt["fingerprint"] != fingerprint {
-                return Err("scheduler_receipt_conflict".into());
+            let identity = hex::encode(Sha256::digest(
+                serde_json::to_vec(&(&context.execution, &context.operation_id)).map_err(reason)?,
+            ));
+            let key = format!("tool:{identity}");
+            let fingerprint =
+                hex::encode(Sha256::digest(serde_json::to_vec(&input).map_err(reason)?));
+            if let Some(record) = self
+                .scheduler
+                .storage
+                .read(key.clone())
+                .await
+                .map_err(reason)?
+            {
+                let receipt = record.data.value().ok_or("scheduler_receipt_invalid")?;
+                if receipt["fingerprint"] != fingerprint {
+                    return Err("scheduler_receipt_conflict".into());
+                }
+                return Ok(receipt["result"].clone());
             }
-            return Ok(receipt["result"].clone());
-        }
-        if self.settings.bot {
-            self.bot.load().await.map_err(reason)?;
-        }
-        let is_bot = self.settings.bot && self.bot.is(&context.execution.session_id);
-        let mut catalog = self.scheduler.load().await?;
-        if let Input::List { after } = &input {
-            let mut tasks = catalog.plans.values().filter(|saved| after.as_ref().is_none_or(|after| saved.plan.task.id > *after) && (is_bot || matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)))
-                .take(21).map(Saved::summary).collect::<Vec<_>>();
-            let more = tasks.len() > 20;
-            tasks.truncate(20);
-            let next = more.then(|| tasks.last().expect("nonempty task page").id.clone());
-            return Ok(serde_json::json!({ "tasks": tasks, "nextCursor": next }));
-        }
-        let (id, mut plan) = match input {
-            Input::Create {
-                title,
-                intent_body,
-                schedule,
-                timezone,
-                misfire,
-                effect,
-                delivery,
-                worker_tools,
-                max_fires,
-                expires_at,
-            } => {
-                let (effect, authorization) = {
-                    let session = current_session()?;
-                    let basis = {
-                        let runs = self.runs.state().await;
-                        runs.controls
-                            .get(&context.execution.session_id)
-                            .filter(|control| control.execution == context.execution)
-                            .ok_or("scheduler_invocation_closed")?
-                            .basis
-                            .clone()
-                    };
-                    let target = ScheduledTarget {
-                        session_id: session.id,
-                        workspace: session.configuration.workspace,
-                        permissions: session.configuration.permissions,
-                        boundary_revision: session.configuration.boundary_revision,
-                        binding: session.configuration.binding,
-                    };
-                    let sandbox_ceiling = Some(view.spec.permission_ceiling.sandbox);
-                    match (&basis.model, &basis.executor) {
-                        (Some(accepted), None) => {
-                            let model = accepted.selection();
-                            let thinking_level = accepted.thinking_level;
-                            let effect = match effect {
-                                Target::Discovery => {
-                                    if !self.settings.bot
-                                        || !self.bot.is(&context.execution.session_id)
-                                    {
-                                        return Err("discovery_requires_bot".into());
+            if self.settings.bot {
+                self.bot.load().await.map_err(reason)?;
+            }
+            let is_bot = self.settings.bot && self.bot.is(&context.execution.session_id);
+            let mut catalog = self.scheduler.load().await?;
+            if let Input::List { after } = &input {
+                let catalog_revision = catalog.revision.unwrap_or(0);
+                let entries: Vec<&Saved> = catalog
+                    .plans
+                    .values()
+                    .filter(|saved| {
+                        agent_can_access_plan(is_bot, &context.execution.session_id, &saved.plan)
+                    })
+                    .collect();
+                let after_id = match after.as_deref() {
+                    Some(cursor) => {
+                        let Some((rev, id)) = cursor.split_once(':') else {
+                            return Err("scheduler_cursor_invalid".into());
+                        };
+                        let expected_revision = rev
+                            .parse::<u64>()
+                            .map_err(|_| "scheduler_cursor_invalid".to_string())?;
+                        if expected_revision != catalog_revision {
+                            return Err("scheduler_list_changed".into());
+                        }
+                        if !entries.iter().any(|saved| saved.plan.task.id == id) {
+                            return Err("scheduler_cursor_invalid".into());
+                        }
+                        Some(id)
+                    }
+                    None => None,
+                };
+                let (tasks, next_id) = paginate_sorted_plans(entries, after_id, 20);
+                let next = next_id.map(|id| format!("{catalog_revision}:{id}"));
+                return Ok(serde_json::json!({ "tasks": tasks, "nextCursor": next }));
+            }
+            if let Input::Get { task_id } = &input {
+                let saved = catalog.plans.get(task_id).ok_or("scheduler_task_missing")?;
+                if !agent_can_access_plan(is_bot, &context.execution.session_id, &saved.plan) {
+                    return Err("scheduler_task_outside_conversation".into());
+                }
+                let mut detail = saved.detail();
+                detail.investigation = self.scheduler.discovery_status(task_id).await?;
+                return serde_json::to_value(detail).map_err(reason);
+            }
+            let mut retract_fire = None;
+            let (id, mut plan) = match input {
+                Input::Create {
+                    title,
+                    intent_body,
+                    schedule,
+                    timezone,
+                    misfire,
+                    effect,
+                    delivery,
+                    worker_tools,
+                    max_fires,
+                    expires_at,
+                } => {
+                    let (effect, authorization) = {
+                        let session = current_session()?;
+                        let basis = {
+                            let runs = self.runs.state().await;
+                            runs.controls
+                                .get(&context.execution.session_id)
+                                .filter(|control| control.execution == context.execution)
+                                .ok_or("scheduler_invocation_closed")?
+                                .basis
+                                .clone()
+                        };
+                        let target = ScheduledTarget {
+                            session_id: session.id,
+                            workspace: session.configuration.workspace,
+                            permissions: session.configuration.permissions,
+                            boundary_revision: session.configuration.boundary_revision,
+                            binding: session.configuration.binding,
+                        };
+                        let sandbox_ceiling = Some(view.spec.permission_ceiling.sandbox);
+                        match (&basis.model, &basis.executor) {
+                            (Some(accepted), None) => {
+                                let model = accepted.selection();
+                                let thinking_level = accepted.thinking_level;
+                                let effect = match effect {
+                                    Target::Discovery => {
+                                        if !self.settings.bot
+                                            || !self.bot.is(&context.execution.session_id)
+                                        {
+                                            return Err("discovery_requires_bot".into());
+                                        }
+                                        if matches!(schedule, ToolSchedule::Script { .. }) {
+                                            return Err("discovery_requires_time_schedule".into());
+                                        }
+                                        ScheduledEffect::Discovery {
+                                            target: target.clone(),
+                                            model: model.clone(),
+                                            thinking_level,
+                                            worker_tools: worker_tools.unwrap_or_default(),
+                                            selected_tools: None,
+                                        }
                                     }
-                                    if matches!(schedule, TaskSchedule::Script { .. }) {
-                                        return Err("discovery_requires_time_schedule".into());
-                                    }
-                                    ScheduledEffect::Discovery {
+                                    Target::Session => ScheduledEffect::Session {
+                                        delivery,
                                         target: target.clone(),
                                         model: model.clone(),
                                         thinking_level,
-                                        worker_tools: worker_tools.unwrap_or_default(),
-                                        selected_tools: None,
-                                    }
-                                }
-                                Target::Session => ScheduledEffect::Session {
-                                    delivery,
-                                    target: target.clone(),
-                                    model: model.clone(),
-                                    thinking_level,
-                                },
-                                Target::AgentRun => ScheduledEffect::AgentRun {
-                                    target: target.clone(),
-                                    model: model.clone(),
-                                    thinking_level,
-                                },
-                            };
-                            let approval = if matches!(effect, ScheduledEffect::Discovery { .. }) {
-                                None
-                            } else {
-                                Some(Approval::Execution {
-                                    approval: BackgroundGrant::Model(
-                                        super::super::notifications::BackgroundApproval {
-                                            target,
-                                            model,
-                                            thinking_level,
-                                            accepted_model: accepted.clone(),
-                                            language: view.spec.language,
-                                            sandbox_ceiling,
-                                        },
-                                    ),
-                                })
-                            };
-                            (effect, approval)
-                        }
-                        (None, Some(executor)) if executor.selection.executor == "external" => {
-                            if !matches!(effect, Target::Session) {
-                                return Err(
+                                    },
+                                    Target::AgentRun => ScheduledEffect::AgentRun {
+                                        target: target.clone(),
+                                        model: model.clone(),
+                                        thinking_level,
+                                    },
+                                };
+                                let approval =
+                                    if matches!(effect, ScheduledEffect::Discovery { .. }) {
+                                        None
+                                    } else {
+                                        Some(Approval::Execution {
+                                            approval: BackgroundGrant::Model(
+                                                super::super::notifications::BackgroundApproval {
+                                                    target,
+                                                    model,
+                                                    thinking_level,
+                                                    accepted_model: accepted.clone(),
+                                                    language: view.spec.language,
+                                                    sandbox_ceiling,
+                                                },
+                                            ),
+                                        })
+                                    };
+                                (effect, approval)
+                            }
+                            (None, Some(executor)) if executor.selection.executor == "external" => {
+                                if !matches!(effect, Target::Session) {
+                                    return Err(
                                     "External agents schedule follow-ups in their own conversation"
                                         .into(),
                                 );
-                            }
-                            let selection = executor.selection.clone();
-                            (
-                                ScheduledEffect::ExecutorSession {
-                                    target: target.clone(),
-                                    selection: selection.clone(),
-                                },
-                                Some(Approval::Execution {
-                                    approval: BackgroundGrant::Executor(ExecutorApproval {
-                                        language: view.spec.language,
-                                        target,
-                                        selection,
-                                        sandbox_ceiling,
+                                }
+                                let selection = executor.selection.clone();
+                                (
+                                    ScheduledEffect::ExecutorSession {
+                                        target: target.clone(),
+                                        selection: selection.clone(),
+                                    },
+                                    Some(Approval::Execution {
+                                        approval: BackgroundGrant::Executor(ExecutorApproval {
+                                            language: view.spec.language,
+                                            target,
+                                            selection,
+                                            sandbox_ceiling,
+                                        }),
                                     }),
-                                }),
-                            )
+                                )
+                            }
+                            _ => return Err("scheduler_backend_unavailable".into()),
                         }
-                        _ => return Err("scheduler_backend_unavailable".into()),
-                    }
-                };
-                let id = format!("task-{identity}");
-                let at = now() as i64;
-                let mut plan = Plan::create(
-                    id.clone(),
-                    maka_scheduler::task::Create {
-                        title,
-                        intent_body,
-                        schedule,
-                        effect,
-                        max_fires,
-                        expires_at,
-                    },
-                    Creator::Agent {
-                        session_id: context.execution.session_id,
-                    },
-                    timezone,
-                    at,
-                )
-                .map_err(reason)?;
-                plan.misfire = misfire;
-                plan.authorization =
-                    if matches!(plan.task.effect, ScheduledEffect::Discovery { .. }) {
-                        self.followup_approval(
-                            &catalog,
-                            &mut plan,
-                            worker_tools,
-                            view.run,
-                            &view.spec.input,
-                            at,
-                        )
-                        .await?
-                    } else {
-                        authorization
                     };
-                if plan.authorization.is_none() {
-                    plan = plan.pause(at);
+                    let id = format!("task-{identity}");
+                    let at = now() as i64;
+                    let schedule = schedule.into_schedule(at);
+                    let mut plan = Plan::create(
+                        id.clone(),
+                        maka_scheduler::task::Create {
+                            title,
+                            intent_body,
+                            schedule,
+                            effect,
+                            max_fires,
+                            expires_at,
+                        },
+                        Creator::Agent {
+                            session_id: context.execution.session_id,
+                        },
+                        timezone,
+                        at,
+                    )
+                    .map_err(reason)?;
+                    plan.misfire = misfire;
+                    plan.authorization =
+                        if matches!(plan.task.effect, ScheduledEffect::Discovery { .. }) {
+                            self.followup_approval(
+                                &catalog,
+                                &mut plan,
+                                worker_tools,
+                                view.run,
+                                &view.spec.input,
+                                at,
+                            )
+                            .await?
+                        } else {
+                            authorization
+                        };
+                    if plan.authorization.is_none() {
+                        plan = plan.pause(at);
+                    }
+                    (id, Some(plan))
                 }
-                (id, Some(plan))
-            }
-            Input::Pause {
-                ref task_id,
-                revision,
-            }
-            | Input::Resume {
-                ref task_id,
-                revision,
-            }
-            | Input::Delete {
-                ref task_id,
-                revision,
-            } => {
-                let saved = catalog.plans.get(task_id).ok_or("scheduler_task_missing")?;
-                if saved.plan.edit_revision != revision {
-                    return Err("scheduler_revision_changed".into());
+                Input::Update {
+                    ref task_id,
+                    revision,
+                    ..
                 }
-                if !is_bot
-                    && !matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)
-                {
-                    return Err("scheduler_task_outside_conversation".into());
+                | Input::Pause {
+                    ref task_id,
+                    revision,
                 }
-                let plan = match input {
-                    Input::Pause { .. } => Some(pause_plan(
-                        &saved.plan,
-                        now() as i64,
-                        Some(PauseSource::Bot),
-                    )),
-                    Input::Resume { .. } => {
-                        let Some(approval) = &saved.plan.authorization else {
-                            if matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. }) {
+                | Input::Resume {
+                    ref task_id,
+                    revision,
+                }
+                | Input::Delete {
+                    ref task_id,
+                    revision,
+                } => {
+                    let saved = catalog.plans.get(task_id).ok_or("scheduler_task_missing")?;
+                    if saved.plan.edit_revision != revision {
+                        return Err("scheduler_revision_changed".into());
+                    }
+                    if !agent_can_access_plan(is_bot, &context.execution.session_id, &saved.plan) {
+                        return Err("scheduler_task_outside_conversation".into());
+                    }
+                    let plan = match input {
+                        Input::Update {
+                            title,
+                            intent_body,
+                            schedule,
+                            timezone,
+                            misfire,
+                            max_fires,
+                            expires_at,
+                            ..
+                        } => {
+                            let _session = current_session()?;
+                            let is_discovery =
+                                matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. });
+                            if !is_discovery && let Some(approval) = &saved.plan.authorization {
+                                let grant_ceiling = approval
+                                    .sandbox_ceiling()
+                                    .unwrap_or(&maka_sandbox::Sandbox::Disabled);
+                                if !view
+                                    .spec
+                                    .permission_ceiling
+                                    .sandbox
+                                    .contains(grant_ceiling)
+                                    .map_err(reason)?
+                                {
+                                    return Err("scheduler_authorization_changed".into());
+                                }
+                            }
+                            if is_discovery && matches!(schedule, Some(ToolSchedule::Script { .. }))
+                            {
+                                return Err("discovery_requires_time_schedule".into());
+                            }
+                            if saved.plan.pending.is_some() {
+                                let changes_schedule = schedule.is_some();
+                                let changes_timezone = timezone
+                                    .as_deref()
+                                    .is_some_and(|tz| tz != saved.plan.timezone);
+                                let changes_expiry = match expires_at {
+                                    Patch::Keep => false,
+                                    Patch::Clear => saved.plan.task.expires_at.is_some(),
+                                    Patch::Set(next) => saved.plan.task.expires_at != Some(next),
+                                };
+                                if is_discovery
+                                    || changes_schedule
+                                    || changes_timezone
+                                    || changes_expiry
+                                {
+                                    return Err("scheduler_trigger_pending".into());
+                                }
+                            }
+                            let mut base = saved.plan.clone();
+                            let timezone_changed = if let Some(tz) = timezone {
+                                let changed = base.timezone != tz;
+                                base.timezone = tz;
+                                changed
+                            } else {
+                                false
+                            };
+                            if let Some(misfire) = misfire {
+                                base.misfire = misfire;
+                            }
+                            let at = now() as i64;
+                            let schedule = schedule
+                                .map(|schedule| schedule.into_schedule(at))
+                                .or_else(|| timezone_changed.then(|| base.task.schedule.clone()));
+                            let mut updated = base
+                                .update(
+                                    maka_scheduler::command::Update {
+                                        title,
+                                        intent_body,
+                                        schedule,
+                                        effect: None,
+                                        max_fires,
+                                        expires_at,
+                                    },
+                                    at,
+                                )
+                                .map_err(reason)?;
+                            if is_discovery {
+                                // Editing an approved discovery plan requires fresh user approval.
+                                updated.authorization = None;
+                                updated = updated.pause(at);
+                            }
+                            Some(updated)
+                        }
+                        Input::Pause { .. } => Some(pause_plan(
+                            &saved.plan,
+                            now() as i64,
+                            Some(PauseSource::Bot),
+                        )),
+                        Input::Resume { .. } => {
+                            let Some(approval) = &saved.plan.authorization else {
+                                if matches!(
+                                    saved.plan.task.effect,
+                                    ScheduledEffect::Discovery { .. }
+                                ) {
+                                    return Err("scheduler_user_approval_required".into());
+                                }
+                                return Err("scheduler_execution_unavailable".into());
+                            };
+                            if let Some(grant) = approval.followup_grant()
+                                && !self.scheduler.followup_is_current(grant).await?
+                            {
                                 return Err("scheduler_user_approval_required".into());
                             }
-                            return Err("scheduler_execution_unavailable".into());
-                        };
-                        if let Some(grant) = approval.followup_grant()
-                            && !self.scheduler.followup_is_current(grant).await?
-                        {
-                            return Err("scheduler_user_approval_required".into());
-                        }
-                        let basis = match approval {
-                            Approval::Execution { approval } => {
-                                self.prepare_scheduled_background(approval, &saved.plan.task.id)
-                                    .await?
-                            }
-                            Approval::Discovery { approval, .. } => {
-                                if saved.plan.pause_source != Some(PauseSource::Bot) {
-                                    return Err("scheduler_user_resume_required".into());
+                            let basis = match approval {
+                                Approval::Execution { approval } => {
+                                    self.prepare_scheduled_background(approval, &saved.plan.task.id)
+                                        .await?
                                 }
-                                self.prepare_approved_background(
-                                    approval,
-                                    BackgroundKind::Schedule {
-                                        task_id: saved.plan.task.id.clone(),
-                                    },
-                                )
-                                .await?
-                            }
-                            Approval::CancelledDiscovery { .. } => {
-                                return Err("scheduler_execution_unavailable".into());
-                            }
-                        };
-                        self.validate_background(&basis).await?;
-                        Some(saved.plan.resume(now() as i64).map_err(reason)?)
-                    }
-                    _ => {
-                        if saved.plan.pending.is_some() {
-                            return Err("scheduler_trigger_pending".into());
+                                Approval::Discovery { approval, .. } => {
+                                    if saved.plan.pause_source != Some(PauseSource::Bot) {
+                                        return Err("scheduler_user_resume_required".into());
+                                    }
+                                    self.prepare_approved_background(
+                                        approval,
+                                        BackgroundKind::Schedule {
+                                            task_id: saved.plan.task.id.clone(),
+                                        },
+                                    )
+                                    .await?
+                                }
+                                Approval::CancelledDiscovery { .. } => {
+                                    return Err("scheduler_execution_unavailable".into());
+                                }
+                            };
+                            self.validate_background(&basis).await?;
+                            Some(saved.plan.resume(now() as i64).map_err(reason)?)
                         }
-                        None
-                    }
-                };
-                (task_id.clone(), plan)
+                        _ => {
+                            if let Some(fire) = &saved.plan.pending {
+                                if matches!(fire.effect, ScheduledEffect::Discovery { .. }) {
+                                    return Err("scheduler_trigger_pending".into());
+                                }
+                                retract_fire = Some(fire.clone());
+                            }
+                            None
+                        }
+                    };
+                    (task_id.clone(), plan)
+                }
+                Input::Get { .. } | Input::List { .. } | Input::TestScript { .. } => unreachable!(),
+            };
+            let revision = catalog
+                .plans
+                .get(&id)
+                .map_or(1, |saved| saved.plan.edit_revision + 1);
+            if let Some(plan) = &mut plan {
+                plan.edit_revision = revision;
             }
-            Input::List { .. } | Input::TestScript { .. } => unreachable!(),
-        };
-        let revision = catalog
-            .plans
-            .get(&id)
-            .map_or(1, |saved| saved.plan.edit_revision + 1);
-        if let Some(plan) = &mut plan {
-            plan.edit_revision = revision;
-        }
-        let mut result = serde_json::json!({ "taskId": id, "revision": revision });
-        if let Some(plan) = &plan
-            && matches!(plan.task.effect, ScheduledEffect::Discovery { .. })
-        {
-            result["approved"] = serde_json::json!(plan.authorization.is_some());
-        }
-        let receipt = Mutation {
-            key,
-            expected_revision: None,
-            data: Data::Present(
-                serde_json::json!({ "fingerprint": fingerprint, "result": result }),
-            ),
-        };
-        self.scheduler
-            .commit(&mut catalog, &id, plan, Some(receipt))
-            .await?;
-        self.scheduler.wake.notify_one();
-        Ok(result)
+            let mut result = serde_json::json!({ "taskId": id, "revision": revision });
+            if let Some(plan) = &plan
+                && matches!(plan.task.effect, ScheduledEffect::Discovery { .. })
+            {
+                result["approved"] = serde_json::json!(plan.authorization.is_some());
+            }
+            let receipt = Mutation {
+                key,
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::json!({ "fingerprint": fingerprint, "result": result }),
+                ),
+            };
+            if let Some(fire) = retract_fire {
+                self.scheduler
+                    .commit_delete_with_retract(
+                        &self.store,
+                        &self.prefix,
+                        &mut catalog,
+                        &id,
+                        fire,
+                        Some(receipt),
+                    )
+                    .await?;
+            } else {
+                self.scheduler
+                    .commit(&mut catalog, &id, plan, Some(receipt))
+                    .await?;
+            }
+            self.scheduler.wake.notify_one();
+            Ok(result)
         }
         .await;
         result.map_err(failed)
@@ -644,4 +904,1128 @@ impl Owner {
 }
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::owner::settings_test_support::*;
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::sync::Mutex;
+
+    fn now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_millis() as i64
+    }
+
+    fn extract_next_cursor(raw: &str) -> String {
+        let parsed: Value = serde_json::from_str(raw).expect("tool output json");
+        if let Some(cursor) = parsed.get("nextCursor").and_then(Value::as_str) {
+            return cursor.to_owned();
+        }
+        // A 20-item list exceeds the inline tool display budget and is archived with a tailPreview.
+        let text = parsed
+            .get("tailPreview")
+            .or_else(|| parsed.pointer("/page/content"))
+            .and_then(Value::as_str)
+            .expect("list output or archived preview");
+        let marker = r#""nextCursor":""#;
+        let rest = text
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("nextCursor not found in {raw}"))
+            .1;
+        rest.split_once('"')
+            .unwrap_or_else(|| panic!("unterminated nextCursor in {raw}"))
+            .0
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_tool_handles_long_dedupe_keys_script_diagnostics_and_pending_delete() {
+        let long_key = format!("snap:{}", "x".repeat(512));
+        let task_ref: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+        let wait_pending = Arc::new(tokio::sync::Notify::new());
+        let trigger_wakes = Arc::new(AtomicUsize::new(0));
+
+        let long_key_cb = long_key.clone();
+        let task_ref_cb = task_ref.clone();
+        let wait_pending_cb = wait_pending.clone();
+        let trigger_wakes_cb = trigger_wakes.clone();
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_, request, _| {
+            let long_key = long_key_cb.clone();
+            let task_ref = task_ref_cb.clone();
+            let wait_pending = wait_pending_cb.clone();
+            let trigger_wakes = trigger_wakes_cb.clone();
+            let user = last_user(&request).to_owned();
+            let step = tools_after_last_user(&request);
+            let prev = last_tool(&request).map(str::to_owned);
+            async move {
+                if user.contains("STALE-PENDING-WAKE") {
+                    trigger_wakes.fetch_add(1, Ordering::SeqCst);
+                    return reply("unexpected-stale-wake");
+                }
+                if user == "probe-and-create" {
+                    return match step {
+                        0 => tool_call(
+                            "t-long".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "test_script",
+                                    "state": { "rev": 1 },
+                                    "source": format!(
+                                        r#"const s = load("state"); return {{ trigger: true, dedupeKey: "{long_key}", summary: null, data: null, state: {{ rev: s.rev + 1 }} }};"#
+                                    )
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(out["ok"], true, "{out}");
+                            assert_eq!(out["triggered"], true, "{out}");
+                            assert_eq!(out["dedupeKey"], long_key, "{out}");
+                            assert!(out.get("summary").is_none(), "{out}");
+                            assert!(out.get("data").is_none(), "{out}");
+                            assert_eq!(out["state"], json!({ "rev": 2 }), "{out}");
+                            tool_call(
+                                "t-undef".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "test_script",
+                                        "source": r#"text("only-stdout");"#
+                                    }
+                                }),
+                            )
+                        }
+                        2 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(out["ok"], false, "{out}");
+                            assert!(
+                                out["error"]
+                                    .as_str()
+                                    .is_some_and(|e| e.contains("got null/undefined")),
+                                "{out}"
+                            );
+                            tool_call(
+                                "t-empty".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "test_script",
+                                        "source": "   "
+                                    }
+                                }),
+                            )
+                        }
+                        3 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(out["ok"], false, "{out}");
+                            tool_call(
+                                "t-create".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "create",
+                                        "title": "Pending fire delete check",
+                                        "intentBody": "STALE-PENDING-WAKE",
+                                        "delivery": "followup",
+                                        "timezone": "UTC",
+                                        "schedule": {
+                                            "kind": "once",
+                                            "runAt": now_ms() + 1_200
+                                        }
+                                    }
+                                }),
+                            )
+                        }
+                        4 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            let id = out["taskId"].as_str().unwrap().to_owned();
+                            let rev = out["revision"].as_u64().unwrap();
+                            *task_ref.lock().await = Some((id, rev));
+                            reply("created")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "hold-and-delete" {
+                    return match step {
+                        0 => {
+                            wait_pending.notified().await;
+                            let (task_id, revision) =
+                                task_ref.lock().await.clone().expect("created task");
+                            tool_call(
+                                "t-delete".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "delete",
+                                        "taskId": task_id,
+                                        "revision": revision
+                                    }
+                                }),
+                            )
+                        }
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert!(out["taskId"].is_string(), "delete must succeed: {out}");
+                            reply("deleted")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                reply("ok")
+            }
+        })
+        .await;
+
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let session = fx
+            .create_session_with_tools("scheduler-ax", &["ScheduledTask"])
+            .await;
+
+        let first = fx.send(&session, json!("probe-and-create")).await;
+        fx.wait_done(&session, &first).await;
+        let (task_id, _) = task_ref.lock().await.clone().expect("task created");
+
+        // Hold the session busy until the scheduled followup fires and queues its pending message.
+        let second = fx.send(&session, json!("hold-and-delete")).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let got = fx
+                    .query("schedules", json!({ "kind": "get", "taskId": task_id }))
+                    .await;
+                if got["detail"]["pendingFire"].is_string() {
+                    let queued = fx.query("queue", json!({ "sessionId": session })).await;
+                    if queued["entries"]
+                        .as_array()
+                        .is_some_and(|entries| !entries.is_empty())
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("scheduled followup should enter pendingFire and queue while session is busy");
+
+        wait_pending.notify_one();
+        fx.wait_done(&session, &second).await;
+        fx.wait_idle(&session).await;
+
+        // Give the queue/scheduler loop a moment to prove the retracted trigger never wakes the session.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            trigger_wakes.load(Ordering::SeqCst),
+            0,
+            "retracted pending fire must never wake the session after delete"
+        );
+        let after = fx
+            .query("schedules", json!({ "kind": "get", "taskId": task_id }))
+            .await;
+        assert!(after["detail"].is_null(), "task must be deleted: {after}");
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_get_update_defaults_sorted_list_and_ui_delete_retract() {
+        let long_key = format!("pr-snap:{}", "y".repeat(320));
+        let script_task: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+        let wait_ui_delete = Arc::new(tokio::sync::Notify::new());
+        let ui_stale_wakes = Arc::new(AtomicUsize::new(0));
+
+        let long_key_cb = long_key.clone();
+        let script_task_cb = script_task.clone();
+        let wait_ui_delete_cb = wait_ui_delete.clone();
+        let ui_stale_wakes_cb = ui_stale_wakes.clone();
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_, request, _| {
+            let long_key = long_key_cb.clone();
+            let script_task = script_task_cb.clone();
+            let wait_ui_delete = wait_ui_delete_cb.clone();
+            let ui_stale_wakes = ui_stale_wakes_cb.clone();
+            let user = last_user(&request).to_owned();
+            let step = tools_after_last_user(&request);
+            let prev = last_tool(&request).map(str::to_owned);
+            async move {
+                if user.contains("UI-STALE-PENDING") {
+                    ui_stale_wakes.fetch_add(1, Ordering::SeqCst);
+                    return reply("unexpected-ui-stale-wake");
+                }
+                if user.contains("SCRIPT-WATCH-FIRED") || user.contains("ONCE-DONE-FIRED") {
+                    return reply("noted");
+                }
+                if user == "create-defaults" {
+                    return match step {
+                        0 => tool_call(
+                            "c-script".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "PR watcher v1",
+                                    "intentBody": "SCRIPT-WATCH-FIRED",
+                                    "delivery": "followup",
+                                    "schedule": {
+                                        "kind": "script",
+                                        "everySeconds": 86_400,
+                                        "source": format!(
+                                            r#"const s = load("state"); if (s?.done) return false; return {{ trigger: true, dedupeKey: "{long_key}", state: {{ done: true, rev: 1 }} }};"#
+                                        )
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            let id = out["taskId"].as_str().unwrap().to_owned();
+                            let rev = out["revision"].as_u64().unwrap();
+                            *script_task.lock().await = Some((id, rev));
+                            tool_call(
+                                "c-once".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "create",
+                                        "title": "One-shot finished",
+                                        "intentBody": "ONCE-DONE-FIRED",
+                                        "delivery": "followup",
+                                        "schedule": {
+                                            "kind": "once",
+                                            "runAt": now_ms() + 300
+                                        }
+                                    }
+                                }),
+                            )
+                        }
+                        2 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert!(out["taskId"].is_string(), "{out}");
+                            reply("created-both")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "inspect-update-list" {
+                    let (task_id, rev) = script_task.lock().await.clone().expect("script task");
+                    return match step {
+                        0 => tool_call(
+                            "g-1".into(),
+                            "ScheduledTask",
+                            json!({ "request": { "mode": "get", "taskId": task_id } }),
+                        ),
+                        1 => {
+                            let detail: Value =
+                                serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(detail["timezone"], "UTC", "{detail}");
+                            assert!(
+                                detail["task"]["schedule"]["startAt"]
+                                    .as_i64()
+                                    .is_some_and(|ts| ts > 1_700_000_000_000),
+                                "omitting script startAt must anchor at creation time for immediate first check: {detail}"
+                            );
+                            assert!(
+                                detail["task"]["schedule"]["source"]
+                                    .as_str()
+                                    .is_some_and(|s| s.contains("pr-snap:")),
+                                "{detail}"
+                            );
+                            assert_eq!(
+                                detail["scriptState"],
+                                json!({ "done": true, "rev": 1 }),
+                                "{detail}"
+                            );
+                            assert_eq!(detail["lastDedupeKey"], long_key, "{detail}");
+                            assert_eq!(
+                                detail["task"]["runs"].as_array().map(Vec::len),
+                                Some(1),
+                                "{detail}"
+                            );
+                            tool_call(
+                                "u-1".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "update",
+                                        "taskId": task_id,
+                                        "revision": rev,
+                                        "title": "PR watcher v2",
+                                        "schedule": {
+                                            "kind": "script",
+                                            "everySeconds": 60,
+                                            "source": "return false;"
+                                        }
+                                    }
+                                }),
+                            )
+                        }
+                        2 => {
+                            let updated: Value =
+                                serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(updated["taskId"], task_id, "{updated}");
+                            assert_eq!(updated["revision"], rev + 1, "{updated}");
+                            tool_call(
+                                "g-2".into(),
+                                "ScheduledTask",
+                                json!({ "request": { "mode": "get", "taskId": task_id } }),
+                            )
+                        }
+                        3 => {
+                            let detail: Value =
+                                serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(detail["task"]["title"], "PR watcher v2", "{detail}");
+                            assert_eq!(
+                                detail["task"]["schedule"]["source"], "return false;",
+                                "{detail}"
+                            );
+                            assert_eq!(
+                                detail["scriptState"],
+                                json!({ "done": true, "rev": 1 }),
+                                "update must preserve scriptState: {detail}"
+                            );
+                            assert!(
+                                detail.get("lastDedupeKey").is_none(),
+                                "changing script must reset lastDedupeKey: {detail}"
+                            );
+                            tool_call(
+                                "l-1".into(),
+                                "ScheduledTask",
+                                json!({ "request": { "mode": "list" } }),
+                            )
+                        }
+                        4 => {
+                            let listed: Value =
+                                serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            let tasks = listed["tasks"].as_array().expect("tasks array");
+                            assert_eq!(tasks.len(), 2, "{listed}");
+                            assert_eq!(
+                                tasks[0]["status"], "active",
+                                "active tasks must sort before completed tasks: {listed}"
+                            );
+                            assert_eq!(tasks[1]["status"], "completed", "{listed}");
+                            reply("verified")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "hold-for-ui-delete" {
+                    wait_ui_delete.notified().await;
+                    return reply("released");
+                }
+                reply("ok")
+            }
+        })
+        .await;
+
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let session = fx
+            .create_session_with_tools("scheduler-ax-2", &["ScheduledTask"])
+            .await;
+
+        let first = fx.send(&session, json!("create-defaults")).await;
+        fx.wait_done(&session, &first).await;
+        let (script_id, _) = script_task.lock().await.clone().expect("script task");
+
+        // Wait until the script watcher has fired & settled and the one-shot task has completed.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let page = fx
+                    .query("schedules", json!({ "kind": "list", "sessionId": session }))
+                    .await;
+                let tasks = page["tasks"].as_array().cloned().unwrap_or_default();
+                let script_settled = tasks.iter().any(|t| {
+                    t["id"] == script_id
+                        && t["fireCount"].as_u64().unwrap_or(0) >= 1
+                        && t["pendingFire"].is_null()
+                });
+                let once_done = tasks
+                    .iter()
+                    .any(|t| t["title"] == "One-shot finished" && t["status"] == "completed");
+                if script_settled && once_done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("script task should settle and one-shot task should complete");
+        fx.wait_idle(&session).await;
+
+        let inspect = fx.send(&session, json!("inspect-update-list")).await;
+        fx.wait_done(&session, &inspect).await;
+
+        // Verify UI ScheduleChange::Delete atomically retracts a queued pendingFire in one SQLite transaction.
+        let obs = fx.query("observe", json!({ "sessionId": session })).await;
+        let s = &obs["session"];
+        let created = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "create",
+                    "input": {
+                        "timezone": "UTC",
+                        "misfire": "skip",
+                        "task": {
+                            "title": "UI pending delete",
+                            "intentBody": "UI-STALE-PENDING",
+                            "schedule": { "kind": "once", "runAt": now_ms() + 1_200 },
+                            "effect": {
+                                "kind": "session",
+                                "delivery": "followup",
+                                "target": {
+                                    "sessionId": s["id"],
+                                    "workspace": s["workspace"],
+                                    "permissions": s["permissions"],
+                                    "boundaryRevision": s["boundaryRevision"],
+                                    "binding": s["binding"]
+                                },
+                                "model": {
+                                    "connectionId": fx.backend()["connectionId"],
+                                    "modelId": fx.backend()["modelId"]
+                                },
+                                "thinkingLevel": null
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let ui_task_id = created["taskId"].as_str().unwrap().to_owned();
+        let ui_rev = created["revision"].as_u64().unwrap();
+
+        let hold = fx.send(&session, json!("hold-for-ui-delete")).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let got = fx
+                    .query("schedules", json!({ "kind": "get", "taskId": ui_task_id }))
+                    .await;
+                if got["detail"]["pendingFire"].is_string() {
+                    let queued = fx.query("queue", json!({ "sessionId": session })).await;
+                    if queued["entries"]
+                        .as_array()
+                        .is_some_and(|entries| !entries.is_empty())
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("UI task should enter pendingFire and queue while session is busy");
+
+        let deleted = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "delete",
+                    "taskId": ui_task_id,
+                    "revision": ui_rev
+                }),
+            )
+            .await;
+        assert_eq!(deleted["kind"], "committed", "{deleted}");
+
+        let queue_after = fx.query("queue", json!({ "sessionId": session })).await;
+        assert_eq!(
+            queue_after["entries"].as_array().map(Vec::len),
+            Some(0),
+            "UI delete must atomically retract the pending queued fire: {queue_after}"
+        );
+        let detail_after = fx
+            .query("schedules", json!({ "kind": "get", "taskId": ui_task_id }))
+            .await;
+        assert!(detail_after["detail"].is_null(), "{detail_after}");
+
+        wait_ui_delete.notify_one();
+        fx.wait_done(&session, &hold).await;
+        fx.wait_idle(&session).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            ui_stale_wakes.load(Ordering::SeqCst),
+            0,
+            "retracted UI pending fire must never wake the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_enforces_retargeted_ownership_pending_schedule_edit_and_list_cursor_revision()
+     {
+        let created_task: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+        let pending_task: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+        let page_cursor: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let wait_pending = Arc::new(tokio::sync::Notify::new());
+
+        let created_task_cb = created_task.clone();
+        let pending_task_cb = pending_task.clone();
+        let page_cursor_cb = page_cursor.clone();
+        let wait_pending_cb = wait_pending.clone();
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_, request, _| {
+            let created_task = created_task_cb.clone();
+            let pending_task = pending_task_cb.clone();
+            let page_cursor = page_cursor_cb.clone();
+            let wait_pending = wait_pending_cb.clone();
+            let user = last_user(&request).to_owned();
+            let step = tools_after_last_user(&request);
+            let prev = last_tool(&request).map(str::to_owned);
+            async move {
+                if user == "create-owned-task" {
+                    return match step {
+                        0 => tool_call(
+                            "c-own".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "Owned by A",
+                                    "intentBody": "check",
+                                    "schedule": {
+                                        "kind": "once",
+                                        "runAt": now_ms() + 3_600_000
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            let id = out["taskId"].as_str().unwrap().to_owned();
+                            let rev = out["revision"].as_u64().unwrap();
+                            *created_task.lock().await = Some((id, rev));
+                            reply("created-owned")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "verify-retargeted-denied" {
+                    let (task_id, rev) = created_task.lock().await.clone().expect("owned task");
+                    return match step {
+                        0 => tool_call(
+                            "l-retarget".into(),
+                            "ScheduledTask",
+                            json!({ "request": { "mode": "list" } }),
+                        ),
+                        1 => {
+                            let listed: Value =
+                                serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(
+                                listed["tasks"],
+                                json!([]),
+                                "retargeted task must disappear from original creator list: {listed}"
+                            );
+                            tool_call(
+                                "g-retarget".into(),
+                                "ScheduledTask",
+                                json!({ "request": { "mode": "get", "taskId": task_id } }),
+                            )
+                        }
+                        2 => {
+                            let err = prev.as_deref().unwrap();
+                            assert!(
+                                err.contains("scheduler_task_outside_conversation"),
+                                "get must deny retargeted task: {err}"
+                            );
+                            tool_call(
+                                "u-retarget".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "update",
+                                        "taskId": task_id,
+                                        "revision": rev + 1,
+                                        "title": "hijacked"
+                                    }
+                                }),
+                            )
+                        }
+                        3 => {
+                            let err = prev.as_deref().unwrap();
+                            assert!(
+                                err.contains("scheduler_task_outside_conversation"),
+                                "update must deny retargeted task: {err}"
+                            );
+                            tool_call(
+                                "d-retarget".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "delete",
+                                        "taskId": task_id,
+                                        "revision": rev + 1
+                                    }
+                                }),
+                            )
+                        }
+                        4 => {
+                            let err = prev.as_deref().unwrap();
+                            assert!(
+                                err.contains("scheduler_task_outside_conversation"),
+                                "delete must deny retargeted task: {err}"
+                            );
+                            reply("retarget-denied-ok")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "create-pending-task" {
+                    return match step {
+                        0 => tool_call(
+                            "c-pend".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "Pending schedule edit guard",
+                                    "intentBody": "pending-guard",
+                                    "delivery": "followup",
+                                    "schedule": {
+                                        "kind": "interval",
+                                        "everySeconds": 60,
+                                        "startAt": now_ms() + 600
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            let id = out["taskId"].as_str().unwrap().to_owned();
+                            let rev = out["revision"].as_u64().unwrap();
+                            *pending_task.lock().await = Some((id, rev));
+                            reply("created-pending")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "verify-pending-update-guard" {
+                    let (task_id, rev) = pending_task.lock().await.clone().expect("pending task");
+                    return match step {
+                        0 => {
+                            wait_pending.notified().await;
+                            tool_call(
+                                "u-sched".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "update",
+                                        "taskId": task_id,
+                                        "revision": rev,
+                                        "schedule": {
+                                            "kind": "once",
+                                            "runAt": now_ms() + 86_400_000
+                                        }
+                                    }
+                                }),
+                            )
+                        }
+                        1 => {
+                            let err = prev.as_deref().unwrap();
+                            assert!(
+                                err.contains("scheduler_trigger_pending"),
+                                "updating schedule while pending must fail: {err}"
+                            );
+                            tool_call(
+                                "u-title".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "update",
+                                        "taskId": task_id,
+                                        "revision": rev,
+                                        "title": "Renamed while pending"
+                                    }
+                                }),
+                            )
+                        }
+                        2 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(out["revision"], rev + 1, "{out}");
+                            tool_call(
+                                "d-pend".into(),
+                                "ScheduledTask",
+                                json!({
+                                    "request": {
+                                        "mode": "delete",
+                                        "taskId": task_id,
+                                        "revision": rev + 1
+                                    }
+                                }),
+                            )
+                        }
+                        3 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(out["taskId"], task_id, "{out}");
+                            reply("pending-guard-ok")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "create-21-tasks" {
+                    if step < 21 {
+                        return tool_call(
+                            format!("bulk-{step}"),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": format!("Bulk {step:02}"),
+                                    "intentBody": "bulk",
+                                    "schedule": {
+                                        "kind": "once",
+                                        "runAt": now_ms() + 3_600_000 + (step as i64) * 1_000
+                                    }
+                                }
+                            }),
+                        );
+                    }
+                    return reply("bulk-created");
+                }
+                if user == "list-page-1" {
+                    return match step {
+                        0 => tool_call(
+                            "lp-1".into(),
+                            "ScheduledTask",
+                            json!({ "request": { "mode": "list" } }),
+                        ),
+                        1 => {
+                            let cursor = extract_next_cursor(prev.as_deref().unwrap());
+                            assert!(cursor.contains(':'), "cursor must encode revision: {cursor}");
+                            *page_cursor.lock().await = Some(cursor);
+                            reply("got-page-1")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "verify-stale-cursor-and-restart" {
+                    let stale = page_cursor.lock().await.clone().expect("page 1 cursor");
+                    return match step {
+                        0 => tool_call(
+                            "lp-stale".into(),
+                            "ScheduledTask",
+                            json!({ "request": { "mode": "list", "after": stale } }),
+                        ),
+                        1 => {
+                            let err = prev.as_deref().unwrap();
+                            assert!(
+                                err.contains("scheduler_list_changed"),
+                                "stale cursor after catalog change must fail explicitly: {err}"
+                            );
+                            tool_call(
+                                "lp-fresh-1".into(),
+                                "ScheduledTask",
+                                json!({ "request": { "mode": "list" } }),
+                            )
+                        }
+                        2 => {
+                            let next = extract_next_cursor(prev.as_deref().unwrap());
+                            tool_call(
+                                "lp-fresh-2".into(),
+                                "ScheduledTask",
+                                json!({ "request": { "mode": "list", "after": next } }),
+                            )
+                        }
+                        3 => {
+                            let page2: Value =
+                                serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(page2["tasks"].as_array().map(Vec::len), Some(1), "{page2}");
+                            assert!(page2["nextCursor"].is_null(), "{page2}");
+                            reply("pagination-ok")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                reply("ok")
+            }
+        })
+        .await;
+
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let session_a = fx
+            .create_session_with_tools("owner-a", &["ScheduledTask"])
+            .await;
+        let session_b = fx
+            .create_session_with_tools("target-b", &["ScheduledTask"])
+            .await;
+
+        // C1: Agent A creates a task, user retargets it to Session B via Workbench RPC.
+        let r1 = fx.send(&session_a, json!("create-owned-task")).await;
+        fx.wait_done(&session_a, &r1).await;
+        let (owned_id, owned_rev) = created_task.lock().await.clone().expect("created task");
+
+        let obs_b = fx.query("observe", json!({ "sessionId": session_b })).await;
+        let sb = &obs_b["session"];
+        let retargeted = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "update",
+                    "taskId": owned_id,
+                    "revision": owned_rev,
+                    "input": {
+                        "timezone": "UTC",
+                        "misfire": "skip",
+                        "task": {
+                            "title": "Retargeted to B",
+                            "intentBody": "check",
+                            "schedule": { "kind": "once", "runAt": now_ms() + 3_600_000 },
+                            "effect": {
+                                "kind": "session",
+                                "delivery": "steering",
+                                "target": {
+                                    "sessionId": sb["id"],
+                                    "workspace": sb["workspace"],
+                                    "permissions": sb["permissions"],
+                                    "boundaryRevision": sb["boundaryRevision"],
+                                    "binding": sb["binding"]
+                                },
+                                "model": {
+                                    "connectionId": fx.backend()["connectionId"],
+                                    "modelId": fx.backend()["modelId"]
+                                },
+                                "thinkingLevel": null
+                            }
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(retargeted["kind"], "committed", "{retargeted}");
+
+        let r2 = fx.send(&session_a, json!("verify-retargeted-denied")).await;
+        fx.wait_done(&session_a, &r2).await;
+
+        // I4: Schedule edits are rejected while a trigger is pending; title edits still succeed.
+        let r3 = fx.send(&session_a, json!("create-pending-task")).await;
+        fx.wait_done(&session_a, &r3).await;
+        let (pend_id, _) = pending_task.lock().await.clone().expect("pending task");
+
+        let r4 = fx
+            .send(&session_a, json!("verify-pending-update-guard"))
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let got = fx
+                    .query("schedules", json!({ "kind": "get", "taskId": pend_id }))
+                    .await;
+                if got["detail"]["pendingFire"].is_string() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("task should enter pendingFire");
+        wait_pending.notify_one();
+        fx.wait_done(&session_a, &r4).await;
+        fx.wait_idle(&session_a).await;
+
+        // I3: Revision-checked pagination rejects stale cursors when catalog changes mid-pagination.
+        let r5 = fx.send(&session_a, json!("create-21-tasks")).await;
+        fx.wait_done(&session_a, &r5).await;
+        let r6 = fx.send(&session_a, json!("list-page-1")).await;
+        fx.wait_done(&session_a, &r6).await;
+
+        // Mutate one task via UI RPC to advance catalog revision between page 1 and page 2.
+        let list_ui = fx
+            .query(
+                "schedules",
+                json!({ "kind": "list", "sessionId": session_a }),
+            )
+            .await;
+        let first_task = &list_ui["tasks"][0];
+        let paused = fx
+            .mutate(
+                "schedule",
+                json!({
+                    "kind": "pause",
+                    "taskId": first_task["id"],
+                    "revision": first_task["revision"]
+                }),
+            )
+            .await;
+        assert_eq!(paused["kind"], "committed", "{paused}");
+
+        let r7 = fx
+            .send(&session_a, json!("verify-stale-cursor-and-restart"))
+            .await;
+        fx.wait_done(&session_a, &r7).await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_update_rejects_narrower_run_sandbox_ceiling() {
+        let task_ref: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+        let task_ref_cb = task_ref.clone();
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_, request, _| {
+            let task_ref = task_ref_cb.clone();
+            let user = last_user(&request).to_owned();
+            let step = tools_after_last_user(&request);
+            let prev = last_tool(&request).map(str::to_owned);
+            async move {
+                if user == "create-high-priv-script" {
+                    return match step {
+                        0 => tool_call(
+                            "c-hi".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "High-priv watcher",
+                                    "intentBody": "notify",
+                                    "schedule": {
+                                        "kind": "script",
+                                        "everySeconds": 3600,
+                                        "startAt": now_ms() + 3_600_000,
+                                        "source": "return false;"
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            let id = out["taskId"].as_str().unwrap().to_owned();
+                            let rev = out["revision"].as_u64().unwrap();
+                            *task_ref.lock().await = Some((id, rev));
+                            reply("created")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "update-from-restricted-run" {
+                    let (task_id, rev) = task_ref.lock().await.clone().expect("created task");
+                    return match step {
+                        0 => tool_call(
+                            "u-lo".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "update",
+                                    "taskId": task_id,
+                                    "revision": rev,
+                                    "schedule": {
+                                        "kind": "script",
+                                        "everySeconds": 3600,
+                                        "startAt": now_ms() + 3_600_000,
+                                        "source": "return true;"
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let err = prev.as_deref().unwrap();
+                            assert!(
+                                err.contains("scheduler_authorization_changed"),
+                                "narrower-sandbox run must not rewrite higher-privilege script: {err}"
+                            );
+                            reply("denied")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                if user == "update-from-high-priv-run" {
+                    let (task_id, rev) = task_ref.lock().await.clone().expect("created task");
+                    return match step {
+                        0 => tool_call(
+                            "u-hi".into(),
+                            "ScheduledTask",
+                            json!({
+                                "request": {
+                                    "mode": "update",
+                                    "taskId": task_id,
+                                    "revision": rev,
+                                    "schedule": {
+                                        "kind": "script",
+                                        "everySeconds": 3600,
+                                        "startAt": now_ms() + 3_600_000,
+                                        "source": "return { trigger: false };"
+                                    }
+                                }
+                            }),
+                        ),
+                        1 => {
+                            let out: Value = serde_json::from_str(prev.as_deref().unwrap()).unwrap();
+                            assert_eq!(out["taskId"], task_id, "{out}");
+                            assert_eq!(out["revision"], rev + 1, "{out}");
+                            reply("updated")
+                        }
+                        _ => reply("done"),
+                    };
+                }
+                reply("ok")
+            }
+        })
+        .await;
+
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let session = fx
+            .create_session_with_tools("ceiling-check", &["ScheduledTask"])
+            .await;
+
+        let created = fx.send(&session, json!("create-high-priv-script")).await;
+        fx.wait_done(&session, &created).await;
+        let (task_id, rev) = task_ref.lock().await.clone().expect("created task");
+
+        // Send a turn into the exact same session with a narrower Run sandbox ceiling.
+        let restricted = maka_sandbox::Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy::uniform(
+                maka_sandbox::filesystem::Access::Read,
+            ),
+            network: maka_sandbox::Network::Denied,
+        };
+        let reply = fx
+            .request()
+            .with_sandbox_floor(&restricted)
+            .expect("attach restricted sandbox floor")
+            .mutate(
+                "agent",
+                0,
+                "send".into(),
+                json!({ "sessionId": session, "message": "update-from-restricted-run" }),
+                uuid::Uuid::new_v4(),
+                json!({}),
+                maka_capabilities::call::Attachments::new(),
+            )
+            .expect("send restricted mutate")
+            .await
+            .expect("send restricted response");
+        let sent_restricted = returned_result(&reply).expect("restricted send result");
+        fx.wait_done(&session, &sent_restricted).await;
+
+        let after_denied = fx
+            .query("schedules", json!({ "kind": "get", "taskId": task_id }))
+            .await;
+        assert_eq!(after_denied["detail"]["revision"], rev, "{after_denied}");
+        assert_eq!(
+            after_denied["detail"]["task"]["schedule"]["source"], "return false;",
+            "{after_denied}"
+        );
+
+        // Same session with its normal high-privilege ceiling can still update the task.
+        let allowed = fx.send(&session, json!("update-from-high-priv-run")).await;
+        fx.wait_done(&session, &allowed).await;
+        let after_allowed = fx
+            .query("schedules", json!({ "kind": "get", "taskId": task_id }))
+            .await;
+        assert_eq!(
+            after_allowed["detail"]["revision"],
+            rev + 1,
+            "{after_allowed}"
+        );
+        assert_eq!(
+            after_allowed["detail"]["task"]["schedule"]["source"], "return { trigger: false };",
+            "{after_allowed}"
+        );
+    }
 }

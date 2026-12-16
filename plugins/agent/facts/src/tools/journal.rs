@@ -452,8 +452,7 @@ impl ToolJournal {
                 Ok(receipt) => receipt,
                 Err(
                     error @ (crate::event::CommitError::Retired
-                    | crate::event::CommitError::PermissionRevoked
-                    | crate::event::CommitError::NativeTurnInterrupted),
+                    | crate::event::CommitError::PermissionRevoked),
                 ) => {
                     let prefix_sequences = if let Some((last, rest)) = prefix.split_last() {
                         let receipt = sink
@@ -477,9 +476,6 @@ impl ToolJournal {
                         }
                         crate::event::CommitError::PermissionRevoked => {
                             "permission grant is no longer current".into()
-                        }
-                        crate::event::CommitError::NativeTurnInterrupted => {
-                            "native Computer Use is stopped for this logical Turn".into()
                         }
                         _ => error.to_string(),
                     });

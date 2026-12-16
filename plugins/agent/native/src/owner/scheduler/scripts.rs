@@ -170,6 +170,21 @@ impl Owner {
         cancellation: CancellationToken,
     ) -> Result<Value, ToolError> {
         let start = Instant::now();
+        if let Err(error) = (TaskSchedule::Script {
+            source: source.clone(),
+            every_seconds: 60,
+            start_at: 0,
+        })
+        .validate()
+        {
+            return ScriptExecution {
+                result: Err(reason(error)),
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+            .report(start.elapsed())
+            .map_err(failed);
+        }
         let state = match state.as_ref().map(compact_script_state).transpose() {
             Ok(state) => state,
             Err(error) => {
@@ -328,7 +343,16 @@ fn parse_outcome(
         Value::Bool(triggered) => ScriptOutcome::from(triggered),
         Value::Object(_) => serde_json::from_value::<ScriptOutcome>(value)
             .map_err(|error| format!("{EXPECTED}: {}", diagnostic(&error.to_string())))?,
-        _ => return Err(EXPECTED.into()),
+        other => {
+            let got = match other {
+                Value::Null => "null/undefined",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Bool(_) | Value::Object(_) => unreachable!(),
+            };
+            return Err(format!("{EXPECTED} (got {got})"));
+        }
     };
     // Explicit `state` in the returned object takes precedence; otherwise reflect
     // mutations made through Code Mode's `store("state", value)`.

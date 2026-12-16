@@ -87,6 +87,7 @@ fn material(owner: &RunOwner, session: &str, trigger: Trigger) -> (RunSpec, Cont
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Model {

@@ -17,9 +17,7 @@
  * under the License.
  */
 
-use super::{
-    ComputerAppDecision, Decision, InteractionAnswer, PermissionDecision, PermissionScope,
-};
+use super::{Decision, InteractionAnswer, PermissionDecision, PermissionScope};
 use maka_sandbox::grant;
 use serde::{Deserialize, Serialize};
 
@@ -27,14 +25,6 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalAllow {
     Allow,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputerAppApproval {
-    Once,
-    Session,
-    Always,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -53,7 +43,6 @@ pub enum SessionApprovalAnswer {
     ServiceApproval { decision: ApprovalAllow },
     Permissions { decision: PermissionApproval },
     ClientCapability { decision: ApprovalAllow },
-    ComputerApp { decision: ComputerAppApproval },
 }
 
 impl SessionApprovalAnswer {
@@ -79,9 +68,6 @@ impl SessionApprovalAnswer {
             },
             Self::ClientCapability { .. } => InteractionAnswer::ClientCapability {
                 decision: Decision::Deny,
-            },
-            Self::ComputerApp { .. } => InteractionAnswer::ComputerApp {
-                decision: ComputerAppDecision::Deny,
             },
         }
     }
@@ -110,16 +96,6 @@ impl TryFrom<&InteractionAnswer> for SessionApprovalAnswer {
             } => Self::ClientCapability {
                 decision: ApprovalAllow::Allow,
             },
-            InteractionAnswer::ComputerApp { decision } => Self::ComputerApp {
-                decision: match decision {
-                    ComputerAppDecision::Once => ComputerAppApproval::Once,
-                    ComputerAppDecision::Session => ComputerAppApproval::Session,
-                    ComputerAppDecision::Always => ComputerAppApproval::Always,
-                    ComputerAppDecision::Deny => {
-                        return Err("Not an access-expanding child decision");
-                    }
-                },
-            },
             _ => return Err("Not an access-expanding child decision"),
         })
     }
@@ -138,13 +114,6 @@ impl From<SessionApprovalAnswer> for InteractionAnswer {
             },
             SessionApprovalAnswer::ClientCapability { .. } => Self::ClientCapability {
                 decision: Decision::Allow,
-            },
-            SessionApprovalAnswer::ComputerApp { decision } => Self::ComputerApp {
-                decision: match decision {
-                    ComputerAppApproval::Once => ComputerAppDecision::Once,
-                    ComputerAppApproval::Session => ComputerAppDecision::Session,
-                    ComputerAppApproval::Always => ComputerAppDecision::Always,
-                },
             },
         }
     }

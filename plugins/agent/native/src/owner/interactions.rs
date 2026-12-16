@@ -62,10 +62,10 @@ impl Owner {
                     tool_use_id: match &record.request {
                         InteractionRequest::Permissions { tool_use_id, .. } => tool_use_id.clone(),
                         InteractionRequest::ServiceApproval { tool_use_id, .. }
+                        | InteractionRequest::Historical { tool_use_id, .. }
                         | InteractionRequest::Question { tool_use_id, .. }
                         | InteractionRequest::Form { tool_use_id, .. }
                         | InteractionRequest::ClientCapability { tool_use_id, .. }
-                        | InteractionRequest::ComputerApp { tool_use_id, .. }
                         | InteractionRequest::SystemPermission { tool_use_id, .. }
                         | InteractionRequest::SessionApproval { tool_use_id, .. } => {
                             Some(tool_use_id.clone())
@@ -84,7 +84,9 @@ impl Owner {
                         InteractionRequest::ClientCapability { .. } => {
                             InteractionKind::ClientCapability
                         }
-                        InteractionRequest::ComputerApp { .. } => InteractionKind::ComputerApp,
+                        InteractionRequest::Historical { .. } => {
+                            unreachable!("historical interaction cannot be pending")
+                        }
                         InteractionRequest::SystemPermission { .. } => {
                             InteractionKind::SystemPermission
                         }
@@ -170,17 +172,11 @@ impl Owner {
                 basis: Some(_),
                 ..
             } => {
-                target == &maka_workspace_api::computer::target()
-                    || target == &maka_workspace_api::computer::audio_target()
+                target == &maka_workspace_api::computer::audio_target()
                     || maka_workspace_api::computer::is_browser_target(target)
                     || maka_workspace_api::computer::is_browser_download_target(target)
                     || maka_workspace_api::computer::is_browser_history_target(target)
                     || maka_workspace_api::computer::is_browser_upload_target(target)
-            }
-            InteractionRequest::ComputerApp { target, .. } => {
-                let mut expected = maka_workspace_api::computer::target();
-                expected.scope = target.scope.clone();
-                target == &expected
             }
             _ => false,
         };
@@ -204,8 +200,6 @@ impl Owner {
                 | InteractionAnswer::Permissions { .. }
                 | InteractionAnswer::Form { .. }
                 | InteractionAnswer::ClientCapability { .. }
-                | InteractionAnswer::ComputerApp { .. }
-                | InteractionAnswer::ComputerAppCancel {}
                 | InteractionAnswer::SystemPermissionCancel {}
                 | InteractionAnswer::SessionApproval { .. }
         ) || input.answer.validate_for_request(&record.request).is_err()

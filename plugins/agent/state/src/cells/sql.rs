@@ -698,56 +698,6 @@ pub(crate) fn read_cell(c: &Connection, run: RunId, cell: CellId) -> Result<Cell
     Ok(view)
 }
 
-pub(crate) fn native_source_pending(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<bool, StoreError> {
-    let view = read_cell(c, execution.run_id, cell)?;
-    let original: Vec<u8> = c.query_row(
-        "SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_run_specs r JOIN contents c ON c.id=r.spec_content_id WHERE r.run=?",
-        [execution.run_id.to_string()],
-        |r| r.get(0),
-    )?;
-    let spec: RunSpec = serde_json::from_slice(&original)?;
-    let canonical = ExecutionIdentity {
-        session_id: spec.session_id,
-        turn_id: spec.turn_id,
-        run_id: execution.run_id,
-    };
-    if execution != &canonical {
-        return Err(invalid(
-            "Cell source execution differs from its canonical Run",
-        ));
-    }
-    let child = view
-        .children
-        .get(&operation)
-        .ok_or_else(|| invalid("Cell source child was not prepared"))?;
-    if child.reference.as_ref() != Some(reference) {
-        return Err(invalid(
-            "Cell source does not match original admitted operation",
-        ));
-    }
-    Ok(matches!(view.status, CellStatus::Running) && child.admitted && !child.known())
-}
-pub(crate) fn verify_native_source(
-    c: &Connection,
-    cell: CellId,
-    operation: uuid::Uuid,
-    execution: &ExecutionIdentity,
-    reference: &maka_plugin_core::operation::RecoveryRef,
-) -> Result<String, StoreError> {
-    if !native_source_pending(c, cell, operation, execution, reference)? {
-        return Err(invalid(
-            "Cell source is no longer an active original operation",
-        ));
-    }
-    Ok(format!("cell:{cell}:{operation}"))
-}
-
 pub(super) fn merge_loaded(
     c: &Connection,
     session: &str,

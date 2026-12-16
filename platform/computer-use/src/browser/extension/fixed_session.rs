@@ -21,7 +21,7 @@
 //! SDK receipts and UI outcomes never become debugger claims or Site grants.
 
 use super::*;
-use crate::cursor::{Color, RenderState, Spec};
+use crate::cursor::{Color, Spec};
 use cua_driver_core::browser::{
     ExtensionFixedSessionCleanupProof, ExtensionFixedSessionPreparedTab,
     ExtensionFixedSessionReceipt, ExtensionFixedUiAck, ExtensionFixedUiAction,
@@ -202,7 +202,6 @@ impl FixedPresentationScope {
             || request.browser_id != scope.provider.id()
             || request.turn_id != scope.context.turn_id
             || request.operation_id != scope.context.operation_id
-            || scope.purpose == CallPurpose::FixedConfiguration
             || !matches!(
                 &request.target,
                 crate::BrowserPreparationTarget::FixedSessionTab { .. }
@@ -228,23 +227,16 @@ fn ui_request(
     cursor: &Spec,
     epoch: crate::desktop::NativeEpochId,
     point: Option<[f64; 2]>,
-    action: &str,
-    operation: ExtensionFixedUiOperation,
 ) -> Result<ExtensionFixedUiRequest, ToolError> {
-    let action = match action {
-        "idle" => ExtensionFixedUiAction::Idle,
-        "click" => ExtensionFixedUiAction::Click,
-        "key" => ExtensionFixedUiAction::Key,
-        "scroll" => ExtensionFixedUiAction::Scroll,
-        "drag" => ExtensionFixedUiAction::Drag,
-        "observe" => ExtensionFixedUiAction::Observe,
-        _ => return Err(failed("unsupported fixed UI action")),
-    };
     if point.is_some_and(|point| point.iter().any(|value| !value.is_finite())) {
         return Err(failed("fixed UI point must be finite"));
     }
     Ok(ExtensionFixedUiRequest {
-        operation,
+        operation: if point.is_some() {
+            ExtensionFixedUiOperation::Update
+        } else {
+            ExtensionFixedUiOperation::Control
+        },
         cursor: ExtensionFixedUiCursor {
             id: cursor.id.clone(),
             label: cursor.label.clone(),
@@ -261,24 +253,7 @@ fn ui_request(
         },
         owner_epoch: epoch.to_string(),
         point,
-        action,
-    })
-}
-
-fn render(ack: &ExtensionFixedUiAck) -> Result<RenderState, ToolError> {
-    Ok(match ack {
-        ExtensionFixedUiAck::Attempted {
-            acknowledged: true,
-            state: Some(state),
-            ..
-        } => serde_json::from_value(json!({"status":"ready","visible":state.visible,
-                "requestedPosition":state.requested_position}))
-        .map_err(failed)?,
-        ExtensionFixedUiAck::NotAttempted => RenderState::unavailable("fixed UI was not attempted"),
-        ExtensionFixedUiAck::Unknown => return Err(unknown("fixed UI outcome remains unknown")),
-        ExtensionFixedUiAck::Attempted { .. } => {
-            RenderState::unavailable("fixed UI renderer did not acknowledge its state")
-        }
+        action: ExtensionFixedUiAction::Idle,
     })
 }
 
@@ -687,18 +662,6 @@ impl Host {
                 completion_id: proof.completion_id(),
                 dispatch,
             });
-            state.presentation_error = match proof.ui {
-                ExtensionFixedUiAck::Attempted {
-                    acknowledged: true,
-                    state: Some(_),
-                    ..
-                } => None,
-                ExtensionFixedUiAck::NotAttempted => Some("fixed UI was not attempted".into()),
-                ExtensionFixedUiAck::Unknown => Some("fixed UI outcome remains unknown".into()),
-                ExtensionFixedUiAck::Attempted { .. } => {
-                    Some("fixed UI was not acknowledged".into())
-                }
-            };
         }
         Ok(())
     }
@@ -1246,13 +1209,7 @@ pub(super) async fn prepare_fixed_tab(
         header_enabled: !headers.is_empty(),
         headers,
     };
-    let ui = ui_request(
-        cursor,
-        scope.epoch,
-        None,
-        "idle",
-        ExtensionFixedUiOperation::Control,
-    )?;
+    let ui = ui_request(cursor, scope.epoch, None)?;
     let prior = {
         let ledger = host.lock().await;
         ledger.extension_preparation_current(scope, &request)?;
@@ -1378,8 +1335,7 @@ impl Host {
             || provider.provider != scope.provider
             || provider.retiring_scope.is_some()
             || provider.headers_unknown
-            || (scope.purpose != CallPurpose::FixedConfiguration
-                && provider.current_scope.as_ref() != Some(&scope.context.scope()))
+            || provider.current_scope.as_ref() != Some(&scope.context.scope())
             || call.turn != scope.context.turn_id
             || call.execution != scope.context.execution
             || call.epoch != scope.epoch
@@ -1453,105 +1409,6 @@ impl Host {
         resource.current_ui = request.clone();
         Ok(())
     }
-    fn commit_fixed_configuration(
-        &mut self,
-        owner: uuid::Uuid,
-        identity: &TabIdentity,
-        cursor: &Spec,
-        invocation: &crate::InvocationContext<'_>,
-        admission: &crate::BrowserSessionPreparation,
-        completion: &FixedUiCompletion<'_>,
-    ) -> Result<(), ToolError> {
-        let scope = completion.scope;
-        if scope.purpose != CallPurpose::FixedConfiguration
-            || completion.request.operation != ExtensionFixedUiOperation::Configure
-            || scope.context != operation(invocation)?
-        {
-            return Err(failed(
-                "fixed configuration commit changed its admitted call",
-            ));
-        }
-        self.extension_preparation_current(scope, admission)?;
-        self.fixed_ui_tail_current(owner, identity, completion)?;
-        let state = self.fixed_state(owner, identity)?;
-        let FixedPreparation::Retained(resource) = &state.fixed_preparation else {
-            return Err(unknown("fixed configuration lost its actual resource"));
-        };
-        let prepared = resource
-            .acknowledged
-            .as_ref()
-            .ok_or_else(|| unknown("fixed configuration has no actual preparation ACK"))?;
-        let headers = preparation_headers(invocation);
-        let policy = ExtensionPreparationPolicy {
-            popup_enabled: invocation.browser_preparation_policy().effective_popup(),
-            header_enabled: !headers.is_empty(),
-            headers,
-        };
-        let same_turn = prepared.receipt.wire_context().host_turn_id() == scope.context.turn_id
-            && self
-                .extension
-                .get(&(owner, identity.browser.clone()))
-                .is_some_and(|provider| {
-                    provider.current_scope.as_ref() == Some(&scope.context.scope())
-                });
-        let renew = matches!(
-            completion.proof.ui,
-            ExtensionFixedUiAck::Attempted {
-                acknowledged: true,
-                ..
-            }
-        ) && same_turn
-            && resource.attempt.policy == policy
-            && policy.popup_enabled;
-        let replacement = if renew {
-            let original = state.lease_children.as_ref().ok_or_else(|| {
-                failed("fixed popup route renewal has no original service; prepare explicitly")
-            })?;
-            if original.turn != scope.context.turn_id
-                || original.turn != prepared.receipt.wire_context().host_turn_id()
-                || !original.effects.supports_lease_children()
-            {
-                return Err(failed(
-                    "fixed popup route renewal lost its original compatible service; prepare explicitly",
-                ));
-            }
-            // The original epoch may be older: this renews the same issued
-            // service into the current VM, without minting one from a UI ACK.
-            // Obtain THIS invocation's factory after its real Global admission.
-            // The old retained factory is never cloned into the new VM route.
-            let effects = invocation.browser_host_effects()
-                .filter(|effects| effects.supports_lease_children())
-                .ok_or_else(|| failed("fixed popup route renewal needs this current Host service binding; prepare explicitly"))?;
-            Some(LeaseChildScope {
-                effects,
-                turn: scope.context.turn_id.clone(),
-                execution: scope.context.execution.clone(),
-                epoch: scope.epoch,
-            })
-        } else {
-            // Cross-turn or changed policy needs an explicit new preparation.
-            // Diagnostic false/not-attempted ACKs leave the prior route intact.
-            None
-        };
-        let endpoint = super::super::cursor::CursorEndpoint::fixed(
-            scope.control.clone(),
-            prepared.receipt.clone(),
-            scope.provider.clone(),
-            scope.epoch,
-            cursor,
-        )?;
-        // Every fallible check/constructor precedes these same-lock mutations.
-        let state = self.fixed_state_mut(owner, identity)?;
-        let FixedPreparation::Retained(resource) = &mut state.fixed_preparation else {
-            return Err(unknown("fixed configuration lost its actual resource"));
-        };
-        resource.current_ui = completion.request.clone();
-        if let Some(replacement) = replacement {
-            state.lease_children = Some(replacement);
-        }
-        self.record_cursor(owner, identity.clone(), endpoint);
-        Ok(())
-    }
     fn fixed_ui_scope(
         &mut self,
         owner: uuid::Uuid,
@@ -1566,7 +1423,7 @@ impl Host {
             .get(&(owner, identity.clone()))
             .is_some_and(|endpoint| endpoint.epoch() > presentation.epoch)
         {
-            return Err(failed("fixed UI belongs to a replacement VM epoch"));
+            return Err(failed("fixed UI belongs to a replacement Run"));
         }
         let scope = self.extension_context(
             owner,
@@ -1615,11 +1472,9 @@ impl Tab {
         &mut self,
         cursor: &Spec,
         point: Option<[f64; 2]>,
-        action: &str,
-        operation: &str,
-    ) -> Result<Option<Value>, ToolError> {
+    ) -> Result<bool, ToolError> {
         let Some(extension) = self.provider.extension() else {
-            return Ok(None);
+            return Ok(false);
         };
         if extension
             .capabilities()
@@ -1627,7 +1482,7 @@ impl Tab {
             .session_preparation
             != ExtensionSessionPreparation::ExplicitFixed
         {
-            return Ok(None);
+            return Ok(false);
         }
         let presentation = self
             .fixed_presentation
@@ -1645,17 +1500,7 @@ impl Tab {
             .ok_or_else(|| {
                 ToolError::CleanupUnconfirmed("fixed UI has no acknowledged live session".into())
             })?;
-        let operation = match operation {
-            "state" => ExtensionFixedUiOperation::State,
-            "update" => ExtensionFixedUiOperation::Update,
-            "control" => ExtensionFixedUiOperation::Control,
-            "controlStop" => ExtensionFixedUiOperation::ControlStop,
-            "hide" => ExtensionFixedUiOperation::Hide,
-            "remove" => ExtensionFixedUiOperation::Remove,
-            "finalize" => ExtensionFixedUiOperation::Finalize,
-            _ => return Err(failed("unsupported ordinary fixed UI operation")),
-        };
-        let ui = ui_request(cursor, presentation.epoch, point, action, operation)?;
+        let ui = ui_request(cursor, presentation.epoch, point)?;
         let host = self.cursor_host.clone();
         let scope = checked_ui_scope(
             &host,
@@ -1683,10 +1528,20 @@ impl Tab {
             .await;
         reconciled?;
         let proof = result.map_err(provider::extension_error)?;
-        if matches!(proof.ui, ExtensionFixedUiAck::Unknown) {
-            return Err(unknown("actual fixed UI outcome remains unknown"));
+        match proof.ui {
+            ExtensionFixedUiAck::Unknown => {
+                return Err(unknown("actual fixed UI outcome remains unknown"));
+            }
+            ExtensionFixedUiAck::Attempted {
+                acknowledged: true,
+                state: Some(_),
+                ..
+            } => {}
+            ExtensionFixedUiAck::NotAttempted => tracing::warn!("fixed UI was not attempted"),
+            ExtensionFixedUiAck::Attempted { .. } => {
+                tracing::warn!("fixed UI was not acknowledged")
+            }
         }
-        let rendered = render(&proof.ui)?;
         checked_ui_scope(
             &host,
             self.cursor_owner,
@@ -1715,113 +1570,8 @@ impl Tab {
             )?;
             ledger.record_cursor(self.cursor_owner, identity, endpoint);
         }
-        Ok(Some(json!(rendered)))
+        Ok(true)
     }
-}
-
-pub(in crate::browser) async fn configure_fixed_session_ui(
-    host: &Arc<tokio::sync::Mutex<Host>>,
-    owner: uuid::Uuid,
-    identity: &TabIdentity,
-    receipt: &ExtensionFixedSessionReceipt,
-    epoch: crate::desktop::NativeEpochId,
-    cursor: &Spec,
-    invocation: &crate::InvocationContext<'_>,
-) -> Result<Option<RenderState>, ToolError> {
-    let provider = {
-        let ledger = host.lock().await;
-        ledger.current_fixed(owner, identity, receipt)?;
-        ledger.tabs[identity].creator.provider.clone()
-    };
-    if provider
-        .extension()
-        .ok_or_else(|| failed("extension provider required"))?
-        .capabilities()
-        .map_err(provider::extension_error)?
-        .session_preparation
-        != ExtensionSessionPreparation::ExplicitFixed
-    {
-        return Err(failed(
-            "fixed UI configuration requires the explicit fixed service",
-        ));
-    }
-    let cancellation = CancellationToken::new();
-    let scope = host.lock().await.extension_context(
-        owner,
-        &provider,
-        operation(invocation)?,
-        epoch,
-        CallTarget::FixedConfiguration {
-            tab: identity.target.clone(),
-        },
-        false,
-    )?;
-    let request = scope
-        .authorize_preparation(
-            host,
-            invocation,
-            crate::BrowserPreparationTarget::FixedSessionTab {
-                tab_id: identity.target.clone(),
-                scope_id: receipt.scope_id().into(),
-            },
-            &cancellation,
-        )
-        .await?;
-    let ui = ui_request(
-        cursor,
-        epoch,
-        None,
-        "idle",
-        ExtensionFixedUiOperation::Configure,
-    )?;
-    scope
-        .check_preparation(host, invocation, &request, &cancellation)
-        .await?;
-    host.lock().await.current_fixed(owner, identity, receipt)?;
-    let dispatch = host
-        .lock()
-        .await
-        .begin_fixed_ui(owner, identity, &scope, &ui)?;
-    let result = scope
-        .dispatch(async {
-            enter_fixed_ui(&dispatch).map_err(|error| *error)?;
-            scope.control.session_ui(receipt, &ui).await
-        })
-        .await;
-    let reconciled = host
-        .lock()
-        .await
-        .reconcile_provider(owner, &provider, None)
-        .await;
-    reconciled?;
-    let proof = result.map_err(provider::extension_error)?;
-    if matches!(proof.ui, ExtensionFixedUiAck::Unknown) {
-        return Err(unknown(
-            "actual fixed UI configuration outcome remains unknown",
-        ));
-    }
-    let rendered = render(&proof.ui)?;
-    scope
-        .check_preparation(host, invocation, &request, &cancellation)
-        .await?;
-    {
-        let mut ledger = host.lock().await;
-        ledger.current_fixed(owner, identity, receipt)?;
-        ledger.commit_fixed_configuration(
-            owner,
-            identity,
-            cursor,
-            invocation,
-            &request,
-            &FixedUiCompletion {
-                scope: &scope,
-                request: &ui,
-                proof: &proof,
-                dispatch: &dispatch,
-            },
-        )?;
-    }
-    Ok(Some(rendered))
 }
 
 fn enter_fixed_ui(
@@ -2037,7 +1787,6 @@ impl Host {
             && let Some(state) = &mut lease.extension
         {
             state.retained_presentation = RetainedPresentation::Failed(error.to_string());
-            state.presentation_error = Some(error.to_string());
         }
     }
 
@@ -2149,8 +1898,7 @@ impl Host {
         }
         let state = self.fixed_state_mut(owner, identity)?;
         if !ack.renderer_acknowledged || (!ack.observed && !ack.badge_applied) {
-            state.presentation_error =
-                Some("retained intent persisted but favicon rendering was not confirmed".into());
+            tracing::warn!("retained intent persisted but favicon rendering was not confirmed");
         }
         state.retained_presentation = RetainedPresentation::Acknowledged(ack);
         Ok(())

@@ -111,8 +111,7 @@ pub(crate) fn current_basis(
 fn basis(request: &InteractionRequest) -> Option<PermissionBasis> {
     match request {
         InteractionRequest::Permissions { basis, .. }
-        | InteractionRequest::SessionApproval { basis, .. }
-        | InteractionRequest::ComputerApp { basis, .. } => Some(*basis),
+        | InteractionRequest::SessionApproval { basis, .. } => Some(*basis),
         InteractionRequest::ClientCapability { basis, .. } => *basis,
         _ => None,
     }
@@ -138,11 +137,6 @@ fn positive(outcome: &InteractionOutcome) -> bool {
             ..
         } | InteractionOutcome::ClientCapabilityDecision {
             decision: Decision::Allow,
-            ..
-        } | InteractionOutcome::ComputerAppDecision {
-            decision: ComputerAppDecision::Once
-                | ComputerAppDecision::Session
-                | ComputerAppDecision::Always,
             ..
         }
     )
@@ -240,7 +234,10 @@ pub(super) fn establish(
     contents: Vec<ContentBlob>,
 ) -> Result<(InteractionRecord, bool), StoreError> {
     record.validate().map_err(invalid)?;
-    if record.outcome.is_some() || record.execution.run_id != run {
+    if record.outcome.is_some()
+        || record.execution.run_id != run
+        || matches!(record.request, InteractionRequest::Historical { .. })
+    {
         return Err(invalid("invalid Agent interaction establishment"));
     }
     let session = &record.execution.session_id;
@@ -271,9 +268,6 @@ pub(super) fn establish(
         });
     }
     require_boundary(c, &record)?;
-    if matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-        crate::computer::sql::validate_request(c, &record)?;
-    }
     let captured_basis = current_basis(c, session)?;
     if approval.is_some() && captured_basis.is_none() {
         return Err(invalid(
@@ -415,15 +409,9 @@ pub(super) fn answer(
     } else {
         None
     };
-    let mut eligible = positive(&outcome) && live(&view) && pending_tool;
-    if eligible && matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-        eligible = crate::computer::sql::eligible(c, &record)?;
-    }
+    let eligible = positive(&outcome) && live(&view) && pending_tool;
     if eligible {
         require_boundary(c, &record)?;
-        if matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-            crate::computer::sql::validate_request(c, &record)?;
-        }
     }
     let revision = advance(c, session)?;
     c.execute(
@@ -477,9 +465,6 @@ fn fold_answer(
         "DELETE FROM agent_interaction_pending WHERE request=?",
         [&record.request_id],
     )?;
-    if matches!(record.request, InteractionRequest::ComputerApp { .. }) {
-        crate::computer::sql::fold_outcome(c, record, eligible)?;
-    }
     if !eligible {
         return Ok(());
     }

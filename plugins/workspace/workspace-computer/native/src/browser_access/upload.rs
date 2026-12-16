@@ -189,7 +189,6 @@ impl Access {
             &configuration,
             cancellation,
             upload,
-            Some(&self.cell),
         )
         .await?;
         self.current_upload(request, cancellation).await

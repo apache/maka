@@ -22,7 +22,6 @@
 //! On macOS these are Accessibility and Screen Recording, which belong to
 //! the application responsible for the Host. Other platforms need none.
 
-use crate::protocol::{Command, Handle, NativeComputerCall, NativeComputerMethod, ObservationKind};
 use maka_agent_facts::interaction::SystemPermissionGrant;
 
 #[cfg(target_os = "macos")]
@@ -37,62 +36,35 @@ pub fn register_application(bundle: &std::path::Path) -> Result<(), String> {
     application_identity::register(bundle)
 }
 
-/// macOS grants used by this command. Inventory, documentation and browser
-/// work remain usable before the user grants native control or capture.
-pub fn required(command: &Command) -> &'static [SystemPermissionGrant] {
-    use SystemPermissionGrant::{Accessibility, ScreenRecording};
-    match command {
-        Command::Observe {
-            handle: Handle::App(_),
-            kind: ObservationKind::Screenshot | ObservationKind::Both,
-            ..
-        }
-        | Command::NativeComputer {
-            call:
-                NativeComputerCall::Invoke {
-                    operation: NativeComputerMethod::GetAppState,
-                    ..
-                },
-        } => &[Accessibility, ScreenRecording],
-        Command::StartAudioRecording { .. } => &[ScreenRecording],
-        Command::NativeComputer {
-            call:
-                NativeComputerCall::Invoke {
-                    operation: NativeComputerMethod::ListApps,
-                    ..
-                },
-        } => &[],
-        Command::GetApp { .. }
-        | Command::Observe {
-            handle: Handle::App(_),
-            kind: ObservationKind::Ax,
-            ..
-        }
-        | Command::NativeComputer {
-            call: NativeComputerCall::Invoke { .. },
-        }
-        | Command::Action {
-            handle: Handle::App(_),
-            ..
-        }
-        | Command::ClipboardRead {
-            handle: Handle::App(_),
-        }
-        | Command::ClipboardReadText {
-            handle: Handle::App(_),
-        }
-        | Command::ClipboardWrite {
-            handle: Handle::App(_),
-            ..
-        }
-        | Command::ClipboardWriteText {
-            handle: Handle::App(_),
-            ..
-        } => &[Accessibility],
-        _ => &[],
+pub fn required(
+    request: &maka_workspace_api::computer::DesktopRequest,
+) -> &'static [SystemPermissionGrant] {
+    use SystemPermissionGrant::*;
+    use maka_workspace_api::computer::{DesktopObserve as Include, DesktopStep as Step};
+    if !request.steps.is_empty()
+        && request
+            .steps
+            .iter()
+            .all(|s| matches!(s, Step::Windows | Step::Apps))
+    {
+        return &[];
+    }
+    if !matches!(request.observe, Include::Ax | Include::None)
+        || request.steps.iter().any(|s| {
+            matches!(
+                s,
+                Step::Inspect { .. }
+                    | Step::Observe {
+                        include: Include::Auto | Include::Both | Include::Screenshot
+                    }
+            )
+        })
+    {
+        &[Accessibility, ScreenRecording]
+    } else {
+        &[Accessibility]
     }
 }
-
 pub use maka_agent_facts::interaction::HostPermissionState as PermissionState;
 
 pub fn states(
