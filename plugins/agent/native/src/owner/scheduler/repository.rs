@@ -320,6 +320,51 @@ impl Scheduler {
             mutations.push(receipt);
         }
         let written = self.storage.batch(mutations).await.map_err(reason)?;
+        self.apply_commit_records(catalog, id, plan, written, ids, ready, delta);
+        Ok(())
+    }
+
+    pub(super) async fn commit_delete_with_retract(
+        self: &Arc<Self>,
+        store: &Arc<RootStore>,
+        prefix: &str,
+        catalog: &mut Catalog,
+        id: &str,
+        fire: maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+        receipt: Option<Mutation>,
+    ) -> Result<(), String> {
+        let delta = CountDelta {
+            old: PlanCountContribution::of(catalog.plans.get(id).map(|saved| &saved.plan)),
+            new: None,
+        };
+        let (mut mutations, ids, ready) = prepare_commit(catalog, id, None)?;
+        if let Some(receipt) = receipt {
+            mutations.push(receipt);
+        }
+        let writer = store.data_writer().map_err(reason)?;
+        let statement = AgentDeleteStatement {
+            scheduler: self.clone(),
+            writer: writer.clone(),
+            prefix: prefix.to_owned(),
+            fire,
+            mutations,
+        };
+        let written = writer.write(statement).await.map_err(reason)?;
+        self.apply_commit_records(catalog, id, None, written, ids, ready, delta);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_commit_records(
+        &self,
+        catalog: &mut Catalog,
+        id: &str,
+        plan: Option<Plan>,
+        written: Vec<maka_plugin_core::storage::Record>,
+        ids: Vec<String>,
+        ready: ReadyIndex,
+        delta: CountDelta,
+    ) {
         catalog.revision = Some(written[0].revision);
         catalog.ids = ids;
         catalog.ready_revision = Some(written[2].revision);
@@ -337,7 +382,6 @@ impl Scheduler {
         } else {
             catalog.plans.remove(id);
         }
-        Ok(())
     }
 }
 fn prepare_commit(
@@ -404,8 +448,81 @@ fn decode_saved(
     }))
 }
 
+struct AgentDeleteStatement {
+    scheduler: Arc<Scheduler>,
+    writer: DataWriter,
+    prefix: String,
+    fire: maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+    mutations: Vec<Mutation>,
+}
+
+struct AgentDeleteCompletion {
+    scheduler: Arc<Scheduler>,
+    written: Vec<maka_plugin_core::storage::Record>,
+    wake_queue: bool,
+}
+
+impl Statement for AgentDeleteStatement {
+    type Value = AgentDeleteCompletion;
+    type Output = Vec<maka_plugin_core::storage::Record>;
+
+    fn execute(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<Prepared<AgentDeleteCompletion>, StoreError> {
+        let (session_id, identity, message_id) =
+            dispatch::fire_delivery_target(&self.prefix, &self.fire);
+        let retracted = maka_agent_state::queue::retract_pending_in_transaction(
+            connection,
+            &session_id,
+            &message_id,
+            maka_agent_state::queue::RequestId(identity),
+            maka_agent_facts::durable::UnixMillis(now() as i64),
+        )?;
+        let prepared = self
+            .scheduler
+            .storage
+            .prepare_statement(self.mutations.clone(), &self.writer)?
+            .execute(connection)?;
+        let (changed, notification) = if retracted {
+            (
+                true,
+                prepared
+                    .notification
+                    .with_topic(maka_event_log::CommitTopic::Queue)
+                    .with_sessions([session_id]),
+            )
+        } else {
+            (prepared.changed, prepared.notification)
+        };
+        Ok(Prepared {
+            value: AgentDeleteCompletion {
+                scheduler: self.scheduler.clone(),
+                written: prepared.value,
+                wake_queue: retracted,
+            },
+            changed,
+            notification,
+        })
+    }
+
+    fn committed(value: AgentDeleteCompletion) -> Vec<maka_plugin_core::storage::Record> {
+        if value.wake_queue
+            && let Some(owner) = value.scheduler.link.get().and_then(Weak::upgrade)
+        {
+            owner.wake_notify.notify_one();
+        }
+        value.written
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        ScheduleMutation::isolated_rejection(error)
+    }
+}
+
 pub(super) struct ScheduleMutation {
     pub(super) scheduler: Arc<Scheduler>,
+    pub(super) prefix: String,
     pub(super) gate: Arc<tokio::sync::OwnedMutexGuard<()>>,
     pub(super) writer: DataWriter,
     pub(super) input: ScheduleChange,
@@ -476,13 +593,14 @@ impl ScheduleMutation {
         &self,
         connection: &rusqlite::Connection,
         saved: Option<Saved>,
-    ) -> Result<(ScheduleResult, Vec<Mutation>, CountDelta), StoreError> {
+    ) -> Result<(ScheduleResult, Vec<Mutation>, CountDelta, Option<String>), StoreError> {
         let actual = saved.as_ref().map(|saved| saved.plan.edit_revision);
         if expected_revision(&self.input) != actual {
             return Ok((
                 ScheduleResult::Conflict { actual },
                 vec![],
                 CountDelta::default(),
+                None,
             ));
         }
         let rejected = |reason: String| {
@@ -490,6 +608,7 @@ impl ScheduleMutation {
                 ScheduleResult::Rejected { reason },
                 vec![],
                 CountDelta::default(),
+                None,
             )
         };
         let mut plan = match schedule_candidate(&self.id, &self.input, saved.as_ref(), now() as i64)
@@ -524,6 +643,22 @@ impl ScheduleMutation {
             }
             plan.authorization = Some(approval.authorization.clone());
         }
+        let mut retracted_session = None;
+        if matches!(self.input, ScheduleChange::Delete { .. })
+            && let Some(fire) = saved.as_ref().and_then(|saved| saved.plan.pending.as_ref())
+        {
+            let (session_id, identity, message_id) =
+                dispatch::fire_delivery_target(&self.prefix, fire);
+            if maka_agent_state::queue::retract_pending_in_transaction(
+                connection,
+                &session_id,
+                &message_id,
+                maka_agent_state::queue::RequestId(identity),
+                maka_agent_facts::durable::UnixMillis(now() as i64),
+            )? {
+                retracted_session = Some(session_id);
+            }
+        }
         let revision = actual.unwrap_or(0) + 1;
         if let Some(plan) = &mut plan {
             plan.edit_revision = revision;
@@ -542,6 +677,7 @@ impl ScheduleMutation {
             },
             mutations,
             delta,
+            retracted_session,
         ))
     }
     fn execute_clear_finished(
@@ -605,6 +741,7 @@ impl ScheduleMutation {
                     scheduler: self.scheduler.clone(),
                     index_revision: None,
                     delta: CountDelta::default(),
+                    wake_queue: false,
                 },
                 changed: false,
                 notification: Notification::NONE,
@@ -644,6 +781,7 @@ impl ScheduleMutation {
                 index_revision: Some(revision),
                 // ClearFinished only deletes Completed/Expired tasks, which contribute 0 to active/paused/errored.
                 delta: CountDelta::default(),
+                wake_queue: false,
             },
             changed: prepared.changed,
             notification: prepared.notification,
@@ -660,6 +798,8 @@ pub(super) struct ScheduleCompletion {
     index_revision: Option<u64>,
     #[serde(skip)]
     delta: CountDelta,
+    #[serde(skip)]
+    wake_queue: bool,
 }
 impl Statement for ScheduleMutation {
     type Value = ScheduleCompletion;
@@ -675,8 +815,8 @@ impl Statement for ScheduleMutation {
             return self.execute_clear_finished(connection, session_id.as_deref());
         }
         let saved = self.read(connection, &self.id)?;
-        let (result, mutations, delta) = self.apply(connection, saved)?;
-        let (changed, notification, index_revision) = if mutations.is_empty() {
+        let (result, mutations, delta, retracted_session) = self.apply(connection, saved)?;
+        let (mut changed, mut notification, index_revision) = if mutations.is_empty() {
             (false, Notification::NONE, None)
         } else {
             let prepared = self
@@ -690,12 +830,22 @@ impl Statement for ScheduleMutation {
                 Some(prepared.value[0].revision),
             )
         };
+        let wake_queue = if let Some(session_id) = retracted_session {
+            changed = true;
+            notification = notification
+                .with_topic(maka_event_log::CommitTopic::Queue)
+                .with_sessions([session_id]);
+            true
+        } else {
+            false
+        };
         Ok(Prepared {
             value: ScheduleCompletion {
                 result,
                 scheduler: self.scheduler.clone(),
                 index_revision,
                 delta,
+                wake_queue,
             },
             changed,
             notification,
@@ -708,6 +858,11 @@ impl Statement for ScheduleMutation {
                 .update_session_counts_delta(revision, value.delta);
             value.scheduler.changed.send_replace(revision);
             value.scheduler.wake.notify_one();
+        }
+        if value.wake_queue
+            && let Some(owner) = value.scheduler.link.get().and_then(Weak::upgrade)
+        {
+            owner.wake_notify.notify_one();
         }
         value.result
     }
@@ -762,6 +917,12 @@ impl Saved {
             misfire: self.plan.misfire,
             approved: self.plan.authorization.is_some(),
             pending_fire: self.plan.pending.as_ref().map(|fire| fire.id.clone()),
+            script_state: self
+                .plan
+                .script_state()
+                .and_then(|raw| serde_json::from_str(raw).ok()),
+            last_dedupe_key: self.plan.last_dedupe_key().map(str::to_owned),
+            consecutive_errors: self.plan.consecutive_errors(),
         }
     }
 }

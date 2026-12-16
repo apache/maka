@@ -954,5 +954,14 @@
   "Reason reply tool unavailable": "目标会话未启用 SessionSend，无法回房发言",
   "Reason room has no backend": "不能 @ 另一个房间",
   "Reason session unavailable": "目标会话已归档或不存在",
-  "Reason turn stopped": "目标回合已停止"
+  "Reason turn stopped": "目标回合已停止",
+  "Expand code block": "展开代码块",
+  "Copy code block": "复制代码块",
+  "Code block": "代码块",
+  "Plain text": "纯文本",
+  "Wrap lines": "自动换行",
+  "Scroll horizontally": "横向滚动",
+  "Line numbers": "行号",
+  "Copy failed": "复制失败",
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, other {# 行}}"
 }

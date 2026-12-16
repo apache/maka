@@ -954,5 +954,14 @@
   "Reason reply tool unavailable": "対象セッションは返信できません（SessionSend が無効）",
   "Reason room has no backend": "別のルームはメンションできません",
   "Reason session unavailable": "対象セッションはアーカイブまたは削除されました",
-  "Reason turn stopped": "対象の実行が停止されました"
+  "Reason turn stopped": "対象の実行が停止されました",
+  "Expand code block": "コードブロックを拡大",
+  "Copy code block": "コードブロックをコピー",
+  "Code block": "コードブロック",
+  "Plain text": "プレーンテキスト",
+  "Wrap lines": "行を折り返す",
+  "Scroll horizontally": "横にスクロール",
+  "Line numbers": "行番号",
+  "Copy failed": "コピーに失敗しました",
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, other {# 行}}"
 }

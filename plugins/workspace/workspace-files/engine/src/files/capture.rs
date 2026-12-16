@@ -85,7 +85,6 @@ impl Directory {
         expose(
             self.capture_workspace_file(
                 path,
-                REGULAR_VERSION_TAG,
                 None,
                 None,
                 cancel,
@@ -110,7 +109,6 @@ impl Directory {
         expose(
             capture_external_file(
                 path,
-                REGULAR_VERSION_TAG,
                 None,
                 None,
                 cancel,
@@ -123,11 +121,9 @@ impl Directory {
     }
 
     /// Open and read a regular workspace file under `cap-std` anchors with pre/post TOCTOU checks.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_workspace_file<T, R, F>(
         &self,
         path: &WorkspacePath,
-        version_tag: &'static str,
         expected_version: Option<&str>,
         max_bytes: Option<u64>,
         cancel: &AtomicBool,
@@ -176,18 +172,11 @@ impl Directory {
         };
         let before = file.metadata()?;
         if !same_file(&before, &visible) {
-            return self.workspace_changed_outcome(
-                &directory,
-                path,
-                target,
-                name,
-                version_tag,
-                None,
-            );
+            return self.workspace_changed_outcome(&directory, path, target, name, None);
         }
 
         let total_bytes = before.len();
-        let version = self.workspace_file_version(&directory, path, version_tag, &before)?;
+        let version = self.workspace_file_version(&directory, path, &before)?;
         if expected_version.is_some_and(|expected| expected != version) {
             return Ok(CapturedFile::VersionMismatch {
                 current_version: version,
@@ -221,14 +210,7 @@ impl Directory {
                 && same_version(&before, current).unwrap_or(false)
         });
         let Some(value) = value.filter(|_| unchanged) else {
-            return self.workspace_changed_outcome(
-                &directory,
-                path,
-                target,
-                name,
-                version_tag,
-                Some(&version),
-            );
+            return self.workspace_changed_outcome(&directory, path, target, name, Some(&version));
         };
 
         Ok(CapturedFile::Ready {
@@ -244,7 +226,6 @@ impl Directory {
         path: &WorkspacePath,
         target: &Anchor,
         name: &std::ffi::OsStr,
-        version_tag: &'static str,
         previous_version: Option<&str>,
     ) -> io::Result<CapturedFile<T>> {
         let current = match target.directory.symlink_metadata(name) {
@@ -262,8 +243,7 @@ impl Directory {
             return Ok(CapturedFile::Unsupported { file_kind: kind });
         }
         let total_bytes = current.len();
-        let current_version =
-            self.workspace_file_version(directory, path, version_tag, &current)?;
+        let current_version = self.workspace_file_version(directory, path, &current)?;
         if previous_version.is_some_and(|prev| prev == current_version) {
             return Err(error("files_changed"));
         }
@@ -277,12 +257,11 @@ impl Directory {
         &self,
         directory: &Self,
         path: &WorkspacePath,
-        version_tag: &'static str,
         metadata: &Metadata,
     ) -> io::Result<String> {
         Ok(content_digest(
             &serde_json::to_vec(&(
-                version_tag,
+                REGULAR_VERSION_TAG,
                 self.directory_identity(),
                 directory.directory_identity(),
                 path,
@@ -300,7 +279,6 @@ impl Directory {
 /// Open and read a Host-local file outside the workspace with `O_NONBLOCK | O_NOFOLLOW` and TOCTOU checks.
 pub(super) fn capture_external_file<T, R, F>(
     path: &Path,
-    version_tag: &'static str,
     expected_version: Option<&str>,
     max_bytes: Option<u64>,
     cancel: &AtomicBool,
@@ -336,7 +314,7 @@ where
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(CapturedFile::Absent),
         #[cfg(unix)]
         Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return external_changed_outcome(path, version_tag, None);
+            return external_changed_outcome(path, None);
         }
         Err(err) => return Err(err),
     };
@@ -352,7 +330,7 @@ where
     }
 
     let total_bytes = before.len();
-    let version = external_file_version(&target_path, version_tag, &before)?;
+    let version = external_file_version(&target_path, &before)?;
     if expected_version.is_some_and(|expected| expected != version) {
         return Ok(CapturedFile::VersionMismatch {
             current_version: version,
@@ -388,7 +366,7 @@ where
     };
 
     let Some(value) = value.filter(|_| path_unchanged) else {
-        return external_changed_outcome(path, version_tag, Some(&version));
+        return external_changed_outcome(path, Some(&version));
     };
 
     Ok(CapturedFile::Ready {
@@ -466,7 +444,6 @@ fn inspect_external_target(path: &Path) -> io::Result<ExternalTarget> {
 
 fn external_changed_outcome<T>(
     path: &Path,
-    version_tag: &'static str,
     previous_version: Option<&str>,
 ) -> io::Result<CapturedFile<T>> {
     let canonical_path = match inspect_external_target(path)? {
@@ -496,7 +473,7 @@ fn external_changed_outcome<T>(
         });
     }
     let total_bytes = meta.len();
-    let current_version = external_file_version(&canonical_path, version_tag, &meta)?;
+    let current_version = external_file_version(&canonical_path, &meta)?;
     if previous_version.is_some_and(|prev| prev == current_version) {
         return Err(error("files_changed"));
     }
@@ -518,11 +495,7 @@ fn cap_file_kind(meta: &Metadata) -> FileKind {
     }
 }
 
-fn external_file_version(
-    canonical_path: &Path,
-    version_tag: &'static str,
-    meta: &std::fs::Metadata,
-) -> io::Result<String> {
+fn external_file_version(canonical_path: &Path, meta: &std::fs::Metadata) -> io::Result<String> {
     #[cfg(unix)]
     let file_id = Some((
         std::os::unix::fs::MetadataExt::dev(meta),
@@ -533,7 +506,7 @@ fn external_file_version(
 
     Ok(content_digest(
         &serde_json::to_vec(&(
-            version_tag,
+            REGULAR_VERSION_TAG,
             canonical_path.to_string_lossy(),
             file_id,
             meta.len(),

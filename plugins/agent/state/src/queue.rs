@@ -212,6 +212,40 @@ impl InterruptHandoff {
 pub struct QueueStore {
     data: DataWriter,
 }
+pub fn retract_pending_in_transaction(
+    c: &rusqlite::Connection,
+    session: &str,
+    message: &str,
+    request: RequestId,
+    at: UnixMillis,
+) -> Result<bool, StoreError> {
+    if !matches!(
+        sql::resolve(c, session, message)?,
+        MessageResolution::Pending
+    ) {
+        return Ok(false);
+    }
+    let current = sql::read(c, session, None)?;
+    if !current
+        .entries
+        .iter()
+        .any(|entry| entry.request.id == request)
+    {
+        return Ok(false);
+    }
+    let command = QueueCommand {
+        id: sql::derived_id(
+            b"schedule-delete-retract",
+            &[session.as_bytes(), request.0.as_bytes()],
+        ),
+        at,
+        expected_revision: current.revision,
+        edit: QueueEdit::Retract { request },
+    };
+    let (_, changed) = sql::write(c, session, command, Vec::new(), None)?;
+    Ok(changed)
+}
+
 impl QueueStore {
     pub fn new(data: DataWriter) -> Self {
         Self { data }

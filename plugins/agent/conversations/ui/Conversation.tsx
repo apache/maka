@@ -50,6 +50,7 @@ import {
 } from '../../../../products/maka/workbench/app/SessionFamily';
 import { siblingTarget } from '../../../../products/maka/workbench/app/sessionFamilyState';
 import type {
+  SelectionAskMode,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
@@ -453,6 +454,7 @@ export type ConversationHandle = Omit<
   sendExternalPrompt(
     input: string | { text?: string; quotes?: QuoteRef[] },
   ): ExternalPromptSendResult;
+  selectionAskMode(): SelectionAskMode;
   addDraftQuotes(quotes: readonly QuoteRef[]): boolean;
   goal: ReturnType<typeof createSessionGoal>;
   modelDetails(): ModelDetails;
@@ -5050,11 +5052,36 @@ export function Conversation(props: ConversationProps) {
     sendDeliveries().get(original.id) === 'cancelled' ||
     original.abandoned ||
     sendReceiptFailure(original.receipt)?.retryable === true;
-  const needsRecovery = (original: SendOperation) =>
-    !original.abandoned &&
-    !activeSends().has(original.id) &&
-    (original.receipt == null ||
-      (original.receipt.kind === 'recorded' && original.receipt.outcome.kind === 'unresolved'));
+  const recoveryMode = (original: SendOperation): 'automatic' | 'manual' | 'none' => {
+    if (original.abandoned || activeSends().has(original.id)) return 'none';
+    const receipt = original.receipt;
+    if (!receipt) return 'automatic';
+    if (receipt.kind !== 'recorded') return 'manual';
+    switch (receipt.outcome.kind) {
+      case 'unresolved':
+        return 'automatic';
+      case 'unknown':
+        return 'manual';
+      case 'not_executed':
+      case 'returned':
+        return 'none';
+    }
+  };
+  const needsRecovery = (original: SendOperation) => recoveryMode(original) === 'automatic';
+  const pendingRecovery = () => !receiptsKnown() || unresolved().some(needsRecovery);
+  const selectionAskMode = (): SelectionAskMode => {
+    if (!alive || !draftReady() || savingFailed() || autoSend() !== null) return 'unavailable';
+    if (modelDetails().kind !== 'ready') return 'needsModel';
+    return connected() &&
+      !sendBlock() &&
+      receiptsKnown() &&
+      !unresolved().some((original) => recoveryMode(original) !== 'none') &&
+      !draft() &&
+      !quotes().length &&
+      !attachments.files().length
+      ? 'send'
+      : 'draft';
+  };
   const checkSend = async (id: string) => {
     const original = unresolved().find((item) => item.id === id);
     if (!alive || !original || activeSends().has(id) || checkingSends().has(id)) return;
@@ -5430,7 +5457,7 @@ export function Conversation(props: ConversationProps) {
   });
 
   createPendingRecovery({
-    pending: () => !receiptsKnown() || unresolved().some(needsRecovery),
+    pending: pendingRecovery,
     blocked: () => !draftReady() || sending() || recovering(),
     recover,
   });
@@ -6047,6 +6074,7 @@ export function Conversation(props: ConversationProps) {
     setQuoteNote,
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
+    selectionAskMode,
     addDraftQuotes,
     attachments,
     previewImage: props.previewImage,

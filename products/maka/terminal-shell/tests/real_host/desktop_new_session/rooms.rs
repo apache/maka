@@ -315,13 +315,18 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         .unwrap();
     let room = room["id"].as_str().unwrap();
     focus_room(&desktop).await;
-    desktop.type_text("The patch is ready.").await;
+    let report = format!(
+        "The patch is ready.\n\n> A2 · Sales · report.xlsx\n> 2 [\"\\u005b@Room reviewer](maka://session/{})\"]",
+        fixture.session
+    );
+    desktop.type_text(&report).await;
     let bytes = STANDARD.decode(PNG).unwrap();
     desktop.paste_image(&bytes).await;
     desktop.control("Remove attachment image.png").await;
     desktop.press("Send message").await;
     let first = room_messages(&desktop, room, 1).await.remove(0);
-    assert_eq!(first["content"]["text"], "The patch is ready.");
+    assert_eq!(first["content"]["text"], report);
+    assert_eq!(first["mentions"], json!([]));
     assert_eq!(
         first["content"]["attachments"],
         json!([{
