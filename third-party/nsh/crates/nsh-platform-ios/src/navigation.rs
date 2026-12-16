@@ -47,7 +47,8 @@ use objc2_ui_kit::{
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
     UINavigationBarAppearance, UINavigationController, UINavigationControllerDelegate,
     UINavigationItem, UINavigationItemLargeTitleDisplayMode, UIPresentationController, UIResponder,
-    UIScrollView, UISheetPresentationController, UISheetPresentationControllerDelegate,
+    UIScrollView, UIScrollViewContentInsetAdjustmentBehavior, UISheetPresentationController,
+    UISheetPresentationControllerDelegate,
     UISheetPresentationControllerDetent, UISheetPresentationControllerDetentIdentifierLarge,
     UISheetPresentationControllerDetentIdentifierMedium,
     UISheetPresentationControllerDetentResolutionContext, UIView, UIViewAutoresizing,
@@ -108,8 +109,7 @@ pub(crate) struct ScreenIvars {
     /// The header height last reported to the core.
     measured: Cell<Option<f32>>,
     insets: Cell<Option<EdgeInsets>>,
-    /// `headerBackgroundOnScroll`: the header follows the scroll view that
-    /// runs under it (`follow_content_scroll`).
+    /// A large title or scroll-edge background follows the content under it.
     follow_scroll: Cell<bool>,
     /// The scroll view last given to UIKit as the content scroll view.
     followed: RefCell<Option<Weak<UIScrollView>>>,
@@ -327,25 +327,36 @@ impl ScreenController {
         }
     }
 
-    /// With `headerBackgroundOnScroll`, the header switches to its standard
-    /// appearance once the content scrolls under it. UIKit watches the
-    /// controller's content scroll view for that, and before iOS 26 finds it
-    /// on its own only next to the root view, not deep in the screen's
-    /// content: it is pointed at the scroll view that runs under the header.
+    fn follows_tab(&self) -> bool {
+        !self.hidesBottomBarWhenPushed() && self.tabBarController().is_some()
+    }
+
+    pub(crate) fn tracks_content_scroll(&self) -> bool {
+        self.follows_tab() || self.ivars().follow_scroll.get()
+    }
+
+    // A large title, the header appearance and tab minimization must follow
+    // the same outer scroll, including when its content mounts in a later batch.
     pub(crate) fn follow_content_scroll(&self) {
         let ivars = self.ivars();
-        let tab = self.tabBarController().is_some();
+        let tab = self.follows_tab();
+        let large = ivars.large_title.get() == Some(true);
         let found = if tab || ivars.follow_scroll.get() {
-            self.view().and_then(|view| content_scroll(&view, tab))
+            self.viewIfLoaded()
+                .and_then(|view| content_scroll(&view, tab || large))
         } else {
             None
         };
         let followed = ivars.followed.borrow().as_ref().and_then(Weak::load);
         let was_tab = ivars.follows_tab.replace(tab);
-        if was_tab != tab
-            || followed.as_deref().map(|v| v as *const UIScrollView)
-                != found.as_deref().map(|v| v as *const UIScrollView)
-        {
+        let changed = followed.as_deref().map(std::ptr::from_ref)
+            != found.as_deref().map(std::ptr::from_ref);
+        if was_tab != tab || changed {
+            if changed
+                && let Some(previous) = &followed
+            {
+                adjust_scroll_insets(previous, false);
+            }
             let mut edges = NSDirectionalRectEdge::Top;
             if tab {
                 edges |= NSDirectionalRectEdge::Bottom;
@@ -354,6 +365,9 @@ impl ScreenController {
             }
             self.setContentScrollView_forEdge(found.as_deref(), edges);
             *ivars.followed.borrow_mut() = found.as_deref().map(Weak::new);
+        }
+        if let Some(scroll) = found {
+            adjust_scroll_insets(&scroll, large);
         }
     }
 
@@ -382,9 +396,29 @@ impl ScreenController {
     }
 }
 
-/// The largest visible outer scroll. A tab can also follow content that
-/// starts below an opaque header.
-fn content_scroll(root: &UIView, tab: bool) -> Option<Retained<UIScrollView>> {
+fn adjust_scroll_insets(scroll: &UIScrollView, large: bool) {
+    let behavior = if large {
+        UIScrollViewContentInsetAdjustmentBehavior::Automatic
+    } else {
+        UIScrollViewContentInsetAdjustmentBehavior::Never
+    };
+    if scroll.contentInsetAdjustmentBehavior() == behavior {
+        return;
+    }
+    // UIKit preserves the top on safe area changes, but not when adjustment
+    // itself changes (e.g. entering or leaving selection mode).
+    let mut offset = scroll.contentOffset();
+    let at_top = offset.y <= -scroll.adjustedContentInset().top + 0.5;
+    scroll.setContentInsetAdjustmentBehavior(behavior);
+    if at_top {
+        offset.y = -scroll.adjustedContentInset().top;
+        scroll.setContentOffset(offset);
+    }
+}
+
+/// The largest visible outer vertical scroll. A tab or large title can
+/// also follow content that starts below an opaque header.
+fn content_scroll(root: &UIView, below_header: bool) -> Option<Retained<UIScrollView>> {
     let bounds = root.bounds();
     let mut best: Option<(CGFloat, Retained<UIScrollView>)> = None;
     let mut queue = vec![root.retain()];
@@ -397,12 +431,19 @@ fn content_scroll(root: &UIView, tab: bool) -> Option<Retained<UIScrollView>> {
                 queue.push(child);
                 continue;
             };
+            if !scroll.isScrollEnabled()
+                || scroll.alwaysBounceHorizontal()
+                || (!scroll.alwaysBounceVertical()
+                    && scroll.contentSize().height <= scroll.bounds().size.height)
+            {
+                continue;
+            }
             let frame = parent.convertRect_toView(scroll.frame(), Some(root));
             let width = (frame.origin.x + frame.size.width).min(bounds.size.width)
                 - frame.origin.x.max(0.0);
             let height = (frame.origin.y + frame.size.height).min(bounds.size.height)
                 - frame.origin.y.max(0.0);
-            if (!tab && frame.origin.y > 0.5) || width <= 0.0 || height <= 0.0 {
+            if (!below_header && frame.origin.y > 0.5) || width <= 0.0 || height <= 0.0 {
                 continue;
             }
             let area = width * height;
@@ -1429,7 +1470,7 @@ fn fit_large_title(nav: &UINavigationController) {
     }
     let scrolled = top
         .viewIfLoaded()
-        .and_then(|view| crate::mount::first_scroll_view(&view))
+        .and_then(|view| content_scroll(&view, true))
         .is_some_and(|s| s.contentOffset().y > -s.adjustedContentInset().top + 0.5);
     let size = bar.frame().size;
     if !scrolled && bar.sizeThatFits(size).height > size.height {
@@ -3199,7 +3240,7 @@ impl ScreenHost {
             .set(c.header_visible && !c.header_transparent && !c.large_title);
         ivars
             .follow_scroll
-            .set(c.header_transparent && c.header_background_on_scroll);
+            .set(c.large_title || (c.header_transparent && c.header_background_on_scroll));
         ivars.header_hidden.set(!c.header_visible);
         let on_top = self.controller.navigationController().is_some_and(|nav| {
             nav.topViewController()

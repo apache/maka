@@ -4623,6 +4623,7 @@ impl Mounter {
                         .and_then(|b| stack.screens.iter().position(|&s| s == b))
                         .unwrap_or(stack.screens.len());
                     stack.screens.insert(pos, child);
+                    self.dirty_headers.push(child);
                     self.dirty_stacks.push(parent);
                 }
             }
@@ -4921,49 +4922,7 @@ impl Mounter {
                 press,
                 self.target.state_words(),
             );
-            follows.push((
-                id,
-                (!screen.config.hides_bottom_bar_when_pushed
-                    && screen.controller.tabBarController().is_some())
-                    || (screen.config.header_transparent
-                        && screen.config.header_background_on_scroll),
-            ));
-            if screen.config.large_title {
-                // Large titles collapse as the content scrolls under them.
-                if let Some(scroll) = first_scroll_view(&screen.view)
-                    && scroll.contentInsetAdjustmentBehavior()
-                        != UIScrollViewContentInsetAdjustmentBehavior::Automatic
-                {
-                    // UIKit keeps a scroll view at its top when its safe area
-                    // changes, not when it starts to adjust for it. One
-                    // already on screen (new content, or a header that turned
-                    // large in place) would keep its offset: its content
-                    // under the header, read as scrolled, the title collapsed.
-                    let at_top =
-                        scroll.contentOffset().y <= -scroll.adjustedContentInset().top + 0.5;
-                    scroll.setContentInsetAdjustmentBehavior(
-                        UIScrollViewContentInsetAdjustmentBehavior::Automatic,
-                    );
-                    if at_top {
-                        let mut offset = scroll.contentOffset();
-                        offset.y = -scroll.adjustedContentInset().top;
-                        scroll.setContentOffset(offset);
-                    }
-                }
-            } else if let Some(scroll) = first_scroll_view(&screen.view)
-                && scroll.contentInsetAdjustmentBehavior()
-                    != UIScrollViewContentInsetAdjustmentBehavior::Never
-            {
-                let at_top = scroll.contentOffset().y <= -scroll.adjustedContentInset().top + 0.5;
-                scroll.setContentInsetAdjustmentBehavior(
-                    UIScrollViewContentInsetAdjustmentBehavior::Never,
-                );
-                if at_top {
-                    let mut offset = scroll.contentOffset();
-                    offset.y = -scroll.contentInset().top;
-                    scroll.setContentOffset(offset);
-                }
-            }
+            follows.push((id, screen.controller.tracks_content_scroll()));
             screen.controller.follow_large_title();
             // A header changed under a transform is laid out for where the
             // stack is, not for the picture the transform shows.
@@ -5479,9 +5438,11 @@ impl Mounter {
                         if let Some(Slot {
                             native: Native::Stack(stack),
                             ..
-                        }) = self.slot_mut(stack_id)
+                        }) = self.views.get_mut(stack_id as usize).map(Box::as_mut)
                         {
                             stack.join_tab(id);
+                            // A complete stack may join after its screens' first header pass.
+                            self.dirty_headers.extend_from_slice(&stack.applied.borrow());
                             controllers.push(Retained::into_super(Retained::into_super(
                                 stack.nav.clone(),
                             )));
@@ -5506,9 +5467,10 @@ impl Mounter {
         if let Some(Slot {
             native: Native::Stack(stack),
             ..
-        }) = self.slot_mut(stack_id)
+        }) = self.views.get_mut(stack_id as usize).map(Box::as_mut)
         {
             stack.leave_tab(id);
+            self.dirty_headers.extend_from_slice(&stack.applied.borrow());
             self.dirty_stacks.push(stack_id);
         }
     }
@@ -7248,24 +7210,6 @@ impl Drop for Mounter {
         // The link retains its target; invalidating breaks the cycle.
         self.frame_link.invalidate();
     }
-}
-
-/// The first scroll view in `view`'s subtree (breadth first).
-pub(crate) fn first_scroll_view(view: &UIView) -> Option<Retained<UIScrollView>> {
-    let mut queue = vec![view.retain()];
-    while !queue.is_empty() {
-        let mut next = Vec::new();
-        for v in queue {
-            for child in v.subviews().iter() {
-                if let Ok(scroll) = child.clone().downcast::<UIScrollView>() {
-                    return Some(scroll);
-                }
-                next.push(child);
-            }
-        }
-        queue = next;
-    }
-    None
 }
 
 /// Adds or removes a gesture recognizer.

@@ -24,6 +24,7 @@ import {
   fontScale,
   computed,
   effect,
+  platform,
   reduceMotion,
   type Bounds,
   type ScrollRef,
@@ -638,8 +639,13 @@ export function ChatListScreen(props: {
   // native shrink clamp and scrollTo can both subtract the old offset.
   const restorePosition = () => {
     const top = -insets().top;
-    const end = catalogEnd() + props.bottomPadding - viewportHeight();
-    const y = Math.max(top, Math.min(positions.get(category()) ?? top, end));
+    // UIKit clamps scrollTo against the actual adjustedContentInset, including
+    // the current tab bar and accessory. A JS content-height cap loses that range.
+    const saved = positions.get(category()) ?? top;
+    const y =
+      platform.os === 'ios'
+        ? saved
+        : Math.max(top, Math.min(saved, catalogEnd() + props.bottomPadding - viewportHeight()));
     positions.set(category(), y);
     catalog?.scrollTo({ y, animated: false });
     setCatalogBrowsing(y > 1);
