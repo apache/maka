@@ -1368,7 +1368,8 @@ export class SessionAssetIndex {
   #visibleKeys = new Set<string>();
   #visibleCutoff: SessionLink | null = null;
   #batchDepth = 0;
-  readonly #batchDirtyAssets = new Set<string>();
+  #publishDirty = false;
+  readonly #dirtyAssets = new Set<string>();
 
   constructor(options?: { maxAssets?: number }) {
     this.#maxAssets =
@@ -1380,7 +1381,16 @@ export class SessionAssetIndex {
   }
 
   storedSize(): number {
-    return this.#assets.size;
+    if (this.#dirtyAssets.size === 0) return this.#assets.size;
+    let count = 0;
+    for (const record of this.#assets.values()) {
+      if (record.bySource.size > 0) count += 1;
+    }
+    return count;
+  }
+
+  hasPendingPublish(): boolean {
+    return this.#publishDirty || this.#dirtyAssets.size > 0;
   }
 
   clear(): void {
@@ -1390,23 +1400,39 @@ export class SessionAssetIndex {
     this.#publishedList = [];
     this.#visibleKeys.clear();
     this.#visibleCutoff = null;
-    this.#batchDirtyAssets.clear();
+    this.#dirtyAssets.clear();
+    this.#publishDirty = false;
   }
 
-  batch(fn: () => void): boolean {
+  batch(fn: () => void, options?: { deferPublish?: boolean }): boolean {
     this.#batchDepth += 1;
     let flushed = false;
     try {
       fn();
     } finally {
       this.#batchDepth -= 1;
-      if (this.#batchDepth === 0 && this.#batchDirtyAssets.size > 0) {
-        const dirty = [...this.#batchDirtyAssets];
-        this.#batchDirtyAssets.clear();
-        flushed = this.#flushDirtyAssets(dirty);
+      if (this.#batchDepth === 0) {
+        if (options?.deferPublish) {
+          if (this.#dirtyAssets.size > 0) this.#publishDirty = true;
+        } else if (this.#publishDirty || this.#dirtyAssets.size > 0) {
+          flushed = this.flushPublish();
+        }
       }
     }
     return flushed;
+  }
+
+  flushPublish(): boolean {
+    if (this.#batchDepth > 0) return false;
+    if (!this.#publishDirty && this.#dirtyAssets.size === 0) return false;
+    const dirty = [...this.#dirtyAssets];
+    this.#dirtyAssets.clear();
+    const wasPublishDirty = this.#publishDirty;
+    this.#publishDirty = false;
+    if (dirty.length === 0) {
+      return wasPublishDirty ? this.#syncPublishedList() : false;
+    }
+    return this.#flushDirtyAssets(dirty);
   }
 
   upsertSource(
@@ -1481,11 +1507,9 @@ export class SessionAssetIndex {
     }
 
     if (touched.size === 0) return false;
-    if (this.#batchDepth > 0) {
-      for (const assetKey of touched) this.#batchDirtyAssets.add(assetKey);
-      return true;
-    }
-    return this.#flushDirtyAssets(touched);
+    for (const assetKey of touched) this.#dirtyAssets.add(assetKey);
+    if (this.#batchDepth > 0) return true;
+    return this.flushPublish();
   }
 
   removeSource(sourceKey: string): boolean {
@@ -1498,12 +1522,10 @@ export class SessionAssetIndex {
       record.bySource.delete(sourceKey);
       record.acc = null;
       record.needsRebuild = true;
+      this.#dirtyAssets.add(assetKey);
     }
-    if (this.#batchDepth > 0) {
-      for (const assetKey of existing.assetKeys) this.#batchDirtyAssets.add(assetKey);
-      return true;
-    }
-    return this.#flushDirtyAssets(existing.assetKeys);
+    if (this.#batchDepth > 0) return true;
+    return this.flushPublish();
   }
 
   pruneSources(activeSourceKeys: ReadonlySet<string>, prefix?: string): boolean {
@@ -1586,6 +1608,43 @@ export class SessionAssetIndex {
       bounded && nextTop.length >= this.#maxAssets ? (nextTop[this.#maxAssets - 1] ?? null) : null;
     return true;
   }
+}
+
+export function createScanPublishScheduler(
+  index: SessionAssetIndex,
+  options: {
+    throttleMs: number;
+    now?: () => number;
+    onPublish: (links: readonly SessionLink[]) => void;
+    isActive: () => boolean;
+  },
+) {
+  const now = options.now ?? (() => Date.now());
+  let publishedInitial = index.size() > 0;
+  let lastPublishAt = now();
+
+  const flush = (force: boolean): boolean => {
+    if (!options.isActive() || !index.hasPendingPublish()) return false;
+    const ts = now();
+    if (!force && publishedInitial && ts - lastPublishAt < options.throttleMs) {
+      return false;
+    }
+    const prev = index.list();
+    const published = index.flushPublish();
+    const next = index.list();
+    lastPublishAt = ts;
+    if (index.size() > 0) publishedInitial = true;
+    if (published || next !== prev) {
+      options.onPublish(next);
+      return true;
+    }
+    return false;
+  };
+
+  return {
+    afterPage: () => flush(!publishedInitial),
+    finish: () => flush(true),
+  };
 }
 
 export function attachmentProbeTarget(

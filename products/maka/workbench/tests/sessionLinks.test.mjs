@@ -19,12 +19,14 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createBotTranscriptCore } from '../app/botTranscriptCore.ts';
 import {
   accessibleLinkNames,
   aggregateSessionAssetMentions,
   attachmentProbeTarget,
   buildTurnWindowBounds,
   compareAnchors,
+  createScanPublishScheduler,
   documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
@@ -2012,4 +2014,252 @@ test('upsertSource leaves prior index state intact on extractor error and partia
   assert.equal(publishedSnapshot[0].label, 'OK');
   assert.equal(coverage.has('r-ok'), true);
   assert.equal(coverage.has('r-bad'), false);
+});
+
+test('memoized botView isolates background history scan from watchBotOutbox readThrough ticks', async () => {
+  const events = [];
+  let resolveNext = null;
+  let version = 0;
+  let stableView = 'unknown';
+  let scanStarts = 0;
+  const listeners = new Set();
+
+  const recomputeStableBotView = (nextIdentity) => {
+    if (Object.is(stableView, nextIdentity)) return;
+    stableView = nextIdentity;
+    for (const listener of listeners) listener(stableView);
+  };
+
+  const pushWatchEvent = (event) => {
+    if (resolveNext) {
+      const done = resolveNext;
+      resolveNext = null;
+      done(event);
+    } else {
+      events.push(event);
+    }
+  };
+
+  let core = null;
+  const host = {
+    async query(_endpoint, method) {
+      assert.equal(method, 'botOutbox');
+      return { sessionId: 'bot-1', isBot: true, through: 1, messages: [] };
+    },
+    async subscribe() {
+      return {
+        next: () =>
+          events.length > 0
+            ? Promise.resolve(events.shift())
+            : new Promise((resolve) => {
+                resolveNext = resolve;
+              }),
+        async close() {
+          pushWatchEvent(null);
+        },
+      };
+    },
+  };
+
+  listeners.add((view) => {
+    if (view !== 'unknown') scanStarts += 1;
+  });
+
+  core = createBotTranscriptCore(
+    host,
+    'bot-1',
+    () => {
+      version += 1;
+      recomputeStableBotView(core.identity());
+    },
+    async () => {},
+    () => undefined,
+  );
+
+  await core.whenIdentified;
+  recomputeStableBotView(core.identity());
+  assert.equal(stableView, 'bot');
+  assert.equal(scanStarts, 1);
+
+  const versionBeforeTicks = version;
+  for (let through = 2; through <= 6; through++) {
+    pushWatchEvent({ kind: 'advanced', readThrough: through });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(version > versionBeforeTicks);
+  assert.equal(core.identity(), 'bot');
+  assert.equal(scanStarts, 1);
+
+  recomputeStableBotView('ordinary');
+  assert.equal(scanStarts, 2);
+
+  core.close();
+});
+
+test('createScanPublishScheduler coalesces 1000x8 paginated scans, flushes on completion/error, and skips cancelled scans', () => {
+  const pages = 1000;
+  const pageSize = 8;
+  const total = pages * pageSize;
+
+  const makePageMentions = (p) => {
+    const out = [];
+    for (let j = 0; j < pageSize; j++) {
+      const i = p * pageSize + j + 1;
+      out.push({
+        key: `row:${i}`,
+        ref: { id: i },
+        mentions: extractDocumentAssetMentions(
+          [{ target: `docs/file-${i}.pdf`, label: `file-${i}.pdf`, kind: 'File' }],
+          {
+            actor: 'assistant',
+            anchor: makeAnchor({
+              entryKey: `row-${i}`,
+              sourceKey: `row:${i}`,
+              at: i * 10,
+              order: i,
+            }),
+            resolveTargetSessionId: () => 's1',
+          },
+        ),
+      });
+    }
+    return out;
+  };
+
+  const prebuiltPages = Array.from({ length: pages }, (_, p) => makePageMentions(p));
+
+  const deferredIndex = new SessionAssetIndex();
+  let clock = 0;
+  let publishCount = 0;
+  let latestPublished = [];
+  let active = true;
+  const scheduler = createScanPublishScheduler(deferredIndex, {
+    throttleMs: 250,
+    now: () => clock,
+    onPublish: (links) => {
+      publishCount += 1;
+      latestPublished = links;
+    },
+    isActive: () => active,
+  });
+
+  for (let p = 0; p < pages; p++) {
+    clock += 1;
+    deferredIndex.batch(
+      () => {
+        for (const item of prebuiltPages[p]) {
+          deferredIndex.upsertSource(item.key, item.ref, () => item.mentions);
+        }
+      },
+      { deferPublish: true },
+    );
+    scheduler.afterPage();
+    if (p === 0) {
+      assert.equal(publishCount, 1);
+      assert.equal(latestPublished.length, pageSize);
+    }
+  }
+  scheduler.finish();
+
+  assert.equal(deferredIndex.size(), total);
+  assert.equal(latestPublished.length, total);
+  assert.equal(deferredIndex.hasPendingPublish(), false);
+  assert.ok(publishCount <= 6, `expected <= 6 coalesced publishes, got ${publishCount}`);
+
+  const singleBatchIndex = new SessionAssetIndex();
+  singleBatchIndex.batch(() => {
+    for (const page of prebuiltPages) {
+      for (const item of page) {
+        singleBatchIndex.upsertSource(item.key, item.ref, () => item.mentions);
+      }
+    }
+  });
+  assert.deepEqual(deferredIndex.list(), singleBatchIndex.list());
+
+  const liveIndex = new SessionAssetIndex();
+  liveIndex.batch(
+    () => {
+      for (const item of prebuiltPages[0]) {
+        liveIndex.upsertSource(item.key, item.ref, () => item.mentions);
+      }
+    },
+    { deferPublish: true },
+  );
+  assert.equal(liveIndex.size(), 0);
+  assert.equal(liveIndex.hasPendingPublish(), true);
+  const liveChanged = liveIndex.batch(() => {
+    const item = prebuiltPages[1][0];
+    liveIndex.upsertSource(item.key, item.ref, () => item.mentions);
+  });
+  assert.equal(liveChanged, true);
+  assert.equal(liveIndex.size(), pageSize + 1);
+  assert.equal(liveIndex.hasPendingPublish(), false);
+
+  const errIndex = new SessionAssetIndex();
+  let errPublished = [];
+  const errScheduler = createScanPublishScheduler(errIndex, {
+    throttleMs: 250,
+    now: () => 0,
+    onPublish: (links) => {
+      errPublished = links;
+    },
+    isActive: () => true,
+  });
+  assert.throws(() => {
+    try {
+      for (let p = 0; p < 3; p++) {
+        errIndex.batch(
+          () => {
+            for (const item of prebuiltPages[p]) {
+              errIndex.upsertSource(item.key, item.ref, () => item.mentions);
+            }
+          },
+          { deferPublish: true },
+        );
+        errScheduler.afterPage();
+        if (p === 2) throw new Error('rpc failed');
+      }
+    } finally {
+      errScheduler.finish();
+    }
+  }, /rpc failed/);
+  assert.equal(errPublished.length, 3 * pageSize);
+  assert.equal(errIndex.hasPendingPublish(), false);
+
+  const cancelledIndex = new SessionAssetIndex();
+  let cancelActive = true;
+  let cancelPublishes = 0;
+  const cancelScheduler = createScanPublishScheduler(cancelledIndex, {
+    throttleMs: 250,
+    now: () => 0,
+    onPublish: () => {
+      cancelPublishes += 1;
+    },
+    isActive: () => cancelActive,
+  });
+  cancelledIndex.batch(
+    () => {
+      for (const item of prebuiltPages[0]) {
+        cancelledIndex.upsertSource(item.key, item.ref, () => item.mentions);
+      }
+    },
+    { deferPublish: true },
+  );
+  cancelScheduler.afterPage();
+  assert.equal(cancelPublishes, 1);
+
+  cancelledIndex.batch(
+    () => {
+      for (const item of prebuiltPages[1]) {
+        cancelledIndex.upsertSource(item.key, item.ref, () => item.mentions);
+      }
+    },
+    { deferPublish: true },
+  );
+  cancelActive = false;
+  assert.equal(cancelScheduler.finish(), false);
+  assert.equal(cancelPublishes, 1);
+  assert.equal(cancelledIndex.size(), pageSize);
+  cancelledIndex.clear();
+  assert.equal(cancelledIndex.hasPendingPublish(), false);
 });

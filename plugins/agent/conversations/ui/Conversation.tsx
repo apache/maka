@@ -100,6 +100,7 @@ import { MenuItem, TextView } from 'nsh/base';
 import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
   buildTurnWindowBounds,
+  createScanPublishScheduler,
   documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
@@ -917,6 +918,8 @@ export function Conversation(props: ConversationProps) {
     const identity = bot.identity();
     return formerBot() && ready() && !archived() ? 'ordinary' : identity;
   };
+  // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
+  const stableBotView = computed(() => botView());
   const readingSize = signal({ width: 640, height: 192 });
   let historyOffset = 0;
   let historyMaxOffset = 0;
@@ -5791,6 +5794,7 @@ export function Conversation(props: ConversationProps) {
     return '';
   });
   const STREAMING_EXTRACT_DEBOUNCE_MS = 1200;
+  const SCAN_PUBLISH_THROTTLE_MS = 250;
   const inspectorOpen = signal(false);
   const assetsFocusTick = signal(0);
   const olderScanComplete = signal(false);
@@ -6054,7 +6058,7 @@ export function Conversation(props: ConversationProps) {
     workspacePath: string | undefined,
     forceAll = false,
   ): boolean => {
-    if (botView() !== 'bot') {
+    if (stableBotView() !== 'bot') {
       botTurnReportState.clear();
       return assetIndex.pruneSources(new Set(), 'bot:');
     }
@@ -6139,7 +6143,7 @@ export function Conversation(props: ConversationProps) {
   const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
     if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
     const known = historyRows();
-    const botChat = botView() !== 'ordinary';
+    const botChat = stableBotView() !== 'ordinary';
     const ws = workspace() || undefined;
     const ready: Row[] = [];
     for (const [key, pending] of [...deferredStreamingRows.entries()]) {
@@ -6159,7 +6163,7 @@ export function Conversation(props: ConversationProps) {
 
   mergeInspectorRows = (changedRows: readonly Row[]) => {
     if (!inspectorOpen() || changedRows.length === 0) return;
-    const view = botView();
+    const view = stableBotView();
     const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const activeTurn = runTurn();
@@ -6197,7 +6201,7 @@ export function Conversation(props: ConversationProps) {
 
   const syncWindowIntoAssetIndex = (fullReset: boolean) => {
     const known = historyRows();
-    const view = botView();
+    const view = stableBotView();
     const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const activeTurn = runTurn();
@@ -6262,7 +6266,7 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const known = historyRows();
-    const view = botView();
+    const view = stableBotView();
     const ws = workspace() || undefined;
     const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
     if (modeChanged || indexedHistoryRef !== known) {
@@ -6277,7 +6281,7 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen() || botView() !== 'bot') return;
+    if (!inspectorOpen() || stableBotView() !== 'bot') return;
     void bot.turns();
     void olderScanComplete();
     untracked(() => {
@@ -6289,7 +6293,7 @@ export function Conversation(props: ConversationProps) {
 
   effect(() => {
     if (!inspectorOpen()) return;
-    const view = botView();
+    const view = stableBotView();
     const ws = workspace() || undefined;
     if (view === 'unknown') return;
     let current = true;
@@ -6302,72 +6306,91 @@ export function Conversation(props: ConversationProps) {
     void (async () => {
       const botChat = view !== 'ordinary';
       const pendingScanRows = new Map<string, Row>();
+      const scanPublisher = createScanPublishScheduler(assetIndex, {
+        throttleMs: SCAN_PUBLISH_THROTTLE_MS,
+        onPublish: (links) => inspectorLinks.set(links),
+        isActive: () => current,
+      });
       let position: HistoryPosition = { kind: 'tail' };
       let fence: number | null = null;
-      for (;;) {
-        const page = await history(fence, position, 'chat');
-        if (!current) return;
-        fence = page.through;
-        for (const chunk of page.chunks) {
-          recordTurnFallback(historyTurnKey(chunk), chunk.position, fence, chunk.field);
-        }
-        const pageChanged = mergeHistoryPage(
-          page.chunks.filter(
-            (chunk) =>
-              (chunk.role === 'user' || chunk.role === 'assistant') &&
-              chunk.field === 'body' &&
-              !chunk.tool &&
-              !chunk.work &&
-              !chunk.sourceCitation,
-          ),
-          (key) => pendingScanRows.get(key),
-          true,
-          fence,
-        );
-        if (pageChanged.length > 0) {
-          const pageReady: Row[] = [];
-          for (const row of pageChanged) {
-            if (rowTextCoverage(row).complete) {
-              pendingScanRows.delete(row.key);
-              pageReady.push(row);
-            } else {
-              pendingScanRows.set(row.key, row);
+      try {
+        for (;;) {
+          const page = await history(fence, position, 'chat');
+          if (!current) return;
+          fence = page.through;
+          for (const chunk of page.chunks) {
+            recordTurnFallback(historyTurnKey(chunk), chunk.position, fence, chunk.field);
+          }
+          const pageChanged = mergeHistoryPage(
+            page.chunks.filter(
+              (chunk) =>
+                (chunk.role === 'user' || chunk.role === 'assistant') &&
+                chunk.field === 'body' &&
+                !chunk.tool &&
+                !chunk.work &&
+                !chunk.sourceCitation,
+            ),
+            (key) => pendingScanRows.get(key),
+            true,
+            fence,
+          );
+          if (pageChanged.length > 0) {
+            const pageReady: Row[] = [];
+            for (const row of pageChanged) {
+              if (rowTextCoverage(row).complete) {
+                pendingScanRows.delete(row.key);
+                pageReady.push(row);
+              } else {
+                pendingScanRows.set(row.key, row);
+              }
+            }
+            if (pageReady.length > 0) {
+              const affectedBotTurns = new Set<string>();
+              assetIndex.batch(
+                () => {
+                  upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
+                  if (view === 'bot' && affectedBotTurns.size > 0) {
+                    const known = historyRows();
+                    const coverage = buildBotWindowCoverage(known);
+                    for (const turn of affectedBotTurns) {
+                      const messages = bot.forTurn(turn);
+                      if (messages.length > 0) {
+                        syncBotTurn(turn, messages, known, ws, coverage);
+                      }
+                    }
+                  }
+                },
+                { deferPublish: true },
+              );
+              scanPublisher.afterPage();
             }
           }
-          if (pageReady.length > 0) {
-            const affectedBotTurns = new Set<string>();
-            commitAssetIndexBatch(() => {
-              upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
-              if (view === 'bot' && affectedBotTurns.size > 0) {
-                const known = historyRows();
-                const coverage = buildBotWindowCoverage(known);
-                for (const turn of affectedBotTurns) {
-                  const messages = bot.forTurn(turn);
-                  if (messages.length > 0) {
-                    syncBotTurn(turn, messages, known, ws, coverage);
-                  }
-                }
-              }
-            });
-          }
+          if (page.before === null) break;
+          position = { kind: 'before', cursor: page.before };
         }
-        if (page.before === null) break;
-        position = { kind: 'before', cursor: page.before };
-      }
-      if (!current) return;
-      const leftovers = [...pendingScanRows.values()];
-      pendingScanRows.clear();
-      const known = historyRows();
-      if (leftovers.length > 0) {
-        commitAssetIndexBatch(() => {
-          upsertRowsIntoAssetIndex(leftovers, botChat, ws);
-        });
-      }
-      olderScanComplete.set(true);
-      if (view === 'bot') {
-        commitAssetIndexBatch(() => {
-          syncBotAssets(known, ws);
-        });
+        if (!current) return;
+        const leftovers = [...pendingScanRows.values()];
+        pendingScanRows.clear();
+        const known = historyRows();
+        if (leftovers.length > 0) {
+          assetIndex.batch(
+            () => {
+              upsertRowsIntoAssetIndex(leftovers, botChat, ws);
+            },
+            { deferPublish: true },
+          );
+        }
+        olderScanComplete.set(true);
+        if (view === 'bot') {
+          assetIndex.batch(
+            () => {
+              syncBotAssets(known, ws);
+            },
+            { deferPublish: true },
+          );
+        }
+      } finally {
+        scanPublisher.finish();
       }
     })().catch((reason) => {
       if (!current || isObservationCancelled(reason)) return;
