@@ -69,7 +69,6 @@ import {
   renameSession,
   sessionSearchQuery,
   canLoadMoreSessions,
-  hasMoreSessions,
   loadingMoreSessions,
   loadMoreSessions,
   setSessionSearchQuery,
@@ -78,7 +77,7 @@ import {
   togglePinSession,
   filteredSessions,
   scopedBots,
-  scopedCatalogPartial,
+  scopedCatalogComplete,
   scopedSessionLoad,
   openHostBot,
   readRoom,
@@ -1228,9 +1227,9 @@ export function ChatListScreen(props: {
                 icon="chat"
                 title={
                   category() !== 'all' || sessionSearchQuery().trim() || projects.selected()
-                    ? hasMoreSessions() || scopedCatalogPartial()
-                      ? tr('No matches yet')
-                      : tr('No matching chats')
+                    ? scopedCatalogComplete()
+                      ? tr('No matching chats')
+                      : tr('No matches yet')
                     : tr('No conversations yet')
                 }
                 actionTitle={

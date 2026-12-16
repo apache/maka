@@ -22,18 +22,20 @@ import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
-import { selectedScopeRootId } from '../../state/hostPool';
+import { hostListStatus, scopedHosts, selectedScopeRootId } from '../../state/hostPool';
 import {
   canLoadMoreSessions,
-  hasMoreSessions,
+  hostSessionSync,
   loadMoreSessions,
   loadingMoreSessions,
-  scopedCatalogPartial,
+  retryHostSessions,
+  scopedCatalogComplete,
   scopedSessionLoad,
   showingArchivedSessions,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup } from '../../ui';
+import { HostListNotices } from '../../ui/HostListNotices';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 type Projects = ReturnType<typeof createChatProjects>;
@@ -84,8 +86,13 @@ export function projectMenu(projects: Projects): MenuItem[] {
 export function ProjectFilter(props: { projects: Projects }) {
   const projects = props.projects;
   const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
-  const partial = computed(() => scopedCatalogPartial() || hasMoreSessions());
-  const loading = () => loadingMoreSessions() || scopedSessionLoad().loading;
+  const listStatus = computed(() => hostListStatus(scopedHosts()));
+  const statusText = () => {
+    if (listStatus() === 'connecting') return tr('Connecting…');
+    if (listStatus() === 'offline') return tr('Computer is offline');
+    if (loadingMoreSessions() || scopedSessionLoad().loading) return tr('Loading…');
+    if (scopedCatalogComplete() && projects.groups().length === 0) return tr('No projects');
+  };
   const layout = sheetInsets();
   const close = () => projects.open.set(false);
   return (
@@ -196,7 +203,7 @@ export function ProjectFilter(props: { projects: Projects }) {
                 <GroupRow
                   title={projectName(group())}
                   subtitle={group().checkouts.map(checkoutLabel).join('\n')}
-                  value={partial() ? undefined : formatCount(group().sessions.length)}
+                  value={scopedCatalogComplete() ? formatCount(group().sessions.length) : undefined}
                   leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
                   selected={projects.selected()?.key === group().key}
                   trailing={
@@ -210,17 +217,23 @@ export function ProjectFilter(props: { projects: Projects }) {
               )}
             </Each>
           </InsetGroup>
-          <If
-            when={
-              loading() ||
-              (!partial() && !scopedSessionLoad().failed && projects.groups().length === 0)
-            }
-          >
-            <Text
-              style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
-            >
-              {loading() ? tr('Loading…') : tr('No projects')}
-            </Text>
+          <If when={scopedSessionLoad().failed || listStatus() === 'needsConnect'}>
+            <HostListNotices
+              hosts={scopedHosts()}
+              sync={hostSessionSync}
+              syncErrorTitle={tr('Could not sync chats')}
+              onRetry={retryHostSessions}
+              showSyncProgress={false}
+            />
+          </If>
+          <If when={statusText()}>
+            {(text) => (
+              <Text
+                style={{ ...type.footnote, color: token('muted-foreground'), textAlign: 'center' }}
+              >
+                {text()}
+              </Text>
+            )}
           </If>
           <If when={canLoadMoreSessions()}>
             <ActionButton

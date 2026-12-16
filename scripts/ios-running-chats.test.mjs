@@ -212,3 +212,45 @@ test('running chats exclude only the owning computer’s bot, including deferred
     ['A', 'new'],
   ]);
 });
+
+test('an empty catalog is conclusive only after the first page arrives', async () => {
+  const { connect, lists, store } = sessions('B');
+  assert.equal(store.scopedCatalogComplete(), false, 'offline without a snapshot');
+  connect(1);
+  assert.equal(store.scopedCatalogComplete(), false, 'first page pending');
+  lists.get('B')({ revision: '1', sessions: [] });
+  await setImmediate();
+  assert.equal(store.scopedCatalogComplete(), true);
+});
+
+test('a failed next page keeps the catalog readable and can be retried on its host', async () => {
+  const { connect, lists, store } = sessions('B');
+  connect(1);
+  const first = { ...head, after: 'next' };
+  lists.get('B')(first);
+  await setImmediate();
+  assert.equal(store.scopedCatalogComplete(), false);
+  assert.equal(store.canLoadMoreSessions(), true);
+
+  const loading = store.loadMoreSessions();
+  lists.get('B')(Promise.reject(new Error('Page unavailable')));
+  await loading;
+  assert.equal(store.scopedSessionLoad().failed, true);
+  assert.deepEqual(store.hostSessionSync('B'), { kind: 'failed', error: 'Page unavailable' });
+  assert.deepEqual(
+    store.catalogSessions().map((row) => row.session.id),
+    ['same'],
+  );
+
+  store.retryHostSessions('B');
+  lists.get('B')(first);
+  await setImmediate();
+  lists.get('B')({ revision: '1', sessions: [{ id: 'older' }] });
+  await setImmediate();
+  assert.equal(store.scopedCatalogComplete(), true);
+  assert.equal(store.scopedSessionLoad().failed, false);
+  assert.deepEqual(
+    store.catalogSessions().map((row) => row.session.id),
+    ['same', 'older'],
+  );
+});
