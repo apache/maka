@@ -607,16 +607,17 @@ async fn verify_v5_default_host_name_repair() {
         .revision;
     server.shutdown().await.unwrap();
 
-    // Roll back only the v6 ledger row so cold reopen executes migration 0006 through MakaServer::bind.
     let db_path = state_dir.join("server.sqlite");
     tokio::task::spawn_blocking(move || {
         let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute("ALTER TABLE hosts DROP COLUMN authorization_id", [])
+            .unwrap();
         let deleted = conn
-            .execute("DELETE FROM _sqlx_migrations WHERE version = 6", [])
+            .execute("DELETE FROM _sqlx_migrations WHERE version IN (6, 7)", [])
             .unwrap();
         assert_eq!(
-            deleted, 1,
-            "expected migration 0006 in ledger before rollback"
+            deleted, 2,
+            "expected migrations 0006 and 0007 in ledger before rollback"
         );
     })
     .await
@@ -644,6 +645,11 @@ async fn verify_v5_default_host_name_repair() {
         .expect("custom host after migration 0006");
     assert_eq!(custom_after.display_name, "Compat Custom Host");
     assert_eq!(custom_after.revision, custom_rev_before);
+    let legacy_id = legacy_after.authorization_id.as_deref().unwrap();
+    let custom_id = custom_after.authorization_id.as_deref().unwrap();
+    assert!(!uuid::Uuid::parse_str(legacy_id).unwrap().is_nil());
+    assert!(!uuid::Uuid::parse_str(custom_id).unwrap().is_nil());
+    assert_ne!(legacy_id, custom_id);
     reopened.shutdown().await.unwrap();
 }
 
@@ -684,6 +690,8 @@ pub(super) async fn reopen(
     assert_eq!(host.root_id.as_str(), fixture.root_id);
     assert_eq!(host.peer_id.as_str(), fixture.peer_id);
     assert_eq!(host.display_name, "Compat Host");
+    let authorization = host.authorization_id.as_deref().unwrap();
+    assert!(!uuid::Uuid::parse_str(authorization).unwrap().is_nil());
     assert_eq!(
         membership["relayUrls"],
         serde_json::to_value(&host.relay_urls).unwrap()

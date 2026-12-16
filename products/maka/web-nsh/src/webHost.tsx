@@ -46,6 +46,8 @@ import {
   MakaWebRpcClient,
   MutationUnsettledError,
   type MutationOperationReply,
+  directoryAfterDisconnect,
+  requireUpdateHost,
   jsonEqual,
   randomUuid,
 } from './lib/webRpc';
@@ -591,14 +593,10 @@ class WebHostRuntime {
     target: { authRevision: number; rootId: string; peerId: string },
     request: HostUpdateRequest,
   ) {
-    if (
-      target.authRevision !== this.authRevision() ||
-      !this.directory()?.hosts.some(
-        (h) => h.rootId === target.rootId && h.peerId === target.peerId && h.revokedAtMs === null,
-      )
-    ) {
-      throw new HostOfflineError('host_revoked', 'Selected Host changed or was revoked.');
-    }
+    requireUpdateHost(
+      target.authRevision === this.authRevision() ? this.directory() : null,
+      target,
+    );
     const rpc = await this.getRpc(target.rootId);
     return rpc.hostUpdate(request);
   }
@@ -611,12 +609,14 @@ class WebHostRuntime {
     if (pending) return pending;
     const api = this.api;
     if (!api) throw new HostOfflineError('disconnected', 'Sign in to connect.');
+    const host = this.directory()?.hosts.find((h) => h.rootId === rootId);
     const promise = MakaWebRpcClient.connect(api, rootId, {
       origin: this.origin,
-      onDisconnect: () => {
+      onDisconnect: (error) => {
         if (epoch !== this.authRevision()) return;
         this.liveClients.delete(rootId);
         this.rpcPool.delete(rootId);
+        this.directory.set(directoryAfterDisconnect(this.directory(), host, error));
       },
     })
       .then((client) => {

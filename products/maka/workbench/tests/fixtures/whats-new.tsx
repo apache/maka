@@ -39,6 +39,7 @@ const LONG_NOTES = [
 function Fixture() {
   const dismissedCount = signal(0);
   const stateCalls = signal(0);
+  const uiLocale = signal('en');
   const sidebarExpanded = signal(false);
   const mode = signal<'conversations' | 'rooms'>('conversations');
   const heavyChrome = signal(false);
@@ -59,6 +60,9 @@ function Fixture() {
       previousVersion: '0.3.0',
       shouldPresent: true,
       notes: LONG_NOTES,
+      highlightsLocalized: {
+        'zh-CN': '### 更新亮点\n\n- 新增 PDF 预览\n- 启动速度显著提升',
+      },
       releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
     },
   });
@@ -90,7 +94,7 @@ function Fixture() {
     true,
   );
 
-  const controller = createWhatsNewController({ updater, settleMs: 0 });
+  const controller = createWhatsNewController({ updater, getLocale: uiLocale, settleMs: 0 });
   const sidebarDocked = () => isBrowserDocked({ expanded: sidebarExpanded() });
   const mobileDrawerOpen = () => isCompactViewport() && sidebarExpanded();
 
@@ -151,8 +155,40 @@ function Fixture() {
         <Text>{`dismissed:${dismissedCount()}`}</Text>
         <Text>{`stateCalls:${stateCalls()}`}</Text>
         <Text>{`mode:${mode()}`}</Text>
+        <Text>{`bannerVisible:${controller.bannerVisible()}`}</Text>
         <Button accessibilityLabel="Manual What's New" onPress={controller.openManual}>
           <Text>Manual What&apos;s New</Text>
+        </Button>
+        <Button accessibilityLabel="Locale en" onPress={() => uiLocale.set('en')}>
+          <Text>Locale en</Text>
+        </Button>
+        <Button accessibilityLabel="Locale zh-CN" onPress={() => uiLocale.set('zh-CN')}>
+          <Text>Locale zh-CN</Text>
+        </Button>
+        <Button accessibilityLabel="Locale ja" onPress={() => uiLocale.set('ja')}>
+          <Text>Locale ja</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Use Zh-Only Notes"
+          onPress={() => {
+            const snap = currentSnapshot();
+            if (!snap.whatsNew) return;
+            const next: UpdaterSnapshot = {
+              ...snap,
+              whatsNew: {
+                ...snap.whatsNew,
+                shouldPresent: true,
+                notes: null,
+                highlightsLocalized: {
+                  'zh-CN': '### 更新亮点\n\n- 仅中文更新亮点',
+                },
+              },
+            };
+            currentSnapshot.set(next);
+            void updater.loadReleaseNotes();
+          }}
+        >
+          <Text>Use Zh-Only Notes</Text>
         </Button>
         <Button
           accessibilityLabel="Toggle Sidebar"

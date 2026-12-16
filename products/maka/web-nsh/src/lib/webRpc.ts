@@ -19,7 +19,7 @@
 
 import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods.js';
 import type { HostUpdateRequest, HostUpdateStatus } from '../../../workbench/app/HostUpdates';
-import type { WebTicket } from './api';
+import type { DirectorySnapshot, ServerHostEntry, WebTicket } from './api';
 
 type AgentMethods = ServiceMethods['agent'];
 type AgentMethodsByMode<M extends string> = {
@@ -59,6 +59,36 @@ export class HostOfflineError extends Error {
     this.name = 'HostOfflineError';
     this.code = code;
     this.mirrorPath = mirrorPath;
+  }
+}
+
+export function directoryAfterDisconnect(
+  directory: DirectorySnapshot | null,
+  host: ServerHostEntry | undefined,
+  error: HostOfflineError,
+) {
+  if (error.code !== 'host_revoked' || !directory || !host) return directory;
+  return {
+    ...directory,
+    hosts: directory.hosts.filter(
+      (entry) =>
+        entry.rootId !== host.rootId ||
+        entry.peerId !== host.peerId ||
+        entry.joinedAtMs !== host.joinedAtMs,
+    ),
+  };
+}
+
+export function requireUpdateHost(
+  directory: DirectorySnapshot | null,
+  target: { rootId: string; peerId: string },
+) {
+  if (
+    !directory?.hosts.some(
+      (h) => h.rootId === target.rootId && h.peerId === target.peerId && h.revokedAtMs === null,
+    )
+  ) {
+    throw new HostOfflineError('host_revoked', 'Selected Host changed or was revoked.');
   }
 }
 

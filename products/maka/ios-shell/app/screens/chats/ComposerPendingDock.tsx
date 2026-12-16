@@ -174,6 +174,7 @@ export function ComposerPendingDock(props: {
   onExpandedChange: (expanded: boolean) => void;
   running: boolean;
   generation?: number;
+  dictating: boolean;
   onPreview: OnAttachmentPreview;
   focusComposer: () => void;
 }) {
@@ -334,8 +335,14 @@ export function ComposerPendingDock(props: {
                             >
                               <DockAction
                                 label={tr('Retry')}
-                                disabled={ctrl.sending() || props.generation === undefined}
-                                onPress={() => void ctrl.retryPendingSend(send().id)}
+                                disabled={
+                                  ctrl.sending() ||
+                                  props.generation === undefined ||
+                                  props.dictating
+                                }
+                                onPress={() => {
+                                  if (!props.dictating) void ctrl.retryPendingSend(send().id);
+                                }}
                               />
                             </If>
                             <DockAction

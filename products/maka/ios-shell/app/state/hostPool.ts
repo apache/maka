@@ -47,6 +47,8 @@ import {
   onOperationRecovery,
   removeHost,
   renameHost,
+  setDictation,
+  type DictationBasis,
   type ActiveHostInfo,
   type HostConnectionState,
   type HostStateSnapshot,
@@ -770,6 +772,14 @@ export function removeSavedHost(rootId: string): Promise<boolean> {
     () => removeHost(rootId),
     () => hapticNotification('warning'),
   );
+}
+
+export async function saveDictation(
+  rootId: string,
+  generation: number,
+  basis: DictationBasis | null,
+) {
+  applySnapshot(await setDictation(rootId, generation, basis));
 }
 
 export async function renameSavedHost(rootId: string, hostName: string): Promise<boolean> {

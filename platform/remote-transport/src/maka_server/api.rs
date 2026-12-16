@@ -19,7 +19,7 @@
 
 use super::{
     MakaServerLimits,
-    directory::{self, Error, Store, TokenHash},
+    directory::{self, Error, HostJoinMode, Store, TokenHash},
     wire::*,
 };
 use crate::{Result, network::validate_advertised_host, peer::validate_bearer};
@@ -582,7 +582,7 @@ impl Api {
         scope: ListenerScope,
         headers: Option<&HeaderMap>,
     ) -> ApiResult<HostJoined> {
-        self.join_host_inner(invite, request, false, scope, headers)
+        self.join_host_inner(invite, request, HostJoinMode::Invited, scope, headers)
             .await
     }
 
@@ -591,15 +591,21 @@ impl Api {
         invite: &str,
         request: HostJoinRequest,
     ) -> ApiResult<HostJoined> {
-        self.join_host_inner(invite, request, true, ListenerScope::LoopbackOnly, None)
-            .await
+        self.join_host_inner(
+            invite,
+            request,
+            HostJoinMode::BuiltinLocal,
+            ListenerScope::LoopbackOnly,
+            None,
+        )
+        .await
     }
 
     async fn join_host_inner(
         &self,
         invite: &str,
         mut request: HostJoinRequest,
-        allow_rejoin_revoked: bool,
+        mode: HostJoinMode,
         scope: ListenerScope,
         headers: Option<&HeaderMap>,
     ) -> ApiResult<HostJoined> {
@@ -634,7 +640,7 @@ impl Api {
                         companion: companion_for_db,
                         relays: &public.relay_urls,
                         now,
-                        allow_rejoin_revoked,
+                        mode,
                     },
                 )?;
                 directory::snapshot(db, None, now, public.relay_auth_token.clone())
