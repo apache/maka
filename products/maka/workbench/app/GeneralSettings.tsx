@@ -216,7 +216,6 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
             <SettingsAnchor id="language">
               <SettingsSelect
                 label={tr('Language')}
-                description={tr('Language used by the interface and assistant.')}
                 value={facts()?.language ?? 'auto'}
                 disabled={owner.disabled()}
                 choices={assistantLanguages().map((item) => ({
@@ -283,7 +282,6 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
             <SettingsAnchor id="default-sandbox-policy">
               <SettingsSelect
                 label={tr('Default sandbox policy')}
-                description={tr('Applied to new conversations.')}
                 value={facts()?.defaultSandboxMode ?? 'workspace-write'}
                 disabled={owner.disabled()}
                 choices={[

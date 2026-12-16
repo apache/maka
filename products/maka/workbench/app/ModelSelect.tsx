@@ -141,11 +141,9 @@ export function ModelSelect(props: {
       ? details.choice.label
       : modelCaption(owner.backend(), details);
   };
+  const compactEffort = () => effortCaption(owner.backend(), owner.modelDetails());
   const modifiers = () =>
-    [
-      effortCaption(owner.backend(), owner.modelDetails()),
-      speedCaption(owner.backend(), owner.modelDetails()),
-    ]
+    [compactEffort(), speedCaption(owner.backend(), owner.modelDetails())]
       .filter(Boolean)
       .join(' · ');
   const triggerLabel = () => {
@@ -193,16 +191,39 @@ export function ModelSelect(props: {
           <Text
             style={[
               {
+                ...captionTextStyle,
                 color: owner.backend() ? C.secondary : C.warning,
-                fontSize: fontSizes.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
+              singleLineText,
             ]}
           >
             {triggerLabel()}
           </Text>
+          <If when={useToolbarCompact() && Boolean(compactEffort())}>
+            <View
+              style={{
+                paddingHorizontal: 5,
+                borderRadius: radius(4),
+                backgroundColor: C.card,
+                flexShrink: 0,
+              }}
+            >
+              <Text
+                style={[
+                  {
+                    fontSize: fontSizes.caption,
+                    lineHeight: 16,
+                    color: C.muted,
+                  },
+                  singleLineText,
+                ]}
+              >
+                {compactEffort()}
+              </Text>
+            </View>
+          </If>
           <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
         </Button>
       }

@@ -535,7 +535,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 ...(platform.idiom === 'terminal' ? controlStyle() : composerToolbarControlStyle()),
                 flexDirection: 'row',
                 alignItems: 'center',
-                maxWidth: '100%',
+                maxWidth: platform.idiom === 'terminal' ? '100%' : 168,
                 minWidth: 0,
                 flexShrink: 1,
                 gap: platform.idiom === 'terminal' ? 8 : 4,
@@ -1564,7 +1564,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           <Text
             style={[
               { color: C.muted, fontSize: fontSizes.small, paddingTop: 4 },
-              { numberOfLines: 1 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {props.session()?.metrics()}
