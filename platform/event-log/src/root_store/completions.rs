@@ -183,12 +183,17 @@ impl RootStore {
         self.log
             .connection
             .read(move |db| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db,
+                    rusqlite::TransactionBehavior::Deferred,
+                )?;
                 let mut matched = std::collections::BTreeSet::new();
                 for session in sessions {
-                    if has_message_completions(db, &owner, &session, &recipient)? {
+                    if has_message_completions(&tx, &owner, &session, &recipient)? {
                         matched.insert(session);
                     }
                 }
+                tx.commit()?;
                 Ok(matched)
             })
             .await

@@ -22,7 +22,7 @@ mod interactive;
 pub(in crate::owner) use self::interactive::is_desktop_only_settings_approval;
 
 use self::interactive::{AddressablePrompt, AssignedPrompt, InteractiveTracker, ReplyDecision};
-use super::{BotOutboxRead, Owner, StoredSessionConfiguration};
+use super::{BotOutboxRead, Owner};
 use maka_agent_api::contract::{
     AttachmentRejection, AttachmentUploadResult, BotMessage, BotOpened, BotRejection,
     InteractionRejection, InteractionResult, SendRejection, SendResult,
@@ -153,6 +153,51 @@ impl Drop for WorkerExitGuard {
     }
 }
 
+#[derive(Default)]
+struct SupervisorBackoff {
+    entries: BTreeMap<Uuid, (u64, Instant)>,
+}
+
+impl SupervisorBackoff {
+    fn record_panic(&mut self, id: Uuid, generation: u64, now: Instant) {
+        self.entries
+            .insert(id, (generation, now + BRIDGE_FALLBACK_POLL));
+    }
+
+    fn prune(&mut self, accounts: &[WorkerAccount], now: Instant) {
+        self.entries.retain(|id, (generation, retry_at)| {
+            *retry_at > now
+                && accounts
+                    .iter()
+                    .any(|account| account.id == *id && account.generation == *generation)
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn is_cooling_down(&self, id: &Uuid) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn next_delay(&self, now: Instant) -> Option<Duration> {
+        self.entries
+            .values()
+            .map(|(_, retry_at)| retry_at.saturating_duration_since(now))
+            .min()
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelWorkerSessionMeta {
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
+    title: String,
+}
+
 fn log_feedback(
     account: &WorkerAccount,
     inbox_sequence: i64,
@@ -281,6 +326,7 @@ impl Owner {
     async fn channel_supervisor(self: Arc<Self>) {
         let mut config_changes = self.configuration.subscribe_changes();
         let mut running: BTreeMap<Uuid, RunningWorker> = BTreeMap::new();
+        let mut panic_backoff = SupervisorBackoff::default();
         let worker_exited = Arc::new(tokio::sync::Notify::new());
         let mut configuration_unavailable = false;
         loop {
@@ -302,6 +348,8 @@ impl Owner {
             {
                 Ok(accounts) => {
                     configuration_unavailable = false;
+                    let now = Instant::now();
+                    panic_backoff.prune(&accounts, now);
                     let obsolete: Vec<_> = running
                         .iter()
                         .filter(|(id, worker)| {
@@ -314,13 +362,22 @@ impl Owner {
                         .collect();
                     for id in obsolete {
                         if let Some(worker) = running.remove(&id) {
+                            let generation = worker.generation;
                             worker.stop.cancel();
                             if worker.task.await.is_err() {
                                 tracing::error!("Channel bridge worker cleanup failed");
+                                if accounts.iter().any(|account| {
+                                    account.id == id && account.generation == generation
+                                }) {
+                                    panic_backoff.record_panic(id, generation, Instant::now());
+                                }
                             }
                         }
                     }
                     for account in accounts {
+                        if panic_backoff.is_cooling_down(&account.id) {
+                            continue;
+                        }
                         let std::collections::btree_map::Entry::Vacant(entry) =
                             running.entry(account.id)
                         else {
@@ -346,6 +403,7 @@ impl Owner {
                     }
                 }
                 Err(_) => {
+                    panic_backoff.clear();
                     for (_, worker) in std::mem::take(&mut running) {
                         worker.stop.cancel();
                         if worker.task.await.is_err() {
@@ -360,7 +418,11 @@ impl Owner {
                     }
                 }
             }
-            let needs_poll = configuration_unavailable || config_changes.is_none();
+            let retry_delay = if configuration_unavailable || config_changes.is_none() {
+                Some(BRIDGE_FALLBACK_POLL)
+            } else {
+                panic_backoff.next_delay(Instant::now())
+            };
             tokio::select! {
                 _ = self.stop.cancelled() => break,
                 alive = wait_watch(config_changes.as_mut()) => {
@@ -369,7 +431,7 @@ impl Owner {
                     }
                 }
                 _ = worker_exited.notified(), if !running.is_empty() => {},
-                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL), if needs_poll => {},
+                _ = tokio::time::sleep(retry_delay.unwrap_or(BRIDGE_FALLBACK_POLL)), if retry_delay.is_some() => {},
             }
         }
         for (_, worker) in running {
@@ -1463,20 +1525,9 @@ impl Owner {
         &self,
         account: &WorkerAccount,
     ) -> Result<ChannelPrompts, String> {
-        let pending_records = self
-            .durable
-            .interactions()
-            .pending_all(self.run_owner())
-            .await
-            .map_err(|error| error.to_string())?;
-        if pending_records.is_empty() {
-            return Ok(ChannelPrompts {
-                assigned: Vec::new(),
-                targets_by_dedup_key: BTreeMap::new(),
-                active_turn_keys: HashSet::new(),
-            });
-        }
-        self.bot.load().await.map_err(|error| error.to_string())?;
+        // Resolve active_turn before snapshotting pending_all so an interactive turn that
+        // settles concurrently can never be observed in pending_records with active_turn = None
+        // and misrouted to other proactive recipients on the same channel account.
         let deployment = self.data_source.deployment;
         let active_turn = match self
             .configuration
@@ -1503,6 +1554,20 @@ impl Owner {
             },
             None => None,
         };
+        let pending_records = self
+            .durable
+            .interactions()
+            .pending_all(self.run_owner())
+            .await
+            .map_err(|error| error.to_string())?;
+        if pending_records.is_empty() {
+            return Ok(ChannelPrompts {
+                assigned: Vec::new(),
+                targets_by_dedup_key: BTreeMap::new(),
+                active_turn_keys: HashSet::new(),
+            });
+        }
+        self.bot.load().await.map_err(|error| error.to_string())?;
 
         let bot_session = self.bot.session();
         let active_session = active_turn
@@ -1536,7 +1601,7 @@ impl Owner {
             if !watched_candidates.is_empty() {
                 let stored_sessions = self
                     .store
-                    .get_sessions::<StoredSessionConfiguration>(watched_candidates)
+                    .get_sessions::<ChannelWorkerSessionMeta>(watched_candidates)
                     .await
                     .map_err(|_| "agent_store_unavailable")?;
                 for (worker, stored) in stored_sessions {
@@ -2349,6 +2414,7 @@ impl Owner {
 
 #[cfg(test)]
 mod tests {
+    use super::super::StoredSessionConfiguration;
     use super::*;
     use futures_util::future::BoxFuture;
     use maka_agent_authority::computer::NativeCallContext;
@@ -7278,8 +7344,10 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_pending_once_preserves_waiting_across_later_dispatched_inboxes() {
+        use maka_plugin_core::storage::{Data, Mutation, Store as _};
+
         let script = Arc::new(Script::default());
-        let mock = start_mock(script).await;
+        let mock = start_mock(script.clone()).await;
         let h = Harness::new(&mock).await;
         let (host, services, owner) = h.open_host_with_owner().await;
         let bot = open_bot(&services).await;
@@ -7302,31 +7370,32 @@ mod tests {
             .find(|a| a.id == ch && a.generation == generation)
             .expect("account");
 
-        // Hold producer_gate so the background bridge cannot advance these inboxes concurrently.
-        let _gate = owner.producer_gate.lock().await;
+        // Start a real live Bot turn (held mid-turn by the mock script) so seq_later resolves to
+        // TurnState::Running { turn_id, terminal: false }, while seq_head is queued behind it
+        // (TurnState::Pending -> head_outcome == DispatchOutcome::Waiting).
+        let later_msg = h.post(&services, &bot, "inflight", "queue").await;
+        script.wait_held(1).await;
+        let head_msg = h.post(&services, &bot, "head queued", "queue").await;
+
+        let TurnState::Running {
+            turn_id: later_turn_id,
+            terminal: false,
+        } = owner
+            .channel_turn_state(&bot, &later_msg)
+            .await
+            .expect("later turn state")
+        else {
+            panic!("expected later_msg to be actively running");
+        };
+
+        // Hold producer_gate so the background bridge cannot touch these inboxes concurrently.
+        let gate = owner.producer_gate.lock().await;
         let seq_head = h
             .accepted(ch, generation, "alice", "head msg", "tok-h1")
             .await;
         let seq_later = h
             .accepted(ch, generation, "alice", "later msg", "tok-l1")
             .await;
-
-        // Enqueue two real messages into Bot's queue while holding Bot busy so both stay
-        // TurnState::Pending (Waiting), and mark both channel inboxes as submitted.
-        let completion = futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
-            OperationCleanup,
-        >())
-            as BoxFuture<'static, OperationCleanup>);
-        owner.runs.lock().await.preparing.insert(
-            bot.clone(),
-            crate::owner::PreparingRun {
-                run: maka_agent_facts::durable::RunId::new(),
-                cancellation: CancellationToken::new(),
-                completion,
-            },
-        );
-        let head_msg = h.post(&services, &bot, "head queued", "queue").await;
-        let later_msg = h.post(&services, &bot, "later queued", "queue").await;
         assert!(
             h.config
                 .channel_inbox_prepare(h.deployment, ch, generation, seq_head, bot.clone(), 0)
@@ -7368,19 +7437,400 @@ mod tests {
                 .expect("submit later")
         );
 
+        // Seed 2 Bot outbox entries for bot:
+        // - seq 1 belongs to another turn -> calls channel_inbox_advance(seq_later, 1, None)
+        // - seq 2 belongs to later_turn_id -> calls channel_outbox_enqueue(seq_later, 2, ...)
+        let head_record = owner
+            .bot
+            .storage
+            .read(format!("outbox/{bot}/head"))
+            .await
+            .expect("read outbox head");
+        owner
+            .bot
+            .storage
+            .batch(vec![
+                Mutation {
+                    key: format!("outbox/{bot}/head"),
+                    expected_revision: head_record.map(|r| r.revision),
+                    data: Data::Present(json!({ "through": 2 })),
+                },
+                Mutation {
+                    key: format!("outbox/{bot}/message/{:020}", 1u64),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m-other".into(),
+                            index: 0,
+                            text: "other turn".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 1_000,
+                            turn_id: Some("other-turn".into()),
+                        })
+                        .expect("bot message 1"),
+                    ),
+                },
+                Mutation {
+                    key: format!("outbox/{bot}/message/{:020}", 2u64),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m-later".into(),
+                            index: 0,
+                            text: "later reply".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 1_001,
+                            turn_id: Some(later_turn_id),
+                        })
+                        .expect("bot message 2"),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed bot outbox messages");
+
+        // Deterministically simulate concurrent completion of seq_later right after chunk 1
+        // advances outbox_cursor to 1, so chunk 2's channel_outbox_enqueue returns Ok(false)
+        // and dispatch_submitted_inbox(&mut seq_later) genuinely takes the DispatchOutcome::Idle branch!
+        let config_db = rusqlite::Connection::open(
+            h._dir.path().join("root").join("configuration-rust.sqlite"),
+        )
+        .expect("open configuration-rust.sqlite");
+        config_db
+            .execute_batch(&format!(
+                "CREATE TRIGGER test_settle_later_for_idle_branch
+                 AFTER UPDATE OF outbox_cursor ON channel_inbox
+                 WHEN NEW.sequence = {seq_later} AND NEW.outbox_cursor = 1
+                 BEGIN
+                     UPDATE channel_inbox SET status = 'completed' WHERE sequence = NEW.sequence;
+                 END;"
+            ))
+            .expect("install trigger");
+
         let outcome = owner
             .dispatch_pending_once(&account, seq_later, &CancellationToken::new())
             .await
             .expect("dispatch_pending_once");
+
+        let (later_status, later_cursor): (String, i64) = config_db
+            .query_row(
+                "SELECT status, outbox_cursor FROM channel_inbox WHERE sequence = ?1",
+                rusqlite::params![seq_later],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query seq_later status");
+        config_db
+            .execute("DROP TRIGGER test_settle_later_for_idle_branch", [])
+            .expect("drop trigger");
+        drop(config_db);
+
+        assert_eq!(later_status, "completed");
+        assert_eq!(later_cursor, 1);
         assert_eq!(
             outcome,
             DispatchOutcome::Waiting,
-            "head inbox in Waiting state must keep dispatch_pending_once returning Waiting"
+            "DispatchOutcome::Idle from later_dispatched must not mask head_outcome == DispatchOutcome::Waiting"
         );
 
-        owner.runs.lock().await.preparing.remove(&bot);
-        drop(_gate);
+        drop(gate);
+        script.release.notify_one();
         retire(&host).await;
         h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn collect_channel_prompts_does_not_leak_settled_private_turn_to_other_paired_recipient()
+    {
+        use maka_agent_facts::interaction::QuestionOption;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+
+        // Same channel account with two paired recipients: Alice (private active turn) and Bob
+        // (proactive notifications enabled + reply_target populated).
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "alice", PairingDecision::Approved, Some(false))
+            .await;
+        h.pair(ch, "bob", PairingDecision::Approved, Some(true))
+            .await;
+        let seq_bob_seed = h
+            .accepted(ch, generation, "bob", "hello", "tok-bob-1")
+            .await;
+        let bob_seed_items = h.wait_completed(ch, generation, &[seq_bob_seed]).await;
+        for item in &bob_seed_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_bob_seed).await;
+
+        let accounts = h
+            .config
+            .channel_worker_accounts(
+                h.deployment,
+                None,
+                None,
+                Some(owner.data_source.namespace.clone()),
+            )
+            .await
+            .expect("worker accounts");
+        let account = accounts
+            .into_iter()
+            .find(|a| a.id == ch && a.generation == generation)
+            .expect("account");
+
+        // Start Alice's private live turn on Bot (held mid-turn by mock script).
+        let alice_msg = h.post(&services, &bot, "inflight", "queue").await;
+        script.wait_held(1).await;
+        let gate = owner.producer_gate.lock().await;
+        let seq_alice = h
+            .accepted(ch, generation, "alice", "private payroll", "tok-alice-1")
+            .await;
+        assert!(
+            h.config
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_alice, bot.clone(), 0)
+                .await
+                .expect("prepare alice")
+        );
+        assert!(
+            h.config
+                .channel_inbox_submitted(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_alice,
+                    bot.clone(),
+                    alice_msg.clone(),
+                    0,
+                )
+                .await
+                .expect("submit alice")
+        );
+
+        let alice_run = owner
+            .durable
+            .latest_run(bot.clone())
+            .await
+            .expect("latest_run")
+            .expect("alice run exists");
+        let claim = owner
+            .durable
+            .claim(alice_run)
+            .await
+            .expect("claim alice run");
+        let private_prompt_text = "Approve Alice's confidential payroll transfer?";
+        let mut established = false;
+        for _ in 0..4 {
+            let view = owner
+                .durable
+                .frontier(alice_run)
+                .await
+                .expect("alice frontier");
+            match owner
+                .durable
+                .interactions()
+                .establish(
+                    &claim,
+                    (&view).into(),
+                    InteractionRecord {
+                        execution: maka_agent_facts::durable::ExecutionIdentity {
+                            session_id: bot.clone(),
+                            turn_id: view.spec.turn_id.clone(),
+                            run_id: alice_run,
+                        },
+                        request_id: "req_alice_private".into(),
+                        created_at: 500,
+                        request: InteractionRequest::Question {
+                            tool_use_id: "tool_alice_private".into(),
+                            questions: vec![InteractionQuestion {
+                                question: private_prompt_text.into(),
+                                options: vec![
+                                    QuestionOption {
+                                        label: "Approve".into(),
+                                        description: None,
+                                    },
+                                    QuestionOption {
+                                        label: "Reject".into(),
+                                        description: None,
+                                    },
+                                ],
+                            }],
+                        },
+                        outcome: None,
+                    },
+                    None,
+                    vec![],
+                )
+                .await
+            {
+                Ok(_) => {
+                    established = true;
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.underlying(),
+                        maka_event_log::StoreError::RevisionConflict { .. }
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("establish Alice private question: {error:?}"),
+            }
+        }
+        assert!(established, "expected Alice private question to establish");
+        drop(claim);
+
+        // While Alice's turn is live, collect_channel_prompts routes strictly to Alice, never Bob.
+        let live_prompts = owner
+            .collect_channel_prompts(&account)
+            .await
+            .expect("collect live prompts");
+        assert_eq!(live_prompts.assigned.len(), 1);
+        let dedup = &live_prompts.assigned[0].prompt.dedup_key;
+        assert_eq!(
+            live_prompts.targets_by_dedup_key[dedup],
+            BTreeSet::from([("conv-alice".to_owned(), "user-alice".to_owned())]),
+            "Alice's live active-turn prompt must route exclusively to Alice"
+        );
+
+        // Desktop answers Alice's question and terminates Alice's run while seq_alice is still
+        // dispatched in channel_inbox.
+        owner
+            .durable
+            .interactions()
+            .commit_outcome(
+                &bot,
+                "req_alice_private",
+                InteractionOutcome::QuestionAnswer {
+                    answers: vec![Some("Approve".into())],
+                    committed_at: 501,
+                },
+            )
+            .await
+            .expect("answer Alice question on desktop");
+        // Release the held model response and wait until Alice's Bot run reaches a terminal
+        // state while producer_gate keeps seq_alice dispatched in channel_inbox.
+        script.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if owner
+                    .durable
+                    .frontier(alice_run)
+                    .await
+                    .expect("alice frontier")
+                    .terminal
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("alice run must reach terminal state");
+
+        let mut tracker = InteractiveTracker::default();
+        let sync_outcome = owner
+            .sync_pending_interactions(&account, &mut tracker)
+            .await
+            .expect("sync after Alice settlement");
+        assert_eq!(sync_outcome, DispatchOutcome::Idle);
+
+        let (items, _) = h.pull(ch, generation).await;
+        assert!(
+            !items.iter().any(|item| item.sender_id == "user-bob"
+                || item.text.contains(private_prompt_text)),
+            "Bob's outbox must never receive Alice's settled private prompt: {items:?}"
+        );
+
+        drop(gate);
+        script.release.notify_one();
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn channel_supervisor_backoff_cools_down_panicking_worker_and_clears_on_config_change() {
+        let account_id = Uuid::new_v4();
+        let make_account = |generation: u64| WorkerAccount {
+            id: account_id,
+            revision: generation,
+            generation,
+            installation_id: serde_json::from_value(json!([Uuid::new_v4()])).expect("instance id"),
+            provider_package: TEST_PROVIDER.into(),
+            channel_kind: "telegram".into(),
+            config: json!({}),
+            credential_configured: true,
+            status: "connected".into(),
+            status_detail: None,
+            updated_at: 1_000,
+        };
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let exited = Arc::new(AtomicBool::new(false));
+        let guard = WorkerExitGuard {
+            exited: exited.clone(),
+            notify: notify.clone(),
+        };
+        let worker = RunningWorker {
+            generation: 1,
+            stop: CancellationToken::new(),
+            exited,
+            task: tokio::spawn(async move {
+                let _guard = guard;
+                panic!("simulated corrupt channel state panic");
+            }),
+        };
+
+        notify.notified().await;
+        assert!(worker.is_exited());
+        assert!(
+            worker.task.await.is_err(),
+            "panicking worker must yield Err"
+        );
+
+        let mut backoff = SupervisorBackoff::default();
+        let t0 = Instant::now();
+        backoff.record_panic(account_id, 1, t0);
+        let active_gen1 = vec![make_account(1)];
+
+        // Immediately and mid-cooldown: must stay cooling down (no tight-loop respawn).
+        backoff.prune(&active_gen1, t0 + Duration::from_secs(1));
+        assert!(backoff.is_cooling_down(&account_id));
+        let remaining = backoff
+            .next_delay(t0 + Duration::from_secs(1))
+            .expect("remaining cooldown delay");
+        assert!(
+            remaining >= Duration::from_secs(3) && remaining <= BRIDGE_FALLBACK_POLL,
+            "expected ~4s remaining backoff, got {remaining:?}"
+        );
+
+        // Once BRIDGE_FALLBACK_POLL has elapsed: cooldown expires and respawn is allowed.
+        backoff.prune(&active_gen1, t0 + BRIDGE_FALLBACK_POLL);
+        assert!(!backoff.is_cooling_down(&account_id));
+        assert_eq!(backoff.next_delay(t0 + BRIDGE_FALLBACK_POLL), None);
+
+        // Generation update or account removal clears backoff immediately without waiting 5s.
+        backoff.record_panic(account_id, 1, t0);
+        backoff.prune(&[make_account(2)], t0 + Duration::from_millis(10));
+        assert!(
+            !backoff.is_cooling_down(&account_id),
+            "generation bump must clear stale panic backoff immediately"
+        );
+
+        backoff.record_panic(account_id, 2, t0);
+        backoff.prune(&[], t0 + Duration::from_millis(10));
+        assert!(
+            !backoff.is_cooling_down(&account_id),
+            "removing account must prune its panic backoff entry"
+        );
     }
 }
