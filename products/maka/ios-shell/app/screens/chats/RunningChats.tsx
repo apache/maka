@@ -17,17 +17,17 @@
  * under the License.
  */
 
-import { fontScale, reduceMotion, safeAreaInsets, Scroll, signal, Text, token, View } from 'nsh';
+import { fontScale, reduceMotion, safeAreaInsets, Scroll, Text, token, View } from 'nsh';
 import { Dialog } from 'nsh/base';
 import { hasLiquidGlass, type TabAccessoryPlacement } from 'nsh/mobile';
-import { formatCount, tr } from '../../locale';
+import { formatCount, formatRelativeTime, tr } from '../../locale';
 import { runningChats, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import {
   Button,
   glassContentPressStyle,
   glassSurfaceStyle,
-  GroupRow,
+  GroupDivider,
   Icon,
   IconBadge,
   InsetGroup,
@@ -72,19 +72,19 @@ function RunningCount() {
   );
 }
 
-const title = () => tr('Running in loaded chats');
-
 export function RunningChatsAccessory(props: {
   placement: TabAccessoryPlacement;
+  expanded: boolean;
+  onExpand: () => void;
   onOpen: (item: ScopedSession) => void;
 }) {
-  const open = signal(false);
   const inline = () => props.placement === 'inline';
   const first = () => runningChats()[0];
   const multiple = () => runningChats().length > 1;
-  // A push hides the zoom source. Finish the return to it before navigating.
-  let destination: ScopedSession | undefined;
-  const close = () => open.set(false);
+  const openFirst = () => {
+    const item = first();
+    if (item) props.onOpen(item);
+  };
 
   return (
     <View
@@ -100,14 +100,16 @@ export function RunningChatsAccessory(props: {
       }}
     >
       <Button
-        accessibilityLabel={[
-          first()?.session.title,
-          title(),
-          formatCount(runningChats().length),
-        ].join(' · ')}
-        expanded={open()}
-        hasPopup
-        onPress={() => open.set(true)}
+        accessibilityLabel={
+          multiple()
+            ? [tr('Running'), formatCount(runningChats().length), first()?.session.title].join(
+                ' · ',
+              )
+            : [tr('Open Conversation'), first()?.session.title, first()?.hostName].join(' · ')
+        }
+        expanded={multiple() ? props.expanded : undefined}
+        hasPopup={multiple() ? true : undefined}
+        onPress={() => (multiple() ? props.onExpand() : openFirst())}
         activeStyle={glassContentPressStyle()}
         style={{
           flex: 1,
@@ -155,14 +157,11 @@ export function RunningChatsAccessory(props: {
           <RunningCount />
         </If>
       </Button>
-      <If when={!inline()}>
+      <If when={multiple() && !inline()}>
         <Button
           testID="running-chat-open"
           accessibilityLabel={[tr('Open Conversation'), first()?.session.title].join(' · ')}
-          onPress={() => {
-            const item = first();
-            if (item) props.onOpen(item);
-          }}
+          onPress={openFirst}
           activeStyle={glassContentPressStyle()}
           style={{
             width: spacing.rowMinHeight,
@@ -175,32 +174,43 @@ export function RunningChatsAccessory(props: {
           <Icon name="chevronRight" size={22} color={token('glass-accent')} />
         </Button>
       </If>
-      <Dialog
-        open={open()}
-        presentation="fullScreen"
-        ios={{ zoomTransition: 'running-chats-pill' }}
-        closeOnSwipe
-        animation={reduceMotion() ? 'none' : 'fade'}
-        accessibilityLabel={title()}
-        onOpenChange={({ open }) => {
-          if (!open) close();
-        }}
-        onClose={() => {
-          const item = destination;
-          destination = undefined;
-          if (item) props.onOpen(item);
-        }}
-        style={{ flex: 1, backgroundColor: token('grouped-bg') }}
-      >
-        <RunningChatList
-          close={close}
-          choose={(item) => {
-            destination = item;
-            close();
-          }}
-        />
-      </Dialog>
     </View>
+  );
+}
+
+const rowHeight = 76;
+
+export function RunningChatsSheet(props: {
+  open: boolean;
+  close: () => void;
+  onClose: () => void;
+  choose: (item: ScopedSession) => void;
+}) {
+  // UIKit adds the bottom safe area to a custom detent. Keep a large stop
+  // for wrapped titles, Dynamic Type and lists longer than five chats.
+  const compactHeight = () =>
+    16 +
+    spacing.rowMinHeight +
+    12 +
+    spacing.sectionGap +
+    Math.min(5, Math.max(2, runningChats().length)) * rowHeight;
+  return (
+    <Dialog
+      open={props.open}
+      presentation="pageSheet"
+      detents={[{ height: compactHeight() }, 'large']}
+      grabber
+      ios={{ zoomTransition: 'running-chats-pill' }}
+      animation={reduceMotion() ? 'none' : 'slide'}
+      accessibilityLabel={tr('Running')}
+      onOpenChange={({ open }) => {
+        if (!open) props.close();
+      }}
+      onClose={props.onClose}
+      style={{ flex: 1, backgroundColor: token('surface') }}
+    >
+      <RunningChatList close={props.close} choose={props.choose} />
+    </Dialog>
   );
 }
 
@@ -210,7 +220,7 @@ function RunningChatList(props: { close: () => void; choose: (item: ScopedSessio
     <View
       style={{
         flex: 1,
-        paddingTop: insets().top,
+        paddingTop: Math.max(16, insets().top),
         paddingLeft: insets().left,
         paddingRight: insets().right,
       }}
@@ -219,17 +229,20 @@ function RunningChatList(props: { close: () => void; choose: (item: ScopedSessio
         style={{
           flexDirection: 'row',
           alignItems: 'center',
-          gap: 12,
-          padding: spacing.pageX,
+          gap: 8,
+          paddingHorizontal: spacing.pageX,
+          paddingBottom: 12,
+          flexShrink: 0,
         }}
       >
         <Text
           role="header"
-          style={{ ...type.title2, color: token('foreground'), flex: 1, minWidth: 0 }}
+          style={{ ...type.title2, color: token('foreground'), flexShrink: 1, minWidth: 0 }}
         >
-          {title()}
+          {tr('Running')}
         </Text>
         <RunningCount />
+        <View style={{ flex: 1 }} />
         <Button
           bare
           accessibilityLabel={tr('Close')}
@@ -254,22 +267,89 @@ function RunningChatList(props: { close: () => void; choose: (item: ScopedSessio
         <InsetGroup elevated>
           <Each of={runningChats()} key={(item) => item.key}>
             {(item, index) => (
-              <GroupRow
-                leading={<RunningMark />}
-                title={item().session.title}
-                subtitle={
-                  item().session.activity === 'idle'
-                    ? item().hostName + ' · ' + tr('Subagents')
-                    : item().hostName
-                }
-                divider={index() < runningChats().length - 1}
-                chevron
-                onPress={() => props.choose(item())}
-              />
+              <View>
+                <RunningChatRow item={item()} choose={props.choose} />
+                <If when={index() < runningChats().length - 1}>
+                  <GroupDivider inset={58} />
+                </If>
+              </View>
             )}
           </Each>
         </InsetGroup>
       </Scroll>
     </View>
+  );
+}
+
+function RunningChatRow(props: { item: ScopedSession; choose: (item: ScopedSession) => void }) {
+  const session = () => props.item.session;
+  const time = () => formatRelativeTime(session().updatedAt);
+  const subagents = () => session().activity === 'idle' && session().hasActiveChildren;
+  return (
+    <Button
+      accessibilityLabel={[
+        session().title,
+        props.item.hostName,
+        subagents() ? tr('Subagents') : undefined,
+        time(),
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+      onPress={() => props.choose(props.item)}
+      style={{
+        minHeight: rowHeight,
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: spacing.pageX,
+        paddingVertical: 12,
+        gap: 12,
+      }}
+    >
+      <RunningMark />
+      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Text
+            style={{
+              ...type.headline,
+              flex: 1,
+              minWidth: 0,
+              color: token('foreground'),
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {session().title}
+          </Text>
+          <Text
+            style={{
+              ...type.caption,
+              fontVariant: ['tabular-nums'],
+              color: token('muted-foreground'),
+            }}
+          >
+            {time()}
+          </Text>
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Icon name="laptop" color={token('muted-foreground')} size={13} />
+          <Text
+            style={{
+              ...type.footnote,
+              flex: 1,
+              minWidth: 0,
+              color: token('muted-foreground'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.item.hostName}
+          </Text>
+          <If when={subagents()}>
+            <Text style={{ ...type.caption, color: token('primary') }}>{tr('Subagents')}</Text>
+          </If>
+        </View>
+      </View>
+      <Icon name="chevronRight" color={token('tertiary-foreground')} size={16} />
+    </Button>
   );
 }

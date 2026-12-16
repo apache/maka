@@ -523,7 +523,6 @@
   "Rooms": "Комнаты",
   "Root ID": "Идентификатор корня",
   "Root ID must contain only ASCII letters, digits, underscores, or hyphens.": "Идентификатор корня может содержать только буквы ASCII, цифры, знаки подчёркивания или дефисы.",
-  "Running in loaded chats": "В работе в загруженных чатах",
   "Running": "Выполняется",
   "Running now": "Выполняется сейчас",
   "Running {count, plural, one {# tool} other {# tools}}…": "Выполняется инструментов: {count, plural, one {#} other {#}}…",

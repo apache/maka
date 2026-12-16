@@ -47,7 +47,7 @@ import {
 import { isAvailable, TabView, type TabBarItem, type TabAccessoryPlacement } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
-import { RunningChatsAccessory } from './screens/chats/RunningChats';
+import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -282,6 +282,8 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
 function MainTabShell() {
   const activeTab = signal(0);
+  // The chat-selection root owns this predicate when its action bar is present.
+  const selectingChats = () => false;
   let tabEpoch = 0;
   const selectTab = (index: number) => {
     if (index === untracked(activeTab)) return;
@@ -310,11 +312,9 @@ function MainTabShell() {
 
   const insets = safeAreaInsets();
   const nativeTabs = isAvailable && platform.os === 'ios';
-  // Full-width root actions replace both the tab bar and its accessory.
-  const tabBarHidden = signal(false);
   // Large-title scroll views already adjust for the bar and its accessory.
   const rootBottomPadding = () =>
-    nativeTabs ? 16 : insets().bottom + (tabBarHidden() ? 16 : spacing.tabBarClearance);
+    nativeTabs ? 16 : insets().bottom + (selectingChats() ? 16 : spacing.tabBarClearance);
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
@@ -376,12 +376,14 @@ function MainTabShell() {
     {
       pending,
       fromAccessory,
+      afterClose,
       stillSelected,
       replaceMirror,
       link,
     }: {
       pending?: InboxRoute;
       fromAccessory?: boolean;
+      afterClose?: Promise<void>;
       stillSelected?: () => boolean;
       replaceMirror?: MirrorDetail;
       link?: SessionLink;
@@ -404,6 +406,10 @@ function MainTabShell() {
       activeHostInfo(rootId)?.generation === generation;
     if (!current()) return;
     void (async () => {
+      if (afterClose) {
+        await afterClose;
+        if (!current()) return;
+      }
       const item =
         known && (generation == null || !catalogHeadDeferred(rootId))
           ? known
@@ -1022,42 +1028,74 @@ function MainTabShell() {
     const accessoryVisible = computed(
       () => runningChats().length > 0 && !keyboardFrame().height && !isPairingModalOpen(),
     );
-    const openRunning = (item: ScopedSession) => {
+    const runningOpen = signal(false);
+    effect(() => {
+      if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
+        runningOpen.set(false);
+    });
+    // Capture the request at selection, not after dismissal. The pill may
+    // disappear as work finishes while UIKit is returning to its source.
+    let resumeOpening: (() => void) | undefined;
+    const openRunning = (item: ScopedSession, afterClose?: Promise<void>) => {
       const origin = stacks[activeTab()];
       const routes = origin.routes();
       if (currentDeepLink()?.target === 'session') clearDeepLink();
       openConversation(item.rootId, item.session.id, item.hostName, item, {
         fromAccessory: true,
-        stillSelected: () => accessoryVisible() && origin.routes() === routes,
+        afterClose,
+        stillSelected: () => origin.routes() === routes && !selectingChats(),
       });
     };
     return (
-      <TabView
-        testID="main-tab-bar"
-        style={{ flex: 1, backgroundColor: token('grouped-bg') }}
-        items={tabItems()}
-        selectedIndex={activeTab()}
-        tabBarHidden={tabBarHidden()}
-        minimizeBehavior="onScrollDown"
-        onChange={({ index }) => handleTabChange(index)}
-        onReselect={({ index }) => handleTabChange(index)}
-        accessory={
-          accessoryVisible() ? (
-            <RunningChatsAccessory placement={placement()} onOpen={openRunning} />
-          ) : undefined
-        }
-        onAccessoryPlacementChange={({ placement: next }) => placement.set(next)}
-      >
-        <NavStack state={chatsNav} style={{ flex: 1 }}>
-          {chatsPage}
-        </NavStack>
-        <NavStack state={inboxNav} style={{ flex: 1 }}>
-          {inboxPage}
-        </NavStack>
-        <NavStack state={settingsNav} style={{ flex: 1 }}>
-          {settingsPage}
-        </NavStack>
-      </TabView>
+      <>
+        <TabView
+          testID="main-tab-bar"
+          style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+          items={tabItems()}
+          selectedIndex={activeTab()}
+          tabBarHidden={selectingChats()}
+          minimizeBehavior="onScrollDown"
+          onChange={({ index }) => handleTabChange(index)}
+          onReselect={({ index }) => handleTabChange(index)}
+          accessory={
+            accessoryVisible() ? (
+              <RunningChatsAccessory
+                placement={placement()}
+                expanded={runningOpen()}
+                onExpand={() => runningOpen.set(true)}
+                onOpen={openRunning}
+              />
+            ) : undefined
+          }
+          onAccessoryPlacementChange={({ placement: next }) => placement.set(next)}
+        >
+          <NavStack state={chatsNav} style={{ flex: 1 }}>
+            {chatsPage}
+          </NavStack>
+          <NavStack state={inboxNav} style={{ flex: 1 }}>
+            {inboxPage}
+          </NavStack>
+          <NavStack state={settingsNav} style={{ flex: 1 }}>
+            {settingsPage}
+          </NavStack>
+        </TabView>
+        <RunningChatsSheet
+          open={runningOpen()}
+          close={() => runningOpen.set(false)}
+          onClose={() => {
+            resumeOpening?.();
+            resumeOpening = undefined;
+          }}
+          choose={(item) => {
+            if (resumeOpening) return;
+            const closed = new Promise<void>((resolve) => {
+              resumeOpening = resolve;
+            });
+            openRunning(item, closed);
+            runningOpen.set(false);
+          }}
+        />
+      </>
     );
   }
 
@@ -1076,7 +1114,7 @@ function MainTabShell() {
       <NavStack state={settingsNav} style={tabStyle(2)}>
         {settingsPage}
       </NavStack>
-      <If when={!tabBarHidden() && stacks[activeTab()].routes().length === 1}>
+      <If when={!selectingChats() && stacks[activeTab()].routes().length === 1}>
         <View
           testID="main-tab-bar"
           style={{
