@@ -33,16 +33,13 @@ import { refreshHostSessions } from '../../state/sessions';
 import { spacing } from '../../theme/tokens';
 import { BannerNotice, GroupFooter, GroupHeader, GroupRow, Icon } from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { canMoveToGroup } from './chatListSelection';
+
+export { canMoveToGroup };
 
 type Groups = ServiceMethods['agent']['sessionGroups']['output'];
 type Change = ServiceMethods['agent']['changeSessionGroup'];
 type Destination = { id: string | null; name: string };
-
-export function canMoveToGroup(source: AgentSession | undefined) {
-  return (
-    source?.kind === 'agent' && !source.archived && !source.branch?.side && !source.parentSessionId
-  );
-}
 
 export function MoveToGroupSheet(props: {
   rootId: string;

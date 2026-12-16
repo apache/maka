@@ -943,5 +943,18 @@
   "Scroll horizontally": "Rolar horizontalmente",
   "Line numbers": "Números de linha",
   "Copy failed": "Falha ao copiar",
-  "{count, plural, one {# line} other {# lines}}": "{count, plural, one {# linha} other {# linhas}}"
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, one {# linha} other {# linhas}}",
+  "Select Chats": "Selecionar conversas",
+  "Select All": "Selecionar tudo",
+  "Deselect All": "Desmarcar tudo",
+  "Move to Project": "Mover para projeto",
+  "Permanently delete the selected chats ({count})?": "Excluir permanentemente as conversas selecionadas ({count})?",
+  "Some chats changed or are unavailable. Review your selection.": "Algumas conversas mudaram ou estão indisponíveis. Confira a seleção.",
+  "Select only top-level chats on one computer. Rooms can’t be moved.": "Selecione apenas conversas principais de um único computador. Não é possível mover salas.",
+  "Completed: {done} of {total}": "Concluídas: {done} de {total}",
+  "This changes {count} chats’ workspace.": "O espaço de trabalho das conversas selecionadas ({count}) será alterado.",
+  "No available projects": "Nenhum projeto disponível",
+  "Maka Bot can’t be edited in bulk.": "Não é possível editar o Maka Bot em lote.",
+  "Already in this project: {count}": "Já neste projeto: {count}",
+  "The project directory is unavailable.": "O diretório do projeto não está disponível."
 }

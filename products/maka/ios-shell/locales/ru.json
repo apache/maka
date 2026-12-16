@@ -943,5 +943,18 @@
   "Scroll horizontally": "Прокручивать по горизонтали",
   "Line numbers": "Номера строк",
   "Copy failed": "Не удалось скопировать",
-  "{count, plural, one {# line} other {# lines}}": "{count, plural, one {# строка} few {# строки} many {# строк} other {# строки}}"
+  "{count, plural, one {# line} other {# lines}}": "{count, plural, one {# строка} few {# строки} many {# строк} other {# строки}}",
+  "Select Chats": "Выбрать чаты",
+  "Select All": "Выбрать все",
+  "Deselect All": "Снять выделение",
+  "Move to Project": "Переместить в проект",
+  "Permanently delete the selected chats ({count})?": "Удалить выбранные чаты ({count}) навсегда?",
+  "Some chats changed or are unavailable. Review your selection.": "Некоторые чаты изменились или недоступны. Проверьте выбор.",
+  "Select only top-level chats on one computer. Rooms can’t be moved.": "Выберите только основные чаты на одном компьютере. Комнаты перемещать нельзя.",
+  "Completed: {done} of {total}": "Выполнено: {done} из {total}",
+  "This changes {count} chats’ workspace.": "Рабочая область выбранных чатов ({count}) изменится.",
+  "No available projects": "Нет доступных проектов",
+  "Maka Bot can’t be edited in bulk.": "Массовое редактирование недоступно для Maka Bot.",
+  "Already in this project: {count}": "Уже в этом проекте: {count}",
+  "The project directory is unavailable.": "Каталог проекта недоступен."
 }
