@@ -4024,6 +4024,93 @@ mod tests {
         surface.windows.borrow_mut().clear();
     }
 
+    #[cfg(feature = "js")]
+    #[test]
+    fn same_window_stranded_char_after_shortcut_fails_pause_input() {
+        use std::{
+            sync::{Arc, Mutex},
+            time::{Duration, Instant},
+        };
+
+        use nsh_engine::{Bundle, EngineConfig};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::VK_F7,
+            WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW},
+        };
+
+        let code = nsh_bundler::compile_module(
+            "StrandedPauseInput.tsx",
+            r#"
+            import { View, keymap, mount, signal } from "nsh";
+            mount(() => {
+                const count = signal(0);
+                keymap.bind("f7", () => count.update(n => n + 1), { when: "always" });
+                return <View accessibilityLabel={`count:${count()}`} style={{ flex: 1 }} />;
+            });
+            "#,
+            &[],
+        )
+        .unwrap();
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        app.load_with_config(EngineConfig::new(Bundle::source(code)));
+        let surface = app.surface();
+
+        let pump = || {
+            let mut msg = MSG::default();
+            // SAFETY: drains queued messages on this test's UI thread.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+            surface.drain();
+        };
+
+        // Wait for the keymap to mount with no focused TextInput.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::keymap::key(
+            surface,
+            &crate::input::KeyEvent {
+                vk: VK_F7.0,
+                down: true,
+                repeat: false,
+                modifiers: Default::default(),
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            },
+        ) {
+            pump();
+            assert!(Instant::now() < deadline, "F7 keymap binding did not mount");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Queue a printable character in the same blurred window before the engine catches up.
+        assert!(crate::text_input::is_armed(surface));
+        crate::text_input::char_input(surface, "x");
+        assert!(crate::text_input::has_pending(surface));
+
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let slot = result.clone();
+        app.pause_input(move |res| {
+            *slot.lock().unwrap() = Some(res);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while result.lock().unwrap().is_none() {
+            pump();
+            assert!(Instant::now() < deadline, "pause_input did not resolve");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            result.lock().unwrap().clone(),
+            Some(Err("pending input has no editable focus target".into()))
+        );
+        app.stop();
+    }
+
     #[test]
     #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
     fn programmatic_text_input_focus_reclaims_win32_focus_from_child_hwnd() {

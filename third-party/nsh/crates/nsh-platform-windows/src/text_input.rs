@@ -2413,14 +2413,6 @@ pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
     });
 }
 
-fn is_changing(surface: &Surface) -> bool {
-    FOCUS.with(|f| {
-        f.borrow()
-            .get(&surface.key())
-            .is_some_and(|focus| focus.changing)
-    })
-}
-
 pub(crate) fn removing(surface: &Rc<Surface>, view: &NshView) {
     if crate::app_window::is_window(surface, view.id()) {
         forget_window(surface, view.id());
@@ -2563,9 +2555,16 @@ fn flush_pending(surface: &Rc<Surface>) {
                 } else {
                     let window_gone = *window != nsh_core::ROOT_ID
                         && crate::app_window::root_view(surface, *window).is_none();
-                    let settled_elsewhere = wants_text(surface)
-                        || (!has_pending_auto_focus(surface) && !is_changing(surface));
-                    (false, window_gone || settled_elsewhere)
+                    let focused_elsewhere = wants_text(surface)
+                        || FOCUS.with(|f| {
+                            f.borrow().get(&surface.key()).is_some_and(|focus| {
+                                matches!(
+                                    focus.active_window,
+                                    Some(Some(active)) if active != *window
+                                )
+                            })
+                        });
+                    (false, window_gone || focused_elsewhere)
                 }
             }
             #[cfg(feature = "terminal")]
@@ -2620,7 +2619,7 @@ fn flush_pending(surface: &Rc<Surface>) {
         });
         taken = true;
     }
-    if taken && !behind(surface) {
+    if taken && !behind(surface) && !has_pending_auto_focus(surface) {
         disarm(surface);
     }
 }
