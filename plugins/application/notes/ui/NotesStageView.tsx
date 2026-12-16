@@ -1670,7 +1670,7 @@ export function NotesStageView(props: {
     let taskRawLine = task.rawLine;
     if (task.textTruncated) {
       try {
-        const resolved = await resolveFullTaskText(store.dailyNoteClient, task);
+        const resolved = await resolveFullTaskText({ read: store.readNoteForTaskIndex }, task);
         if (!alive) return;
         if (!resolved.ok) {
           toast.show({

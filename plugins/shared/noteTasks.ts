@@ -44,6 +44,8 @@ interface MdastNodeLike {
   readonly type?: string;
   readonly checked?: boolean | null;
   readonly value?: string;
+  readonly alt?: string | null;
+  readonly url?: string | null;
   readonly position?: {
     readonly start?: { readonly offset?: number; readonly line?: number };
     readonly end?: { readonly offset?: number };
@@ -199,6 +201,8 @@ function hashCanonicalCheckboxLine(
 
 function collectNodeText(node: MdastNodeLike): string {
   if (typeof node.value === 'string') return node.value;
+  if (typeof node.alt === 'string' && node.alt) return node.alt;
+  if (node.type === 'image' && typeof node.url === 'string') return node.url;
   if (!Array.isArray(node.children)) return '';
   let out = '';
   for (let i = 0; i < node.children.length; i += 1) {
@@ -343,7 +347,11 @@ export function extractTaskTextFromMarkdown(
 }
 
 export async function resolveFullTaskText(
-  client: Pick<DailyNoteClient, 'read'>,
+  client: {
+    readonly read: (
+      id: string,
+    ) => Promise<{ readonly revision: string; readonly content: string } | null>;
+  },
   task: Pick<
     AggregatedCheckboxTask,
     | 'noteId'

@@ -882,6 +882,7 @@ export function createPersonalNotesStore(host: Host) {
     refresh,
     onWatch,
     readNote,
+    readNoteForTaskIndex,
     createNote,
     createNoteWithId,
     dailyNoteClient,

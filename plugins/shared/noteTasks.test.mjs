@@ -121,6 +121,8 @@ test('parseMarkdownTasks and toggleTaskInMarkdown support inline formatting, mul
       0,
     ],
     ['- [ ] ![alt](img.png)\n', '- [x] ![alt](img.png)\n', '![alt](img.png)', false, 0],
+    ['- [ ]\n  ![alt](i.png)\n', '- [x]\n  ![alt](i.png)\n', 'alt', false, 0],
+    ['- [ ]\n  ![](i.png)\n', '- [x]\n  ![](i.png)\n', 'i.png', false, 0],
     ['-\n  [ ] **bold**\n', '-\n  [x] **bold**\n', '**bold**', false, 1],
     ['> -\r\n>   [x] **quoted**\r\n', '> -\r\n>   [ ] **quoted**\r\n', '**quoted**', true, 1],
     ['- [x] **a** [ ] not a box\n', '- [ ] **a** [ ] not a box\n', '**a** [ ] not a box', true, 0],
