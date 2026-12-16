@@ -81,6 +81,7 @@ import { type BoundaryPosition, locateRoomVisit, type RoomPlacement } from './ro
 import {
   historyRoomParticipants,
   mergeRoomParticipants,
+  refreshRoomWindow,
   roomAddress,
   roomReply,
   type RoomReply,
@@ -1137,6 +1138,12 @@ export function createConversationController(
   );
   const roomParticipants = signal<NonNullable<RoomPage['participants']>>([]);
   const visibleRoomMessages = computed(() => roomWindow()?.page.items ?? roomMessages() ?? []);
+  const visibleEarlier = computed<EarlierHistory | null>(() => {
+    const window = roomWindow();
+    if (!window) return earlierHistory();
+    const cursor = window.page.before;
+    return cursor == null ? null : { kind: 'room', cursor };
+  });
   const roomState = signal<RoomState | null>(null);
   const roomBusy = signal(false);
   const roomError = signal<string | null>(null);
@@ -1417,10 +1424,17 @@ export function createConversationController(
 
   const jumping = signal(false);
   let jumpId = 0;
-  const leaveRoomWindow = () => {
+  const cancelRoomJump = () => {
     jumpId++;
     jumping.set(false);
-    roomWindow.set(null);
+  };
+  const setRoomWindow = (window: ReturnType<typeof roomWindow>) => {
+    earlierState.set(null);
+    roomWindow.set(window);
+  };
+  const leaveRoomWindow = () => {
+    cancelRoomJump();
+    setRoomWindow(null);
   };
   const openRoomWindow = async (anchor: string) => {
     if (jumping()) return false;
@@ -1435,7 +1449,7 @@ export function createConversationController(
     try {
       const page = await around(anchor);
       if (!current()) return false;
-      roomWindow.set({ anchor, page });
+      setRoomWindow({ anchor, page });
       return true;
     } catch (cause) {
       if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
@@ -1456,7 +1470,8 @@ export function createConversationController(
         const page = window.position
           ? await readRoomPage(window.position, null)
           : await around(window.anchor);
-        if (isCurrent(generation) && roomWindow() === window) roomWindow.set({ ...window, page });
+        if (isCurrent(generation) && roomWindow() === window)
+          roomWindow.set({ ...window, page: refreshRoomWindow(window.page, page) });
       }
     } catch (cause) {
       if (isCurrent(generation))
@@ -2105,12 +2120,18 @@ export function createConversationController(
 
   const loadEarlier = async (
     retry = false,
-    seek?: { reached: (row: AgentHistoryChunk) => boolean; current: () => boolean },
+    options?: {
+      seek?: { reached: (row: AgentHistoryChunk) => boolean; current: () => boolean };
+      signal?: AbortSignal;
+    },
   ) => {
-    const edge = earlierHistory();
+    const { seek, signal } = options ?? {};
+    const window = roomWindow();
+    const edge = visibleEarlier();
     const generation = activeHostInfo(rootId)?.generation;
     if (
       !active() ||
+      signal?.aborted ||
       !edge ||
       generation == null ||
       loading() ||
@@ -2120,6 +2141,10 @@ export function createConversationController(
       return;
     const flight = { kind: 'loading', generation } as const;
     earlierState.set(flight);
+    const release = () => {
+      if (!disposed && earlierState() === flight) earlierState.set(null);
+    };
+    signal?.addEventListener('abort', release);
     const epoch = pageEpoch;
     const current = () =>
       !disposed &&
@@ -2127,31 +2152,40 @@ export function createConversationController(
       pageEpoch === epoch &&
       earlierState() === flight &&
       (!seek || seek.current()) &&
-      earlierHistory() === edge &&
+      visibleEarlier() === edge &&
       generation === activeHostInfo(rootId)?.generation;
     try {
       if (edge.kind === 'room') {
         const page = await queryHistory(
           { kind: 'before_message', messageId: edge.cursor },
-          lastThrough,
+          window ? window.page.through : lastThrough,
         );
         if (!current()) return;
         if (page.kind !== 'room') throw new Error('Expected Room history', { cause: page.kind });
         const { items, before } = page.page;
         assertHistoryAdvance(edge.cursor, before, items.length);
+        const participants = historyRoomParticipants(items, page.page.participants ?? []);
+        const prepend = (existing: AgentRoomMessage[] | null) => {
+          if (!existing?.length) return items;
+          const first = existing[0];
+          return [...items.filter((item) => item.sequence < first.sequence), ...existing];
+        };
+        if (window) {
+          roomWindow.set({
+            ...window,
+            page: {
+              ...window.page,
+              before,
+              items: prepend(window.page.items),
+              participants: mergeRoomParticipants(participants, window.page.participants ?? []),
+            },
+          });
+          return true;
+        }
         pagedHistory = true;
         batch(() => {
-          roomParticipants.update((existing) =>
-            mergeRoomParticipants(
-              existing,
-              historyRoomParticipants(items, page.page.participants ?? []),
-            ),
-          );
-          roomMessages.update((existing) => {
-            if (!existing?.length) return items;
-            const first = existing[0];
-            return [...items.filter((item) => item.sequence < first.sequence), ...existing];
-          });
+          roomParticipants.update((existing) => mergeRoomParticipants(existing, participants));
+          roomMessages.update(prepend);
           earlierHistory.set(before == null ? null : { kind: 'room', cursor: before });
         });
       } else {
@@ -2177,7 +2211,8 @@ export function createConversationController(
         showToast(cause instanceof Error ? cause.message : String(cause));
       }
     } finally {
-      if (!disposed && earlierState() === flight) earlierState.set(null);
+      signal?.removeEventListener('abort', release);
+      release();
     }
   };
 
@@ -3154,7 +3189,9 @@ export function createConversationController(
     roomError,
     changeRoom,
     replyTo,
-    roomWindow,
+    roomWindow: () => roomWindow(),
+    setRoomWindow,
+    cancelRoomJump,
     jumping,
     beginRoomVisit,
     openRoomWindow,
@@ -3162,7 +3199,7 @@ export function createConversationController(
     historyLoaded: () => chunks() !== null || roomMessages() !== null,
     nonBotSession,
     isRoom,
-    hasMoreBefore: () => earlierHistory() !== null,
+    hasMoreBefore: () => visibleEarlier() !== null,
     loading,
     loadingEarlier,
     earlierFailed,
