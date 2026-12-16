@@ -1693,7 +1693,7 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     m.closed = false;
     m.reported = Reported::default();
     // Escape asks the modal to close: the keyboard is the window's.
-    crate::native::take_keyboard(surface);
+    crate::native::take_keyboard(surface, window);
     let host = modal_host(surface, &nav.modals[&id].config);
     view.insert_before(host.as_ref().unwrap_or(&surface.root), None);
     if let Some(m) = nav.modals.get_mut(&id) {

@@ -760,22 +760,13 @@ impl Host {
 /// Content that takes the keyboard (a dialog, a modal) comes over the
 /// views: a page that had the focus gives it back to the window, as a web
 /// view resigns first responder when something is presented over it.
-pub(crate) fn take_keyboard(surface: &Surface) {
-    use windows::Win32::UI::{
-        Input::KeyboardAndMouse::{GetFocus, SetFocus},
-        WindowsAndMessaging::IsChild,
+pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
+    let hwnd = if window == nsh_core::ROOT_ID {
+        surface.hwnd()
+    } else {
+        crate::app_window::hwnd_of(surface, window).unwrap_or_else(|| surface.hwnd())
     };
-    let hwnd = surface.hwnd();
-    if hwnd.is_invalid() {
-        return;
-    }
-    // SAFETY: plain calls on this thread's window.
-    unsafe {
-        let focus = GetFocus();
-        if !focus.is_invalid() && focus != hwnd && IsChild(hwnd, focus).as_bool() {
-            let _ = SetFocus(Some(hwnd));
-        }
-    }
+    crate::window::reclaim_keyboard(hwnd);
 }
 
 /// The web view of node `id`.

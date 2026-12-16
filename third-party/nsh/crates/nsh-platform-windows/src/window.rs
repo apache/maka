@@ -826,7 +826,8 @@ pub(crate) fn set_foreground(hwnd: HWND) {
         return;
     }
     if let Some(surface) = surface_of(hwnd) {
-        crate::text_input::window_focus(&surface, true);
+        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
+        crate::text_input::window_focus(&surface, window, true);
     }
     for h in old.into_iter().chain([hwnd]) {
         let Some(surface) = surface_of(h) else {
@@ -860,6 +861,74 @@ fn lost_key(hwnd: HWND, main: HWND) {
     if main != hwnd && unsafe { IsWindow(Some(main)).as_bool() && IsWindowVisible(main).as_bool() }
     {
         set_foreground(main);
+    } else if let Some(surface) = surface_of(hwnd) {
+        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
+        crate::text_input::window_focus(&surface, window, false);
+    }
+}
+
+/// Gives `hwnd` Win32 keyboard focus on a direct pointer press, unless the app
+/// runs in background mode or the window is non-focusable.
+pub(crate) fn take_keyboard(hwnd: HWND) {
+    if hwnd.is_invalid() || in_background() || shell(hwnd).is_some_and(|s| !s.attrs().focusable) {
+        return;
+    }
+    // SAFETY: plain calls on a live window of this thread.
+    unsafe {
+        if GetFocus() != hwnd {
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
+/// Pure decision helper for [`reclaim_keyboard`]: true when Win32 focus should
+/// be reclaimed to `hwnd` without stealing foreground activation from another
+/// app, window, or same-thread sibling control in embedded mode.
+fn should_reclaim_keyboard(
+    valid_hwnd: bool,
+    background: bool,
+    focusable: bool,
+    already_focused: bool,
+    focus_is_invalid: bool,
+    in_foreground_window: bool,
+    child_has_focus: bool,
+) -> bool {
+    valid_hwnd
+        && !background
+        && focusable
+        && !already_focused
+        && ((focus_is_invalid && in_foreground_window) || child_has_focus)
+}
+
+/// Reclaims Win32 keyboard focus back to `hwnd` when focus is currently held by
+/// a child HWND (such as an embedded WebView2) inside the same active top-level
+/// window, without stealing foreground activation from another window, app, or
+/// same-thread sibling control.
+pub(crate) fn reclaim_keyboard(hwnd: HWND) {
+    let valid_hwnd = !hwnd.is_invalid();
+    let background = in_background();
+    let focusable = shell(hwnd).is_none_or(|s| s.attrs().focusable);
+    if !valid_hwnd || background || !focusable {
+        return;
+    }
+    // SAFETY: plain queries/calls on a live window of this thread.
+    unsafe {
+        let focus = GetFocus();
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let foreground = GetForegroundWindow();
+        let in_foreground_window = !root.is_invalid() && foreground == root;
+        let child_has_focus = !focus.is_invalid() && IsChild(hwnd, focus).as_bool();
+        if should_reclaim_keyboard(
+            valid_hwnd,
+            background,
+            focusable,
+            focus == hwnd,
+            focus.is_invalid(),
+            in_foreground_window,
+            child_has_focus,
+        ) {
+            let _ = SetFocus(Some(hwnd));
+        }
     }
 }
 
@@ -1898,8 +1967,7 @@ fn handle(
             // child window does not get it by itself), unless a web view
             // is clicked: it takes the keyboard itself.
             if !crate::input::raw_at(surface, x, y) {
-                // SAFETY: plain call.
-                let _ = unsafe { SetFocus(Some(hwnd)) };
+                take_keyboard(hwnd);
             }
             let held = held_buttons(wparam);
             crate::input::pointer(
@@ -2020,10 +2088,10 @@ fn handle(
         }
         WM_ACTIVATE => surface.activation_changed(activation_active(wparam)),
         WM_SETFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, true)
+            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), true)
         }
         WM_KILLFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, false)
+            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), false)
         }
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
@@ -2327,6 +2395,11 @@ fn touch_or_pen(
         WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
         _ => PointerKind::Move,
     };
+    let x = p.x as f32 / scale;
+    let y = p.y as f32 / scale;
+    if msg == WM_POINTERDOWN && !crate::input::raw_at(surface, x, y) {
+        take_keyboard(hwnd);
+    }
     let time = surface.clock();
     let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
     crate::input::set_pen_sample(id + 2, Some(sample));
@@ -2334,8 +2407,8 @@ fn touch_or_pen(
         surface,
         PointerEvent {
             kind,
-            x: p.x as f32 / scale,
-            y: p.y as f32 / scale,
+            x,
+            y,
             button: 0,
             buttons: 0,
             pointer: id + 2,
@@ -2855,6 +2928,9 @@ pub(crate) fn popup_message(
             }
             pressed.set(true);
             let (x, y) = at(lparam);
+            if !crate::input::raw_at(surface, x, y) {
+                take_keyboard(main);
+            }
             let button = button_of(msg, wparam);
             // Counted with its window's presses, in its window's pixels: a
             // double click that starts on the window and ends over the
@@ -4008,6 +4084,97 @@ mod tests {
         assert_eq!(clicks, vec![1, 2]);
         // SAFETY: destroys the test's own window synchronously.
         unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn should_reclaim_keyboard_covers_webview_child_and_background_guards() {
+        // Out-of-process WebView2 holds focus inside our foreground top-level window
+        // (`GetFocus()` returns NULL on our thread, while `GetForegroundWindow() == root`).
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, true, true, false
+        ));
+        // Same-thread child HWND holds focus inside `hwnd`.
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, false, false, true
+        ));
+        // Same-thread sibling control under the same foreground parent (embedded mode):
+        // `GetFocus()` is non-null and not a child of `hwnd`, so never steal focus.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, false, true, false
+        ));
+        // Already focused on `hwnd`: no redundant `SetFocus`.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, true, false, true, false
+        ));
+        // Another app or another window is foreground and no child of `hwnd` has focus:
+        // never steal foreground activation.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, true, false, false
+        ));
+        // Background test/agent mode and non-focusable overlay windows never call `SetFocus`.
+        assert!(!should_reclaim_keyboard(
+            true, true, true, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            true, false, false, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            false, false, true, false, true, true, true
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
+    fn reclaim_keyboard_does_not_steal_focus_from_embedded_sibling_control() {
+        let surface = Surface::new(Default::default());
+        let parent = create(&surface, "NSH embedded parent", (240, 160), None, false).unwrap();
+        let embedded_surface = Surface::new(Default::default());
+        let embedded = create(
+            &embedded_surface,
+            "NSH embedded child",
+            (100, 100),
+            Some(parent),
+            false,
+        )
+        .unwrap();
+        // SAFETY: creates a sibling EDIT control under `parent` on this thread.
+        let sibling = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                110,
+                0,
+                100,
+                30,
+                Some(parent),
+                None,
+                Some(instance()),
+                None,
+            )
+            .unwrap()
+        };
+        // SAFETY: shows `parent` and focuses the sibling control on this thread.
+        unsafe {
+            let _ = ShowWindow(parent, SW_SHOW);
+            let _ = SetForegroundWindow(parent);
+            let _ = SetFocus(Some(sibling));
+            assert_eq!(GetFocus(), sibling);
+        }
+        reclaim_keyboard(embedded);
+        // SAFETY: plain query on this thread.
+        assert_eq!(
+            unsafe { GetFocus() },
+            sibling,
+            "embedded NSH surface must not steal focus from a same-thread sibling control"
+        );
+        // SAFETY: destroys the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(sibling);
+            let _ = DestroyWindow(embedded);
+            let _ = DestroyWindow(parent);
+        }
     }
 
     #[test]

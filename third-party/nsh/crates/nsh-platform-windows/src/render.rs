@@ -6521,7 +6521,7 @@ mod tests {
         crate::text_input::config(&surface, &field, &cfg);
         crate::text_input::value(&field, "Hello", 1);
         crate::text_input::focus(&field);
-        crate::text_input::window_focus(&surface, true);
+        crate::text_input::window_focus(&surface, nsh_core::ROOT_ID, true);
 
         let compare_opaque = |back: &ID2D1Bitmap1, areas: &[D2D_RECT_F], label: &str| {
             draw_into(&surface, &gfx, back, 1.0, false, None, Some(areas), None).unwrap();
