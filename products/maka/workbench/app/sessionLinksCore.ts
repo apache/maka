@@ -104,7 +104,65 @@ const MEDIA_EXTENSION_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|mp3|wav|m4a|ogg|flac|a
 const WEB_FILE_EXTENSION_RE = /\.(?:pdf|zip|tar|gz|docx?|xlsx?|pptx?|csv)$/i;
 const ATTACHMENT_DIRECT_RE = /^(?:attachment:|maka:\/\/runtime\/attachments\/)([A-Za-z0-9_-]+)$/i;
 const ATTACHMENT_SESSION_RE = /^maka:\/\/session\/([^/?#\s]+)\/attachments\/([A-Za-z0-9_-]+)$/i;
-const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:\\|\/(?!\/))/;
+const PREVIEWABLE_HISTORY_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+]);
+const FORBIDDEN_URI_SCHEMES = new Set([
+  'about',
+  'archive',
+  'attachment',
+  'blob',
+  'chrome',
+  'data',
+  'edge',
+  'file',
+  'filesystem',
+  'ftp',
+  'ftps',
+  'http',
+  'https',
+  'javascript',
+  'mailto',
+  'maka',
+  'obsidian',
+  'session',
+  'sftp',
+  'slack',
+  'sms',
+  'ssh',
+  'tel',
+  'urn',
+  'vbscript',
+  'view-source',
+  'vscode',
+  'ws',
+  'wss',
+]);
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  'authors',
+  'brewfile',
+  'changelog',
+  'cmakelists',
+  'codeowners',
+  'contributors',
+  'copying',
+  'dockerfile',
+  'gemfile',
+  'justfile',
+  'license',
+  'makefile',
+  'notice',
+  'podfile',
+  'procfile',
+  'rakefile',
+  'readme',
+  'vagrantfile',
+]);
 const ACTOR_ORDER: readonly SessionAssetActor[] = ['user', 'assistant', 'attachment'];
 const KIND_PRIORITY: Record<SessionAssetKind, number> = {
   Image: 4,
@@ -129,7 +187,7 @@ function safePercentDecode(value: string): string {
   }
 }
 
-const COLON_RANGE_SUFFIX_RE = /^(.+?):([1-9]\d*(?::[1-9]\d*)?-[1-9]\d*(?::[1-9]\d*)?)$/;
+const COLON_RANGE_SUFFIX_RE = /^(.+?):([1-9]\d*)(?::([1-9]\d*))?-([1-9]\d*)(?::[1-9]\d*)?$/;
 const NUMERIC_LINE_TAIL_RE = /^\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/;
 
 function stripColonLineSuffix(rawPath: string): string {
@@ -153,16 +211,31 @@ function stripColonLineSuffix(rawPath: string): string {
   return beforeLast.length > 0 && !/^[A-Za-z]$/.test(beforeLast) ? beforeLast : rawPath;
 }
 
+function toHostCompatibleRangeTarget(raw: string): string {
+  if (raw.includes('#')) return raw;
+  const qIdx = raw.indexOf('?');
+  const beforeQuery = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const queryRest = qIdx >= 0 ? raw.slice(qIdx) : '';
+  const rangeMatch = COLON_RANGE_SUFFIX_RE.exec(beforeQuery);
+  if (!rangeMatch || /^[A-Za-z]$/.test(rangeMatch[1]!)) return raw;
+  const [, prefix, startLine, startCol, endLine] = rangeMatch;
+  const startFrag = startCol ? `L${startLine}C${startCol}` : `L${startLine}`;
+  return `${prefix}${queryRest}#${startFrag}-L${endLine}`;
+}
+
 function looksLikeUnsupportedScheme(target: string): boolean {
   const colon = target.indexOf(':');
   if (colon <= 0) return false;
   const head = target.slice(0, colon);
   if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(head)) return false;
+  const lowerHead = head.toLowerCase();
+  if (FORBIDDEN_URI_SCHEMES.has(lowerHead)) return true;
   const tail = target.slice(colon + 1);
   const beforeFrag = tail.split(/[?#]/, 1)[0];
   const numericLineTail = beforeFrag.length > 0 && NUMERIC_LINE_TAIL_RE.test(beforeFrag);
   if (!numericLineTail) return true;
-  return !head.includes('.') && !/^[A-Z]/.test(head);
+  if (head.includes('.')) return false;
+  return !KNOWN_EXTENSIONLESS_FILES.has(lowerHead);
 }
 
 function normalizeDriveLetter(path: string): string {
@@ -178,9 +251,11 @@ function normalizeWorkspacePrefix(workspacePath: string | undefined): string | n
 function normalizeDiskCanonicalPath(raw: string, workspacePath?: string): string {
   const beforeQuery = raw.split(/[?#]/, 1)[0];
   const withoutLine = stripColonLineSuffix(beforeQuery);
-  const decoded = safePercentDecode(withoutLine).replace(/\\/g, '/');
+  const decoded = safePercentDecode(withoutLine);
+  if (hasControlChar(decoded)) return '';
+  const slashed = decoded.replace(/\\/g, '/');
   const collapsed = normalizeDriveLetter(
-    decoded.replace(/\/+/g, '/').replace(/\/+$/, '') || decoded,
+    slashed.replace(/\/+/g, '/').replace(/\/+$/, '') || slashed,
   );
   const strippedDot = collapsed.replace(/^(?:\.\/)+/, '');
   const ws = normalizeWorkspacePrefix(workspacePath);
@@ -188,6 +263,10 @@ function normalizeDiskCanonicalPath(raw: string, workspacePath?: string): string
     return strippedDot.slice(ws.length + 1);
   }
   return strippedDot;
+}
+
+export function isPreviewableHistoryImageMime(mimeType: string): boolean {
+  return PREVIEWABLE_HISTORY_IMAGE_MIMES.has(mimeType.trim().toLowerCase());
 }
 
 export function classifyAssetKind(
@@ -380,17 +459,20 @@ export function normalizeAssetTarget(
 
   if (/^file:\/\//i.test(target)) {
     const rest = target.slice('file://'.length);
-    const localPath = /^localhost\//i.test(rest) ? rest.slice('localhost'.length) : rest;
+    const hadLocalhost = /^localhost\//i.test(rest);
+    const localPath = hadLocalhost ? rest.slice('localhost'.length) : rest;
     if (!localPath.startsWith('/') || localPath.startsWith('//')) return null;
-    const diskInput = /^\/[A-Za-z](?::|%3[Aa])[\\/]/.test(localPath)
-      ? localPath.slice(1)
-      : localPath;
+    const isWindowsFileUrl = /^\/[A-Za-z](?::|%3[Aa])[\\/]/.test(localPath);
+    const diskInput = isWindowsFileUrl ? localPath.slice(1) : localPath;
     const canonicalPath = normalizeDiskCanonicalPath(diskInput, options.workspacePath);
     if (!canonicalPath) return null;
+    const openBase = isWindowsFileUrl
+      ? normalizeDriveLetter(diskInput.replace(/^([A-Za-z])%3[Aa]/, '$1:').replace(/\\/g, '/'))
+      : `file://${hadLocalhost ? 'localhost' : ''}${localPath}`;
     return {
       key: `file:${options.defaultTargetSessionId}:${canonicalPath}`,
       target,
-      openTarget: target,
+      openTarget: toHostCompatibleRangeTarget(openBase),
       copyTarget: target,
       targetSessionId: options.defaultTargetSessionId,
       isWeb: false,
@@ -404,7 +486,7 @@ export function normalizeAssetTarget(
     return {
       key: `file:${options.defaultTargetSessionId}:${canonicalPath}`,
       target,
-      openTarget: target,
+      openTarget: toHostCompatibleRangeTarget(target),
       copyTarget: target,
       targetSessionId: options.defaultTargetSessionId,
       isWeb: false,
@@ -421,7 +503,7 @@ export function normalizeAssetTarget(
   return {
     key: `file:${options.defaultTargetSessionId}:${canonicalPath}`,
     target,
-    openTarget: target,
+    openTarget: toHostCompatibleRangeTarget(target),
     copyTarget: target,
     targetSessionId: options.defaultTargetSessionId,
     isWeb: false,
@@ -523,15 +605,111 @@ export function preferMoreCompleteRow<
     fragments?: readonly { offset: number; text: string }[];
     totalBytes?: number;
     prefix?: boolean;
+    finalOutput?: boolean;
+    metadataThrough?: number | null;
+    attachments?: readonly unknown[];
   },
 >(current: T | undefined, candidate: T): T {
   if (!current) return candidate;
   const cur = rowTextCoverage(current);
   const next = rowTextCoverage(candidate);
-  if (next.complete && !cur.complete) return candidate;
-  if (next.hasPrefix && !cur.hasPrefix) return candidate;
-  if (next.hasPrefix && cur.hasPrefix && next.coveredBytes > cur.coveredBytes) return candidate;
+  if (cur.complete !== next.complete) return next.complete ? candidate : current;
+  if (cur.hasPrefix !== next.hasPrefix) return next.hasPrefix ? candidate : current;
+  if (cur.coveredBytes !== next.coveredBytes) {
+    return next.coveredBytes > cur.coveredBytes ? candidate : current;
+  }
+  const curFinal = current.finalOutput === true;
+  const nextFinal = candidate.finalOutput === true;
+  if (curFinal !== nextFinal) return nextFinal ? candidate : current;
+  const curThrough = current.metadataThrough ?? -1;
+  const nextThrough = candidate.metadataThrough ?? -1;
+  if (curThrough !== nextThrough) return nextThrough > curThrough ? candidate : current;
+  if (candidate.attachments !== undefined && current.attachments === undefined) return candidate;
   return current;
+}
+
+export function isBotTurnReportsReady(options: {
+  turn: string;
+  olderScanComplete: boolean;
+  windowBefore: unknown | null | undefined;
+  windowAfter: unknown | null | undefined;
+  knownHasTurn: boolean;
+  knownOrderedTurns: readonly (string | undefined)[];
+}): boolean {
+  if (options.olderScanComplete) return true;
+  if (options.windowBefore === null && options.windowAfter === null) return true;
+  if (!options.knownHasTurn) return false;
+  let firstIdx = -1;
+  let lastIdx = -1;
+  for (let i = 0; i < options.knownOrderedTurns.length; i++) {
+    if (options.knownOrderedTurns[i] === options.turn) {
+      if (firstIdx === -1) firstIdx = i;
+      lastIdx = i;
+    }
+  }
+  if (firstIdx === -1) return false;
+  let startCovered = options.windowBefore === null;
+  if (!startCovered) {
+    for (let i = 0; i < firstIdx; i++) {
+      const t = options.knownOrderedTurns[i];
+      if (t !== undefined && t !== options.turn) {
+        startCovered = true;
+        break;
+      }
+    }
+  }
+  if (!startCovered) return false;
+  let endCovered = options.windowAfter === null;
+  if (!endCovered) {
+    for (let i = lastIdx + 1; i < options.knownOrderedTurns.length; i++) {
+      const t = options.knownOrderedTurns[i];
+      if (t !== undefined && t !== options.turn) {
+        endCovered = true;
+        break;
+      }
+    }
+  }
+  return endCovered;
+}
+
+export type BotTurnFallbackPosition = {
+  position: HistoryRowAddress;
+  through: number;
+  field: 'body' | 'thinking';
+};
+
+export type BotTurnJumpResolution =
+  | { kind: 'loaded'; entryKey: string }
+  | { kind: 'landmark'; turnId: string; entryKey: string }
+  | { kind: 'fallback'; turnId: string; entryKey: string; fallback: BotTurnFallbackPosition }
+  | { kind: 'unavailable' };
+
+export function resolveBotTurnJumpTarget(options: {
+  anchor: SessionAssetAnchor;
+  loadedEntryKeys: readonly string[];
+  hasLandmark: boolean;
+  turnFallback?: BotTurnFallbackPosition;
+  defaultThrough: number;
+}): BotTurnJumpResolution {
+  if (options.loadedEntryKeys.includes(options.anchor.entryKey)) {
+    return { kind: 'loaded', entryKey: options.anchor.entryKey };
+  }
+  const turnId = options.anchor.turnId;
+  if (!turnId) return { kind: 'unavailable' };
+  if (options.hasLandmark) {
+    return { kind: 'landmark', turnId, entryKey: options.anchor.entryKey };
+  }
+  const fallback: BotTurnFallbackPosition | undefined = options.anchor.position
+    ? {
+        position: options.anchor.position,
+        through: options.anchor.through ?? options.defaultThrough,
+        field: 'body',
+      }
+    : options.turnFallback;
+  if (fallback) {
+    return { kind: 'fallback', turnId, entryKey: options.anchor.entryKey, fallback };
+  }
+  return { kind: 'unavailable' };
 }
 
 export function isAmbiguousAttachmentTarget(rawTarget: string): boolean {
@@ -779,19 +957,15 @@ type SourceRecord = {
 
 export class SessionAssetIndex {
   readonly #maxAssets: number;
-  readonly #maxStoredAssets: number;
   readonly #assets = new Map<string, AssetRecord>();
   readonly #sources = new Map<string, SourceRecord>();
   #emptyRefs = new WeakSet<object>();
   #publishedList: SessionLink[] = [];
-  #oldestStoredAsset: SessionLink | null = null;
+  #visibleKeys = new Set<string>();
+  #visibleCutoff: SessionLink | null = null;
 
-  constructor(options?: { maxAssets?: number; maxStoredAssets?: number }) {
+  constructor(options?: { maxAssets?: number }) {
     this.#maxAssets = Math.max(1, options?.maxAssets ?? DEFAULT_MAX_SESSION_ASSETS);
-    this.#maxStoredAssets = Math.max(
-      this.#maxAssets,
-      options?.maxStoredAssets ?? this.#maxAssets * 2,
-    );
   }
 
   size(): number {
@@ -807,7 +981,8 @@ export class SessionAssetIndex {
     this.#sources.clear();
     this.#emptyRefs = new WeakSet<object>();
     this.#publishedList = [];
-    this.#oldestStoredAsset = null;
+    this.#visibleKeys.clear();
+    this.#visibleCutoff = null;
   }
 
   upsertSource(
@@ -827,6 +1002,7 @@ export class SessionAssetIndex {
     }
 
     const touched = new Set<string>();
+    const newlyCreated = new Set<string>();
     if (existing) {
       for (const assetKey of existing.assetKeys) {
         const record = this.#assets.get(assetKey);
@@ -855,55 +1031,52 @@ export class SessionAssetIndex {
       for (const [assetKey, list] of grouped) {
         let record = this.#assets.get(assetKey);
         if (!record) {
-          const candidate = materializeAsset(list);
-          if (
-            this.#assets.size >= this.#maxStoredAssets &&
-            this.#oldestStoredAsset !== null &&
-            compareAssetsDesc(candidate, this.#oldestStoredAsset) > 0
-          ) {
-            continue;
-          }
           record = {
             bySource: new Map<string, SessionAssetMention[]>([[sourceKey, list]]),
-            asset: candidate,
+            asset: materializeAsset(list),
           };
           this.#assets.set(assetKey, record);
+          newlyCreated.add(assetKey);
         } else {
           record.bySource.set(sourceKey, list);
-          touched.add(assetKey);
         }
         assetKeys.add(assetKey);
         touched.add(assetKey);
       }
-      if (assetKeys.size > 0) {
-        this.#sources.set(sourceKey, { ref, assetKeys });
-      }
+      this.#sources.set(sourceKey, { ref, assetKeys });
     }
 
     if (touched.size === 0) return false;
 
+    let mayAffectVisible = this.#publishedList.length < this.#maxAssets;
     for (const assetKey of touched) {
+      if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
       const record = this.#assets.get(assetKey);
       if (!record) continue;
       if (record.bySource.size === 0) {
         this.#assets.delete(assetKey);
         continue;
       }
-      if (record.bySource.size === 1) {
-        const only = record.bySource.values().next().value!;
-        if (!record.asset || existing) {
-          record.asset = materializeAsset(only);
+      if (!newlyCreated.has(assetKey)) {
+        if (record.bySource.size === 1) {
+          record.asset = materializeAsset(record.bySource.values().next().value!);
+        } else {
+          const all: SessionAssetMention[] = [];
+          for (const list of record.bySource.values()) {
+            for (const item of list) all.push(item);
+          }
+          record.asset = materializeAsset(all);
         }
-        continue;
       }
-      const all: SessionAssetMention[] = [];
-      for (const list of record.bySource.values()) {
-        for (const item of list) all.push(item);
+      if (
+        !mayAffectVisible &&
+        (this.#visibleCutoff === null || compareAssetsDesc(record.asset, this.#visibleCutoff) < 0)
+      ) {
+        mayAffectVisible = true;
       }
-      record.asset = materializeAsset(all);
     }
 
-    this.#enforceStoredCap();
+    if (!mayAffectVisible) return false;
     return this.#syncPublishedList();
   }
 
@@ -911,7 +1084,9 @@ export class SessionAssetIndex {
     const existing = this.#sources.get(sourceKey);
     if (!existing) return false;
     this.#sources.delete(sourceKey);
+    let mayAffectVisible = false;
     for (const assetKey of existing.assetKeys) {
+      if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
       const record = this.#assets.get(assetKey);
       if (!record) continue;
       record.bySource.delete(sourceKey);
@@ -925,7 +1100,7 @@ export class SessionAssetIndex {
         record.asset = materializeAsset(all);
       }
     }
-    this.#refreshOldestStored();
+    if (!mayAffectVisible) return false;
     return this.#syncPublishedList();
   }
 
@@ -956,42 +1131,10 @@ export class SessionAssetIndex {
       return false;
     }
     this.#publishedList = nextTop;
+    this.#visibleKeys = new Set(nextTop.map((item) => item.key));
+    this.#visibleCutoff =
+      nextTop.length >= this.#maxAssets ? (nextTop[this.#maxAssets - 1] ?? null) : null;
     return true;
-  }
-
-  #refreshOldestStored(): void {
-    if (this.#assets.size < this.#maxStoredAssets) {
-      this.#oldestStoredAsset = null;
-      return;
-    }
-    let oldest: SessionLink | null = null;
-    for (const record of this.#assets.values()) {
-      if (oldest === null || compareAssetsDesc(record.asset, oldest) > 0) {
-        oldest = record.asset;
-      }
-    }
-    this.#oldestStoredAsset = oldest;
-  }
-
-  #enforceStoredCap(): void {
-    if (this.#assets.size <= this.#maxStoredAssets) {
-      this.#refreshOldestStored();
-      return;
-    }
-    const ranked = [...this.#assets.entries()].sort((a, b) =>
-      compareAssetsDesc(a[1].asset, b[1].asset),
-    );
-    for (let i = this.#maxStoredAssets; i < ranked.length; i++) {
-      const [evictKey, record] = ranked[i]!;
-      this.#assets.delete(evictKey);
-      for (const sourceKey of record.bySource.keys()) {
-        const src = this.#sources.get(sourceKey);
-        if (!src) continue;
-        src.assetKeys.delete(evictKey);
-        if (src.assetKeys.size === 0) this.#sources.delete(sourceKey);
-      }
-    }
-    this.#oldestStoredAsset = ranked[this.#maxStoredAssets - 1]?.[1].asset ?? null;
   }
 }
 

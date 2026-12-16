@@ -104,8 +104,11 @@ import {
   extractDocumentAssetMentions,
   extractHistoryAttachmentMentions,
   isActiveStreamingRow,
+  isBotTurnReportsReady,
+  isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
   preferMoreCompleteRow,
+  resolveBotTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
   type SessionAssetAnchor,
@@ -5785,6 +5788,11 @@ export function Conversation(props: ConversationProps) {
   const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
   const assetSourceOrder = new Map<string, number>();
   const deferredStreamingRows = new Map<string, Row>();
+  const observedInspectorRows = new Map<string, Row>();
+  const turnFallbackPositions = new Map<
+    string,
+    { position: HistoryRowAddress; through: number; field: HistoryField }
+  >();
   const botTurnReportState = new Map<string, string>();
   let activeOlderRows: HistoryRows | null = null;
   let streamingFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -5809,6 +5817,8 @@ export function Conversation(props: ConversationProps) {
     cancelAssetJump();
     clearStreamingFlushTimer();
     deferredStreamingRows.clear();
+    observedInspectorRows.clear();
+    turnFallbackPositions.clear();
   });
 
   const orderForAssetSource = (sourceKey: string): number => {
@@ -5867,6 +5877,43 @@ export function Conversation(props: ConversationProps) {
     return attachmentMentions.length > 0 ? [...docMentions, ...attachmentMentions] : docMentions;
   };
 
+  const recordTurnFallback = (
+    turnKey: string | undefined,
+    position: HistoryRowAddress | undefined,
+    through: number,
+    field: string,
+  ) => {
+    if (turnKey === undefined || !position) return;
+    const existing = turnFallbackPositions.get(turnKey);
+    const normalizedField: HistoryField = field === 'thinking' ? 'thinking' : 'body';
+    if (!existing || (existing.field !== 'body' && normalizedField === 'body')) {
+      turnFallbackPositions.set(turnKey, { position, through, field: normalizedField });
+    }
+  };
+
+  const recordObservedRow = (row: Row) => {
+    const best = preferMoreCompleteRow(observedInspectorRows.get(row.key), row);
+    observedInspectorRows.set(row.key, best);
+    recordTurnFallback(
+      historyTurnKey(best),
+      best.position,
+      best.metadataThrough ?? latestKnown,
+      best.field,
+    );
+    return best;
+  };
+
+  const resolvePreferredRow = (row: Row, known: HistoryRows, older: HistoryRows | null): Row => {
+    let best = row;
+    const fromOlder = older?.byKey.get(row.key);
+    if (fromOlder && fromOlder !== best) best = preferMoreCompleteRow(fromOlder, best);
+    const fromObserved = observedInspectorRows.get(row.key);
+    if (fromObserved && fromObserved !== best) best = preferMoreCompleteRow(fromObserved, best);
+    const fromKnown = known.byKey.get(row.key);
+    if (fromKnown && fromKnown !== best) best = preferMoreCompleteRow(fromKnown, best);
+    return best;
+  };
+
   const collectTurnReports = (
     turn: string,
     older: HistoryRows | null,
@@ -5874,6 +5921,11 @@ export function Conversation(props: ConversationProps) {
   ): Row[] => {
     const byKey = new Map<string, Row>();
     for (const row of older?.byTurn.get(turn) ?? []) byKey.set(row.key, row);
+    for (const row of observedInspectorRows.values()) {
+      if (historyTurnKey(row) === turn) {
+        byKey.set(row.key, preferMoreCompleteRow(byKey.get(row.key), row));
+      }
+    }
     for (const row of known.byTurn.get(turn) ?? []) {
       byKey.set(row.key, preferMoreCompleteRow(byKey.get(row.key), row));
     }
@@ -5881,16 +5933,15 @@ export function Conversation(props: ConversationProps) {
   };
 
   const areBotTurnReportsReady = (turn: string, known: HistoryRows): boolean => {
-    if (olderScanComplete()) return true;
     const win = historyWindow();
-    if (win && win.before === null) return true;
-    if (!known.byTurn.has(turn)) return false;
-    for (const row of known.ordered) {
-      const rowTurn = historyTurnKey(row);
-      if (rowTurn === turn) return false;
-      if (rowTurn !== undefined) return true;
-    }
-    return false;
+    return isBotTurnReportsReady({
+      turn,
+      olderScanComplete: olderScanComplete(),
+      windowBefore: win?.before,
+      windowAfter: win?.after,
+      knownHasTurn: known.byTurn.has(turn),
+      knownOrderedTurns: known.ordered.map((row) => historyTurnKey(row)),
+    });
   };
 
   const botTurnReportSignature = (reports: readonly Row[], ready: boolean): string => {
@@ -5915,6 +5966,13 @@ export function Conversation(props: ConversationProps) {
     const sig = botTurnReportSignature(reports, reportsReady);
     const forceTurn = forceAll || botTurnReportState.get(turn) !== sig;
     botTurnReportState.set(turn, sig);
+    const fallbackRow = reports.find((row) => row.position !== undefined);
+    const fallbackPos = fallbackRow?.position
+      ? {
+          position: fallbackRow.position,
+          through: fallbackRow.metadataThrough ?? latestKnown,
+        }
+      : turnFallbackPositions.get(turn);
     let changed = false;
     for (const message of messages) {
       const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
@@ -5930,6 +5988,9 @@ export function Conversation(props: ConversationProps) {
             sourceKind: 'bot',
             at: message.at,
             order: orderForAssetSource(sourceKey),
+            ...(fallbackPos
+              ? { position: fallbackPos.position, through: fallbackPos.through }
+              : {}),
           };
           const docMentions = extractDocumentAssetMentions(targetsForText(message, message.text), {
             actor: 'assistant',
@@ -5991,9 +6052,7 @@ export function Conversation(props: ConversationProps) {
       const latest = known.byKey.get(key) ?? row;
       if (onlyTurnNotEqual !== undefined && latest.turnId === onlyTurnNotEqual) continue;
       deferredStreamingRows.delete(key);
-      const best = older?.byKey.has(key)
-        ? preferMoreCompleteRow(older.byKey.get(key), latest)
-        : latest;
+      const best = recordObservedRow(resolvePreferredRow(latest, known, older));
       ready.push(best);
     }
     if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
@@ -6051,10 +6110,23 @@ export function Conversation(props: ConversationProps) {
     const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const older = activeOlderRows;
-    const resolvedRows = older
-      ? changedRows.map((row) => preferMoreCompleteRow(older.byKey.get(row.key), row))
-      : changedRows;
-    let changed = upsertRowsIntoAssetIndex(resolvedRows, botChat, ws);
+    const activeTurn = runTurn();
+    const known = historyRows();
+    const readyRows: Row[] = [];
+    let deferredAny = false;
+    for (const row of changedRows) {
+      if (isActiveStreamingRow(row, activeTurn)) {
+        if (isScanEligibleHistoryRow(row, { botChat })) {
+          deferredStreamingRows.set(row.key, row);
+          deferredAny = true;
+        }
+        continue;
+      }
+      const best = recordObservedRow(resolvePreferredRow(row, known, older));
+      readyRows.push(best);
+    }
+    if (deferredAny) scheduleStreamingFlush();
+    let changed = readyRows.length > 0 ? upsertRowsIntoAssetIndex(readyRows, botChat, ws) : false;
     if (view === 'bot') {
       const affectedTurns = new Set<string>();
       for (const row of changedRows) {
@@ -6064,7 +6136,6 @@ export function Conversation(props: ConversationProps) {
         }
       }
       if (affectedTurns.size > 0) {
-        const known = historyRows();
         for (const turn of affectedTurns) {
           const messages = bot.forTurn(turn);
           if (messages.length > 0 && syncBotTurn(turn, messages, older, known, ws)) {
@@ -6083,6 +6154,7 @@ export function Conversation(props: ConversationProps) {
     const view = botView();
     const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
+    const activeTurn = runTurn();
     clearStreamingFlushTimer();
     deferredStreamingRows.clear();
     botTurnReportState.clear();
@@ -6096,8 +6168,16 @@ export function Conversation(props: ConversationProps) {
     if (older) {
       for (const row of older.ordered) mergedByKey.set(row.key, row);
     }
-    for (const row of known.ordered) {
+    for (const row of observedInspectorRows.values()) {
       mergedByKey.set(row.key, preferMoreCompleteRow(mergedByKey.get(row.key), row));
+    }
+    for (const row of known.ordered) {
+      if (isActiveStreamingRow(row, activeTurn)) {
+        mergedByKey.set(row.key, row);
+        continue;
+      }
+      const best = recordObservedRow(preferMoreCompleteRow(mergedByKey.get(row.key), row));
+      mergedByKey.set(row.key, best);
     }
     upsertRowsIntoAssetIndex([...mergedByKey.values()], botChat, ws);
     syncBotAssets(older, known, ws, true);
@@ -6108,6 +6188,8 @@ export function Conversation(props: ConversationProps) {
     if (!inspectorOpen()) {
       clearStreamingFlushTimer();
       deferredStreamingRows.clear();
+      observedInspectorRows.clear();
+      turnFallbackPositions.clear();
       botTurnReportState.clear();
       assetIndex.clear();
       assetSourceOrder.clear();
@@ -6163,6 +6245,9 @@ export function Conversation(props: ConversationProps) {
         const page = await history(fence, position, 'chat');
         if (!current) return;
         fence = page.through;
+        for (const chunk of page.chunks) {
+          recordTurnFallback(historyTurnKey(chunk), chunk.position, fence, chunk.field);
+        }
         const pageChanged = mergeHistoryPage(
           page.chunks.filter(
             (chunk) =>
@@ -6181,7 +6266,7 @@ export function Conversation(props: ConversationProps) {
           const known = historyRows();
           const preferred: Row[] = [];
           for (const row of pageChanged) {
-            const best = preferMoreCompleteRow(known.byKey.get(row.key), row);
+            const best = resolvePreferredRow(row, known, olderRows);
             if (best === row) preferred.push(row);
           }
           if (
@@ -6200,7 +6285,7 @@ export function Conversation(props: ConversationProps) {
       const botChat = botView() !== 'ordinary';
       const reconciled: Row[] = [];
       for (const row of olderRows.ordered) {
-        const best = preferMoreCompleteRow(known.byKey.get(row.key), row);
+        const best = resolvePreferredRow(row, known, olderRows);
         if (best === row) reconciled.push(row);
       }
       let changed =
@@ -6227,7 +6312,7 @@ export function Conversation(props: ConversationProps) {
       position: { ...att.position },
       attachmentIndex: att.attachmentIndex,
     };
-    if (att.mimeType.toLowerCase().startsWith('image/') || att.attachmentKind === 'image') {
+    if (isPreviewableHistoryImageMime(att.mimeType)) {
       const read = { sessionId: link.targetSessionId, offset: 0, source };
       props.previewImage({
         source: { kind: 'attachment-image', read },
@@ -6257,17 +6342,67 @@ export function Conversation(props: ConversationProps) {
     if (floatingInspector()) inspectorOpen.set(false);
     if (anchor.sourceKind === 'bot') {
       reading.set('chat');
-      if (showAnchor(anchor.entryKey, true)) return;
-      if (anchor.turnId) {
-        const navItem = navigationItems().find((item) => item.turnKey === anchor.turnId);
-        if (navItem) {
-          const navPromise = navigateTurn(navItem, 'select', undefined, anchor.entryKey);
-          const navSeq = assetJumpSeq;
-          void navPromise.catch((reason) => {
-            if (alive && navSeq === assetJumpSeq) report(reason);
+      const turnId = anchor.turnId;
+      const navItem = turnId
+        ? navigationItems().find((item) => item.turnKey === turnId)
+        : undefined;
+      const resolved = resolveBotTurnJumpTarget({
+        anchor,
+        loadedEntryKeys: displayKeys(),
+        hasLandmark: navItem !== undefined,
+        turnFallback: turnId ? turnFallbackPositions.get(turnId) : undefined,
+        defaultThrough: latestKnown,
+      });
+      if (resolved.kind === 'loaded') {
+        showAnchor(resolved.entryKey, true);
+        return;
+      }
+      if (resolved.kind === 'landmark' && navItem) {
+        const navPromise = navigateTurn(navItem, 'select', undefined, resolved.entryKey);
+        const navSeq = assetJumpSeq;
+        void navPromise.catch((reason) => {
+          if (alive && navSeq === assetJumpSeq) report(reason);
+        });
+        return;
+      }
+      if (resolved.kind === 'fallback') {
+        const { fallback } = resolved;
+        const target: HistoryNavigation = {
+          kind: 'message',
+          anchor: { messageId: '', position: fallback.position, through: fallback.through },
+        };
+        const destination = {
+          position: {
+            kind: 'row' as const,
+            position: fallback.position,
+            field: fallback.field,
+          },
+          explicit: true,
+          failed: false,
+        };
+        historyDestination = destination;
+        navigation.set(target);
+        void resetHistory(
+          { kind: 'row', position: fallback.position, field: fallback.field },
+          fallback.through,
+          (page) => {
+            if (!page.chunks.some((chunk) => historyTurnKey(chunk) === resolved.turnId))
+              throw new UiError('This turn is no longer available.');
+          },
+          () => navigation() === target && isCurrent(),
+          'conversation',
+        )
+          .then((opened) => {
+            if (!opened || !isCurrent() || navigation() !== target) return;
+            if (!showAnchor(resolved.entryKey, true)) scrollToTurn(resolved.turnId);
+          })
+          .catch((reason) => {
+            if (historyDestination === destination) destination.failed = true;
+            if (isCurrent() && navigation() === target) report(reason);
+          })
+          .finally(() => {
+            if (navigation() === target) navigation.set(null);
           });
-          return;
-        }
       }
       return;
     }

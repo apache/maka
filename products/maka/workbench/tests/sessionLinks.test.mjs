@@ -30,9 +30,12 @@ import {
   filterSessionAssets,
   isActiveStreamingRow,
   isAmbiguousAttachmentTarget,
+  isBotTurnReportsReady,
+  isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
   normalizeAssetTarget,
   preferMoreCompleteRow,
+  resolveBotTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
 } from '../app/sessionLinksCore.ts';
@@ -704,7 +707,7 @@ test('normalizeAssetTarget unifies Windows file:///C:/ URLs and :line-endLine ra
 });
 
 test('SessionAssetIndex clear resets emptyRefs, force re-extracts without breaking ref cache, and older out-of-window adds do not thrash', () => {
-  const index = new SessionAssetIndex({ maxAssets: 2, maxStoredAssets: 4 });
+  const index = new SessionAssetIndex({ maxAssets: 2 });
   const emptyMsg = { id: 'reused-empty' };
   let calls = 0;
 
@@ -790,13 +793,381 @@ test('SessionAssetIndex clear resets emptyRefs, force re-extracts without breaki
     assert.equal(changed, false);
   }
   assert.equal(index.size(), 2);
-  assert.equal(index.storedSize(), 4);
+  assert.equal(index.storedSize(), 8);
 
   assert.equal(index.removeSource('bot:t1:1:0'), true);
   assert.deepEqual(
     index.list().map((item) => item.label),
     ['Recovered', 'Old 6'],
   );
+});
+
+test('SessionAssetIndex preserves occurrenceCount, firstAnchor, and full recovery across 1000+ assets matching full rebuild', () => {
+  const index = new SessionAssetIndex({ maxAssets: 5 });
+  const activeMentionsBySource = new Map();
+
+  const put = (sourceKey, mentions) => {
+    activeMentionsBySource.set(sourceKey, mentions);
+    return index.upsertSource(sourceKey, { sourceKey }, () => mentions);
+  };
+  const del = (sourceKey) => {
+    activeMentionsBySource.delete(sourceKey);
+    return index.removeSource(sourceKey);
+  };
+  const expectedTop = () =>
+    aggregateSessionAssetMentions([...activeMentionsBySource.values()].flat(), { maxAssets: 5 });
+
+  put(
+    'row:origin-a',
+    extractDocumentAssetMentions(
+      [{ target: 'https://origin-a.example.com', label: 'Origin A', kind: 'Web page' }],
+      {
+        actor: 'user',
+        anchor: makeAnchor({ entryKey: 'origin-a', sourceKey: 'row:origin-a', at: 10, order: 1 }),
+        resolveTargetSessionId: () => 's1',
+      },
+    ),
+  );
+
+  const burstMentions = [];
+  for (let i = 1; i <= 1005; i++) {
+    burstMentions.push(
+      ...extractDocumentAssetMentions(
+        [{ target: `https://burst-${i}.example.com`, label: `Burst ${i}`, kind: 'Web page' }],
+        {
+          actor: 'assistant',
+          anchor: makeAnchor({
+            entryKey: 'burst-source',
+            sourceKey: 'row:burst',
+            at: 1000 + i,
+            order: 1000 + i,
+          }),
+          resolveTargetSessionId: () => 's1',
+        },
+      ),
+    );
+  }
+  assert.equal(put('row:burst', burstMentions), true);
+  assert.deepEqual(index.list(), expectedTop());
+
+  assert.equal(
+    put(
+      'row:remention-a',
+      extractDocumentAssetMentions(
+        [{ target: 'https://origin-a.example.com', label: 'Origin A', kind: 'Web page' }],
+        {
+          actor: 'assistant',
+          anchor: makeAnchor({
+            entryKey: 'remention-a',
+            sourceKey: 'row:remention-a',
+            at: 5000,
+            order: 5000,
+          }),
+          resolveTargetSessionId: () => 's1',
+        },
+      ),
+    ),
+    true,
+  );
+  const topA = index.list()[0];
+  assert.equal(topA.label, 'Origin A');
+  assert.equal(topA.occurrenceCount, 2);
+  assert.equal(topA.firstAnchor.entryKey, 'origin-a');
+  assert.equal(topA.latestAnchor.entryKey, 'remention-a');
+  assert.deepEqual(topA.actors, ['user', 'assistant']);
+  assert.deepEqual(index.list(), expectedTop());
+
+  assert.equal(del('row:remention-a'), true);
+  assert.equal(del('row:burst'), true);
+  assert.deepEqual(index.list(), expectedTop());
+  assert.equal(index.size(), 1);
+  assert.equal(index.list()[0].label, 'Origin A');
+  assert.equal(index.list()[0].occurrenceCount, 1);
+});
+
+test('normalizeAssetTarget emits Host-compatible openTarget while preserving copyTarget and rejecting illegal schemes and decoded control chars', () => {
+  const posixOpts = {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: '/Users/dev/repo',
+  };
+  const winOpts = {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: 'C:\\repo',
+  };
+
+  const readme = normalizeAssetTarget('README.md:10-20', posixOpts);
+  assert.ok(readme);
+  assert.equal(readme.openTarget, 'README.md#L10-L20');
+  assert.equal(readme.copyTarget, 'README.md:10-20');
+
+  const srcRange = normalizeAssetTarget('src/app.ts:10:2-20:8', posixOpts);
+  assert.ok(srcRange);
+  assert.equal(srcRange.openTarget, 'src/app.ts#L10C2-L20');
+  assert.equal(srcRange.copyTarget, 'src/app.ts:10:2-20:8');
+
+  const posixLocalhost = normalizeAssetTarget(
+    'file://LOCALHOST/Users/dev/repo/src/app.ts:10-20',
+    posixOpts,
+  );
+  assert.ok(posixLocalhost);
+  assert.equal(posixLocalhost.openTarget, 'file://localhost/Users/dev/repo/src/app.ts#L10-L20');
+  assert.equal(posixLocalhost.copyTarget, 'file://LOCALHOST/Users/dev/repo/src/app.ts:10-20');
+
+  const winLocalhost = normalizeAssetTarget('file://LOCALHOST/c%3A/repo/src/app.ts:10-20', winOpts);
+  assert.ok(winLocalhost);
+  assert.equal(winLocalhost.openTarget, 'C:/repo/src/app.ts#L10-L20');
+  assert.equal(winLocalhost.copyTarget, 'file://LOCALHOST/c%3A/repo/src/app.ts:10-20');
+
+  for (const forbidden of [
+    'Javascript:1',
+    'JAVASCRIPT:alert(1)',
+    'TEL:123',
+    'Mailto:dev@example.com',
+    'CustomScheme:123',
+    'x://server/path',
+    'X://server/path',
+    'file:///tmp/%00',
+    'file:///tmp/bad%0Aname.txt',
+    'src/bad%1b.ts',
+    'C:/repo/%00foo.ts',
+  ]) {
+    assert.equal(
+      normalizeAssetTarget(forbidden, posixOpts),
+      null,
+      `expected rejected: ${JSON.stringify(forbidden)}`,
+    );
+  }
+});
+
+test('isBotTurnReportsReady prevents misattribution when window starts at beginning with unloaded tail', () => {
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 'turn-80',
+      olderScanComplete: false,
+      windowBefore: null,
+      windowAfter: { offset: 500 },
+      knownHasTurn: false,
+      knownOrderedTurns: ['turn-1', 'turn-2', 'turn-3'],
+    }),
+    false,
+  );
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 'turn-3',
+      olderScanComplete: false,
+      windowBefore: null,
+      windowAfter: { offset: 500 },
+      knownHasTurn: true,
+      knownOrderedTurns: ['turn-1', 'turn-2', 'turn-3'],
+    }),
+    false,
+  );
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 'turn-1',
+      olderScanComplete: false,
+      windowBefore: null,
+      windowAfter: { offset: 500 },
+      knownHasTurn: true,
+      knownOrderedTurns: ['turn-1', 'turn-2', 'turn-3'],
+    }),
+    true,
+  );
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 'turn-80',
+      olderScanComplete: false,
+      windowBefore: null,
+      windowAfter: null,
+      knownHasTurn: false,
+      knownOrderedTurns: ['turn-1'],
+    }),
+    true,
+  );
+  assert.equal(
+    isBotTurnReportsReady({
+      turn: 'turn-80',
+      olderScanComplete: true,
+      windowBefore: { offset: 10 },
+      windowAfter: { offset: 500 },
+      knownHasTurn: false,
+      knownOrderedTurns: [],
+    }),
+    true,
+  );
+});
+
+test('isPreviewableHistoryImageMime allows only Host-supported raster MIME types and excludes SVG', () => {
+  for (const mime of [
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+    'image/avif',
+    'IMAGE/PNG',
+  ]) {
+    assert.equal(isPreviewableHistoryImageMime(mime), true);
+  }
+  for (const mime of [
+    'image/svg+xml',
+    'image/bmp',
+    'image/tiff',
+    'image/heic',
+    'application/pdf',
+    '',
+  ]) {
+    assert.equal(isPreviewableHistoryImageMime(mime), false);
+  }
+});
+
+test('preferMoreCompleteRow is symmetric and breaks equal-coverage ties by metadata freshness', () => {
+  const truncated = {
+    text: 'tail',
+    fragments: [{ offset: 40, text: 'tail' }],
+    totalBytes: 80,
+    finalOutput: true,
+    metadataThrough: 200,
+  };
+  const completeOld = {
+    text: 'full-body',
+    fragments: [{ offset: 0, text: 'full-body' }],
+    totalBytes: 9,
+    finalOutput: false,
+    metadataThrough: 100,
+  };
+  const completeFinal = {
+    text: 'full-body',
+    fragments: [{ offset: 0, text: 'full-body' }],
+    totalBytes: 9,
+    finalOutput: true,
+    metadataThrough: 100,
+  };
+  const completeNewer = {
+    text: 'full-body',
+    fragments: [{ offset: 0, text: 'full-body' }],
+    totalBytes: 9,
+    finalOutput: true,
+    metadataThrough: 150,
+  };
+
+  assert.equal(preferMoreCompleteRow(truncated, completeOld), completeOld);
+  assert.equal(preferMoreCompleteRow(completeOld, truncated), completeOld);
+  assert.equal(preferMoreCompleteRow(completeOld, completeFinal), completeFinal);
+  assert.equal(preferMoreCompleteRow(completeFinal, completeOld), completeFinal);
+  assert.equal(preferMoreCompleteRow(completeFinal, completeNewer), completeNewer);
+  assert.equal(preferMoreCompleteRow(completeNewer, completeFinal), completeNewer);
+});
+
+test('streaming 512 incremental chunks short-circuit before coverage checks and post-scan rows survive window rebuilds', () => {
+  let coverageChecks = 0;
+  const deferred = new Map();
+  const observed = new Map();
+  const activeTurn = 'turn-live';
+  let text = '';
+  for (let i = 0; i < 512; i++) {
+    text += `chunk-${i} `;
+    const row = {
+      key: 'live-1',
+      role: 'assistant',
+      field: 'body',
+      position: { kind: 'live', sequence: 1, index: 0 },
+      turnId: activeTurn,
+      closedAt: null,
+      text,
+      fragments: [{ offset: 0, text }],
+      totalBytes: Buffer.byteLength(text, 'utf8'),
+    };
+    if (isActiveStreamingRow(row, activeTurn)) {
+      deferred.set(row.key, row);
+      continue;
+    }
+    coverageChecks += 1;
+    observed.set(row.key, preferMoreCompleteRow(observed.get(row.key), row));
+  }
+  assert.equal(coverageChecks, 0);
+  assert.equal(deferred.size, 1);
+
+  const postScanRow = {
+    key: 'new-msg-3',
+    role: 'assistant',
+    field: 'body',
+    text: '[Report](3.pdf)',
+    metadataThrough: 99,
+  };
+  observed.set(postScanRow.key, preferMoreCompleteRow(observed.get(postScanRow.key), postScanRow));
+
+  const olderSnapshot = [
+    { key: 'old-msg-1', role: 'user', field: 'body', text: '[Old](1.pdf)', metadataThrough: 10 },
+  ];
+  const resetKnownWindow = [
+    { key: 'old-msg-1', role: 'user', field: 'body', text: '[Old](1.pdf)', metadataThrough: 10 },
+  ];
+  const merged = new Map();
+  for (const row of olderSnapshot) merged.set(row.key, row);
+  for (const row of observed.values()) {
+    merged.set(row.key, preferMoreCompleteRow(merged.get(row.key), row));
+  }
+  for (const row of resetKnownWindow) {
+    merged.set(row.key, preferMoreCompleteRow(merged.get(row.key), row));
+  }
+  assert.equal(merged.has('new-msg-3'), true);
+  assert.equal(merged.has('old-msg-1'), true);
+});
+
+test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via scanned fallback position', () => {
+  const fallbackPos = {
+    position: { kind: 'committed', sequence: 800, index: 0 },
+    through: 1200,
+    field: 'body',
+  };
+  const unlandmarked = resolveBotTurnJumpTarget({
+    anchor: makeAnchor({
+      entryKey: 'bot/turn-80',
+      turnId: 'turn-80',
+      sourceKind: 'bot',
+    }),
+    loadedEntryKeys: ['bot/turn-100', 'bot/turn-101'],
+    hasLandmark: false,
+    turnFallback: fallbackPos,
+    defaultThrough: 1500,
+  });
+  assert.deepEqual(unlandmarked, {
+    kind: 'fallback',
+    turnId: 'turn-80',
+    entryKey: 'bot/turn-80',
+    fallback: fallbackPos,
+  });
+
+  const landmarked = resolveBotTurnJumpTarget({
+    anchor: makeAnchor({
+      entryKey: 'bot/turn-40',
+      turnId: 'turn-40',
+      sourceKind: 'bot',
+    }),
+    loadedEntryKeys: ['bot/turn-100'],
+    hasLandmark: true,
+    turnFallback: fallbackPos,
+    defaultThrough: 1500,
+  });
+  assert.deepEqual(landmarked, {
+    kind: 'landmark',
+    turnId: 'turn-40',
+    entryKey: 'bot/turn-40',
+  });
+
+  const loaded = resolveBotTurnJumpTarget({
+    anchor: makeAnchor({
+      entryKey: 'bot/turn-100',
+      turnId: 'turn-100',
+      sourceKind: 'bot',
+    }),
+    loadedEntryKeys: ['bot/turn-100'],
+    hasLandmark: false,
+    defaultThrough: 1500,
+  });
+  assert.deepEqual(loaded, { kind: 'loaded', entryKey: 'bot/turn-100' });
 });
 
 test('skipAmbiguousAttachments defers direct attachments while keeping explicit worker and web links', () => {

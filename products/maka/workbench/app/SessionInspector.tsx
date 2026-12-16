@@ -185,11 +185,17 @@ export function SessionInspector(props: {
   const selectedWorktree = () => props.activeWorktree?.() ?? null;
   const effectivePath = () => selectedWorktree() ?? props.workspacePath ?? '';
 
+  const selectTab = (tab: InspectorTab) => {
+    manualTab.set(tab);
+    scrollY.set(0);
+    bodyScroll?.scrollTo({ y: 0, animated: false });
+  };
+
   effect(() => {
     const tick = props.assetsFocusTick?.() ?? 0;
     if (tick > lastAssetsFocusTick) {
       lastAssetsFocusTick = tick;
-      manualTab.set('assets');
+      selectTab('assets');
     }
   });
 
@@ -355,11 +361,7 @@ export function SessionInspector(props: {
         role="tab"
         accessibilityLabel={tabProps.label}
         selected={selected()}
-        onPress={() => {
-          manualTab.set(tabProps.id);
-          scrollY.set(0);
-          bodyScroll?.scrollTo({ y: 0, animated: false });
-        }}
+        onPress={() => selectTab(tabProps.id)}
         surface={selected() ? 'bare' : 'quiet'}
         focusStyle={quietFocusStyle()}
         style={{
