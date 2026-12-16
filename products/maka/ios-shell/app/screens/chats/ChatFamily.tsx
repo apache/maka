@@ -23,6 +23,7 @@ import {
   keyboardFrame,
   List,
   reduceMotion,
+  Scroll,
   Text,
   token,
   View,
@@ -33,109 +34,53 @@ import type { AgentSession } from '../../bridge';
 import { formatCount, tr } from '../../locale';
 import { watchRelatedSessions } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
-import { BannerNotice, Button, GroupDivider, GroupRow, Icon, StatusDot } from '../../ui';
-import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import {
+  BannerNotice,
+  Button,
+  GroupDivider,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  StatusDot,
+} from '../../ui';
+import { sheetInsets } from '../../ui/SheetHeader';
+import { familyDetent, familyRows } from './familyRows';
 
 export type FamilyTarget =
   | { kind: 'parent'; id: string }
   | { kind: 'session'; session: AgentSession };
 type Catalog = ReturnType<typeof watchRelatedSessions>;
 
-type Section = {
-  kind: 'section';
-  key: 'siblings' | 'children';
-  title: string;
-};
-type Destination = {
-  kind: 'destination';
-  session: AgentSession;
-  title: string;
-  relation: string;
-};
-type FamilyItem = Section | Destination;
-
-function familyList(children: Catalog, siblings: Catalog | undefined, currentId: string) {
-  const rows: FamilyItem[] = [];
-  const headers: number[] = [];
-
-  function append(key: Section['key'], title: string, catalog: Catalog) {
-    const sessions = catalog.sessions();
-    const error = catalog.error();
-    const groups: Record<AgentSession['activity'], AgentSession[]> = {
-      waiting: [],
-      working: [],
-      idle: [],
-    };
-    // Number equal titles in catalog order, before filtering self or ranking by activity.
-    const counts = new Map<string, number>();
-    const ordinals = new Map<string, number>();
-    for (const session of sessions ?? []) {
-      const ordinal = (counts.get(session.title) ?? 0) + 1;
-      counts.set(session.title, ordinal);
-      if (ordinal > 1) ordinals.set(session.id, ordinal);
-      if (session.id !== currentId) groups[session.activity].push(session);
-    }
-    const { waiting, working, idle } = groups;
-    const total = waiting.length + working.length + idle.length;
-    if (!total && (error || (sessions && siblings))) return;
-    const summary = total
-      ? [
-          title + ' (' + formatCount(total) + ')',
-          waiting.length && tr('{count} waiting', { count: waiting.length }),
-          working.length && tr('{count} running', { count: working.length }),
-        ]
-          .filter(Boolean)
-          .join(' · ')
-      : sessions
-        ? tr('No subagents')
-        : title + ' · ' + tr('Loading…');
-    headers.push(rows.length);
-    rows.push({ kind: 'section', key, title: summary });
-    for (const band of [waiting, working, idle]) {
-      for (const session of band) {
-        const name =
-          counts.get(session.title)! > 1
-            ? '#' + formatCount(ordinals.get(session.id) ?? 1) + ' · ' + session.title
-            : session.title;
-        rows.push({
-          kind: 'destination',
-          relation: title,
-          session,
-          title: name,
-        });
-      }
-    }
-  }
-
-  if (siblings) append('siblings', tr('Sibling conversations'), siblings);
-  append('children', tr('Subagents'), children);
-  return { rows, headers };
-}
-
 function FamilyDestination(props: {
-  item: Destination;
+  session: AgentSession;
+  relation: string;
+  ordinal?: number;
+  divider: boolean;
   onSelect: (session: AgentSession) => void;
 }) {
-  const session = () => props.item.session;
-  const activity = () => session().activity;
+  const title = () =>
+    props.ordinal
+      ? '#' + formatCount(props.ordinal) + ' · ' + props.session.title
+      : props.session.title;
+  const activity = () => props.session.activity;
   const status = () =>
     activity() === 'working'
       ? tr('Running')
       : activity() === 'waiting'
         ? tr('Waiting for your response')
         : tr('Idle');
+  const detail = () =>
+    [activity() !== 'idle' && status(), props.session.appliedRole?.name]
+      .filter(Boolean)
+      .join(' · ');
   return (
-    <View style={{ backgroundColor: token('surface') }}>
+    <View>
       <Button
-        accessibilityLabel={[
-          props.item.relation,
-          status(),
-          session().appliedRole?.name,
-          props.item.title,
-        ]
+        testID={'family-row:' + props.session.id}
+        accessibilityLabel={[props.relation, title(), status(), props.session.appliedRole?.name]
           .filter(Boolean)
           .join(' · ')}
-        onPress={() => props.onSelect(session())}
+        onPress={() => props.onSelect(props.session)}
         style={{
           minHeight: spacing.rowMinHeight,
           paddingHorizontal: spacing.pageX,
@@ -154,19 +99,19 @@ function FamilyDestination(props: {
               textOverflow: 'ellipsis',
             }}
           >
-            {props.item.title}
+            {title()}
           </Text>
-          <If when={session().appliedRole?.name}>
-            {(role) => (
+          <If when={detail()}>
+            {(text) => (
               <Text
                 style={{
                   ...type.footnote,
-                  color: token('muted-foreground'),
-                  numberOfLines: 1,
+                  color: token(activity() === 'waiting' ? 'warning-ink' : 'muted-foreground'),
+                  numberOfLines: 2,
                   textOverflow: 'ellipsis',
                 }}
               >
-                {role()}
+                {text()}
               </Text>
             )}
           </If>
@@ -179,7 +124,80 @@ function FamilyDestination(props: {
         </If>
         <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
       </Button>
-      <GroupDivider />
+      <If when={props.divider}>
+        <GroupDivider />
+      </If>
+    </View>
+  );
+}
+
+function FamilySection(props: {
+  title: string;
+  catalog: Catalog;
+  currentId: string;
+  showEmpty?: boolean;
+  onSelect: (session: AgentSession) => void;
+}) {
+  const group = computed(() => familyRows(props.catalog.sessions() ?? [], props.currentId));
+  const heading = () => {
+    const { rows, waiting, running } = group();
+    if (!rows.length) {
+      if (props.catalog.error()) return null;
+      if (!props.catalog.sessions()) return props.title + ' · ' + tr('Loading…');
+      return props.showEmpty ? tr('No subagents') : null;
+    }
+    return [
+      props.title + ' (' + formatCount(rows.length) + ')',
+      waiting && tr('{count} waiting', { count: waiting }),
+      running && tr('{count} running', { count: running }),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  };
+  return (
+    <View>
+      <If when={props.catalog.error()}>
+        {(error) => (
+          <View style={{ marginHorizontal: spacing.pageX, marginBottom: 8 }}>
+            <BannerNotice source={props.title} title={error()} tone="destructive" />
+          </View>
+        )}
+      </If>
+      <If when={heading()}>
+        {(label) => (
+          <Text
+            role="header"
+            style={{
+              ...type.subheadlineMedium,
+              color: token('muted-foreground'),
+              paddingHorizontal: spacing.pageX + 16,
+              paddingBottom: 6,
+            }}
+          >
+            {label()}
+          </Text>
+        )}
+      </If>
+      <If when={group().rows.length > 0}>
+        <InsetGroup elevated>
+          <List
+            viewport="parent"
+            each={group().rows}
+            keyExtractor={(session) => session.id}
+            estimatedItemSize={spacing.rowMinHeight}
+          >
+            {(session, index) => (
+              <FamilyDestination
+                session={session()}
+                relation={props.title}
+                ordinal={group().ordinal(session())}
+                divider={index() + 1 < group().rows.length}
+                onSelect={props.onSelect}
+              />
+            )}
+          </List>
+        </InsetGroup>
+      </If>
     </View>
   );
 }
@@ -188,159 +206,167 @@ type FamilyProps = {
   rootId: string;
   session: AgentSession;
   childrenCatalog: Catalog;
+  sides?: Catalog;
+  onOpenSide: (session: AgentSession) => void;
   onOpen: (target: FamilyTarget) => void;
   onClose: () => void;
 };
 
 export function ChatFamily(props: FamilyProps) {
-  // Budget half a screen for the heading, summary, three rows and safe area.
-  const canCollapse = () =>
-    keyboardFrame().height === 0 &&
-    fontScale() <= 1.2 &&
-    windowSize().height / 2 >= 8 * spacing.rowMinHeight * fontScale();
-  // Snapshot only the opening choice. Siblings load after presentation; UIKit owns later drags.
-  const children = props.childrenCatalog.sessions();
-  const startMedium =
-    canCollapse() &&
-    !props.session.parentSessionId &&
-    !props.childrenCatalog.error() &&
-    children &&
-    children.length <= 3;
+  const parent = props.session.parentSessionId;
+  const siblings = parent
+    ? watchRelatedSessions(props.rootId, parent, () => true, 'children')
+    : undefined;
+  const detent = () => {
+    const children = props.childrenCatalog.sessions();
+    if (parent || !children || props.childrenCatalog.error() || props.sides?.error())
+      return 'large';
+    return familyDetent(
+      children.length + (props.sides?.sessions()?.length ?? 0),
+      windowSize().height,
+      fontScale(),
+      keyboardFrame().height,
+    );
+  };
   return (
     <Dialog
       presentation="pageSheet"
       animation={reduceMotion() ? 'none' : 'slide'}
       accessibilityLabel={tr('Related conversations')}
-      detents={canCollapse() ? ['medium', 'large'] : ['large']}
-      defaultDetent={startMedium ? 'medium' : 'large'}
-      grabber={canCollapse()}
+      detents={[detent()]}
+      grabber
+      closeOnSwipe
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
-      style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+      style={{ flex: 1, minHeight: 0 }}
     >
-      <FamilyContents {...props} />
+      <FamilyContents {...props} siblings={siblings} />
     </Dialog>
   );
 }
 
-function FamilyContents(props: FamilyProps) {
+function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
   const layout = sheetInsets();
-  const parent = props.session.parentSessionId;
-  const siblings = parent
-    ? watchRelatedSessions(props.rootId, parent, () => true, 'children')
-    : undefined;
-  const list = computed(() => familyList(props.childrenCatalog, siblings, props.session.id));
   const select = (session: AgentSession) => {
     props.onClose();
     props.onOpen({ kind: 'session', session });
   };
-  const constrained = () => (windowSize().height - keyboardFrame().height) / fontScale() < 430;
-  const heading = () => (
-    <View>
-      <SheetHeader
-        title={tr('Related conversations')}
-        action={tr('Done')}
-        onPress={props.onClose}
-      />
-      <Text
-        style={{
-          ...type.subheadline,
-          color: token('muted-foreground'),
-          paddingHorizontal: spacing.pageX,
-          paddingBottom: 8,
-          numberOfLines: 1,
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {tr('Current conversation: {title}', { title: props.session.title })}
-      </Text>
-    </View>
-  );
   return (
     <View
       style={{
         flex: 1,
+        minHeight: 0,
         ...layout.extraGutters(),
         paddingTop: 'calc(env(safe-area-inset-top) + 12px)',
         paddingBottom: 'env(keyboard-inset-height)',
       }}
     >
-      <If when={!constrained()}>{heading()}</If>
-      <List
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          flexShrink: 0,
+          paddingHorizontal: spacing.pageX,
+          paddingVertical: 6,
+          gap: 12,
+        }}
+      >
+        <Text
+          role="header"
+          style={{
+            ...type.headline,
+            flex: 1,
+            minWidth: 0,
+            color: token('foreground'),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {tr('Related conversations')}
+        </Text>
+        <Button
+          bare
+          accessibilityLabel={tr('Close')}
+          onPress={props.onClose}
+          style={{
+            width: 44,
+            height: 44,
+            borderRadius: 22,
+            glassEffect: 'regular interactive',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="close" size={20} color={token('foreground')} />
+        </Button>
+      </View>
+      <Scroll
         testID="family-picker"
-        each={list().rows}
-        keyExtractor={(row) => (row.kind === 'section' ? row.key : 'chat:' + row.session.id)}
-        stickyHeaderIndices={constrained() ? [] : list().headers}
-        estimatedItemSize={spacing.rowMinHeight}
         style={{ flex: 1, minHeight: 0 }}
         contentStyle={{ paddingBottom: layout.bottomPadding() }}
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="interactive"
-        header={
-          <View style={{ gap: 8 }}>
-            <If when={constrained()}>{heading()}</If>
-            <If when={parent}>
-              {(id) => (
-                <View style={{ backgroundColor: token('surface') }}>
-                  <GroupRow
-                    title={tr('Open parent conversation')}
-                    subtitle={props.session.parentTitle ?? undefined}
-                    chevron
-                    onPress={() => {
-                      props.onClose();
-                      props.onOpen({ kind: 'parent', id: id() });
-                    }}
-                  />
-                </View>
-              )}
-            </If>
-            <If when={siblings?.error()}>
-              {(error) => (
-                <BannerNotice
-                  source={tr('Sibling conversations')}
-                  title={error()}
-                  tone="destructive"
-                />
-              )}
-            </If>
-            <If when={props.childrenCatalog.error()}>
-              {(error) => (
-                <BannerNotice source={tr('Subagents')} title={error()} tone="destructive" />
-              )}
-            </If>
-          </View>
-        }
       >
-        {(row) => {
-          const destination = () => {
-            const item = row();
-            return item.kind === 'destination' ? item : null;
-          };
-          return (
-            <If
-              when={destination()}
-              else={
-                <Text
-                  role="header"
-                  style={{
-                    ...type.footnote,
-                    fontWeight: '500',
-                    color: token('muted-foreground'),
-                    backgroundColor: token('grouped-bg'),
-                    paddingHorizontal: spacing.pageX,
-                    paddingVertical: 8,
-                  }}
-                >
-                  {row().title}
-                </Text>
-              }
-            >
-              {(item) => <FamilyDestination item={item()} onSelect={select} />}
-            </If>
-          );
-        }}
-      </List>
+        <Text
+          style={{
+            ...type.subheadline,
+            color: token('muted-foreground'),
+            paddingHorizontal: spacing.pageX,
+            paddingBottom: 16,
+            numberOfLines: 2,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {tr('Current conversation: {title}', { title: props.session.title })}
+        </Text>
+        <If when={props.session.parentSessionId}>
+          {(id) => (
+            <InsetGroup elevated>
+              <GroupRow
+                leading={<Icon name="restore" size={20} color={token('primary')} />}
+                title={tr('Open parent conversation')}
+                subtitle={props.session.parentTitle ?? undefined}
+                chevron
+                onPress={() => {
+                  const parentId = id();
+                  props.onClose();
+                  props.onOpen({ kind: 'parent', id: parentId });
+                }}
+              />
+            </InsetGroup>
+          )}
+        </If>
+        <If when={props.siblings}>
+          {(catalog) => (
+            <FamilySection
+              title={tr('Sibling conversations')}
+              catalog={catalog()}
+              currentId={props.session.id}
+              onSelect={select}
+            />
+          )}
+        </If>
+        <FamilySection
+          title={tr('Subagents')}
+          catalog={props.childrenCatalog}
+          currentId={props.session.id}
+          showEmpty={!props.siblings && !props.sides?.sessions()?.length}
+          onSelect={select}
+        />
+        <If when={props.sides}>
+          {(catalog) => (
+            <FamilySection
+              title={tr('All Side Questions')}
+              catalog={catalog()}
+              currentId={props.session.id}
+              onSelect={(session) => {
+                props.onClose();
+                props.onOpenSide(session);
+              }}
+            />
+          )}
+        </If>
+      </Scroll>
     </View>
   );
 }

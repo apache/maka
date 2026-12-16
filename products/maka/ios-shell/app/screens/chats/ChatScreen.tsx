@@ -4325,6 +4325,8 @@ export function ChatScreen(
             rootId={rootId}
             session={session()}
             childrenCatalog={childrenCatalog}
+            sides={canBranch() ? sideCatalog : undefined}
+            onOpenSide={openSide}
             onOpen={props.onFamily!}
             onClose={() => familyOpen.set(false)}
           />
