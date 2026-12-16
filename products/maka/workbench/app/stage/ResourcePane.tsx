@@ -103,6 +103,18 @@ export function bindStageShortcuts(
   });
 }
 
+export function StageOverlays(props: { resources: Resources; visible?(): boolean }) {
+  const entries = () => {
+    const all = props.resources.overlays();
+    return props.visible?.() === false ? all.filter((entry) => entry.leave) : all;
+  };
+  return (
+    <Each of={entries()} key={(entry) => entry.id}>
+      {(entry) => entry().render()}
+    </Each>
+  );
+}
+
 export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const resources = props.resources;
   const sessionId = resources.sessionId();
@@ -1007,6 +1019,27 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                   openImageViewer={openImageViewer}
                   navigation={resources.fileNavigation(current.model.target, current.sessionId)}
                   canAsk={resources.canPrompt}
+                  selectionAsk={{
+                    mode: () => resources.selectionAskMode(current.sessionId, current.instance),
+                    get viewChat() {
+                      return resources.fullscreen()
+                        ? () => resources.setFullscreen(false)
+                        : undefined;
+                    },
+                    deliver: (quote, text, mode) => {
+                      const allowed = resources.selectionAskMode(
+                        current.sessionId,
+                        current.instance,
+                      );
+                      if (allowed === 'unavailable' || (mode === 'send' && allowed !== 'send'))
+                        return false;
+                      return resources.deliverPrompt(
+                        current.sessionId,
+                        { quotes: [quote], text },
+                        mode,
+                      );
+                    },
+                  }}
                   onAsk={(quote) =>
                     resources.deliverPrompt(current.sessionId, { quotes: [quote] }, 'insert')
                   }

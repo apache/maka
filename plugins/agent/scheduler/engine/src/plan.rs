@@ -100,6 +100,12 @@ impl<E: TaskEffect, A: Clone> TaskPlan<E, A> {
     pub fn script_state(&self) -> Option<&str> {
         self.script_state.as_deref()
     }
+    pub fn last_dedupe_key(&self) -> Option<&str> {
+        self.last_dedupe_key.as_deref()
+    }
+    pub fn consecutive_errors(&self) -> u32 {
+        self.consecutive_errors
+    }
     pub fn validate(&self) -> Result<(), Error> {
         crate::task::text(&self.task.id)?;
         if self

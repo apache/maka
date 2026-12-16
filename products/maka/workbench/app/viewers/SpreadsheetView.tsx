@@ -52,6 +52,7 @@ import {
   textTooltip,
 } from '../ui';
 import { dataTableStyles } from './CsvTableView';
+import { createWorkbookAsk, type WorkbookAsk } from './WorkbookAsk';
 import {
   computeShortPageFollowUpOffset,
   computeSpreadsheetFetchOffset,
@@ -122,16 +123,18 @@ export function SpreadsheetView(props: {
   onRefresh: () => void;
   onOpenInDefaultApp?: () => void;
   actions?: JSX.Element;
+  ask: WorkbookAsk;
 }) {
   const terminal = platform.idiom === 'terminal';
-  const active = signal<SpreadsheetPreviewReady>(untracked(props.initial));
+  let lastInitial = untracked(props.initial);
+  const frozen = untracked(props.ask.question.snapshot)?.page;
+  const active = signal(frozen?.version === lastInitial.version ? frozen : lastInitial);
   const loadingKind = signal<'none' | 'sheet' | 'rows'>('none');
   const pendingSheet = signal<string | null>(null);
-  const pageError = signal('');
+  const pageError = signal<{ message: string; retry(): void } | null>(null);
 
   let mounted = true;
   let requestSeq = 0;
-  let lastVersion = untracked(props.initial).version;
   let inFlightKey: string | null = null;
   const pageCache = new Map<string, SpreadsheetPreviewReady>();
   const columnCache = new Map<string, DataTableColumn[]>();
@@ -166,7 +169,15 @@ export function SpreadsheetView(props: {
       if (oldest !== undefined) pageCache.delete(oldest);
     }
   };
-  rememberPage(untracked(props.initial));
+  rememberPage(lastInitial);
+  if (untracked(active) !== lastInitial) rememberPage(untracked(active));
+  const ask = createWorkbookAsk({
+    ask: props.ask,
+    active,
+    pages: () => pageCache.values(),
+    loading: () => loadingKind() !== 'none',
+    failed: () => !!pageError(),
+  });
 
   cleanup(() => {
     mounted = false;
@@ -193,7 +204,7 @@ export function SpreadsheetView(props: {
       // Invalidate any slower in-flight RPC so it cannot overwrite this cached sheet/page.
       requestSeq += 1;
       inFlightKey = null;
-      pageError.set('');
+      pageError.set(null);
       pendingSheet.set(null);
       loadingKind.set('none');
       active.set(cached);
@@ -208,7 +219,8 @@ export function SpreadsheetView(props: {
       lastVisibleRange = null;
       pendingSheet.set(sheet);
     }
-    pageError.set('');
+    pageError.set(null);
+    const retry = () => fetchPage(sheet, rowOffset, kind, expectedVersion);
 
     void props
       .loadPage({
@@ -258,22 +270,30 @@ export function SpreadsheetView(props: {
           props.onRefresh();
           return;
         }
-        pageError.set(tr('Could not load this sheet. Refresh to try again.'));
+        pageError.set({ message: tr('Could not load this sheet. Refresh to try again.'), retry });
       })
       .catch((reason) => {
         if (!mounted || seq !== requestSeq) return;
         inFlightKey = null;
         loadingKind.set('none');
         pendingSheet.set(null);
-        pageError.set(renderText(errorText(reason, 'Could not load this sheet.')));
+        pageError.set({
+          message: renderText(errorText(reason, 'Could not load this sheet.')),
+          retry,
+        });
       });
   };
 
   effect(() => {
     const next = props.initial();
-    if (next.version === lastVersion) return;
+    if (next === lastInitial) return;
+    const previous = lastInitial;
+    lastInitial = next;
+    if (next.version === previous.version) {
+      untracked(() => pageError()?.retry());
+      return;
+    }
     const previousSheet = untracked(active).activeSheet;
-    lastVersion = next.version;
     lastVisibleRange = null;
     requestSeq += 1;
     inFlightKey = null;
@@ -281,7 +301,7 @@ export function SpreadsheetView(props: {
     columnCache.clear();
     effectivePageSizeBySheet.clear();
     rememberPage(next);
-    pageError.set('');
+    pageError.set(null);
     pendingSheet.set(null);
     loadingKind.set('none');
     active.set(next);
@@ -298,12 +318,15 @@ export function SpreadsheetView(props: {
   const selectSheet = (sheet: string) => {
     const current = active();
     if (sheet === current.activeSheet && pendingSheet() === null) return;
-    fetchPage(sheet, 0, 'sheet', current.version);
+    ask.leave(() => {
+      lastVisibleRange = null;
+      fetchPage(sheet, 0, 'sheet', current.version);
+    });
   };
 
   const handleVisibleRowsChange = (range: DataTableRange) => {
     // Ignore scroll pagination from the outgoing sheet while a sheet switch is in flight.
-    if (pendingSheet() !== null) return;
+    if (pendingSheet() !== null || pageError()) return;
     lastVisibleRange = range;
     const current = active();
     if (current.totalRows <= 0) return;
@@ -524,14 +547,16 @@ export function SpreadsheetView(props: {
               </View>
             </Scroll>
           </If>
+          {ask.toolbar()}
           <If when={props.actions !== undefined}>{props.actions}</If>
         </View>
       </If>
 
+      {ask.status()}
       <If when={Boolean(pageError())}>
         <InlineCallout
           tone="danger"
-          message={pageError()}
+          message={pageError()?.message ?? ''}
           action={{ label: tr('Refresh'), onPress: inputAction(props.onRefresh, null) }}
         />
       </If>
@@ -596,37 +621,69 @@ export function SpreadsheetView(props: {
           </View>
         }
       >
-        <Each of={[active().activeSheet]} key={(sheetName) => sheetName}>
-          {() => (
-            <DataTable
-              columns={columns()}
-              data={active().rows}
-              dataStart={active().rowOffset}
-              rowCount={active().totalRows}
-              onVisibleRowsChange={({ range }) => handleVisibleRowsChange(range)}
-              rowHeight={terminal ? undefined : 28}
-              headerHeight={terminal ? undefined : 30}
-              fontSize={fontSizes.secondary}
-              stripe={!terminal}
-              rowHeader
-              rowSelectable
-              columnSelectable
-              cellSelectable
-              cellRangeSelectable
-              resizableColumns
-              movableColumns
-              loopSelection={false}
-              accessibilityLabel={tr('Spreadsheet table')}
-              styles={dataTableStyles()}
-              style={{ flex: 1, minHeight: 0 }}
-              empty={
-                <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No data rows')}</Text>
-                </View>
-              }
-            />
-          )}
-        </Each>
+        <View
+          style={{ flex: 1, minHeight: 0 }}
+          onLayout={({ bounds }) => ask.resize(bounds.size.width, bounds.size.height)}
+        >
+          <View
+            style={{ flex: 1, minHeight: 0 }}
+            onWheel={ask.dock}
+            onTouchStartCapture={ask.beginPointer}
+            onTouchCancelCapture={ask.cancelPointer}
+            onTouchEndCapture={ask.endPointer}
+            onMouseUp={(event) => {
+              if (event.button === 'left') ask.release(event.position);
+            }}
+          >
+            <Each of={[sheetKey(active().version, active().activeSheet)]} key={(key) => key}>
+              {() => (
+                <DataTable
+                  ref={ask.bind}
+                  cellClasses={ask.classes()}
+                  onColumnMove={({ order }) => ask.move(order)}
+                  onColumnResize={() => {
+                    ask.cancelPointer();
+                    ask.dock();
+                  }}
+                  onRowPress={ask.cellPress}
+                  onSelectionChange={({ selection }) => ask.select(selection)}
+                  onRowActivate={ask.open}
+                  columns={columns()}
+                  data={active().rows}
+                  dataStart={active().rowOffset}
+                  rowCount={active().totalRows}
+                  onVisibleRowsChange={({ range }) => {
+                    ask.dock();
+                    handleVisibleRowsChange(range);
+                  }}
+                  rowHeight={terminal ? undefined : 28}
+                  headerHeight={terminal ? undefined : 30}
+                  fontSize={fontSizes.secondary}
+                  stripe={!terminal}
+                  rowHeader
+                  rowSelectable
+                  columnSelectable
+                  cellSelectable
+                  cellRangeSelectable
+                  resizableColumns
+                  movableColumns
+                  loopSelection={false}
+                  accessibilityLabel={tr('Spreadsheet table')}
+                  styles={dataTableStyles()}
+                  style={{ flex: 1, minHeight: 0 }}
+                  empty={
+                    <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {tr('No data rows')}
+                      </Text>
+                    </View>
+                  }
+                />
+              )}
+            </Each>
+          </View>
+          {ask.overlay()}
+        </View>
       </If>
 
       <View

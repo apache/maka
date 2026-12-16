@@ -548,7 +548,7 @@ impl Owner {
                 if cursor.is_some() && expected_revision.is_none() {
                     return Err("scheduler_cursor_invalid".into());
                 }
-                let mut entries: Vec<&Saved> = catalog
+                let entries: Vec<&Saved> = catalog
                     .plans
                     .values()
                     .filter(|saved| {
@@ -573,28 +573,9 @@ impl Owner {
                         }
                     }
                 }
-                entries.sort_by(|a, b| compare_list_entries(a, b));
-                let start = match cursor.as_deref() {
-                    Some(after) => {
-                        match entries.iter().position(|saved| saved.plan.task.id == after) {
-                            Some(index) => index + 1,
-                            None => entries.len(),
-                        }
-                    }
-                    None => 0,
-                };
                 const LIST_PAGE_SIZE: usize = 50;
-                let remaining = &entries[start..];
-                let has_more = remaining.len() > LIST_PAGE_SIZE;
-                let mut tasks: Vec<ScheduledSummary> = remaining
-                    .iter()
-                    .take(LIST_PAGE_SIZE)
-                    .map(|saved| saved.summary())
-                    .collect();
-                let next_cursor = has_more
-                    .then(|| tasks.last().map(|row| row.id.clone()))
-                    .flatten();
-                drop(entries);
+                let (mut tasks, next_cursor) =
+                    paginate_sorted_plans(entries, cursor.as_deref(), LIST_PAGE_SIZE);
                 drop(catalog);
                 drop(_gate);
                 self.hydrate_summary_sessions(&mut tasks).await;
@@ -759,6 +740,7 @@ impl Owner {
                 .prepare_result(|writer| {
                     Ok(repository::ScheduleMutation {
                         scheduler: owner.scheduler.clone(),
+                        prefix: owner.prefix.clone(),
                         gate,
                         writer,
                         input,
@@ -884,6 +866,32 @@ fn summary_bucket(saved: &Saved) -> u8 {
     }
 }
 
+pub(super) fn paginate_sorted_plans(
+    mut entries: Vec<&Saved>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> (Vec<ScheduledSummary>, Option<String>) {
+    entries.sort_by(|a, b| compare_list_entries(a, b));
+    let start = match cursor {
+        Some(after) => match entries.iter().position(|saved| saved.plan.task.id == after) {
+            Some(index) => index + 1,
+            None => entries.len(),
+        },
+        None => 0,
+    };
+    let remaining = &entries[start..];
+    let has_more = remaining.len() > limit;
+    let tasks: Vec<ScheduledSummary> = remaining
+        .iter()
+        .take(limit)
+        .map(|saved| saved.summary())
+        .collect();
+    let next_cursor = has_more
+        .then(|| tasks.last().map(|row| row.id.clone()))
+        .flatten();
+    (tasks, next_cursor)
+}
+
 fn compare_list_entries(a: &Saved, b: &Saved) -> std::cmp::Ordering {
     let bucket_a = summary_bucket(a);
     let bucket_b = summary_bucket(b);
@@ -1007,7 +1015,9 @@ fn schedule_candidate(
         }
         ScheduleChange::ClearHistory { .. } => plan()?.clear_history(at),
         ScheduleChange::Delete { .. } => {
-            if plan()?.pending.is_some() {
+            if let Some(fire) = &plan()?.pending
+                && matches!(fire.effect, ScheduledEffect::Discovery { .. })
+            {
                 return Err("scheduler_trigger_pending".into());
             }
             return Ok(None);
