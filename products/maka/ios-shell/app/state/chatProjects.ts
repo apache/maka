@@ -31,6 +31,7 @@ import {
 } from '../../../workbench/app/scopedRoots';
 import { hasAgentEndpoint, hostQuery, type ServiceMethods } from '../bridge';
 import { activeHostInfo, hostById, savedHosts, scopedHosts, selectedScopeRootId } from './hostPool';
+import { hapticSelection } from './preferences';
 import { catalogSessions, listHostProjects, showingArchivedSessions } from './sessions';
 
 type Revisions = ServiceMethods['agent']['gitRevisions']['output'];
@@ -242,7 +243,7 @@ export function createChatProjects() {
       }
     });
 
-  const choose = (group: LogicalProjectGroup | 'grouped' | null) => {
+  const applyChoice = (group: LogicalProjectGroup | 'grouped' | null) => {
     if (group !== 'grouped') {
       for (const keys of disclosures) keys.set(new Map());
     }
@@ -252,7 +253,7 @@ export function createChatProjects() {
   effect(() => {
     selectedScopeRootId();
     showingArchivedSessions();
-    choose(null);
+    applyChoice(null);
   });
   effect(() => {
     const saved = new Set(savedHosts().map((host) => host.rootId));
@@ -268,7 +269,7 @@ export function createChatProjects() {
             );
           }
         } else if (choice && 'anchor' in choice && choice.anchor.ref.rootId === rootId) {
-          choose(null);
+          applyChoice(null);
         }
       }
     }
@@ -363,6 +364,17 @@ export function createChatProjects() {
     },
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
+
+  const choose = (group: LogicalProjectGroup | 'grouped' | null) => {
+    const current = grouped() ? 'grouped' : (selected()?.key ?? null);
+    const next = group === 'grouped' ? group : (group?.key ?? null);
+    if (current === next) {
+      open.set(false);
+      return;
+    }
+    applyChoice(group);
+    hapticSelection();
+  };
 
   const chooseShortcut = (key: string, checkout: ProjectCheckout) => {
     // A displayed shortcut can have moved out of the preview or resolved to a repo.

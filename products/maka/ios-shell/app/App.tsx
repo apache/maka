@@ -357,7 +357,6 @@ function MainTabShell() {
 
   const handleTabChange = (index: number) => {
     if (currentDeepLink()?.target === 'session') clearDeepLink();
-    hapticSelection();
     if (index === activeTab()) {
       if (index === 0) chatsNav.popToRoot();
       else if (index === 1) inboxNav.popToRoot();
@@ -365,6 +364,7 @@ function MainTabShell() {
       return;
     }
     selectTab(index);
+    hapticSelection();
   };
 
   const scoped = (rootId: string, hostName: string, session: AgentSession): ScopedSession => ({
@@ -631,15 +631,20 @@ function MainTabShell() {
                       seedSideDraft(rootId, session.id, question, quotes);
                       if (activeHostInfo(rootId)?.generation !== request.generation) return;
                       // Only the accepted fork receipt submits the first question, never route mount.
+                      const side = wireSide(
+                        { ...request.main, session: observed.session },
+                        session,
+                      );
+                      if (chatsNav.routes().at(-1) === route) chatsNav.replace(side);
                       void sendDraft(
                         rootId,
                         session.id,
                         observed.session.backend ?? observed.rememberedBackend ?? null,
+                        () =>
+                          activeTab() === 0 &&
+                          chatsNav.routes().at(-1) === side &&
+                          activeHostInfo(rootId)?.generation === request.generation,
                       );
-                      if (chatsNav.routes().at(-1) === route)
-                        chatsNav.replace(
-                          wireSide({ ...request.main, session: observed.session }, session),
-                        );
                     },
                   }}
                 />
@@ -790,6 +795,7 @@ function MainTabShell() {
             }
             return (
               <InboxScreen
+                active={() => activeTab() === 1 && inboxNav.routes().at(-1) === route}
                 bottomPadding={rootBottomPadding()}
                 onOpenItem={(item) => inboxNav.push({ name: 'review', item })}
               />
@@ -1213,10 +1219,10 @@ function MirrorPage(props: {
         transcriptTitle() ||
         findScopedSession(props.ref.rootId, props.ref.sessionId)?.session.title ||
         hostById(props.ref.rootId)?.hostName ||
-        tr('Offline mirror')
+        tr('Offline chats')
       );
     }
-    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline mirror');
+    if (props.rootId) return hostById(props.rootId)?.hostName ?? tr('Offline chats');
     return tr('Search across computers');
   };
   return (

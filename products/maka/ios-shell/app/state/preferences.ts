@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { effect, setColorScheme, signal, Storage } from 'nsh';
+import { effect, lifecycle, setColorScheme, signal, Storage } from 'nsh';
 import { Haptics } from 'nsh/mobile';
+import { createHapticFeedback } from './haptics';
 
 export type AppearancePreference = 'system' | 'light' | 'dark';
 
@@ -26,11 +27,11 @@ const APPEARANCE_KEY = 'maka.ios.appearancePreference';
 const HAPTICS_KEY = 'maka.ios.hapticsEnabled';
 
 const appearance = signal<AppearancePreference>('system');
-const haptics = signal<boolean>(true);
+const haptics = signal<boolean>();
 let installed = false;
 
 export const appearancePreference = () => appearance();
-export const hapticsEnabled = () => haptics();
+export const hapticsEnabled = () => haptics() ?? true;
 
 export function installPreferences() {
   if (installed) return;
@@ -53,10 +54,12 @@ export function installPreferences() {
 
   void Storage.getItem(HAPTICS_KEY).then(
     (saved) => {
-      if (saved === 'false') haptics.set(false);
-      else if (saved === 'true') haptics.set(true);
+      if (haptics() === undefined) haptics.set(saved !== 'false');
     },
-    () => {},
+    (cause) => {
+      console.warn('Could not read haptic preference', cause);
+      if (haptics() === undefined) haptics.set(false);
+    },
   );
 }
 
@@ -73,19 +76,12 @@ export async function saveHapticsEnabled(next: boolean) {
   haptics.set(next);
   try {
     await Storage.setItem(HAPTICS_KEY, next ? 'true' : 'false');
-  } catch {
-    // Preference already took effect in memory.
+  } catch (cause) {
+    console.warn('Could not persist haptic preference', cause);
   }
 }
 
-export function hapticSelection() {
-  if (haptics()) Haptics.selection();
-}
-
-export function hapticImpact(style: 'light' | 'medium' | 'heavy' | 'soft' | 'rigid' = 'light') {
-  if (haptics()) Haptics.impact(style);
-}
-
-export function hapticNotification(kind: 'success' | 'warning' | 'error' = 'success') {
-  if (haptics()) Haptics.notification(kind);
-}
+export const { hapticSelection, hapticImpact, hapticNotification } = createHapticFeedback(
+  () => haptics() && lifecycle() === 'active',
+  Haptics,
+);

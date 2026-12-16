@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { fontScale, Scroll, Text, token, View } from 'nsh';
+import { fontScale, Scroll, type ScrollRef, Text, token, View } from 'nsh';
 import { MenuButton } from 'nsh/base';
 import { hostStatusKind, hostStatusText } from '../../state/hostPool';
+import { hapticSelection } from '../../state/preferences';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
@@ -52,6 +53,20 @@ export function ChatContext(props: {
       0,
       props.pins.findIndex((pin) => pin.id === props.selected),
     );
+  let pages: ScrollRef | undefined;
+  const select = (index: number) => {
+    const pin = props.pins[index];
+    if (!pin || index === page()) return false;
+    props.onSelect(pin.id);
+    hapticSelection();
+    return true;
+  };
+  const open = (id: string) => {
+    const index = props.pins.findIndex((pin) => pin.id === id);
+    if (index < 0) return;
+    if (select(index)) pages?.scrollTo({ y: index * height(), animated: false });
+    props.onOpen(id);
+  };
   // Restore by identity when the catalog changes or Dynamic Type resizes the pages.
   const layout = () => [height(), ...props.pins.map((pin) => pin.id)].join(':');
   return (
@@ -82,8 +97,10 @@ export function ChatContext(props: {
       <Each of={[layout()]} key={(key) => key}>
         {() => {
           const initialOffset = { y: page() * height() };
+          let userScroll = false;
           return (
             <Scroll
+              ref={(ref) => (pages = ref)}
               testID="chat-context-pages"
               pagingEnabled
               scrollable={multiple()}
@@ -92,9 +109,13 @@ export function ChatContext(props: {
               scrollbar={false}
               style={{ flex: 1, minWidth: 0, height: height() }}
               contentOffset={initialOffset}
+              onScrollDragStart={() => {
+                userScroll = true;
+              }}
               onScrollEnd={({ offset }) => {
-                const pin = props.pins[Math.round(offset.y / height())];
-                if (pin) props.onSelect(pin.id);
+                if (!userScroll) return;
+                userScroll = false;
+                select(Math.round(offset.y / height()));
               }}
             >
               <Each of={props.pins} key={(pin) => pin.id}>
@@ -110,7 +131,7 @@ export function ChatContext(props: {
                       props.subtitle,
                       hostStatusText(props.rootId),
                     ].join(' · ')}
-                    onPress={() => props.onOpen(pin().id)}
+                    onPress={() => open(pin().id)}
                     style={{
                       height: height(),
                       justifyContent: 'center',
@@ -169,7 +190,7 @@ export function ChatContext(props: {
         <MenuButton
           accessibilityLabel={tr('Context')}
           items={props.pins.map((pin) => ({ id: pin.id, label: pin.title }))}
-          onSelect={({ id }) => props.onOpen(id)}
+          onSelect={({ id }) => open(id)}
         >
           <View
             style={{

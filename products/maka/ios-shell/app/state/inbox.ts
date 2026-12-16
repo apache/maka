@@ -279,10 +279,16 @@ export function dismissInboxRequest(rootId: string, sessionId: string, requestId
   });
 }
 
-export async function respondInboxItem(item: InboxItem, answer: Record<string, unknown>) {
-  if (isInboxItemBusy(item.key)) return null;
+export async function respondInboxItem(
+  item: InboxItem,
+  answer: Record<string, unknown>,
+  active: () => boolean,
+) {
+  if (!active() || isInboxItemBusy(item.key)) return null;
   busyKeys.update((prev) => ({ ...prev, [item.key]: true }));
   const generation = activeHostInfo(item.rootId)?.generation;
+  const current = () =>
+    generation !== undefined && activeHostInfo(item.rootId)?.generation === generation;
   try {
     const result = await hostMutate<AgentInteractionResult>(
       'agent',
@@ -292,23 +298,22 @@ export async function respondInboxItem(item: InboxItem, answer: Record<string, u
         requestId: item.requestId,
         answer,
       },
-      { rootId: item.rootId },
+      { rootId: item.rootId, generation },
     );
-    if (
-      (result.kind === 'recorded' || result.reason === 'closed') &&
-      activeHostInfo(item.rootId)?.generation === generation
-    ) {
+    if (!current()) return null;
+    if (result.kind === 'recorded' || result.reason === 'closed') {
       dismissInboxRequest(item.rootId, item.sessionId, item.requestId);
     }
     refreshHostInbox(item.rootId);
     if (result.kind === 'rejected') {
       throw approvalRejectionError(result.reason);
     }
-    hapticNotification(approvalOutcome(result.record.outcome) === false ? 'warning' : 'success');
+    if (active())
+      hapticNotification(approvalOutcome(result.record.outcome) === false ? 'warning' : 'success');
     void refreshAllSessions();
     return result.record;
   } catch (cause) {
-    hapticNotification('error');
+    if (active() && current()) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return null;
   } finally {

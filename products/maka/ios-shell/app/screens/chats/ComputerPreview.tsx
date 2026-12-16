@@ -29,24 +29,22 @@ import {
   View,
 } from 'nsh';
 import { MenuButton, type MenuButtonItem } from 'nsh/base';
-import type {
-  ComputerStageSnapshot,
-  ComputerStageTarget,
-} from '../../../../../../packages/plugin-sdk/src/generated/runtime';
+import type { ComputerStageSnapshot } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { watchHost } from '../../bridge';
 import { tr } from '../../locale';
 import type { RunTarget } from '../../state/chat';
+import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
-import { nextPreviewTarget } from './computerPreviewTarget';
+import {
+  type Live,
+  nextPreviewTarget,
+  selectPreviewTarget,
+  targetKey,
+} from './computerPreviewTarget';
 
 type Size = { width: number; height: number };
 type Preview = { run: RunTarget; close(): void };
-type Live = {
-  stage: ComputerStageSnapshot;
-  target: ComputerStageTarget;
-  mode: 'follow' | 'selected' | 'pinned';
-};
 type Source = Omit<RunTarget, 'runId'> & {
   stageId: string;
   bindingId: string;
@@ -117,7 +115,6 @@ function Stage(props: Preview & { space: Size }) {
   }
   cleanup(stop);
 
-  const targetKey = (target: ComputerStageTarget) => JSON.stringify([target.id, target.revision]);
   const menu = computed((): MenuButtonItem[] => {
     const current = live();
     if (!current) return [];
@@ -140,17 +137,10 @@ function Stage(props: Preview & { space: Size }) {
     const current = live();
     if (!current) return;
     if (id === 'hide') return props.close();
-    if (id === 'pin:' + targetKey(current.target)) {
-      state.set({ ...current, mode: 'pinned' });
-      return;
-    }
-    const { stage } = current;
-    const target = stage.targets.find((t) =>
-      id === 'follow' ? t.id === stage.activeTargetId : targetKey(t) === id,
-    );
-    if (!target) return;
-    const mode = id === 'follow' ? 'follow' : current.mode === 'pinned' ? 'pinned' : 'selected';
-    state.set({ stage, target, mode });
+    const next = selectPreviewTarget(current, id);
+    if (!next) return;
+    state.set(next);
+    hapticSelection();
   };
 
   const large = signal(false);
