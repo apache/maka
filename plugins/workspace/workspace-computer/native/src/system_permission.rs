@@ -72,7 +72,6 @@ pub(super) async fn ensure(
     required: &'static [SystemPermissionGrant],
     native_operation_id: &str,
     cancellation: &CancellationToken,
-    cell: &maka_code_runtime::CellContext,
 ) -> Result<(), ToolError> {
     ensure_with_reader(
         owner,
@@ -81,16 +80,11 @@ pub(super) async fn ensure(
         required,
         native_operation_id,
         cancellation,
-        cell,
         Native,
     )
     .await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the permission-reader test seam adds one argument to the production consent boundary"
-)]
 async fn ensure_with_reader(
     owner: &Computer,
     call: &Call,
@@ -98,14 +92,13 @@ async fn ensure_with_reader(
     required: &'static [SystemPermissionGrant],
     native_operation_id: &str,
     cancellation: &CancellationToken,
-    cell: &maka_code_runtime::CellContext,
     reader: impl PermissionReader,
 ) -> Result<(), ToolError> {
     let initial_missing = missing(&reader, required).await.map_err(failed)?;
     if initial_missing.is_empty() {
         return Ok(());
     }
-    let (configuration, _) = access::current(owner, call, "cua_repl").await?;
+    let (configuration, _) = access::current(owner, call, "Desktop").await?;
     if configuration.permission_basis() != basis {
         return Err(failed("Computer Use permission boundary changed"));
     }
@@ -165,7 +158,6 @@ async fn ensure_with_reader(
     let observed = async {
         authority.establish(&record).await
             .map_err(|error| format!("System permission request publication unavailable: {error}"))?;
-        let _timeout = cell.suspend_timeout();
         let granted = async {
             loop {
                 tokio::time::sleep(RECHECK).await;

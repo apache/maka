@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use crate::contract::{Workspace, WorkspaceAccess, WorkspacePermissions};
+use crate::contract::{HostCapabilities, Workspace, WorkspaceAccess, WorkspacePermissions};
 use maka_sandbox::workspace::{BindingRef, BindingStamp};
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,13 @@ pub struct StoredSessionConfiguration {
     pub labels: Vec<String>,
     pub workspace: BindingRef,
     pub permissions: WorkspacePermissions,
+    #[serde(
+        default = "HostCapabilities::all",
+        skip_serializing_if = "HostCapabilities::is_all"
+    )]
+    pub host_capabilities: HostCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<HostCapabilities>,
     /// Native sandbox access captured before auto-promoting an external-agent session
     /// to full access, restored if the user switches the session back to a native model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +97,13 @@ pub struct ResolvedConfiguration {
     pub workspace: Workspace,
     pub binding: BindingStamp,
     pub permissions: WorkspacePermissions,
+    #[serde(
+        default = "HostCapabilities::all",
+        skip_serializing_if = "HostCapabilities::is_all"
+    )]
+    pub host_capabilities: HostCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<HostCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_access_before_external: Option<WorkspaceAccess>,
     #[serde(rename = "boundary_revision")]
@@ -97,6 +111,16 @@ pub struct ResolvedConfiguration {
 }
 
 impl StoredSessionConfiguration {
+    pub fn effective_host_capabilities(&self) -> HostCapabilities {
+        if self.permissions.access == WorkspaceAccess::ReadOnly {
+            return HostCapabilities::default();
+        }
+        self.host_capabilities.intersect(
+            self.host_capability_ceiling
+                .unwrap_or(HostCapabilities::ALL),
+        )
+    }
+
     pub fn resolve(
         self,
         workspace: Workspace,
@@ -105,7 +129,10 @@ impl StoredSessionConfiguration {
         let boundary_revision = self
             .workspace
             .boundary_revision(self.boundary_revision, stamp)?;
+        let host_capabilities = self.effective_host_capabilities();
         Ok(ResolvedConfiguration {
+            host_capabilities,
+            host_capability_ceiling: self.host_capability_ceiling,
             incognito: self.incognito,
             parent_session_id: self.parent_session_id,
             backend: self.backend,
@@ -128,6 +155,19 @@ impl StoredSessionConfiguration {
 }
 
 impl ResolvedConfiguration {
+    pub fn allows_tool(&self, name: &str) -> bool {
+        let enabled = match name {
+            "Desktop" => self.host_capabilities.desktop,
+            "Browser" => self.host_capabilities.browser,
+            _ => true,
+        };
+        enabled
+            && self
+                .tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|tool| tool == name))
+    }
+
     pub fn permission_basis(&self) -> maka_sandbox::workspace::PermissionBasis {
         maka_sandbox::workspace::PermissionBasis {
             boundary_revision: self.boundary_revision,
@@ -155,6 +195,57 @@ mod tests {
             }
         }
         base
+    }
+
+    #[test]
+    fn host_capabilities_default_on_respect_explicit_off_ceiling_tools_and_read_only() {
+        let mut stored: StoredSessionConfiguration = serde_json::from_value(sample_stored_json(
+            serde_json::json!({"tools": ["Desktop", "Browser"]}),
+        ))
+        .unwrap();
+        let resolve = |configuration: StoredSessionConfiguration| {
+            let stamp = BindingStamp {
+                id: configuration.workspace.id,
+                permission_epoch: 1,
+            };
+            configuration
+                .resolve(
+                    Workspace {
+                        path: "/project".into(),
+                        project_id: None,
+                        worktree: None,
+                    },
+                    stamp,
+                )
+                .unwrap()
+        };
+        assert!(resolve(stored.clone()).allows_tool("Desktop"));
+        assert!(resolve(stored.clone()).allows_tool("Browser"));
+
+        stored.permissions.access = WorkspaceAccess::DangerFullAccess;
+        stored.host_capabilities = HostCapabilities::NONE;
+        assert!(!resolve(stored.clone()).allows_tool("Desktop"));
+        assert!(!resolve(stored.clone()).allows_tool("Browser"));
+        let serialized = serde_json::to_value(&stored).unwrap();
+        assert_eq!(
+            serialized["hostCapabilities"],
+            serde_json::json!({"desktop": false, "browser": false})
+        );
+
+        stored.permissions.access = WorkspaceAccess::WorkspaceWrite;
+        stored.host_capabilities = HostCapabilities::ALL;
+        stored.host_capability_ceiling = Some(HostCapabilities {
+            desktop: false,
+            browser: true,
+        });
+        let limited = resolve(stored.clone());
+        assert!(!limited.allows_tool("Desktop"));
+        assert!(limited.allows_tool("Browser"));
+        stored.tools = Some(vec!["Desktop".into()]);
+        assert!(!resolve(stored.clone()).allows_tool("Browser"));
+        stored.tools = None;
+        stored.permissions.access = WorkspaceAccess::ReadOnly;
+        assert!(!resolve(stored).allows_tool("Browser"));
     }
 
     #[test]

@@ -330,8 +330,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -547,6 +545,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -720,6 +735,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -1173,8 +1202,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -1266,6 +1293,16 @@ export const contracts: {
               'Lean agent-facing tool input for reading or managing file-driven Agent Roles.',
             type: 'object',
             properties: {
+              hostCapabilityCeiling: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/HostCapabilities',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
               action: {
                 $ref: '#/$defs/AgentRoleToolAction',
               },
@@ -1346,6 +1383,20 @@ export const contracts: {
             additionalProperties: false,
             required: ['action'],
             $defs: {
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+              },
               AgentRoleToolAction: {
                 type: 'string',
                 enum: ['list', 'read', 'save', 'delete'],
@@ -1542,6 +1593,16 @@ export const contracts: {
               RoleSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   slug: {
                     $ref: '#/$defs/RoleSlug',
                   },
@@ -1617,6 +1678,20 @@ export const contracts: {
                   'workspace',
                   'availability',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               RoleSlug: {
                 description:
@@ -3571,6 +3646,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -3744,6 +3836,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -4197,8 +4303,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -4472,8 +4576,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -5367,6 +5469,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -5540,6 +5659,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -5993,8 +6126,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -8499,265 +8630,6 @@ export const contracts: {
           },
           resources: {},
         },
-        computerApps: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentSessionRead',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-                minLength: 1,
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentComputerApps',
-            type: 'object',
-            properties: {
-              entries: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/AgentComputerAppActivityState',
-                },
-              },
-            },
-            additionalProperties: false,
-            required: ['entries'],
-            $defs: {
-              AgentComputerAppActivityState: {
-                type: 'object',
-                properties: {
-                  activity: {
-                    $ref: '#/$defs/ComputerAppActivity',
-                  },
-                  stopped: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: ['activity', 'stopped'],
-              },
-              ComputerAppActivity: {
-                type: 'object',
-                properties: {
-                  execution: {
-                    $ref: '#/$defs/ExecutionIdentity',
-                  },
-                  operationId: {
-                    type: 'string',
-                  },
-                  target: {
-                    $ref: '#/$defs/GrantTarget',
-                  },
-                  display: {
-                    $ref: '#/$defs/ComputerAppDisplay',
-                  },
-                },
-                additionalProperties: false,
-                required: ['execution', 'operationId', 'target', 'display'],
-              },
-              ExecutionIdentity: {
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: 'string',
-                  },
-                  turnId: {
-                    type: 'string',
-                  },
-                  runId: {
-                    $ref: '#/$defs/RunId',
-                  },
-                },
-                additionalProperties: false,
-                required: ['sessionId', 'turnId', 'runId'],
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
-              GrantTarget: {
-                type: 'object',
-                properties: {
-                  providerId: {
-                    type: 'string',
-                  },
-                  contractId: {
-                    type: 'string',
-                  },
-                  serverId: {
-                    type: 'string',
-                  },
-                  toolName: {
-                    type: 'string',
-                  },
-                  capability: {
-                    $ref: '#/$defs/GrantCapability',
-                  },
-                  scope: {
-                    $ref: '#/$defs/GrantScope',
-                  },
-                },
-                required: [
-                  'providerId',
-                  'contractId',
-                  'serverId',
-                  'toolName',
-                  'capability',
-                  'scope',
-                ],
-              },
-              GrantCapability: {
-                oneOf: [
-                  {
-                    type: 'string',
-                    enum: ['browser', 'computer_use', 'computer_audio', 'desktop_mcp', 'mcp'],
-                  },
-                  {
-                    description:
-                      'File download consent for a browser origin, independent of page access.',
-                    type: 'string',
-                    const: 'browser_download',
-                  },
-                  {
-                    description:
-                      "Read the browser profile's browsing history, independent of page access.",
-                    type: 'string',
-                    const: 'browser_history',
-                  },
-                  {
-                    description:
-                      'File upload consent for a browser origin, independent of reads and downloads.',
-                    type: 'string',
-                    const: 'browser_upload',
-                  },
-                ],
-              },
-              GrantScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'browser_origin',
-                      },
-                      origin: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'origin'],
-                  },
-                  {
-                    description:
-                      'One selected browser profile generation; never an origin or app-wide grant.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'browser_profile',
-                      },
-                      browserId: {
-                        type: 'string',
-                      },
-                      generation: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'browserId', 'generation'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'capability',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'mcp_tool',
-                      },
-                      serverId: {
-                        type: 'string',
-                      },
-                      toolName: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'serverId', 'toolName'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      platform: {
-                        $ref: '#/$defs/ComputerAppPlatform',
-                      },
-                      applicationId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'platform', 'applicationId'],
-                  },
-                ],
-              },
-              ComputerAppPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows'],
-              },
-              ComputerAppDisplay: {
-                type: 'object',
-                properties: {
-                  name: {
-                    type: 'string',
-                  },
-                  appPath: {
-                    type: 'string',
-                  },
-                  risk: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ComputerAppRisk',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  warning: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['name', 'appPath'],
-              },
-              ComputerAppRisk: {
-                type: 'string',
-                enum: ['low', 'high'],
-              },
-            },
-          },
-          resources: {},
-        },
         context: {
           mode: 'query',
           input: {
@@ -10579,6 +10451,13 @@ export const contracts: {
             title: 'AgentCreate',
             type: 'object',
             properties: {
+              hostCapabilities: {
+                $ref: '#/$defs/HostCapabilities',
+                default: {
+                  desktop: true,
+                  browser: true,
+                },
+              },
               incognito: {
                 description: 'Immutable memory privacy boundary; descendants inherit it.',
                 type: 'boolean',
@@ -10664,6 +10543,20 @@ export const contracts: {
             additionalProperties: false,
             required: ['title', 'labels', 'workspace'],
             $defs: {
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+              },
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
@@ -10890,6 +10783,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -11063,6 +10973,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -11516,8 +11440,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -12012,6 +11934,16 @@ export const contracts: {
               RoleSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   slug: {
                     $ref: '#/$defs/RoleSlug',
                   },
@@ -12087,6 +12019,20 @@ export const contracts: {
                   'workspace',
                   'availability',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               RoleSlug: {
                 description:
@@ -12554,6 +12500,11 @@ export const contracts: {
               AgentSessionCreateInput: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    description:
+                      "Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.",
+                    $ref: '#/$defs/HostCapabilities',
+                  },
                   targetRoot: {
                     description:
                       'Root that will own the new Session. Workspace paths are resolved there.',
@@ -12665,6 +12616,20 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['title'],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -16013,6 +15978,11 @@ export const contracts: {
             title: 'AgentFork',
             type: 'object',
             properties: {
+              hostCapabilities: {
+                description:
+                  "Optional narrowing within the source session's authority. Omit to inherit the source session's host capabilities.",
+                $ref: '#/$defs/HostCapabilities',
+              },
               sessionId: {
                 type: 'string',
                 minLength: 1,
@@ -16046,6 +16016,20 @@ export const contracts: {
             additionalProperties: false,
             required: ['sessionId', 'expectedRevision', 'position', 'title', 'labels'],
             $defs: {
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+              },
               AgentForkPosition: {
                 description: 'A complete logical Turn boundary within the source session.',
                 oneOf: [
@@ -16303,6 +16287,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -16476,6 +16477,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -16929,8 +16944,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -17174,6 +17187,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -17347,6 +17377,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -17800,8 +17844,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -25562,6 +25604,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -25735,6 +25794,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -26188,8 +26261,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -26851,6 +26922,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -27024,6 +27112,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -27477,8 +27579,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -27807,43 +27907,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'computer_app',
+                        const: 'historical',
                       },
                       toolUseId: {
                         type: 'string',
                       },
-                      nativeOperationId: {
+                      summary: {
                         type: 'string',
-                      },
-                      target: {
-                        $ref: '#/$defs/GrantTarget',
-                      },
-                      basis: {
-                        $ref: '#/$defs/PermissionBasis',
-                      },
-                      display: {
-                        $ref: '#/$defs/ComputerAppDisplay',
-                      },
-                      allowAlways: {
-                        type: 'boolean',
-                      },
-                      authorityRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: [
-                      'kind',
-                      'toolUseId',
-                      'nativeOperationId',
-                      'target',
-                      'basis',
-                      'display',
-                      'allowAlways',
-                      'authorityRevision',
-                    ],
+                    required: ['kind', 'toolUseId', 'summary'],
                   },
                   {
                     description:
@@ -27961,20 +28035,6 @@ export const contracts: {
                       },
                       decision: {
                         $ref: '#/$defs/ApprovalAllow',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      decision: {
-                        $ref: '#/$defs/ComputerAppApproval',
                       },
                     },
                     additionalProperties: false,
@@ -28105,10 +28165,6 @@ export const contracts: {
                   'The Host supplies the real operation description; it is display information,\nnot authority inferred from a command string or a plugin-supplied Session ID.',
                 type: 'string',
                 enum: ['once', 'run', 'session'],
-              },
-              ComputerAppApproval: {
-                type: 'string',
-                enum: ['once', 'session', 'always'],
               },
               AuthorizationObligation: {
                 oneOf: [
@@ -28496,7 +28552,7 @@ export const contracts: {
                 oneOf: [
                   {
                     type: 'string',
-                    enum: ['browser', 'computer_use', 'computer_audio', 'desktop_mcp', 'mcp'],
+                    enum: ['browser', 'computer_audio', 'desktop_mcp', 'mcp'],
                   },
                   {
                     description:
@@ -28581,58 +28637,7 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'serverId', 'toolName'],
                   },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      platform: {
-                        $ref: '#/$defs/ComputerAppPlatform',
-                      },
-                      applicationId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'platform', 'applicationId'],
-                  },
                 ],
-              },
-              ComputerAppPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows'],
-              },
-              ComputerAppDisplay: {
-                type: 'object',
-                properties: {
-                  name: {
-                    type: 'string',
-                  },
-                  appPath: {
-                    type: 'string',
-                  },
-                  risk: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ComputerAppRisk',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  warning: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['name', 'appPath'],
-              },
-              ComputerAppRisk: {
-                type: 'string',
-                enum: ['low', 'high'],
               },
               SystemPermissionGrant: {
                 description:
@@ -28823,10 +28828,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'computer_app_decision',
+                        const: 'historical_decision',
                       },
                       decision: {
-                        $ref: '#/$defs/ComputerAppDecision',
+                        type: 'string',
                       },
                       committedAt: {
                         type: 'integer',
@@ -28931,10 +28936,6 @@ export const contracts: {
                     },
                   },
                 ],
-              },
-              ComputerAppDecision: {
-                type: 'string',
-                enum: ['once', 'session', 'always', 'deny'],
               },
               ClosureReason: {
                 type: 'string',
@@ -29211,6 +29212,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -29384,6 +29402,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -29837,8 +29869,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -30172,6 +30202,13 @@ export const contracts: {
               AgentSessionSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
                   id: {
                     type: 'string',
                   },
@@ -30253,6 +30290,20 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -30374,8 +30425,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -35595,6 +35644,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -35768,6 +35834,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -36221,8 +36301,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -37791,6 +37869,17 @@ export const contracts: {
             title: 'AgentMetadata',
             type: 'object',
             properties: {
+              hostCapabilities: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/HostCapabilities',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               pinned: {
                 description: "Omission preserves the conversation's position in the catalog.",
                 type: ['boolean', 'null'],
@@ -37831,6 +37920,20 @@ export const contracts: {
             additionalProperties: false,
             required: ['sessionId', 'expectedRevision', 'title', 'labels'],
             $defs: {
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+              },
               AgentPermissionChange: {
                 type: 'object',
                 properties: {
@@ -37860,8 +37963,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -37925,6 +38026,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -38098,6 +38216,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -38551,8 +38683,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -39356,6 +39486,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -39529,6 +39676,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -39982,8 +40143,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -40433,7 +40592,6 @@ export const contracts: {
                   'permissions',
                   'form',
                   'client_capability',
-                  'computer_app',
                   'system_permission',
                 ],
               },
@@ -45387,6 +45545,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -45560,6 +45735,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -45910,8 +46099,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -47400,31 +47587,6 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'computer_app',
-                      },
-                      decision: {
-                        $ref: '#/$defs/ComputerAppDecision',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app_cancel',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
                         const: 'system_permission_cancel',
                       },
                     },
@@ -47587,10 +47749,6 @@ export const contracts: {
                     },
                   },
                 ],
-              },
-              ComputerAppDecision: {
-                type: 'string',
-                enum: ['once', 'session', 'always', 'deny'],
               },
             },
           },
@@ -47855,43 +48013,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'computer_app',
+                        const: 'historical',
                       },
                       toolUseId: {
                         type: 'string',
                       },
-                      nativeOperationId: {
+                      summary: {
                         type: 'string',
-                      },
-                      target: {
-                        $ref: '#/$defs/GrantTarget',
-                      },
-                      basis: {
-                        $ref: '#/$defs/PermissionBasis',
-                      },
-                      display: {
-                        $ref: '#/$defs/ComputerAppDisplay',
-                      },
-                      allowAlways: {
-                        type: 'boolean',
-                      },
-                      authorityRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: [
-                      'kind',
-                      'toolUseId',
-                      'nativeOperationId',
-                      'target',
-                      'basis',
-                      'display',
-                      'allowAlways',
-                      'authorityRevision',
-                    ],
+                    required: ['kind', 'toolUseId', 'summary'],
                   },
                   {
                     description:
@@ -48009,20 +48141,6 @@ export const contracts: {
                       },
                       decision: {
                         $ref: '#/$defs/ApprovalAllow',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      decision: {
-                        $ref: '#/$defs/ComputerAppApproval',
                       },
                     },
                     additionalProperties: false,
@@ -48153,10 +48271,6 @@ export const contracts: {
                   'The Host supplies the real operation description; it is display information,\nnot authority inferred from a command string or a plugin-supplied Session ID.',
                 type: 'string',
                 enum: ['once', 'run', 'session'],
-              },
-              ComputerAppApproval: {
-                type: 'string',
-                enum: ['once', 'session', 'always'],
               },
               AuthorizationObligation: {
                 oneOf: [
@@ -48544,7 +48658,7 @@ export const contracts: {
                 oneOf: [
                   {
                     type: 'string',
-                    enum: ['browser', 'computer_use', 'computer_audio', 'desktop_mcp', 'mcp'],
+                    enum: ['browser', 'computer_audio', 'desktop_mcp', 'mcp'],
                   },
                   {
                     description:
@@ -48629,58 +48743,7 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'serverId', 'toolName'],
                   },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      platform: {
-                        $ref: '#/$defs/ComputerAppPlatform',
-                      },
-                      applicationId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'platform', 'applicationId'],
-                  },
                 ],
-              },
-              ComputerAppPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows'],
-              },
-              ComputerAppDisplay: {
-                type: 'object',
-                properties: {
-                  name: {
-                    type: 'string',
-                  },
-                  appPath: {
-                    type: 'string',
-                  },
-                  risk: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ComputerAppRisk',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  warning: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['name', 'appPath'],
-              },
-              ComputerAppRisk: {
-                type: 'string',
-                enum: ['low', 'high'],
               },
               SystemPermissionGrant: {
                 description:
@@ -48871,10 +48934,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'computer_app_decision',
+                        const: 'historical_decision',
                       },
                       decision: {
-                        $ref: '#/$defs/ComputerAppDecision',
+                        type: 'string',
                       },
                       committedAt: {
                         type: 'integer',
@@ -48979,10 +49042,6 @@ export const contracts: {
                     },
                   },
                 ],
-              },
-              ComputerAppDecision: {
-                type: 'string',
-                enum: ['once', 'session', 'always', 'deny'],
               },
               ClosureReason: {
                 type: 'string',
@@ -49261,8 +49320,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -49629,6 +49686,16 @@ export const contracts: {
               RoleSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   slug: {
                     $ref: '#/$defs/RoleSlug',
                   },
@@ -49704,6 +49771,20 @@ export const contracts: {
                   'workspace',
                   'availability',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               RoleSlug: {
                 description:
@@ -50107,6 +50188,16 @@ export const contracts: {
               RoleSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   slug: {
                     $ref: '#/$defs/RoleSlug',
                   },
@@ -50182,6 +50273,20 @@ export const contracts: {
                   'workspace',
                   'availability',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               RoleSlug: {
                 description:
@@ -52712,6 +52817,16 @@ export const contracts: {
             title: 'RoleSave',
             type: 'object',
             properties: {
+              hostCapabilityCeiling: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/HostCapabilities',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
               slug: {
                 $ref: '#/$defs/RoleSlug',
               },
@@ -52788,6 +52903,20 @@ export const contracts: {
             additionalProperties: false,
             required: ['slug', 'location', 'name'],
             $defs: {
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+              },
               RoleSlug: {
                 description:
                   'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
@@ -53135,6 +53264,16 @@ export const contracts: {
               RoleSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   slug: {
                     $ref: '#/$defs/RoleSlug',
                   },
@@ -53210,6 +53349,20 @@ export const contracts: {
                   'workspace',
                   'availability',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               RoleSlug: {
                 description:
@@ -54051,8 +54204,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -54577,8 +54728,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -55239,6 +55388,15 @@ export const contracts: {
                   pendingFire: {
                     type: ['string', 'null'],
                   },
+                  scriptState: true,
+                  lastDedupeKey: {
+                    type: ['string', 'null'],
+                  },
+                  consecutiveErrors: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                 },
                 additionalProperties: false,
                 required: ['revision', 'task', 'timezone', 'misfire', 'approved'],
@@ -55676,8 +55834,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -56419,6 +56575,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -56592,6 +56765,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -57045,8 +57232,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -58105,8 +58290,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -58622,6 +58805,11 @@ export const contracts: {
             title: 'AgentSessionCreateInput',
             type: 'object',
             properties: {
+              hostCapabilities: {
+                description:
+                  "Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.",
+                $ref: '#/$defs/HostCapabilities',
+              },
               targetRoot: {
                 description:
                   'Root that will own the new Session. Workspace paths are resolved there.',
@@ -58733,6 +58921,20 @@ export const contracts: {
             additionalProperties: false,
             required: ['title'],
             $defs: {
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+              },
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
@@ -59028,6 +59230,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -59201,6 +59420,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -59654,8 +59887,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -59933,6 +60164,13 @@ export const contracts: {
               AgentSessionSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
                   id: {
                     type: 'string',
                   },
@@ -60014,6 +60252,20 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -60135,8 +60387,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -60700,6 +60950,13 @@ export const contracts: {
               AgentSessionSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
                   id: {
                     type: 'string',
                   },
@@ -60781,6 +61038,20 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -60902,8 +61173,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -62800,6 +63069,13 @@ export const contracts: {
               AgentSessionSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
                   id: {
                     type: 'string',
                   },
@@ -62881,6 +63157,20 @@ export const contracts: {
                   'revision',
                   'updatedAt',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -63002,8 +63292,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -63301,43 +63589,17 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'computer_app',
+                        const: 'historical',
                       },
                       toolUseId: {
                         type: 'string',
                       },
-                      nativeOperationId: {
+                      summary: {
                         type: 'string',
-                      },
-                      target: {
-                        $ref: '#/$defs/GrantTarget',
-                      },
-                      basis: {
-                        $ref: '#/$defs/PermissionBasis',
-                      },
-                      display: {
-                        $ref: '#/$defs/ComputerAppDisplay',
-                      },
-                      allowAlways: {
-                        type: 'boolean',
-                      },
-                      authorityRevision: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: [
-                      'kind',
-                      'toolUseId',
-                      'nativeOperationId',
-                      'target',
-                      'basis',
-                      'display',
-                      'allowAlways',
-                      'authorityRevision',
-                    ],
+                    required: ['kind', 'toolUseId', 'summary'],
                   },
                   {
                     description:
@@ -63455,20 +63717,6 @@ export const contracts: {
                       },
                       decision: {
                         $ref: '#/$defs/ApprovalAllow',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'decision'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      decision: {
-                        $ref: '#/$defs/ComputerAppApproval',
                       },
                     },
                     additionalProperties: false,
@@ -63599,10 +63847,6 @@ export const contracts: {
                   'The Host supplies the real operation description; it is display information,\nnot authority inferred from a command string or a plugin-supplied Session ID.',
                 type: 'string',
                 enum: ['once', 'run', 'session'],
-              },
-              ComputerAppApproval: {
-                type: 'string',
-                enum: ['once', 'session', 'always'],
               },
               AuthorizationObligation: {
                 oneOf: [
@@ -63990,7 +64234,7 @@ export const contracts: {
                 oneOf: [
                   {
                     type: 'string',
-                    enum: ['browser', 'computer_use', 'computer_audio', 'desktop_mcp', 'mcp'],
+                    enum: ['browser', 'computer_audio', 'desktop_mcp', 'mcp'],
                   },
                   {
                     description:
@@ -64075,58 +64319,7 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'serverId', 'toolName'],
                   },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      platform: {
-                        $ref: '#/$defs/ComputerAppPlatform',
-                      },
-                      applicationId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'platform', 'applicationId'],
-                  },
                 ],
-              },
-              ComputerAppPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows'],
-              },
-              ComputerAppDisplay: {
-                type: 'object',
-                properties: {
-                  name: {
-                    type: 'string',
-                  },
-                  appPath: {
-                    type: 'string',
-                  },
-                  risk: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ComputerAppRisk',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  warning: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['name', 'appPath'],
-              },
-              ComputerAppRisk: {
-                type: 'string',
-                enum: ['low', 'high'],
               },
               SystemPermissionGrant: {
                 description:
@@ -64317,10 +64510,10 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'computer_app_decision',
+                        const: 'historical_decision',
                       },
                       decision: {
-                        $ref: '#/$defs/ComputerAppDecision',
+                        type: 'string',
                       },
                       committedAt: {
                         type: 'integer',
@@ -64425,10 +64618,6 @@ export const contracts: {
                     },
                   },
                 ],
-              },
-              ComputerAppDecision: {
-                type: 'string',
-                enum: ['once', 'session', 'always', 'deny'],
               },
               ClosureReason: {
                 type: 'string',
@@ -66191,6 +66380,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -66364,6 +66570,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -66817,8 +67037,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -67109,6 +67327,23 @@ export const contracts: {
               AgentSession: {
                 type: 'object',
                 properties: {
+                  hostCapabilities: {
+                    $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
+                  },
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   incognito: {
                     type: 'boolean',
                     default: false,
@@ -67282,6 +67517,20 @@ export const contracts: {
                   'tailMessageId',
                   'activity',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               AgentSessionKind: {
                 type: 'string',
@@ -67735,8 +67984,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -69359,41 +69606,6 @@ export const contracts: {
           },
           resources: {},
         },
-        stopComputerApp: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentStopComputerApp',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-                minLength: 1,
-              },
-              operationId: {
-                type: 'string',
-                minLength: 1,
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId', 'operationId'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentStopped',
-            type: 'object',
-            properties: {
-              requested: {
-                description:
-                  'The original operation accepted a Stop intent for the existing Run, not\nproof of a new state write or physical cleanup. Missing/already-terminal\npreparation may return false; a terminal race after acceptance stays true.',
-                type: 'boolean',
-              },
-            },
-            additionalProperties: false,
-            required: ['requested'],
-          },
-          resources: {},
-        },
         submitMessage: {
           mode: 'mutation',
           input: {
@@ -70452,20 +70664,6 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['kind', 'pending'],
               },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'computer_apps',
-                  },
-                  apps: {
-                    $ref: '#/$defs/AgentComputerApps',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'apps'],
-              },
             ],
             $defs: {
               AgentDelivery: {
@@ -71352,227 +71550,8 @@ export const contracts: {
                   'permissions',
                   'form',
                   'client_capability',
-                  'computer_app',
                   'system_permission',
                 ],
-              },
-              AgentComputerApps: {
-                type: 'object',
-                properties: {
-                  entries: {
-                    type: 'array',
-                    items: {
-                      $ref: '#/$defs/AgentComputerAppActivityState',
-                    },
-                  },
-                },
-                additionalProperties: false,
-                required: ['entries'],
-              },
-              AgentComputerAppActivityState: {
-                type: 'object',
-                properties: {
-                  activity: {
-                    $ref: '#/$defs/ComputerAppActivity',
-                  },
-                  stopped: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: ['activity', 'stopped'],
-              },
-              ComputerAppActivity: {
-                type: 'object',
-                properties: {
-                  execution: {
-                    $ref: '#/$defs/ExecutionIdentity',
-                  },
-                  operationId: {
-                    type: 'string',
-                  },
-                  target: {
-                    $ref: '#/$defs/GrantTarget',
-                  },
-                  display: {
-                    $ref: '#/$defs/ComputerAppDisplay',
-                  },
-                },
-                additionalProperties: false,
-                required: ['execution', 'operationId', 'target', 'display'],
-              },
-              GrantTarget: {
-                type: 'object',
-                properties: {
-                  providerId: {
-                    type: 'string',
-                  },
-                  contractId: {
-                    type: 'string',
-                  },
-                  serverId: {
-                    type: 'string',
-                  },
-                  toolName: {
-                    type: 'string',
-                  },
-                  capability: {
-                    $ref: '#/$defs/GrantCapability',
-                  },
-                  scope: {
-                    $ref: '#/$defs/GrantScope',
-                  },
-                },
-                required: [
-                  'providerId',
-                  'contractId',
-                  'serverId',
-                  'toolName',
-                  'capability',
-                  'scope',
-                ],
-              },
-              GrantCapability: {
-                oneOf: [
-                  {
-                    type: 'string',
-                    enum: ['browser', 'computer_use', 'computer_audio', 'desktop_mcp', 'mcp'],
-                  },
-                  {
-                    description:
-                      'File download consent for a browser origin, independent of page access.',
-                    type: 'string',
-                    const: 'browser_download',
-                  },
-                  {
-                    description:
-                      "Read the browser profile's browsing history, independent of page access.",
-                    type: 'string',
-                    const: 'browser_history',
-                  },
-                  {
-                    description:
-                      'File upload consent for a browser origin, independent of reads and downloads.',
-                    type: 'string',
-                    const: 'browser_upload',
-                  },
-                ],
-              },
-              GrantScope: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'browser_origin',
-                      },
-                      origin: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'origin'],
-                  },
-                  {
-                    description:
-                      'One selected browser profile generation; never an origin or app-wide grant.',
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'browser_profile',
-                      },
-                      browserId: {
-                        type: 'string',
-                      },
-                      generation: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'browserId', 'generation'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'capability',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'mcp_tool',
-                      },
-                      serverId: {
-                        type: 'string',
-                      },
-                      toolName: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'serverId', 'toolName'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'computer_app',
-                      },
-                      platform: {
-                        $ref: '#/$defs/ComputerAppPlatform',
-                      },
-                      applicationId: {
-                        type: 'string',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'platform', 'applicationId'],
-                  },
-                ],
-              },
-              ComputerAppPlatform: {
-                type: 'string',
-                enum: ['macos', 'windows'],
-              },
-              ComputerAppDisplay: {
-                type: 'object',
-                properties: {
-                  name: {
-                    type: 'string',
-                  },
-                  appPath: {
-                    type: 'string',
-                  },
-                  risk: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ComputerAppRisk',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  warning: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-                required: ['name', 'appPath'],
-              },
-              ComputerAppRisk: {
-                type: 'string',
-                enum: ['low', 'high'],
               },
             },
           },
@@ -72730,6 +72709,16 @@ export const contracts: {
               RoleSummary: {
                 type: 'object',
                 properties: {
+                  hostCapabilityCeiling: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HostCapabilities',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   slug: {
                     $ref: '#/$defs/RoleSlug',
                   },
@@ -72805,6 +72794,20 @@ export const contracts: {
                   'workspace',
                   'availability',
                 ],
+              },
+              HostCapabilities: {
+                type: 'object',
+                properties: {
+                  desktop: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  browser: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               RoleSlug: {
                 description:
@@ -73418,8 +73421,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -74080,6 +74081,15 @@ export const contracts: {
                   pendingFire: {
                     type: ['string', 'null'],
                   },
+                  scriptState: true,
+                  lastDedupeKey: {
+                    type: ['string', 'null'],
+                  },
+                  consecutiveErrors: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                 },
                 additionalProperties: false,
                 required: ['revision', 'task', 'timezone', 'misfire', 'approved'],
@@ -74517,8 +74527,6 @@ export const contracts: {
                 required: ['access', 'requestPermissions'],
               },
               AgentWorkspaceAccess: {
-                description:
-                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
               },
@@ -86163,9 +86171,12 @@ export const contracts: {
                   recommendSkills: {
                     type: 'boolean',
                   },
+                  computerRisk: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -93010,9 +93021,12 @@ export const contracts: {
                   recommendSkills: {
                     type: 'boolean',
                   },
+                  computerRisk: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -95896,9 +95910,12 @@ export const contracts: {
                   recommendSkills: {
                     type: 'boolean',
                   },
+                  computerRisk: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['recommendTools', 'recommendSkills'],
+                required: ['recommendTools', 'recommendSkills', 'computerRisk'],
               },
               PromptTemplate: {
                 type: 'object',
@@ -107271,77 +107288,1338 @@ export const contracts: {
     interface: {
       kind: 'service',
       methods: {
-        evaluate: {
+        browser: {
           mode: 'mutation',
           input: {
             type: 'object',
             additionalProperties: false,
             properties: {
-              code: {
-                type: 'string',
-              },
-              timeout_ms: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                description:
-                  'Execution budget. Trusted consent and macOS/Windows native waits pause it.\nOrdinary asynchronous waits remain charged. Interrupted REPLs require reset.',
-                default: 30000,
-              },
-              title: {
+              tab: {
                 type: ['string', 'null'],
-                description: 'Short, user-facing description of this call, in the user’s language.',
+                description:
+                  'Attached tab handle (from reply.target or tabs.attach). Omit to reuse the active tab.',
+              },
+              observation: {
+                type: ['string', 'null'],
+                description:
+                  'Latest observation ID from a prior reply; aborts with stale_observation if the document changed.',
+              },
+              steps: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/BrowserStep',
+                },
+                description:
+                  'Steps run in order and stop on navigation or changes to the document, dialog, tab visibility, or geometry. Same-page clicks may go undetected. Omit to observe the active tab.',
+                default: [],
+              },
+              observe: {
+                $ref: '#/$defs/BrowserInclude',
+                description:
+                  'Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).',
+                default: 'auto',
               },
             },
-            required: ['code'],
-            title: 'ComputerEvaluate',
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-          },
-          output: {
-            oneOf: [
-              {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'completed',
-                  },
-                  artifact: {
-                    type: 'string',
-                  },
-                  state: {
-                    $ref: '#/$defs/ComputerReplState',
-                  },
-                },
-                required: ['kind', 'artifact', 'state'],
-                description:
-                  "Immutable output in this original invocation's Session/Turn. The explicit\nAgent output projection consumes it; the identifier is not a read grant.",
-              },
-              {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'failed',
-                  },
-                  message: {
-                    type: 'string',
-                  },
-                  state: {
-                    $ref: '#/$defs/ComputerReplState',
-                  },
-                },
-                required: ['kind', 'message', 'state'],
-              },
-            ],
-            title: 'ComputerResult',
+            title: 'BrowserRequest',
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             $defs: {
-              ComputerReplState: {
+              BrowserStep: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'tabs',
+                      },
+                      action: {
+                        $ref: '#/$defs/ComputerTabs',
+                        default: 'list',
+                      },
+                      tab: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    required: ['op'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'open',
+                      },
+                      url: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['op', 'url'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'navigate',
+                      },
+                      url: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['op', 'url'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'observe',
+                      },
+                      include: {
+                        $ref: '#/$defs/BrowserInclude',
+                        default: 'auto',
+                      },
+                    },
+                    required: ['op'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'move',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                    },
+                    required: ['op', 'target'],
+                    description:
+                      'Move the pointer to an element or coordinate (hover menus, tooltips, or drawing while mouse is held).',
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'click',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                      button: {
+                        $ref: '#/$defs/ComputerButton',
+                        default: 'left',
+                      },
+                      count: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 1,
+                        maximum: 3,
+                      },
+                    },
+                    required: ['op', 'target'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'type',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      target: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                      clear: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      submit: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                    },
+                    required: ['op', 'text'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'press',
+                      },
+                      keys: {
+                        type: 'string',
+                      },
+                      durationMs: {
+                        type: ['integer', 'null'],
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    required: ['op', 'keys'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'hold',
+                      },
+                      target: {
+                        type: 'string',
+                      },
+                      at: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description:
+                          'Optional element or [x, y] coordinate to move to before pressing a mouse button.',
+                      },
+                    },
+                    required: ['op', 'target'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'release',
+                      },
+                      target: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['op', 'target'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'scroll',
+                      },
+                      dx: {
+                        type: 'number',
+                        format: 'double',
+                        default: 0,
+                      },
+                      dy: {
+                        type: 'number',
+                        format: 'double',
+                      },
+                      target: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    required: ['op', 'dy'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'drag',
+                      },
+                      from: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag start (used with to, or prepended before path).',
+                      },
+                      to: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag end (used with from, or appended after path).',
+                      },
+                      path: {
+                        type: ['array', 'null'],
+                        items: {
+                          $ref: '#/$defs/ComputerTarget',
+                        },
+                        description:
+                          'Ordered waypoints for a single continuous stroke without releasing the mouse button.',
+                      },
+                    },
+                    required: ['op'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'inspect',
+                      },
+                      rect: {
+                        type: 'array',
+                        items: {
+                          type: 'number',
+                          format: 'double',
+                        },
+                        minItems: 4,
+                        maxItems: 4,
+                        description:
+                          'Logical pixel crop rectangle [x, y, width, height] within the current frame.',
+                      },
+                    },
+                    required: ['op', 'rect'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'wait',
+                      },
+                      ms: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    required: ['op', 'ms'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'eval_js',
+                      },
+                      script: {
+                        type: 'string',
+                        description:
+                          'JavaScript expression or async function body evaluated in the page; return value is placed in results[i].',
+                      },
+                    },
+                    required: ['op', 'script'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'upload',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                      paths: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    required: ['op', 'target', 'paths'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'download',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                      timeoutMs: {
+                        type: ['integer', 'null'],
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    required: ['op', 'target'],
+                  },
+                ],
+              },
+              ComputerTabs: {
                 type: 'string',
-                enum: ['fresh', 'ready', 'reset_required'],
+                enum: ['list', 'attach', 'release'],
+              },
+              BrowserInclude: {
+                type: 'string',
+                enum: ['auto', 'screenshot', 'dom', 'both', 'none'],
+              },
+              ComputerTarget: {
+                anyOf: [
+                  {
+                    type: 'string',
+                  },
+                  {
+                    type: 'array',
+                    items: {
+                      type: 'number',
+                      format: 'double',
+                    },
+                    minItems: 2,
+                    maxItems: 2,
+                  },
+                ],
+                description:
+                  'Element handle "@<id>" from the latest observation, or [x, y] logical screenshot coordinates (top-left origin).',
+              },
+              ComputerButton: {
+                type: 'string',
+                enum: ['left', 'middle', 'right'],
+              },
+            },
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              target: {
+                type: ['string', 'null'],
+              },
+              observation: {
+                type: ['string', 'null'],
+              },
+              executed: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              stop: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ComputerStop',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              unknownStep: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+              elements: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ComputerElement',
+                },
+              },
+              frame: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ComputerFrame',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              results: {
+                type: 'array',
+                items: true,
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['executed', 'elements', 'results'],
+            title: 'ComputerReply',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              ComputerStop: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  reason: {
+                    type: 'string',
+                  },
+                  nextStep: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                required: ['reason', 'nextStep'],
+              },
+              ComputerElement: {
+                anyOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      id: {
+                        type: ['string', 'null'],
+                      },
+                      role: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      point: {
+                        type: 'array',
+                        items: {
+                          type: 'number',
+                          format: 'double',
+                        },
+                        minItems: 2,
+                        maxItems: 2,
+                      },
+                      value: {
+                        type: ['string', 'null'],
+                      },
+                      checked: {
+                        type: ['boolean', 'null'],
+                      },
+                      focused: {
+                        type: ['boolean', 'null'],
+                      },
+                      bounds: {
+                        type: ['array', 'null'],
+                        items: {
+                          type: 'integer',
+                          format: 'int32',
+                        },
+                        minItems: 4,
+                        maxItems: 4,
+                      },
+                    },
+                    required: ['role', 'name', 'point'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      role: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      type: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['role', 'name', 'type'],
+                  },
+                ],
+              },
+              ComputerFrame: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  width: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  height: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  image: {
+                    $ref: '#/$defs/ImageOutput',
+                  },
+                },
+                required: ['width', 'height', 'image'],
+              },
+              ImageOutput: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  detail: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ImageDetail',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  ref: {
+                    $ref: '#/$defs/StorageRef',
+                  },
+                },
+                required: ['mimeType', 'ref'],
+                description:
+                  'Host-issued image evidence keeps bytes out of the canonical execution log.',
+              },
+              ImageDetail: {
+                type: 'string',
+                enum: ['auto', 'low', 'high', 'original'],
+              },
+              StorageRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_context',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      refId: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'refId'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_file',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'workspace_file',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'external_file',
+                      },
+                      absolutePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'absolutePath'],
+                  },
+                ],
+                description:
+                  'Canonical references; client admission must reject host-owned Session context.',
+              },
+            },
+          },
+          resources: {},
+        },
+        desktop: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              target: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/DesktopTarget',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                description:
+                  'Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.',
+              },
+              observation: {
+                type: ['string', 'null'],
+                description:
+                  'Latest observation ID from a prior reply; aborts with stale_observation if the target changed.',
+              },
+              steps: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/DesktopStep',
+                },
+                description:
+                  'Sequential steps; stops automatically on context change or user input. Omit to observe the target.',
+                default: [],
+              },
+              observe: {
+                $ref: '#/$defs/DesktopObserve',
+                description:
+                  'Post-batch capture mode ("auto" returns screenshot + AX elements; "none" skips capture and frame emission).',
+                default: 'auto',
+              },
+            },
+            title: 'DesktopRequest',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              DesktopTarget: {
+                anyOf: [
+                  {
+                    type: 'string',
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      app: {
+                        type: ['string', 'null'],
+                      },
+                      windowId: {
+                        type: ['integer', 'null'],
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                  },
+                ],
+              },
+              DesktopStep: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'apps',
+                      },
+                    },
+                    required: ['op'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'windows',
+                      },
+                    },
+                    required: ['op'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'open',
+                      },
+                      app: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['op', 'app'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'observe',
+                      },
+                      include: {
+                        $ref: '#/$defs/DesktopObserve',
+                        default: 'auto',
+                      },
+                    },
+                    required: ['op'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'move',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                    },
+                    required: ['op', 'target'],
+                    description:
+                      'Move the pointer to an element or coordinate (hover menus, tooltips, aiming, or drawing while mouse is held).',
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'click',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                      button: {
+                        $ref: '#/$defs/ComputerButton',
+                        default: 'left',
+                      },
+                      count: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 1,
+                        maximum: 3,
+                      },
+                    },
+                    required: ['op', 'target'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'type',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      target: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                      clear: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      submit: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                    },
+                    required: ['op', 'text'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'press',
+                      },
+                      keys: {
+                        type: 'string',
+                        description:
+                          'Key or chord, e.g. "Enter", "Escape", "cmd+l", "ctrl+shift+p".',
+                      },
+                      durationMs: {
+                        type: ['integer', 'null'],
+                        format: 'uint64',
+                        minimum: 0,
+                        description: 'Optional hold duration in milliseconds before release.',
+                      },
+                    },
+                    required: ['op', 'keys'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'hold',
+                      },
+                      target: {
+                        type: 'string',
+                        description:
+                          'Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.',
+                      },
+                      at: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description:
+                          'Optional element or [x, y] coordinate to move to before pressing a mouse button.',
+                      },
+                    },
+                    required: ['op', 'target'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'release',
+                      },
+                      target: {
+                        type: 'string',
+                        description: 'Previously held key or mouse button to release.',
+                      },
+                    },
+                    required: ['op', 'target'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'scroll',
+                      },
+                      dx: {
+                        type: 'integer',
+                        format: 'int32',
+                        description: 'Horizontal scroll delta in logical pixels.',
+                        default: 0,
+                      },
+                      dy: {
+                        type: 'integer',
+                        format: 'int32',
+                        description:
+                          'Vertical scroll delta in logical pixels (positive scrolls down).',
+                      },
+                      target: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    required: ['op', 'dy'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'drag',
+                      },
+                      from: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag start (used with to, or prepended before path).',
+                      },
+                      to: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag end (used with from, or appended after path).',
+                      },
+                      path: {
+                        type: ['array', 'null'],
+                        items: {
+                          $ref: '#/$defs/ComputerTarget',
+                        },
+                        description:
+                          'Ordered waypoints for a single continuous stroke without releasing the mouse button.',
+                      },
+                    },
+                    required: ['op'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'inspect',
+                      },
+                      rect: {
+                        type: 'array',
+                        items: {
+                          type: 'integer',
+                          format: 'uint32',
+                          minimum: 0,
+                        },
+                        minItems: 4,
+                        maxItems: 4,
+                        description:
+                          'Logical pixel crop rectangle [x, y, width, height] within the current frame.',
+                      },
+                    },
+                    required: ['op', 'rect'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'wait',
+                      },
+                      ms: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    required: ['op', 'ms'],
+                  },
+                ],
+              },
+              DesktopObserve: {
+                type: 'string',
+                enum: ['auto', 'screenshot', 'ax', 'both', 'none'],
+              },
+              ComputerTarget: {
+                anyOf: [
+                  {
+                    type: 'string',
+                  },
+                  {
+                    type: 'array',
+                    items: {
+                      type: 'number',
+                      format: 'double',
+                    },
+                    minItems: 2,
+                    maxItems: 2,
+                  },
+                ],
+                description:
+                  'Element handle "@<id>" from the latest observation, or [x, y] logical screenshot coordinates (top-left origin).',
+              },
+              ComputerButton: {
+                type: 'string',
+                enum: ['left', 'middle', 'right'],
+              },
+            },
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              target: {
+                type: ['string', 'null'],
+              },
+              observation: {
+                type: ['string', 'null'],
+              },
+              executed: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              stop: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ComputerStop',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              unknownStep: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 0,
+              },
+              elements: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ComputerElement',
+                },
+              },
+              frame: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ComputerFrame',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              results: {
+                type: 'array',
+                items: true,
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['executed', 'elements', 'results'],
+            title: 'ComputerReply',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              ComputerStop: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  reason: {
+                    type: 'string',
+                  },
+                  nextStep: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                required: ['reason', 'nextStep'],
+              },
+              ComputerElement: {
+                anyOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      id: {
+                        type: ['string', 'null'],
+                      },
+                      role: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      point: {
+                        type: 'array',
+                        items: {
+                          type: 'number',
+                          format: 'double',
+                        },
+                        minItems: 2,
+                        maxItems: 2,
+                      },
+                      value: {
+                        type: ['string', 'null'],
+                      },
+                      checked: {
+                        type: ['boolean', 'null'],
+                      },
+                      focused: {
+                        type: ['boolean', 'null'],
+                      },
+                      bounds: {
+                        type: ['array', 'null'],
+                        items: {
+                          type: 'integer',
+                          format: 'int32',
+                        },
+                        minItems: 4,
+                        maxItems: 4,
+                      },
+                    },
+                    required: ['role', 'name', 'point'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      role: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                      type: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['role', 'name', 'type'],
+                  },
+                ],
+              },
+              ComputerFrame: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  width: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  height: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  image: {
+                    $ref: '#/$defs/ImageOutput',
+                  },
+                },
+                required: ['width', 'height', 'image'],
+              },
+              ImageOutput: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  detail: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ImageDetail',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  ref: {
+                    $ref: '#/$defs/StorageRef',
+                  },
+                },
+                required: ['mimeType', 'ref'],
+                description:
+                  'Host-issued image evidence keeps bytes out of the canonical execution log.',
+              },
+              ImageDetail: {
+                type: 'string',
+                enum: ['auto', 'low', 'high', 'original'],
+              },
+              StorageRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_context',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      refId: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'refId'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session_file',
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'sessionId', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'workspace_file',
+                      },
+                      relativePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'relativePath'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'external_file',
+                      },
+                      absolutePath: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'absolutePath'],
+                  },
+                ],
+                description:
+                  'Canonical references; client admission must reject host-owned Session context.',
               },
             },
           },
@@ -107579,78 +108857,6 @@ export const contracts: {
           },
           resources: {},
         },
-        reset: {
-          mode: 'mutation',
-          input: {
-            type: 'object',
-            properties: {},
-            additionalProperties: false,
-          },
-          output: {
-            oneOf: [
-              {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'completed',
-                  },
-                  artifact: {
-                    type: 'string',
-                  },
-                  state: {
-                    $ref: '#/$defs/ComputerReplState',
-                  },
-                },
-                required: ['kind', 'artifact', 'state'],
-                description:
-                  "Immutable output in this original invocation's Session/Turn. The explicit\nAgent output projection consumes it; the identifier is not a read grant.",
-              },
-              {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'failed',
-                  },
-                  message: {
-                    type: 'string',
-                  },
-                  state: {
-                    $ref: '#/$defs/ComputerReplState',
-                  },
-                },
-                required: ['kind', 'message', 'state'],
-              },
-            ],
-            title: 'ComputerResult',
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            $defs: {
-              ComputerReplState: {
-                type: 'string',
-                enum: ['fresh', 'ready', 'reset_required'],
-              },
-            },
-          },
-          resources: {},
-        },
-        state: {
-          mode: 'query',
-          input: {
-            type: 'object',
-            properties: {},
-            additionalProperties: false,
-          },
-          output: {
-            type: 'string',
-            enum: ['fresh', 'ready', 'reset_required'],
-            title: 'ComputerReplState',
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-          },
-          resources: {},
-        },
         watchFrames: {
           mode: 'subscription',
           input: {
@@ -107746,6 +108952,14 @@ export const contracts: {
               },
               activeTargetId: {
                 type: ['string', 'null'],
+              },
+              phase: {
+                type: ['string', 'null'],
+                enum: ['idle', 'live', 'finished', 'stopped', null],
+              },
+              mode: {
+                type: ['string', 'null'],
+                enum: ['background', 'browser', 'drive', null],
               },
             },
             required: ['sessionId', 'revision', 'targets'],

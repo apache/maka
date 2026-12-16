@@ -35,8 +35,8 @@ mod sql;
 mod submission;
 pub(crate) use sql::{
     DeliveryTarget, Event, consume, consume_external_steering, consume_steering, deliver_held,
-    migrate_memory_admissions, read as read_queue, rebuild_queue_projections, release_steering,
-    stop_completions, stop_queue,
+    migrate_memory_admissions, read as read_queue, rebuild as rebuild_session,
+    rebuild_queue_projections, release_steering, stop_completions, stop_queue,
 };
 pub use submission::{SubmissionKey, WithdrawMessage};
 
@@ -212,6 +212,40 @@ impl InterruptHandoff {
 pub struct QueueStore {
     data: DataWriter,
 }
+pub fn retract_pending_in_transaction(
+    c: &rusqlite::Connection,
+    session: &str,
+    message: &str,
+    request: RequestId,
+    at: UnixMillis,
+) -> Result<bool, StoreError> {
+    if !matches!(
+        sql::resolve(c, session, message)?,
+        MessageResolution::Pending
+    ) {
+        return Ok(false);
+    }
+    let current = sql::read(c, session, None)?;
+    if !current
+        .entries
+        .iter()
+        .any(|entry| entry.request.id == request)
+    {
+        return Ok(false);
+    }
+    let command = QueueCommand {
+        id: sql::derived_id(
+            b"schedule-delete-retract",
+            &[session.as_bytes(), request.0.as_bytes()],
+        ),
+        at,
+        expected_revision: current.revision,
+        edit: QueueEdit::Retract { request },
+    };
+    let (_, changed) = sql::write(c, session, command, Vec::new(), None)?;
+    Ok(changed)
+}
+
 impl QueueStore {
     pub fn new(data: DataWriter) -> Self {
         Self { data }

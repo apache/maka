@@ -365,7 +365,7 @@ struct LandmarkLabelCache {
 }
 
 pub(super) struct Bot {
-    storage: Arc<maka_host_runtime::storage::Storage>,
+    pub(super) storage: Arc<maka_host_runtime::storage::Storage>,
     owner: OnceLock<Weak<Owner>>,
     current: RwLock<Registration>,
     /// Disposable in-memory derived `turn_id -> <=96B label` cache for the active Bot.
@@ -1344,6 +1344,7 @@ impl Owner {
             },
         ];
         let create = Create {
+            host_capabilities: Default::default(),
             incognito: false,
             kind: SessionKind::Agent,
             role: None,
@@ -2788,6 +2789,7 @@ mod prompt_tests {
                             sandbox: maka_sandbox::Sandbox::Disabled,
                             approval: maka_sandbox::Approval::Never,
                         },
+                        host_capabilities: Default::default(),
                         network_approval_ceiling: None,
                         filesystem_approval_ceiling: None,
                         backend: BackendSpec::Model {

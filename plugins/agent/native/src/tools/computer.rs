@@ -18,31 +18,204 @@
  */
 
 use super::*;
-use maka_agent_facts::language::Language;
-use maka_agent_facts::tool_output::ToolContent;
-use maka_code_runtime::CellOutput;
-use maka_plugin_core::operation::OperationResult;
-use maka_workspace_api::computer::ResultValue;
+use maka_agent_facts::tool_output::{
+    DurableToolProjection, ImageOutput, OperationProjection, ProjectionPart, ToolContent,
+};
 
-pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::Text {
-    use maka_agent_facts::display::Text;
-    if method == "reset" {
-        return Text::for_locales(|locale| {
-            maka_agent_facts::i18n::tool_title::reset_computer(locale).to_owned()
-        });
+fn summarize_target(method: &str, input: &Value) -> Option<String> {
+    if method == "browser" {
+        return input["tab"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
     }
-    if let Some(title) = input["title"].as_str().and_then(Text::single_line) {
-        return title;
+    match &input["target"] {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Object(map) => {
+            if let Some(app) = map
+                .get("app")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(app.to_owned())
+            } else {
+                map.get("windowId")
+                    .and_then(Value::as_u64)
+                    .map(|id| format!("w{id}"))
+            }
+        }
+        _ => None,
     }
-    Text::for_locales(|locale| maka_agent_facts::i18n::tool_title::use_computer(locale).to_owned())
 }
 
-pub(super) async fn project(
-    access: &Arc<RunAccess>,
-    reply: OperationReply,
-    language: Language,
-) -> Result<ToolSuccess, ToolError> {
-    let projected = mutation_result(reply.clone(), |_| false, language)?;
+fn summarize_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if !host.is_empty() && host.len() <= 48 {
+        host.to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn format_step_target(target: &Value) -> Option<String> {
+    match target {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(pts) if pts.len() == 2 => Some(format!(
+            "[{}, {}]",
+            pts[0].as_f64().map(|n| n.round() as i64).unwrap_or(0),
+            pts[1].as_f64().map(|n| n.round() as i64).unwrap_or(0)
+        )),
+        _ => None,
+    }
+}
+
+pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::Text {
+    use maka_agent_facts::i18n::tool_title as t;
+    let is_browser = method == "browser";
+    let steps = input["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let target = summarize_target(method, input);
+
+    // Treat [open, observe] as a single "open" intent in the collapsed card title.
+    let single_step = match steps {
+        [only] => Some(only),
+        [first, second] if first["op"] == "open" && second["op"] == "observe" => Some(first),
+        _ => None,
+    };
+
+    if let Some(step) = single_step {
+        let op = step["op"].as_str().unwrap_or("");
+        let (verb, detail): (
+            fn(maka_agent_facts::language::BuiltinLocale) -> &'static str,
+            Option<String>,
+        ) = match (is_browser, op) {
+            (false, "windows") => (t::list_windows, None),
+            (false, "apps") => (t::list_apps, None),
+            (false, "open") => (
+                t::open_app,
+                step["app"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
+            (false, "observe") => (t::observe_desktop, target),
+            (true, "observe") => (t::observe_page, target),
+            (_, "inspect") => (t::inspect_region, target),
+            (_, "move") => (
+                t::move_pointer,
+                target.or_else(|| format_step_target(&step["target"])),
+            ),
+            (_, "click") => (
+                t::click,
+                target.or_else(|| format_step_target(&step["target"])),
+            ),
+            (_, "type") => (
+                t::type_text,
+                target.or_else(|| format_step_target(&step["target"])),
+            ),
+            (_, "press") => (t::press_key, format_step_target(&step["keys"]).or(target)),
+            (_, "hold") => (t::hold, format_step_target(&step["target"]).or(target)),
+            (_, "release") => (t::release, format_step_target(&step["target"]).or(target)),
+            (_, "scroll") => (t::scroll, target),
+            (_, "drag") => (t::drag, target),
+            (true, "tabs") => match step["action"].as_str() {
+                Some("attach") => (
+                    t::attach_tab,
+                    step["tab"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ),
+                Some("release") => (
+                    t::release_tab,
+                    step["tab"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or(target),
+                ),
+                _ => (t::list_tabs, None),
+            },
+            (true, "open") => (
+                t::open_page,
+                step["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(summarize_url),
+            ),
+            (true, "navigate") => (
+                t::navigate_page,
+                step["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(summarize_url),
+            ),
+            (true, "eval_js") => (t::run_page_script, target),
+            (true, "upload") => (t::upload_file, target),
+            (true, "download") => (t::download_file, target),
+            (true, _) => (t::browser, target),
+            (false, _) => (t::desktop, target),
+        };
+        return maka_agent_facts::display::Text::for_locales(|locale| {
+            let action = verb(locale);
+            match &detail {
+                Some(d) => t::with_target(locale, action, d),
+                None => action.to_owned(),
+            }
+        });
+    }
+
+    if steps.is_empty() {
+        return maka_agent_facts::display::Text::for_locales(|locale| {
+            let action = if is_browser {
+                t::observe_page(locale)
+            } else {
+                t::observe_desktop(locale)
+            };
+            match &target {
+                Some(d) => t::with_target(locale, action, d),
+                None => action.to_owned(),
+            }
+        });
+    }
+
+    let count = steps.len().to_string();
+    maka_agent_facts::display::Text::for_locales(|locale| {
+        let action = if is_browser {
+            t::browser(locale)
+        } else {
+            t::desktop(locale)
+        };
+        let step_label = t::computer_steps(locale, &count);
+        let detail = match &target {
+            Some(d) => format!("{d} · {step_label}"),
+            None => step_label,
+        };
+        t::with_target(locale, action, &detail)
+    })
+}
+
+pub(crate) fn is_call(reply: &OperationReply) -> bool {
+    let reference = &reply.reference;
+    reference.contract.name == "maka.workspace.Computer"
+        && reference.contract.version == 1
+        && reference.export == maka_workspace_api::computer::EXPORT
+        && matches!(reference.method.as_str(), "desktop" | "browser")
+}
+
+fn frame(value: &Value) -> Result<Option<ImageOutput>, serde_json::Error> {
+    value
+        .get("frame")
+        .filter(|v| !v.is_null())
+        .map(|frame| serde_json::from_value(frame["image"].clone()))
+        .transpose()
+}
+
+pub(super) fn project(reply: OperationReply, language: Language) -> Result<ToolSuccess, ToolError> {
     let Receipt::Recorded {
         outcome:
             OperationOutcome::Returned {
@@ -51,66 +224,50 @@ pub(super) async fn project(
         ..
     } = &reply.receipt
     else {
-        return Ok(projected);
+        return mutation_result(reply, |_| false, language);
     };
-    let result = serde_json::from_value(value.clone());
-    let failed = matches!(result, Ok(ResultValue::Failed { .. }));
-    let raw = ToolOutput::Operation(Box::new(reply));
-    match parts(access, result, language).await {
-        Ok(parts) => Ok(ToolSuccess::content(raw, parts).reporting_error(failed)),
-        // A display failure cannot erase a completed native effect or its original receipt.
+    let failed = !value["error"].is_null();
+    match frame(value) {
+        Ok(None) => mutation_result(reply, |_| failed, language),
+        Ok(Some(image)) => {
+            let parts = vec![
+                ToolContent::Text(value.to_string()),
+                ToolContent::Image(image),
+            ];
+            Ok(
+                ToolSuccess::content(ToolOutput::Operation(Box::new(reply)), parts)
+                    .reporting_error(failed),
+            )
+        }
         Err(_) => Ok(ToolSuccess::projected(
-            raw,
-            maka_agent_facts::tool_output::DurableToolProjection::Failure,
-        )),
+            ToolOutput::Operation(Box::new(reply)),
+            DurableToolProjection::Failure,
+        )
+        .reporting_error(true)),
     }
 }
-async fn parts(
-    access: &Arc<RunAccess>,
-    result: Result<ResultValue, serde_json::Error>,
-    language: Language,
-) -> Result<Vec<ToolContent>, ToolError> {
-    let result = result.map_err(|_| ToolError::Failed("Computer result invalid".into()))?;
-    let state_label = maka_agent_facts::i18n::driver::computer_repl_state_label(language);
-    let parts = match result {
-        ResultValue::Failed { message, state } => vec![ToolContent::Text(format!(
-            "{message}\n{state_label}: {}",
-            serde_json::to_string(&state).expect("state")
-        ))],
-        ResultValue::Completed { artifact, state } => {
-            let bytes = access.computer_output(artifact).await?.ok_or_else(|| {
-                ToolError::Failed(
-                    "Computer output does not belong to the original execution".into(),
-                )
-            })?;
-            let outputs: Vec<CellOutput> = serde_json::from_slice(&bytes)
-                .map_err(|_| ToolError::Failed("Computer output invalid".into()))?;
-            if outputs.iter().any(|output| {
-                matches!(
-                    output,
-                    CellOutput::Image { .. } | CellOutput::Audio { .. } | CellOutput::Video { .. }
-                )
-            }) {
-                return Err(ToolError::Failed(
-                    "Computer output contains an unowned media reference".into(),
-                ));
-            }
-            let mut parts: Vec<_> = outputs
-                .into_iter()
-                .map(|output| match output {
-                    CellOutput::Text { text } => ToolContent::Text(text),
-                    CellOutput::Media { content, detail } => ToolContent::Media { content, detail },
-                    CellOutput::Image { .. }
-                    | CellOutput::Audio { .. }
-                    | CellOutput::Video { .. } => unreachable!("stored media refs rejected above"),
-                })
-                .collect();
-            parts.push(ToolContent::Text(format!(
-                "{state_label}: {}",
-                serde_json::to_string(&state).expect("state")
-            )));
-            parts
+
+pub(super) fn recovered(value: &Value) -> (bool, OperationProjection) {
+    let projection = match frame(value) {
+        Ok(None) => OperationProjection::Result,
+        Ok(Some(image)) => OperationProjection::Inline {
+            projection: DurableToolProjection::Content {
+                parts: vec![
+                    ProjectionPart::Text {
+                        text: value.to_string(),
+                    },
+                    ProjectionPart::Artifact { image },
+                ],
+            },
+        },
+        Err(_) => {
+            return (
+                true,
+                OperationProjection::Inline {
+                    projection: DurableToolProjection::Failure,
+                },
+            );
         }
     };
-    Ok(parts)
+    (!value["error"].is_null(), projection)
 }

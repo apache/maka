@@ -111,7 +111,24 @@ pub enum CallerRole {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WebServerInfo {
+    pub version: String,
+    pub mode: ServerMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerMode {
+    Builtin,
+    Development,
+    Standalone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WhoAmI {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<WebServerInfo>,
     pub role: CallerRole,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<ServerPeerId>,

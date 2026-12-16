@@ -86,9 +86,18 @@ export interface WorkspaceActions {
   attachOpener(sessionId: string, node: WorkspaceFocusTarget): void;
 }
 
+export interface SelectionConversation {
+  readonly sessionId: string;
+  dismiss(): void;
+}
+
 export interface WorkspaceViewHandle extends WorkspaceActions {
   shown(): boolean;
   fullscreen?(): boolean;
+  stageSessionId?(): string | null;
+  selectionConversation?(): SelectionConversation | null;
+  confirmLeaveSession?(sessionId: string, current?: () => boolean): Promise<boolean>;
+  editingSelection?(): boolean;
   setFullscreen?(value: boolean): void;
   hide(): void;
   close(): void;
@@ -97,7 +106,10 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
   activeContext?(sessionId?: string): StageActiveContext | null;
 }
 
+export type SelectionAskMode = 'send' | 'draft' | 'roomDraft' | 'needsModel' | 'unavailable';
+
 export interface WorkspaceViewInput {
+  selectionAskMode?(sessionId: string): SelectionAskMode;
   /** Mounted conversation identities; each resource request carries its own source. */
   sessions(): readonly string[];
   blocked(): boolean;

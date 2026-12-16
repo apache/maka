@@ -1346,7 +1346,6 @@ fn format_interaction_kind(kind: &InteractionKind) -> &'static str {
         InteractionKind::Permissions => "permissions",
         InteractionKind::Form => "form",
         InteractionKind::ClientCapability => "client_capability",
-        InteractionKind::ComputerApp => "computer_app",
         InteractionKind::SystemPermission => "system_permission",
     }
 }

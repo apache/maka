@@ -907,6 +907,17 @@ impl Client {
     pub async fn status_stream(stream: LocalStream, epoch: Option<Uuid>) -> Result<Status> {
         Self::status_channel(Box::new(stream), epoch).await
     }
+    pub async fn update_channel(
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        epoch: Uuid,
+        request: super::update::Request,
+    ) -> Result<super::update::Status> {
+        match control_stream(stream, Some(epoch), Request::HostUpdate { request }).await? {
+            Response::HostUpdate(result) => result,
+            _ => Err("Host update response mismatch".into()),
+        }
+    }
+
     /// Probe status on a native wire channel that needs no Bearer client identity.
     pub async fn status_channel(stream: Channel, epoch: Option<Uuid>) -> Result<Status> {
         match control_stream(stream, epoch, Request::Status).await? {

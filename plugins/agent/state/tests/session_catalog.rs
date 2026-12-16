@@ -203,6 +203,7 @@ async fn catalog_revision_ignores_non_catalog_facts_and_tracks_catalog_transitio
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Model {
@@ -733,6 +734,7 @@ async fn establish_pending_interactions(
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Model {
@@ -1101,6 +1103,7 @@ fn run_spec(session: &str, owner: &RunOwner, input: ContentRef, empty: &ContentR
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Model {

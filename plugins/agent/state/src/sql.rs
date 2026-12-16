@@ -148,7 +148,7 @@ fn column_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
-fn now() -> Result<UnixMillis, StoreError> {
+pub(crate) fn now() -> Result<UnixMillis, StoreError> {
     let value = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| invalid("clock precedes epoch"))?
@@ -3045,7 +3045,6 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
     }
     crate::cells::rebuild_run(c, run)?;
     crate::artifacts::rebuild(c, run)?;
-    crate::computer::pin_run(c, run)?;
     // Session history has its own ordered rebuild; do not append its prefix again here.
     let mut after = 0;
     loop {
@@ -3108,6 +3107,28 @@ pub(crate) fn latest(c: &Connection, session: String) -> Result<Option<RunId>, S
         .query_row([session], |r| r.get(0))
         .optional()?;
     run.map(identity).transpose()
+}
+pub(crate) fn latest_runs(
+    c: &Connection,
+    sessions: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, crate::store::LatestRun>, StoreError> {
+    let mut query = c.prepare_cached(
+        "SELECT run, terminal FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+    )?;
+    let mut found = std::collections::BTreeMap::new();
+    for session in sessions {
+        let row: Option<(String, Option<String>)> = query
+            .query_row([&session], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((run, terminal)) = row {
+            let run = identity(run)?;
+            let terminal = terminal
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            found.insert(session, crate::store::LatestRun { run, terminal });
+        }
+    }
+    Ok(found)
 }
 pub(crate) fn latest_is_active(c: &Connection, session: String) -> Result<bool, StoreError> {
     let active: Option<bool> = c

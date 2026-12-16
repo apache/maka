@@ -19,7 +19,7 @@
 
 //! Fresh Host work from an existing browser lease, outside an Agent Run.
 
-use super::{Computer, admission, browser_access, failed, message};
+use super::{Computer, browser_access, failed, message};
 use maka_agent_facts::tools::ToolError;
 use maka_computer_use::{
     AuthorizationFuture, BrowserAccess, BrowserAttachmentAuthorization, BrowserAttachmentOrigin,
@@ -172,9 +172,10 @@ impl Authorization {
                 self.attachment.current_global(&owner).await?;
             }
             BrowserAccess::Navigate { url, .. } if url == &self.requested_url => {
-                let configuration = self.attachment.current_global(&owner).await?;
+                self.attachment.current_global(&owner).await?;
                 if let Some(origin) = access.origin()? {
-                    browser_access::network_allowed(&configuration, &origin).await?;
+                    browser_access::network_allowed(&self.attachment.network, &origin)?;
+                    self.attachment.current(&owner, &origin).await?;
                 }
                 self.attachment.current_global(&owner).await?;
             }
@@ -279,7 +280,6 @@ pub(super) async fn wait_native_current<'a>(
     owner: &Computer,
     native: &'a Arc<tokio::sync::Mutex<maka_computer_use::Session>>,
     attachment: &browser_access::Attachment,
-    gate: &admission::Gate,
     cancellation: &CancellationToken,
 ) -> Result<tokio::sync::MutexGuard<'a, maka_computer_use::Session>, ToolError> {
     let mut changes = attachment.authority.changes().map_err(failed)?;
@@ -290,7 +290,6 @@ pub(super) async fn wait_native_current<'a>(
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(failed("Browser lease-child service cancelled before native dispatch")),
-            () = gate.wait_closed() => return Err(failed("Browser lease-child source scope retired before native dispatch")),
             guard = native.lock() => {
                 attachment.alive(cancellation)?;
                 attachment.current_global(owner).await?;
@@ -306,7 +305,6 @@ pub(super) async fn run(
     owner: Arc<Computer>,
     native: Arc<tokio::sync::Mutex<maka_computer_use::Session>>,
     attachment: Arc<browser_access::Attachment>,
-    gate: Arc<admission::Gate>,
     request: BrowserLeaseChildRequest,
     effects: Arc<dyn BrowserHostEffects>,
 ) -> Result<(), ToolError> {
@@ -381,7 +379,7 @@ pub(super) async fn run(
                 preparation_active.clone(),
             ),
         );
-        let settlement = admission::host_service_settlement(&owner, &native, gate.clone());
+        let settlement = super::effects::Pending(owner.tasks.clone());
         let context = InvocationContext::new(
             attachment.session(),
             attachment.turn(),
@@ -402,9 +400,9 @@ pub(super) async fn run(
                 })
                 .collect(),
         })
-        .with_operation_settlement(settlement)
+        .with_operation_settlement(Arc::new(settlement))
         .with_browser_host_effects(effects);
-        wait_native_current(&owner, &native, &attachment, &gate, &cancellation)
+        wait_native_current(&owner, &native, &attachment, &cancellation)
             .await?
             .adopt_browser_lease_child(request, &context, &cancellation, language)
             .await

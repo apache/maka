@@ -87,6 +87,7 @@ fn material(owner: &RunOwner, session: &str, trigger: Trigger) -> (RunSpec, Cont
             sandbox: maka_sandbox::Sandbox::Disabled,
             approval: maka_sandbox::Approval::Never,
         },
+        host_capabilities: Default::default(),
         network_approval_ceiling: None,
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Model {
@@ -495,5 +496,238 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
     let run = goal.run();
     store.admit(goal).await.unwrap();
     assert_eq!(store.latest_run("s_root".into()).await.unwrap(), Some(run));
+    root.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn latest_runs_and_pending_all_return_exact_batch_results_and_respect_owner_and_terminal_bounds()
+ {
+    use maka_agent_facts::interaction::{
+        InteractionOutcome, InteractionQuestion, InteractionRecord, InteractionRequest,
+        QuestionOption,
+    };
+    use maka_agent_state::LatestRun;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (root, store) = open_store(temp.path()).await;
+    let owner_a: RunOwner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+    let owner_b: RunOwner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+
+    for session in [
+        "s_no_run",
+        "s_active",
+        "s_completed",
+        "s_failed",
+        "s_other_owner",
+    ] {
+        root.create_session(session, session, &json!({ "title": session }), 1000)
+            .await
+            .unwrap();
+    }
+
+    assert!(store.latest_runs(Vec::new()).await.unwrap().is_empty());
+    assert!(
+        store
+            .interactions()
+            .pending_all(owner_a.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let admit = |owner: &RunOwner, session: &str, at: i64| {
+        let store = &store;
+        let owner = owner.clone();
+        let session = session.to_owned();
+        async move {
+            let (spec, input) = material(
+                &owner,
+                &session,
+                Trigger::Message {
+                    message_id: format!("msg_{at}"),
+                },
+            );
+            let admission = Admission::new(spec, UnixMillis(at), vec![input]);
+            let run = admission.run();
+            store.admit(admission).await.unwrap();
+            run
+        }
+    };
+    let terminate = |run, terminal: Terminal, at: i64| {
+        let store = &store;
+        async move {
+            let claim = store.claim(run).await.unwrap();
+            let view = store.frontier(run).await.unwrap();
+            store
+                .append(
+                    &claim,
+                    (&view).into(),
+                    vec![Change::new(
+                        Fact::RunTerminated {
+                            terminal,
+                            diagnostic: None,
+                        },
+                        UnixMillis(at),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    let active_run = admit(&owner_a, "s_active", 100).await;
+    let old_completed = admit(&owner_a, "s_completed", 101).await;
+    terminate(old_completed, Terminal::Failed, 102).await;
+    let latest_completed = admit(&owner_a, "s_completed", 103).await;
+    terminate(latest_completed, Terminal::Completed, 104).await;
+    let failed_run = admit(&owner_a, "s_failed", 105).await;
+    terminate(failed_run, Terminal::Failed, 106).await;
+    let other_owner_run = admit(&owner_b, "s_other_owner", 107).await;
+
+    let latest = store
+        .latest_runs(vec![
+            "s_no_run".into(),
+            "s_active".into(),
+            "s_completed".into(),
+            "s_failed".into(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        latest,
+        BTreeMap::from([
+            (
+                "s_active".into(),
+                LatestRun {
+                    run: active_run,
+                    terminal: None,
+                },
+            ),
+            (
+                "s_completed".into(),
+                LatestRun {
+                    run: latest_completed,
+                    terminal: Some(Terminal::Completed),
+                },
+            ),
+            (
+                "s_failed".into(),
+                LatestRun {
+                    run: failed_run,
+                    terminal: Some(Terminal::Failed),
+                },
+            ),
+        ])
+    );
+
+    let establish_question = |run, session: &str, request_id: &str, created_at: u64| {
+        let store = &store;
+        let session = session.to_owned();
+        let request_id = request_id.to_owned();
+        async move {
+            let claim = store.claim(run).await.unwrap();
+            let view = store.frontier(run).await.unwrap();
+            let record = InteractionRecord {
+                request_id: request_id.clone(),
+                execution: ExecutionIdentity {
+                    session_id: session,
+                    turn_id: view.spec.turn_id.clone(),
+                    run_id: run,
+                },
+                created_at,
+                request: InteractionRequest::Question {
+                    tool_use_id: format!("tool_{request_id}"),
+                    questions: vec![InteractionQuestion {
+                        question: "Proceed?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Yes".into(),
+                                description: None,
+                            },
+                            QuestionOption {
+                                label: "No".into(),
+                                description: None,
+                            },
+                        ],
+                    }],
+                },
+                outcome: None,
+            };
+            store
+                .interactions()
+                .establish(&claim, (&view).into(), record, None, vec![])
+                .await
+                .unwrap();
+        }
+    };
+
+    // Pending interaction on owner_a live run, an answered one on owner_a, one on a run that
+    // later becomes terminal, and one on owner_b (must be isolated by owner).
+    let active_run_2 = admit(&owner_a, "s_no_run", 108).await;
+    establish_question(active_run, "s_active", "req_live_a", 200).await;
+    establish_question(active_run, "s_active", "req_answered", 201).await;
+    store
+        .interactions()
+        .commit_outcome(
+            "s_active",
+            "req_answered",
+            InteractionOutcome::QuestionAnswer {
+                answers: vec![Some("Yes".into())],
+                committed_at: 202,
+            },
+        )
+        .await
+        .unwrap();
+    establish_question(active_run_2, "s_no_run", "req_terminal", 199).await;
+    establish_question(other_owner_run, "s_other_owner", "req_other_owner", 150).await;
+
+    let before_terminal = store
+        .interactions()
+        .pending_all(owner_a.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        before_terminal
+            .iter()
+            .map(|r| (r.execution.session_id.as_str(), r.request_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("s_no_run", "req_terminal"), ("s_active", "req_live_a")]
+    );
+
+    terminate(active_run_2, Terminal::Cancelled, 210).await;
+    let after_terminal = store
+        .interactions()
+        .pending_all(owner_a.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        after_terminal
+            .iter()
+            .map(|r| (r.execution.session_id.as_str(), r.request_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("s_active", "req_live_a")]
+    );
+
+    let owner_b_pending = store
+        .interactions()
+        .pending_all(owner_b.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_b_pending
+            .iter()
+            .map(|r| (r.execution.session_id.as_str(), r.request_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("s_other_owner", "req_other_owner")]
+    );
+
     root.close().await.unwrap();
 }

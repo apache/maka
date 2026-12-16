@@ -27,9 +27,10 @@ import type {
 
 export type ComputerTarget = ComputerStageTarget;
 export type ComputerCorner = 'top left' | 'top right' | 'bottom left' | 'bottom right';
-export type ComputerSnapshot = Omit<Required<ComputerStageSnapshot>, 'targets'> & {
-  targets: Readonly<ComputerStageSnapshot['targets']>;
-};
+export type ComputerSnapshot = Omit<Required<ComputerStageSnapshot>, 'targets' | 'phase' | 'mode'> &
+  Pick<ComputerStageSnapshot, 'phase' | 'mode'> & {
+    targets: Readonly<ComputerStageSnapshot['targets']>;
+  };
 
 /** Identity includes the source, Host and binding; never reuse it across owners. */
 export interface ComputerStageSource {
@@ -47,11 +48,26 @@ export function createComputerStage(props: {
   const snapshot = signal<ComputerSnapshot | null>(null);
   const chosen = signal<string | null>(null);
   const pinned = signal(false);
-  const hidden = signal(false);
+  const display = signal<'auto' | 'hidden' | 'review'>('auto');
+  const currentStage = computed(() => {
+    const value = snapshot();
+    if (
+      !value?.bindingId ||
+      !value.targets.length ||
+      value.phase === 'idle' ||
+      value.phase === 'stopped'
+    )
+      return null;
+    return value;
+  });
+  const finished = computed(() => currentStage()?.phase === 'finished');
+  const hidden = computed(
+    () => display() === 'hidden' || (finished() && display() === 'auto' && !pinned()),
+  );
   const corner = signal<ComputerCorner>('top right');
   const fault = signal<unknown | null>(null);
   const selected = computed(() => {
-    const value = snapshot();
+    const value = currentStage();
     if (!value) return null;
     const has = (id: string | null) => value.targets.some((target) => target.id === id);
     if (has(chosen())) return chosen();
@@ -61,7 +77,7 @@ export function createComputerStage(props: {
   // Keep existing slots stable. Active and pinned targets are retained at the cap.
   const slots = signal<readonly string[]>([]);
   const targets = computed(() => {
-    const value = snapshot();
+    const value = currentStage();
     if (!value) return [];
     const byId = new Map(value.targets.map((target) => [target.id, target]));
     return slots().flatMap((id) => {
@@ -75,7 +91,7 @@ export function createComputerStage(props: {
       lastBinding = undefined;
       chosen.set(null);
       pinned.set(false);
-      hidden.set(false);
+      display.set('auto');
       corner.set('top right');
       snapshot.set(null);
       slots.set([]);
@@ -133,6 +149,7 @@ export function createComputerStage(props: {
             chosen.set(null);
             pinned.set(false);
             slots.set([]);
+            if (display() === 'review') display.set('auto');
             fault.set(null);
           }
           lastBinding = next.bindingId;
@@ -140,8 +157,6 @@ export function createComputerStage(props: {
             chosen.set(null);
             pinned.set(false);
           }
-          if (!pinned() && previous?.activeTargetId !== next.activeTargetId)
-            chosen.set(next.activeTargetId);
           snapshot.set(next);
           if (next.targets.length === 0) fault.set(null);
           const available = new Set(next.targets.map((target) => target.id));
@@ -175,6 +190,16 @@ export function createComputerStage(props: {
     targets,
     pinned,
     hidden,
+    finished,
+    live: computed(() => currentStage() !== null && !finished()),
+    following: computed(() => chosen() === null),
+    toggleHidden() {
+      if (hidden()) display.set(finished() ? 'review' : 'auto');
+      else if (finished()) {
+        pinned.set(false);
+        display.set('auto');
+      } else display.set('hidden');
+    },
     corner,
     fault,
     select(id: string) {
@@ -183,7 +208,7 @@ export function createComputerStage(props: {
     togglePin() {
       if (pinned()) {
         pinned.set(false);
-        chosen.set(snapshot()?.activeTargetId ?? null);
+        chosen.set(null);
       } else {
         chosen.set(selected());
         pinned.set(true);
@@ -191,7 +216,7 @@ export function createComputerStage(props: {
     },
     follow() {
       pinned.set(false);
-      chosen.set(snapshot()?.activeTargetId ?? null);
+      chosen.set(null);
     },
   };
 }

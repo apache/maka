@@ -381,6 +381,14 @@ impl Bindings {
         *self.owner.initial_wsl_distro.lock().unwrap() = initial_distro;
     }
 
+    pub fn snapshot_wsl_targets(&self) -> Vec<maka_app_client::WslTargetSnapshot> {
+        self.owner.fleet.snapshot_wsl_targets()
+    }
+
+    pub fn restore_wsl_targets(&self, targets: Vec<maka_app_client::WslTargetSnapshot>) {
+        self.owner.fleet.restore_wsl_targets(targets);
+    }
+
     pub fn spawn_wsl_discovery(&self) {
         let owner = Arc::clone(&self.owner);
         self.owner.runtime.spawn(async move {
@@ -909,6 +917,19 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn server_update(
+        this: Instance<Self>,
+        instance_id: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.fleet.server_update(&instance_id, request).await
+        })
+        .await
+    }
+
     pub async fn server_directory(
         this: Instance<Self>,
         scope: String,
@@ -929,9 +950,66 @@ impl ApplicationHost {
                 .iter_mut()
                 .zip(&snapshot.snapshot.hosts)
             {
+                entry["updateSupported"] = host
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "host-update")
+                    .into();
                 remote_access::project_host_build(entry, &host.capabilities);
             }
             Ok(directory)
+        })
+        .await
+    }
+
+    pub async fn peer_host_update(
+        this: Instance<Self>,
+        root_id: String,
+        admission: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let id = root_id.parse::<RootId>().map_err(|err| err.to_string())?;
+        let admission = Uuid::parse_str(&admission).map_err(|err| err.to_string())?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PeerUpdate {
+            deployment_id: Option<Uuid>,
+            request: maka_host_runtime::application::host::update::Request,
+        }
+        let PeerUpdate {
+            deployment_id,
+            request,
+        } = serde_json::from_value(request).map_err(|err| err.to_string())?;
+        execute(owner.clone(), async move {
+            let (admission, status) = owner
+                .fleet
+                .peer_host_update(&id, admission, deployment_id, request)
+                .await?;
+            Ok(serde_json::json!({ "admission": admission, "status": status }))
+        })
+        .await
+    }
+
+    pub async fn host_update(
+        this: Instance<Self>,
+        scope: String,
+        instance_id: String,
+        root_id: String,
+        peer_id: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let scope = remote_access::parse_server_scope(&scope)?;
+        let request = serde_json::from_value(request).map_err(|error| error.to_string())?;
+        execute(owner.clone(), async move {
+            let status = owner
+                .fleet
+                .server_host_update(scope, &instance_id, &root_id, &peer_id, request)
+                .await?;
+            serde_json::to_value(status).map_err(|error| error.to_string())
         })
         .await
     }

@@ -165,13 +165,6 @@ function describeGrantScope(scope: unknown): string | null {
         ? 'MCP: ' + value.serverId + ' / ' + value.toolName
         : null;
     }
-    case 'computer_app': {
-      const value = fields('platform', 'applicationId');
-      return (value?.platform === 'macos' || value?.platform === 'windows') &&
-        text(value.applicationId)
-        ? (value.platform === 'macos' ? 'macOS' : 'Windows') + ': ' + value.applicationId
-        : null;
-    }
     default:
       return null;
   }
@@ -213,22 +206,8 @@ export function approvalDetail(request: AgentInteractionRequest): {
           scope,
       };
     }
-    case 'computer_app':
-      return {
-        permissions: [
-          request.display.appPath,
-          request.target?.toolName,
-          request.target?.serverId,
-          request.display.risk === 'high'
-            ? tr('Application risk: high')
-            : request.display.risk === 'low'
-              ? tr('Application risk: low')
-              : tr('Application risk is unknown. Review its identity before allowing access.'),
-          request.display.warning,
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      };
+    case 'historical':
+      return { permissions: request.summary };
     default:
       return {};
   }
@@ -258,12 +237,7 @@ export function approvalControls(request: AgentInteractionRequest | undefined) {
       if (describeChildDecision(request.answer) === null) return { deny };
       const answer =
         request.answer as import('../../../../packages/plugin-sdk/src/generated/runtime').SessionApprovalAnswer;
-      const scope =
-        answer.kind === 'permissions'
-          ? answer.decision.scope
-          : answer.kind === 'computer_app'
-            ? answer.decision
-            : 'once';
+      const scope = answer.kind === 'permissions' ? answer.decision.scope : 'once';
       return {
         primary: allow(scope === 'once' ? tr('Allow once') : scopeLabel(scope), {
           kind: request.kind,
@@ -272,12 +246,6 @@ export function approvalControls(request: AgentInteractionRequest | undefined) {
         deny,
       };
     }
-    case 'computer_app':
-      return {
-        primary: allow(tr('Allow once'), { kind: request.kind, decision: 'once' }),
-        session: { kind: request.kind, decision: 'session' },
-        deny,
-      };
     case 'client_capability':
       if (describeGrantScope(request.target?.scope) === null) return { deny };
       return { primary: allow(tr('Allow'), { kind: request.kind, decision: 'allow' }), deny };
@@ -301,8 +269,6 @@ export function approvalOutcome(
       return outcome.decision === 'allow';
     case 'permissions_decision':
       return outcome.decision.decision === 'allow';
-    case 'computer_app_decision':
-      return outcome.decision !== 'deny';
     default:
       return null;
   }
@@ -318,8 +284,8 @@ export function interactionBadge(kind: string): string {
       return tr('Approval');
     case 'question':
       return tr('Question');
-    case 'computer_app':
-      return tr('Desktop App');
+    case 'historical':
+      return tr('Approval');
     case 'form':
       return tr('Form');
     default:
@@ -339,8 +305,8 @@ export function interactionTitle(
       return tr('Allow service call {name}?', { name: req.toolName || req.service });
     case 'question':
       return req.questions[0]?.question || tr('Question waiting for answer');
-    case 'computer_app':
-      return tr('Allow control of {name}?', { name: req.display.name });
+    case 'historical':
+      return req.summary;
     case 'session_approval':
       return tr('Approve delegated action?');
     case 'client_capability':
