@@ -87,7 +87,7 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/examples/gallery/sounds/*.wav`: Unmodified NSH gallery sound fixtures from the same source snapshot; their MIT license is preserved alongside them in `LICENSE`.
 - `third-party/nsh/examples/gallery/spinner.webp`: Unmodified NSH gallery animation fixture from the same source snapshot.
 - `third-party/nsh/examples/gallery/tests/fixtures/flag.png`: Unmodified NSH gallery image test fixture from the same source snapshot.
-- `third-party/nsh/tests/compat/cases/modules/sounds/click.wav`: Unmodified NSH audio compatibility fixture from the same source snapshot.
+- `third-party/nsh/tests/compat/cases/modules/sounds/click.wav`: Unmodified 0.1s synthetic silent WAV compatibility test fixture (8 kHz, 16-bit mono, all-zero PCM) authored in `longbridge/nsh` (`aabfdd1edc`); Apache-2.0.
 - `third-party/nsh/tests/compat/cases/props/images/flag.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.
 - `third-party/nsh/tests/compat/cases/props/images/flag@2x.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.
 - `third-party/nsh/tests/compat/cases/props/images/flag@3x.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.

@@ -238,7 +238,9 @@ export const exclusionRules = [
         'products/maka/workbench/app/lucide.ts',
         'products/maka/workbench/app/materialSymbols.ts',
         'products/maka/workbench/scripts/lucide.py',
-        // Codex Apache-2.0 adaptations; exact origins and modifications in SOURCE.md / LICENSE.
+        // OpenCode MIT adaptation; exact origin and full MIT text in LICENSE / docs/code-origin-audit.md.
+        'plugins/agent/model/src/adapters/error/overflow.rs',
+        // Codex Apache-2.0 adaptations; exact origins and modifications in SOURCE.md / README.md / LICENSE.
         'plugins/workspace/workspace-files/patch/src/lib.rs',
         'plugins/workspace/workspace-files/patch/src/parser.rs',
         'plugins/workspace/workspace-files/patch/src/seek_sequence.rs',
@@ -246,6 +248,9 @@ export const exclusionRules = [
         'plugins/workspace/workspace-files/patch/src/update.rs',
         'platform/sandbox/src/seatbelt/base.sbpl',
         'platform/sandbox/src/seatbelt/network.sbpl',
+        'platform/sandbox/src/windows/mxc.rs',
+        'platform/sandbox/src/windows/mxc/availability.rs',
+        'platform/sandbox/src/windows/mxc/policy.rs',
       )(path) ||
       upstreamFiles.has(path) ||
       isUnder('patches', '.patch')(path),
@@ -368,10 +373,6 @@ const provenanceMarkers = [
  * they may carry the ASF header anyway.
  */
 const reviewedProvenance = new Map([
-  [
-    'plugins/agent/model/src/adapters/error/overflow.rs',
-    'Maka Rust adaptation of OpenCode MIT provider error recognition; upstream copyright and license are preserved in LICENSE and docs/code-origin-audit.md.',
-  ],
   [
     'docs/code-origin-audit.md',
     'Maka-authored source record quotes the attributed OpenCode copyright; the upstream MIT license is preserved in LICENSE.',

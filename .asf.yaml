@@ -40,6 +40,10 @@ project:
     # per-file upstream.json provenance on every PR and release build.
     source_excludes_lightweight:
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/third-party/**"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/platform/sandbox/src/windows/mxc.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/platform/sandbox/src/windows/mxc/availability.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/platform/sandbox/src/windows/mxc/policy.rs"
+      - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/agent/model/src/adapters/error/overflow.rs"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/lib.rs"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/parser.rs"
       - "/apache-maka-*-incubating-src.tar.gz/apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/seek_sequence.rs"
@@ -54,6 +58,10 @@ project:
       - "apache-maka-*-incubating/patches/*.patch"
       - "apache-maka-*-incubating/platform/sandbox/src/seatbelt/base.sbpl"
       - "apache-maka-*-incubating/platform/sandbox/src/seatbelt/network.sbpl"
+      - "apache-maka-*-incubating/platform/sandbox/src/windows/mxc.rs"
+      - "apache-maka-*-incubating/platform/sandbox/src/windows/mxc/availability.rs"
+      - "apache-maka-*-incubating/platform/sandbox/src/windows/mxc/policy.rs"
+      - "apache-maka-*-incubating/plugins/agent/model/src/adapters/error/overflow.rs"
       - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/lib.rs"
       - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/parser.rs"
       - "apache-maka-*-incubating/plugins/workspace/workspace-files/patch/src/seek_sequence.rs"
