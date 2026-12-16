@@ -107,10 +107,12 @@ struct BackdropSpec {
     material: BackdropMaterial,
     dark: bool,
     glass: GlassEffect,
+    container_spacing: f32,
+    overflow_hidden: bool,
     /// The glass tint: `Some` (even transparent) where one was asked for,
     /// `None` for the system's own.
     tint: Option<Color>,
-    /// Interactive glass that holds the view's children
+    /// Whether the effect holds the view's children
     /// ([`hosts_glass`]).
     interactive: bool,
     /// The view is masked: a [`PlainBlur`].
@@ -118,13 +120,17 @@ struct BackdropSpec {
 }
 
 impl BackdropSpec {
-    /// Whether both ask for the same effect view, ignoring the glass tint:
-    /// a tint is written to the existing view instead of rebuilding it.
+    fn clips_to_bounds(&self, radius: f32) -> bool {
+        self.container_spacing <= 0.0 || self.overflow_hidden || radius > 0.0
+    }
+
+    /// Tint and clipping update on the existing effect view.
     fn same_effect(&self, other: &Self) -> bool {
         self.radius == other.radius
             && self.material == other.material
             && self.dark == other.dark
             && self.glass == other.glass
+            && self.container_spacing == other.container_spacing
             && self.interactive == other.interactive
             && self.plain == other.plain
     }
@@ -200,15 +206,16 @@ pub(crate) fn has_glass() -> bool {
     AnyClass::get(c"UIGlassEffect").is_some()
 }
 
-/// Whether a view of `style` holds its children in interactive glass: UIKit's
-/// glass reacts to a touch only when the touched view is inside it, so the
-/// children and the paint behind them move into the glass's content view
-/// ([`crate::decor::Decor`]), which clips them to the glass shape.
+/// UIKit requires both interactive glass targets and grouped glass descendants
+/// to live inside the corresponding effect's content view.
 pub(crate) fn hosts_glass(style: &ViewStyle) -> bool {
     hosts_glass_with(style, has_glass)
 }
 
 fn hosts_glass_with(style: &ViewStyle, available: impl FnOnce() -> bool) -> bool {
+    if style.glass_container_spacing.0 > 0.0 {
+        return AnyClass::get(c"UIGlassContainerEffect").is_some();
+    }
     style.glass_interactive && style.glass_effect != GlassEffect::None && available()
 }
 
@@ -496,6 +503,12 @@ impl Visual {
             material: style.backdrop_material,
             dark,
             glass: style.glass_effect,
+            container_spacing: if glass.is_some() {
+                style.glass_container_spacing.0
+            } else {
+                0.0
+            },
+            overflow_hidden: style.overflow_hidden,
             tint: style.glass_tint_color,
             interactive: glass.is_some(),
             plain: effects.is_some_and(|e| !e.mask_images.is_empty()),
@@ -822,7 +835,7 @@ impl Visual {
         mtm: MainThreadMarker,
     ) {
         // A blur needs a radius to draw; glass draws without one.
-        if spec.radius <= 0.0 && spec.glass == GlassEffect::None {
+        if spec.radius <= 0.0 && spec.glass == GlassEffect::None && spec.container_spacing <= 0.0 {
             self.backdrop = None;
             return;
         }
@@ -842,7 +855,19 @@ impl Visual {
             // Glass wherever UIKit has it. Where it does not (before iOS
             // 26), the view falls back to its blur, and one that asked for
             // glass alone draws nothing.
-            let effect = glass_effect(spec.glass, spec.interactive);
+            let effect = if spec.container_spacing > 0.0 {
+                let class = AnyClass::get(c"UIGlassContainerEffect")
+                    .expect("hosts_glass checked UIKit availability");
+                // SAFETY: UIKit's UIVisualEffect subclass, created on the main
+                // thread; its spacing property takes a CGFloat.
+                unsafe {
+                    let effect: Retained<UIVisualEffect> = msg_send![class, new];
+                    let _: () = msg_send![&effect, setSpacing: spec.container_spacing as CGFloat];
+                    Some(effect)
+                }
+            } else {
+                glass_effect(spec.glass, spec.interactive)
+            };
             if effect.is_none() && spec.radius <= 0.0 {
                 return;
             }
@@ -898,10 +923,17 @@ impl Visual {
             }
             if b.spec.tint != spec.tint {
                 update_glass_tint(&b.view, spec.tint);
-                b.spec.tint = spec.tint;
             }
+            b.spec = spec;
             let layer = b.view.layer();
-            match radii.shared().map(|r| r.0) {
+            let radius = radii.shared().map(|r| r.0);
+            let overflow = radius.is_some_and(|r| !spec.clips_to_bounds(r));
+            if glass.is_some()
+                && let Some(native) = view.downcast_ref::<crate::native_view::NshView>()
+            {
+                native.set_glass_overflow(overflow);
+            }
+            match radius {
                 Some(r) => {
                     // A shape the corners draw: the mask of another shape
                     // goes.
@@ -914,7 +946,7 @@ impl Visual {
                         crate::decor::corner_mask(&radii),
                         radii.continuous,
                     );
-                    b.view.setClipsToBounds(true);
+                    b.view.setClipsToBounds(!overflow);
                 }
                 None => {
                     b.view.setClipsToBounds(false);
@@ -1162,10 +1194,31 @@ mod tests {
             material: BackdropMaterial::Regular,
             dark: false,
             glass,
+            container_spacing: 0.0,
+            overflow_hidden: false,
             tint,
             interactive: false,
             plain: false,
         }
+    }
+
+    #[test]
+    fn rectangular_glass_container_follows_overflow_without_rebuilding() {
+        let visible = BackdropSpec {
+            radius: 0.0,
+            interactive: true,
+            container_spacing: 16.0,
+            ..backdrop(GlassEffect::None, None)
+        };
+        let hidden = BackdropSpec {
+            overflow_hidden: true,
+            ..visible
+        };
+        assert!(visible.same_effect(&hidden));
+        assert!(hidden.clips_to_bounds(0.0));
+        assert!(!visible.clips_to_bounds(0.0));
+        assert!(visible.clips_to_bounds(12.0));
+        assert!(backdrop(GlassEffect::Regular, None).clips_to_bounds(0.0));
     }
 
     /// A tint is written to the effect view that is already there: with

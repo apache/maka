@@ -575,9 +575,11 @@ impl Decor {
         // gets its background from the same outline, so none shows outside.
         // A backdrop blur is a subview, above the layer's own background:
         // the background moves to a fill layer above the blur.
-        let fill =
-            (shared.is_none() || (raw.continuous && stroke) || crate::visual::has_backdrop(style))
-                && kind != Kind::Text;
+        let fill = (shared.is_none()
+            || (raw.continuous && stroke)
+            || glass
+            || crate::visual::has_backdrop(style))
+            && kind != Kind::Text;
         let mask = shared.is_none() && (style.overflow_hidden || kind == Kind::Text) && !content;
 
         self.sized = kind == Kind::Image
@@ -586,6 +588,7 @@ impl Decor {
             || stroke
             || ring
             || style.effects.is_some()
+            || glass
             || style.glass_effect != nsh_core::GlassEffect::None
             || style.outline.is_visible();
 
