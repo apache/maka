@@ -45,7 +45,7 @@ struct MakaLiveWidget: Widget {
                     }.font(.caption).foregroundStyle(.secondary).privacySensitive()
                 }
                 Spacer(minLength: 0)
-                ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                ThinkingMark(phase: ActivityPhase(context.state))
                     .frame(width: 42, height: 42).privacySensitive()
             }
             .padding()
@@ -54,7 +54,7 @@ struct MakaLiveWidget: Widget {
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { MakaSignature(phase: ActivityPhase(context.state)) }
                 DynamicIslandExpandedRegion(.trailing) {
-                    ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                    ThinkingMark(phase: ActivityPhase(context.state))
                         .frame(width: 32, height: 32).privacySensitive()
                 }
                 DynamicIslandExpandedRegion(.bottom) {
@@ -117,6 +117,8 @@ private enum ActivityPhase: Hashable {
     init(_ state: MakaActivity.ContentState) {
         self = state.finished ? .finished : state.waiting > 0 ? .waiting : .running
     }
+
+    var waitingProgress: CGFloat { self == .waiting ? 1 : 0 }
 }
 
 private struct MakaSignature: View {
@@ -218,21 +220,46 @@ private struct MiniCount: View {
     }
 }
 
+private func detailAnimation(enabled: Bool, visible: Bool) -> Animation? {
+    enabled ? .easeInOut(duration: 0.1).delay(visible ? 0.1 : 0) : nil
+}
+
 private struct MiniExpression: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isLuminanceReduced) private var reducedLuminance
     let phase: ActivityPhase
     let fresh: Bool
+
+    private var motion: Bool {
+        if #available(iOS 17.0, *) { return !reduceMotion && !reducedLuminance }
+        return false
+    }
 
     var body: some View {
         GeometryReader { proxy in
             let size = min(proxy.size.width, proxy.size.height)
             ZStack {
-                MiniOutline(waiting: phase == .waiting)
-                    .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
-                MiniDetails(phase: phase, fresh: fresh)
-                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
-                if phase == .waiting {
-                    MiniWaitingDots().fill(.white)
+                if motion {
+                    MiniOutline(progress: phase.waitingProgress)
+                        .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
+                        .animation(.easeInOut(duration: 0.35), value: phase)
+                        .transition(.identity)
+                } else {
+                    MiniOutline(progress: phase.waitingProgress)
+                        .path(in: CGRect(origin: .zero, size: proxy.size))
+                        .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
+                        .transition(.identity)
                 }
+                MiniDetails(phase: .running, fresh: fresh)
+                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
+                    .opacity(phase == .running ? 1 : 0)
+                    .animation(detailAnimation(enabled: motion, visible: phase == .running), value: phase)
+                MiniWaitingDots().fill(.white).opacity(phase == .waiting ? 1 : 0)
+                    .animation(detailAnimation(enabled: motion, visible: phase == .waiting), value: phase)
+                MiniDetails(phase: .finished, fresh: fresh)
+                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
+                    .opacity(phase == .finished ? 1 : 0)
+                    .animation(detailAnimation(enabled: motion, visible: phase == .finished), value: phase)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -244,7 +271,11 @@ private struct MiniExpression: View {
 }
 
 private struct MiniOutline: Shape {
-    let waiting: Bool
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
 
     func path(in rect: CGRect) -> Path {
         let size = min(rect.width, rect.height)
@@ -252,7 +283,7 @@ private struct MiniOutline: Shape {
             center: CGPoint(x: rect.minX + size * 13 / 24, y: rect.minY + size * 13 / 24),
             radius: size * 7.2 / 24,
             segments: 64,
-            waiting: waiting
+            progress: progress
         )
     }
 }
@@ -299,74 +330,113 @@ private struct MiniWaitingDots: Shape {
 }
 
 private struct ThinkingMark: View {
-    let waiting: Bool
-    let finished: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isLuminanceReduced) private var reducedLuminance
+    let phase: ActivityPhase
+
+    private var motion: Bool {
+        if #available(iOS 17.0, *) { return !reduceMotion && !reducedLuminance }
+        return false
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let size = min(geometry.size.width, geometry.size.height)
             ZStack {
-                ThinkingOutline(waiting: waiting)
-                    .stroke(
-                        LinearGradient(
-                            colors: waiting || finished ? [.white, .white] : [.white.opacity(0.45), .white],
-                            startPoint: .bottomTrailing,
-                            endPoint: .topLeading
-                        ),
-                        style: StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round)
-                    )
-                if waiting {
-                    HStack(spacing: size * 0.07) {
-                        ForEach(0..<3) { _ in Circle().fill(.white).frame(width: size * 0.08, height: size * 0.08) }
-                    }
-                } else if finished {
-                    HStack(spacing: size * 0.08) {
-                        ForEach(0..<2) { _ in
-                            Path { path in
-                                path.move(to: CGPoint(x: 0, y: 0))
-                                path.addQuadCurve(to: CGPoint(x: size * 0.17, y: 0), control: CGPoint(x: size * 0.085, y: size * 0.14))
-                            }
-                            .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
-                            .frame(width: size * 0.17, height: size * 0.1)
-                        }
-                    }
+                let gradient = LinearGradient(
+                    colors: phase == .running ? [.white.opacity(0.45), .white] : [.white, .white],
+                    startPoint: .bottomTrailing,
+                    endPoint: .topLeading
+                )
+                let stroke = StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round)
+                if motion {
+                    ThinkingOutline(progress: phase.waitingProgress)
+                        .stroke(gradient, style: stroke)
+                        .animation(.easeInOut(duration: 0.35), value: phase)
+                        .transition(.identity)
+                } else {
+                    ThinkingOutline(progress: phase.waitingProgress)
+                        .path(in: CGRect(origin: .zero, size: geometry.size))
+                        .stroke(gradient, style: stroke)
+                        .transition(.identity)
                 }
+                HStack(spacing: size * 0.07) {
+                    ForEach(0..<3) { _ in Circle().fill(.white).frame(width: size * 0.08, height: size * 0.08) }
+                }.opacity(phase == .waiting ? 1 : 0)
+                    .animation(detailAnimation(enabled: motion, visible: phase == .waiting), value: phase)
+                HStack(spacing: size * 0.08) {
+                    ForEach(0..<2) { _ in
+                        Path { path in
+                            path.move(to: CGPoint(x: 0, y: 0))
+                            path.addQuadCurve(to: CGPoint(x: size * 0.17, y: 0), control: CGPoint(x: size * 0.085, y: size * 0.14))
+                        }
+                        .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
+                        .frame(width: size * 0.17, height: size * 0.1)
+                    }
+                }.opacity(phase == .finished ? 1 : 0)
+                    .animation(detailAnimation(enabled: motion, visible: phase == .finished), value: phase)
+                HStack(spacing: size * 0.12) {
+                    ForEach(0..<2) { _ in
+                        Capsule().fill(.white).frame(width: size * 0.06, height: size * 0.12)
+                    }
+                }.opacity(phase == .running ? 1 : 0)
+                    .animation(detailAnimation(enabled: motion, visible: phase == .running), value: phase)
             }
         }
-        .accessibilityLabel(Text(finished ? NSLocalizedString("No active sessions", comment: "") : waiting ? NSLocalizedString("Attention was needed at last sync", comment: "") : NSLocalizedString("Activity at last sync", comment: "")))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(NSLocalizedString(
+            phase == .finished ? "No active sessions" : phase == .waiting ? "Attention was needed at last sync" : "Activity at last sync",
+            comment: ""
+        )))
     }
 }
 
 private struct ThinkingOutline: Shape {
-    let waiting: Bool
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
 
     func path(in rect: CGRect) -> Path {
         thinkingOutline(center: CGPoint(x: rect.midX, y: rect.midY),
                         radius: min(rect.width, rect.height) * 0.38,
-                        segments: 80, waiting: waiting)
+                        segments: 80, progress: progress)
     }
 }
 
-private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, waiting: Bool) -> Path {
-    let steps = waiting ? 80 : segments
-    func petal(_ index: Int) -> CGPoint {
-        let angle = -Double.pi / 2 + Double(index) * Double.pi * 2 / Double(steps)
-        let r = (20.6 + 4.8 * cos(4 * (angle + Double.pi / 2)) - 0.9 * cos(8 * (angle + Double.pi / 2))) / 24.5
+private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, progress: CGFloat) -> Path {
+    func petal(_ index: CGFloat) -> CGPoint {
+        let angle = -CGFloat.pi / 2 + index * CGFloat.pi * 2 / 80
+        let r = (20.6 + 4.8 * cos(4 * (angle + CGFloat.pi / 2)) - 0.9 * cos(8 * (angle + CGFloat.pi / 2))) / 24.5
         return CGPoint(x: center.x + radius * r * cos(angle), y: center.y + radius * r * sin(angle))
     }
     func bubble(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
         CGPoint(x: center.x + radius * (x - 13) / 7.2, y: center.y + radius * (y - 13) / 7.2)
     }
-    var path = Path()
-    for index in 0...steps {
-        if waiting && (28...55).contains(index) { continue }
-        let point = petal(index)
-        if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-        if waiting && index == 27 {
-            path.addCurve(to: bubble(12.1, 16.65), control1: bubble(15.8, 16.7), control2: bubble(13.9, 16.65))
-            path.addCurve(to: bubble(8.15, 19.6), control1: bubble(11, 18.1), control2: bubble(9.45, 19.25))
-            path.addCurve(to: petal(55), control1: bubble(8.65, 18.3), control2: bubble(8.95, 16.95))
+    func cubic(_ t: CGFloat, _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint) -> CGPoint {
+        let u = 1 - t
+        return CGPoint(x: u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
+                       y: u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y)
+    }
+    func waiting(_ index: CGFloat) -> CGPoint {
+        if index <= 36 {
+            return cubic((index - 27) / 9, petal(27), bubble(15.8, 16.7), bubble(13.9, 16.65), bubble(12.1, 16.65))
         }
+        if index <= 48 {
+            return cubic((index - 36) / 12, bubble(12.1, 16.65), bubble(11, 18.1), bubble(9.45, 19.25), bubble(8.15, 19.6))
+        }
+        return cubic((index - 48) / 7, bubble(8.15, 19.6), bubble(8.65, 18.3), bubble(8.95, 16.95), petal(55))
+    }
+    var path = Path()
+    // Both endpoints use the same angular samples so corresponding vertices can interpolate.
+    for index in 0...segments {
+        let i = CGFloat(index) * 80 / CGFloat(segments)
+        let original = petal(i)
+        let target = progress == 0 || i <= 27 || i >= 55 ? original : waiting(i)
+        let point = CGPoint(x: original.x + (target.x - original.x) * progress,
+                            y: original.y + (target.y - original.y) * progress)
+        if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
     }
     path.closeSubpath()
     return path
