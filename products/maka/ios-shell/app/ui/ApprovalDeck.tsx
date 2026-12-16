@@ -45,6 +45,7 @@ function InlineInteractionCard(props: {
   if (request.kind === 'question') {
     return (
       <QuestionForm
+        insetSubmit={props.stacked}
         draft={props.draft!}
         questions={request.questions}
         busy={props.busy}
@@ -54,7 +55,13 @@ function InlineInteractionCard(props: {
   }
   if (request.kind === 'form' || request.kind === 'system_permission') {
     return (
-      <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+      <Text
+        style={{
+          ...type.footnote,
+          color: token('muted-foreground'),
+          padding: props.stacked ? spacing.pageX : 0,
+        }}
+      >
         {tr('Review on Desktop')}
       </Text>
     );
@@ -95,7 +102,11 @@ function InlineInteractionCard(props: {
   );
 }
 
-export type ApprovalReceipt = { record: AgentInteractionRecord; accepted: boolean };
+export type ApprovalReceipt = {
+  record: AgentInteractionRecord;
+  accepted: boolean;
+  inline: boolean;
+};
 
 function DeckButton(props: { disabled: boolean; step: -1 | 1; move: (step: -1 | 1) => void }) {
   return (
@@ -206,7 +217,9 @@ export function ApprovalDeck(props: {
   };
   const stacked = () => props.pending.length > 1;
   const singleReceipt = () =>
-    !props.pending.length && props.receipts.length === 1 ? props.receipts[0] : null;
+    !props.pending.length && props.receipts.length === 1 && props.receipts[0].inline
+      ? props.receipts[0]
+      : null;
   const rows = computed(() => {
     const receipt = singleReceipt();
     return receipt ? [receipt.record] : props.pending;

@@ -18,7 +18,12 @@
  */
 
 import { approvalOutcome, approvalRejectionError } from '../approval';
-import { matchingOutcome } from '../approvalDeck';
+import {
+  canSubmitInteraction,
+  type InteractionQueue,
+  matchingOutcome,
+  reconnectInteractions,
+} from '../approvalDeck';
 import { trimHostWhitespace } from '../hostText';
 import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
 import {
@@ -1230,10 +1235,15 @@ export function createConversationController(
       );
     });
   };
-  const pendingInteractions = signal<AgentInteractionRecord[]>([]);
+  const interactions = signal<InteractionQueue<AgentInteractionRecord>>({
+    rows: [],
+    sync: 'loading',
+    responding: null,
+  });
+  const pendingInteractions = computed(() => interactions().rows);
   const models = signal<AgentModelChoice[]>([]);
-  const responding = signal<AgentInteractionRecord | null>(null);
-  const interactionSync = signal<'loading' | 'ready' | { error: string }>('loading');
+  const responding = () => interactions().responding;
+  const interactionSync = () => interactions().sync;
   const interactionError = () => {
     const state = interactionSync();
     return typeof state === 'object' ? state.error : null;
@@ -1268,10 +1278,15 @@ export function createConversationController(
     stopSubscription = undefined;
   };
 
+  const archived = () => lastObservation()?.session.archived ?? initialSession.archived;
   const loadInteractions = async (head?: AgentOutput<'pendingInteractions'>) => {
     const generation = activeGeneration;
     if (!interactionsAvailable || !isCurrent(generation)) return;
     const read = ++interactionRead;
+    if (archived()) {
+      interactions.set({ rows: [], sync: 'ready', responding: null });
+      return;
+    }
     const current = () => read === interactionRead && isCurrent(generation);
     try {
       const { entries } =
@@ -1285,7 +1300,10 @@ export function createConversationController(
         ));
       if (!current()) return;
       const ids = new Set(entries.map(({ requestId }) => requestId));
-      pendingInteractions.update((rows) => rows.filter((row) => ids.has(row.requestId)));
+      interactions.update((queue) => ({
+        ...queue,
+        rows: queue.rows.filter((row) => ids.has(row.requestId)),
+      }));
       const records: AgentInteractionRecord[] = [];
       for (const { requestId } of entries) {
         const rec = await hostQuery<AgentInteractionRecord | null>(
@@ -1300,11 +1318,13 @@ export function createConversationController(
           throw new Error(tr('Request is unavailable'));
         if (rec && rec.outcome === null) records.push(rec);
       }
-      pendingInteractions.set(records);
-      interactionSync.set('ready');
+      interactions.update((queue) => ({ ...queue, rows: records, sync: 'ready' }));
     } catch (cause) {
       if (current())
-        interactionSync.set({ error: cause instanceof Error ? cause.message : String(cause) });
+        interactions.update((queue) => ({
+          ...queue,
+          sync: { error: cause instanceof Error ? cause.message : String(cause) },
+        }));
     }
   };
 
@@ -1690,6 +1710,7 @@ export function createConversationController(
             if (flight.dirty) continue;
             return null;
           }
+          const archiveChanged = archived() !== obs.session.archived;
           batch(() => {
             observed.set({ generation, value: obs });
             livePreview.set(accumulator.observe(obs));
@@ -1708,6 +1729,7 @@ export function createConversationController(
               advanceTip(generation, obs.through);
             }
           });
+          if (archiveChanged) void loadInteractions();
         }
         return isCurrent(generation) ? observation() : null;
       } finally {
@@ -1783,7 +1805,8 @@ export function createConversationController(
             deliveredPending?.revision === revision && matches(deliveredPending.entries);
           deliveredPending = page.pending;
           if (!replay) refreshHostInbox(rootId);
-          if (!replay || !matches(pendingInteractions())) void loadInteractions(page.pending);
+          if (!replay || !matches(pendingInteractions()) || interactionSync() !== 'ready')
+            void loadInteractions(page.pending);
           return;
         }
         applyWatchItem(page, gen, historyThrough);
@@ -1804,7 +1827,7 @@ export function createConversationController(
     interactionsAvailable = available;
     if (!available) {
       interactionRead++;
-      interactionSync.set('loading');
+      interactions.update((queue) => ({ ...queue, sync: 'loading' }));
     } else if (activeGeneration !== -1) void loadInteractions();
   }, active);
 
@@ -2829,18 +2852,15 @@ export function createConversationController(
     answer: Record<string, unknown>,
   ) => {
     const generation = activeGeneration;
-    if (
-      !active() ||
-      !isCurrent(generation) ||
-      responding() ||
-      interactionSync() !== 'ready' ||
-      !pendingInteractions().includes(record)
-    )
+    if (!active() || !isCurrent(generation) || !canSubmitInteraction(interactions(), record))
       return null;
     const { requestId } = record;
-    responding.set(record);
+    interactions.update((queue) => ({ ...queue, responding: record }));
     const remove = () => {
-      pendingInteractions.update((rows) => rows.filter((row) => row.requestId !== requestId));
+      interactions.update((queue) => ({
+        ...queue,
+        rows: queue.rows.filter((row) => row.requestId !== requestId),
+      }));
       dismissInboxRequest(rootId, sessionId, requestId);
     };
     try {
@@ -2869,7 +2889,7 @@ export function createConversationController(
     } catch (cause) {
       if (isCurrent(generation)) {
         const message = cause instanceof Error ? cause.message : String(cause);
-        interactionSync.set({ error: message });
+        interactions.update((queue) => ({ ...queue, sync: 'loading' }));
         if (active()) {
           hapticNotification('error');
           showToast(message);
@@ -2878,7 +2898,8 @@ export function createConversationController(
       }
       return null;
     } finally {
-      if (!disposed && responding() === record) responding.set(null);
+      if (!disposed && responding() === record)
+        interactions.update((queue) => ({ ...queue, responding: null }));
     }
   };
 
@@ -2956,9 +2977,7 @@ export function createConversationController(
     stopWatch();
     activeGeneration = gen;
     interactionRead++;
-    pendingInteractions.set([]);
-    interactionSync.set('loading');
-    responding.set(null);
+    interactions.update(reconnectInteractions);
     if (!conn) return;
     accumulator.reconnect();
     void refreshAll().then(() => {

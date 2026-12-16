@@ -170,6 +170,7 @@ export function QuestionFields(props: {
 }
 
 export function QuestionForm(props: {
+  insetSubmit: boolean;
   draft: ReturnType<typeof questionDraft>;
   questions: AgentQuestionItem[];
   busy: boolean;
@@ -180,14 +181,23 @@ export function QuestionForm(props: {
   return (
     <View style={{ gap: 12 }}>
       <QuestionFields questions={props.questions} busy={props.busy} draft={draft} />
-      <ActionButton
-        title={tr('Submit Answer')}
-        variant="glassPrimary"
-        disabled={props.busy || !draft.canSubmit()}
-        onPress={() => {
-          if (!props.busy && draft.canSubmit()) props.submit(draft.answer(props.questions.length));
-        }}
-      />
+      <View
+        style={
+          props.insetSubmit
+            ? { paddingHorizontal: spacing.pageX, paddingBottom: spacing.pageX }
+            : undefined
+        }
+      >
+        <ActionButton
+          title={tr('Submit Answer')}
+          variant="glassPrimary"
+          disabled={props.busy || !draft.canSubmit()}
+          onPress={() => {
+            if (!props.busy && draft.canSubmit())
+              props.submit(draft.answer(props.questions.length));
+          }}
+        />
+      </View>
     </View>
   );
 }

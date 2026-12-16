@@ -20,10 +20,12 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import {
+  canSubmitInteraction,
   createApprovalDeck,
   type DeckFocus,
   matchingOutcome,
   pendingRequests,
+  reconnectInteractions,
 } from '../app/approvalDeck.ts';
 
 const execution = { sessionId: 'chat', runId: 'run', turnId: 'turn' };
@@ -154,6 +156,40 @@ test('late approval and denial receipts belong only to the submitted request', (
   assert.equal(matchingOutcome(a, null), null);
   assert.equal(deck.canRespond('a', [a, b], false), false);
   assert.equal(deck.canRespond('b', [a, b], false), true);
+});
+
+test('reconnect keeps the focused question draft but only a refreshed record can submit', (t) => {
+  const deck = mount(t);
+  // Like keyed question editors, drafts live only as long as their row stays mounted.
+  const drafts = new Map<string, string>();
+  function render(rows: (typeof a)[]) {
+    for (const id of drafts.keys()) {
+      if (!rows.some((row) => row.requestId === id)) drafts.delete(id);
+    }
+    deck.sync(rows);
+  }
+
+  const rows = [a, b, c];
+  render(rows);
+  deck.sync(rows, 1);
+  deck.tick(450);
+  drafts.set('b', 'unfinished answer');
+  drafts.set('c', 'removed remotely');
+
+  const loading = reconnectInteractions({ rows, sync: 'ready', responding: b });
+  render(loading.rows);
+  assert.equal(loading.responding, null);
+  assert.equal(deck.focus().requestId, 'b');
+  assert.equal(canSubmitInteraction(loading, b), false);
+
+  const refreshed = { ...b };
+  const ready = { ...loading, rows: [refreshed, { ...a }], sync: 'ready' as const };
+  render(ready.rows);
+  assert.deepEqual(deck.focus(), { requestId: 'b', index: 0, locked: false });
+  assert.equal(drafts.get('b'), 'unfinished answer');
+  assert.equal(drafts.has('c'), false);
+  assert.equal(canSubmitInteraction(ready, b), false);
+  assert.equal(canSubmitInteraction(ready, refreshed), true);
 });
 
 test('unmount cancels pending unlock and invalidates queued actions', (t) => {

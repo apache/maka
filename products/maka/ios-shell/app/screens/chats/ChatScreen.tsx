@@ -3534,9 +3534,14 @@ export function ChatScreen(
                 submitting={ctrl.responding() !== null}
                 onRespond={async (record, answer) => {
                   const connection = generation();
+                  const inline = inlineInteractions().length === 1 && !feedback.outcome();
                   const accepted = await ctrl.respondInteraction(record, answer);
                   if (accepted !== null && props.active() && generation() === connection)
-                    feedback.show({ record, accepted });
+                    feedback.show({
+                      record,
+                      accepted,
+                      inline: inline && !inlineInteractions().length,
+                    });
                 }}
               />
             </View>

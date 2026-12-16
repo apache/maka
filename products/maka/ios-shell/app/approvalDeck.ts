@@ -21,6 +21,21 @@ type Request = { requestId: string };
 
 const SETTLE_MS = 450;
 
+export type InteractionQueue<T> = {
+  rows: T[];
+  sync: 'loading' | 'ready' | { error: string };
+  responding: T | null;
+};
+
+// Keep keyed question editors mounted until the next authoritative snapshot.
+export function reconnectInteractions<T>({ rows }: InteractionQueue<T>): InteractionQueue<T> {
+  return { rows, sync: 'loading', responding: null };
+}
+
+export function canSubmitInteraction<T>(queue: InteractionQueue<T>, record: T) {
+  return queue.sync === 'ready' && !queue.responding && queue.rows.includes(record);
+}
+
 export function pendingRequests<T extends Request>(
   pending: readonly T[],
   receipts: readonly { record: Request }[],
