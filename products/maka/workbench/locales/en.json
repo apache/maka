@@ -4748,5 +4748,7 @@
   "No matching assets.": "No matching assets.",
   "No workspace connected to this session.": "No workspace connected to this session.",
   "Inspector sections": "Inspector sections",
-  "Filter assets by type": "Filter assets by type"
+  "Filter assets by type": "Filter assets by type",
+  "Attachment {number}": "Attachment {number}",
+  "Original message is not yet loaded.": "Original message is not yet loaded."
 }

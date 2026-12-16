@@ -104,19 +104,27 @@ import {
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
   extractHistoryAttachmentMentions,
+  extractWorkerReportSummary,
   isActiveStreamingRow,
   isBotTurnReportsReady,
+  isMoreCompleteCoverage,
   isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
   preferBotTurnFallback,
   preferMoreCompleteRow,
   preferNewerStreamingRow,
+  reportedImageSessionFromSummaries,
   resolveBotTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
+  toRowCoverageSummary,
+  type BotTurnFallbackPosition,
+  type RowCoverageSummary,
+  type RowTextCoverage,
   type SessionAssetAnchor,
   type SessionLink,
   type TurnWindowBounds,
+  type WorkerReportSummary,
 } from '../../../../products/maka/workbench/app/sessionLinks';
 import { keymap, platform, reduceMotion, Storage } from 'nsh';
 import { AnimatedValue } from 'nsh';
@@ -5785,21 +5793,17 @@ export function Conversation(props: ConversationProps) {
   const STREAMING_EXTRACT_DEBOUNCE_MS = 1200;
   const inspectorOpen = signal(false);
   const assetsFocusTick = signal(0);
-  const linkHistory = signal<HistoryRows | null>(null);
   const olderScanComplete = signal(false);
+  const assetsScanError = createText();
   const inspectorLinks = signal<readonly SessionLink[]>([]);
   const assetIndex = new SessionAssetIndex();
   const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
   const assetSourceOrder = new Map<string, number>();
   const deferredStreamingRows = new Map<string, Row>();
-  const observedInspectorRows = new Map<string, Row>();
-  const observedByTurn = new Map<string, Map<string, Row>>();
-  const turnFallbackPositions = new Map<
-    string,
-    { position: HistoryRowAddress; through: number; field: HistoryField }
-  >();
+  const indexedRowCoverage = new Map<string, RowCoverageSummary>();
+  const workerReportsByTurn = new Map<string, Map<string, WorkerReportSummary>>();
+  const turnFallbackPositions = new Map<string, BotTurnFallbackPosition>();
   const botTurnReportState = new Map<string, string>();
-  let activeOlderRows: HistoryRows | null = null;
   let streamingFlushTimer: ReturnType<typeof setTimeout> | undefined;
   let nextAssetSourceOrder = 0;
   let assetJumpSeq = 0;
@@ -5822,8 +5826,8 @@ export function Conversation(props: ConversationProps) {
     cancelAssetJump();
     clearStreamingFlushTimer();
     deferredStreamingRows.clear();
-    observedInspectorRows.clear();
-    observedByTurn.clear();
+    indexedRowCoverage.clear();
+    workerReportsByTurn.clear();
     turnFallbackPositions.clear();
   });
 
@@ -5845,7 +5849,14 @@ export function Conversation(props: ConversationProps) {
     return targets;
   };
 
-  const extractRowAssets = (row: Row, botChat: boolean, workspacePath: string | undefined) => {
+  const formatFallbackAttachmentLabel = (number: number) => tr('Attachment {number}', { number });
+
+  const extractRowAssets = (
+    row: Row,
+    botChat: boolean,
+    workspacePath: string | undefined,
+    coverage: RowTextCoverage,
+  ) => {
     if (!isScanEligibleHistoryRow(row, { botChat })) return [];
     const rowId = stableRowId(row);
     const sourceKey = `row:${row.key}`;
@@ -5865,7 +5876,6 @@ export function Conversation(props: ConversationProps) {
     };
     const defaultTargetSessionId =
       row.role === 'user' ? (senderSession(row.origin) ?? sessionId) : sessionId;
-    const coverage = rowTextCoverage(row);
     const docMentions = coverage.hasPrefix
       ? extractDocumentAssetMentions(targetsForText(row, coverage.prefixText), {
           actor: row.role === 'assistant' ? 'assistant' : 'user',
@@ -5879,6 +5889,7 @@ export function Conversation(props: ConversationProps) {
       position: row.position,
       through: row.metadataThrough ?? latestKnown,
       anchor,
+      formatFallbackLabel: formatFallbackAttachmentLabel,
     });
     return attachmentMentions.length > 0 ? [...docMentions, ...attachmentMentions] : docMentions;
   };
@@ -5901,62 +5912,23 @@ export function Conversation(props: ConversationProps) {
     );
   };
 
-  const isWorkerReportOrigin = (origin: Row['origin']): boolean =>
-    origin != null &&
-    (origin.kind === 'session' ||
-      origin.kind === 'session_completion' ||
-      origin.kind === 'discovery_report' ||
-      origin.kind === 'bot_worker');
-
-  const isRetainedObservedRow = (row: Row, botChat: boolean): boolean =>
-    isScanEligibleHistoryRow(row, { botChat }) ||
-    (row.role === 'user' && row.field === 'body' && isWorkerReportOrigin(row.origin));
-
-  const recordObservedRow = (row: Row, botChat: boolean) => {
+  const recordWorkerReportRow = (row: Row, coverage?: RowTextCoverage): string | undefined => {
     const turnKey = historyTurnKey(row);
     recordTurnFallback(turnKey, row.position, row.metadataThrough ?? latestKnown, row.field);
-    if (!isRetainedObservedRow(row, botChat)) return row;
-    const best = preferMoreCompleteRow(observedInspectorRows.get(row.key), row);
-    observedInspectorRows.set(row.key, best);
-    if (turnKey !== undefined) {
-      let bucket = observedByTurn.get(turnKey);
-      if (!bucket) {
-        bucket = new Map();
-        observedByTurn.set(turnKey, bucket);
-      }
-      bucket.set(best.key, best);
+    if (turnKey === undefined) return undefined;
+    const summary = extractWorkerReportSummary(row, coverage);
+    if (!summary) return undefined;
+    let bucket = workerReportsByTurn.get(turnKey);
+    if (!bucket) {
+      bucket = new Map();
+      workerReportsByTurn.set(turnKey, bucket);
     }
-    return best;
-  };
-
-  const resolvePreferredRow = (row: Row, known: HistoryRows, older: HistoryRows | null): Row => {
-    let best = row;
-    const fromOlder = older?.byKey.get(row.key);
-    if (fromOlder && fromOlder !== best) best = preferMoreCompleteRow(fromOlder, best);
-    const fromObserved = observedInspectorRows.get(row.key);
-    if (fromObserved && fromObserved !== best) best = preferMoreCompleteRow(fromObserved, best);
-    const fromKnown = known.byKey.get(row.key);
-    if (fromKnown && fromKnown !== best) best = preferMoreCompleteRow(fromKnown, best);
-    return best;
-  };
-
-  const collectTurnReports = (
-    turn: string,
-    older: HistoryRows | null,
-    known: HistoryRows,
-  ): Row[] => {
-    const byKey = new Map<string, Row>();
-    for (const row of older?.byTurn.get(turn) ?? []) byKey.set(row.key, row);
-    const observedTurnRows = observedByTurn.get(turn);
-    if (observedTurnRows) {
-      for (const row of observedTurnRows.values()) {
-        byKey.set(row.key, preferMoreCompleteRow(byKey.get(row.key), row));
-      }
+    const existing = bucket.get(row.key);
+    if (!existing || isMoreCompleteCoverage(existing.coverage, summary.coverage)) {
+      bucket.set(row.key, summary);
+      return turnKey;
     }
-    for (const row of known.byTurn.get(turn) ?? []) {
-      byKey.set(row.key, preferMoreCompleteRow(byKey.get(row.key), row));
-    }
-    return [...byKey.values()];
+    return undefined;
   };
 
   type BotWindowCoverage = {
@@ -5981,22 +5953,13 @@ export function Conversation(props: ConversationProps) {
     };
   };
 
-  const botTurnReportSignature = (reports: readonly Row[], ready: boolean): string => {
+  const botTurnReportSignature = (
+    reports: readonly WorkerReportSummary[],
+    ready: boolean,
+  ): string => {
     let sig = ready ? '1|' : '0|';
-    for (const row of reports) {
-      if (row.role !== 'user' || row.field !== 'body' || !row.origin) continue;
-      const originId =
-        row.origin.kind === 'session'
-          ? row.origin.execution.sessionId
-          : 'sessionId' in row.origin
-            ? (row.origin.sessionId ?? '')
-            : '';
-      const refs = [
-        ...row.text.matchAll(/(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)/g),
-      ]
-        .map((match) => match[1])
-        .join(',');
-      sig += `${row.key}:${row.origin.kind}:${originId}:${row.metadataThrough ?? ''}:${row.attachments?.length ?? 0}:${row.text.length}:${refs};`;
+    for (const reportRow of reports) {
+      sig += `${reportRow.key}:${reportRow.originKind}:${reportRow.senderSessionId}:${reportRow.metadataThrough}:${reportRow.attachmentCount}:${reportRow.textLength}:${reportRow.attachmentIds.join(',')};`;
     }
     return sig;
   };
@@ -6004,13 +5967,12 @@ export function Conversation(props: ConversationProps) {
   const syncBotTurn = (
     turn: string,
     messages: readonly BotTranscriptMessage[],
-    older: HistoryRows | null,
     known: HistoryRows,
     workspacePath: string | undefined,
     coverage: BotWindowCoverage,
     forceAll = false,
   ): boolean => {
-    const reports = collectTurnReports(turn, older, known);
+    const reports = [...(workerReportsByTurn.get(turn)?.values() ?? [])];
     const reportsReady = isBotTurnReportsReady({
       turn,
       olderScanComplete: coverage.scanDone,
@@ -6022,14 +5984,7 @@ export function Conversation(props: ConversationProps) {
     const sig = botTurnReportSignature(reports, reportsReady);
     const forceTurn = forceAll || botTurnReportState.get(turn) !== sig;
     botTurnReportState.set(turn, sig);
-    const fallbackRow = reports.find((row) => row.position !== undefined);
-    const fallbackPos = fallbackRow?.position
-      ? {
-          position: fallbackRow.position,
-          through: fallbackRow.metadataThrough ?? latestKnown,
-          field: (fallbackRow.field === 'thinking' ? 'thinking' : 'body') as HistoryField,
-        }
-      : turnFallbackPositions.get(turn);
+    const fallbackPos = turnFallbackPositions.get(turn);
     let changed = false;
     for (const message of messages) {
       const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
@@ -6045,6 +6000,8 @@ export function Conversation(props: ConversationProps) {
             sourceKind: 'bot',
             at: message.at,
             order: orderForAssetSource(sourceKey),
+            botSequence: message.sequence,
+            botIndex: message.index,
             ...(fallbackPos
               ? {
                   position: fallbackPos.position,
@@ -6056,7 +6013,8 @@ export function Conversation(props: ConversationProps) {
           const docMentions = extractDocumentAssetMentions(targetsForText(message, message.text), {
             actor: 'assistant',
             anchor,
-            resolveTargetSessionId: (target) => reportedImageSession(reports, target) ?? sessionId,
+            resolveTargetSessionId: (target) =>
+              reportedImageSessionFromSummaries(reports, target) ?? sessionId,
             workspacePath,
             skipAmbiguousAttachments: !reportsReady,
           });
@@ -6074,7 +6032,6 @@ export function Conversation(props: ConversationProps) {
   };
 
   const syncBotAssets = (
-    older: HistoryRows | null,
     known: HistoryRows,
     workspacePath: string | undefined,
     forceAll = false,
@@ -6086,21 +6043,19 @@ export function Conversation(props: ConversationProps) {
     const coverage = buildBotWindowCoverage(known);
     const activeBotKeys = new Set<string>();
     const activeTurns = new Set<string>();
-    let changed = false;
-    for (const [turn, messages] of bot.turns()) {
-      activeTurns.add(turn);
-      for (const message of messages) {
-        activeBotKeys.add(`bot:${turn}:${message.sequence}:${message.index}`);
+    return assetIndex.batch(() => {
+      for (const [turn, messages] of bot.turns()) {
+        activeTurns.add(turn);
+        for (const message of messages) {
+          activeBotKeys.add(`bot:${turn}:${message.sequence}:${message.index}`);
+        }
+        syncBotTurn(turn, messages, known, workspacePath, coverage, forceAll);
       }
-      if (syncBotTurn(turn, messages, older, known, workspacePath, coverage, forceAll)) {
-        changed = true;
+      for (const turn of [...botTurnReportState.keys()]) {
+        if (!activeTurns.has(turn)) botTurnReportState.delete(turn);
       }
-    }
-    for (const turn of [...botTurnReportState.keys()]) {
-      if (!activeTurns.has(turn)) botTurnReportState.delete(turn);
-    }
-    if (assetIndex.pruneSources(activeBotKeys, 'bot:')) changed = true;
-    return changed;
+      assetIndex.pruneSources(activeBotKeys, 'bot:');
+    });
   };
 
   const stageDeferredStreamingRow = (row: Row) => {
@@ -6108,29 +6063,6 @@ export function Conversation(props: ConversationProps) {
       row.key,
       preferNewerStreamingRow(deferredStreamingRows.get(row.key), row),
     );
-  };
-
-  const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
-    if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
-    const known = historyRows();
-    const older = activeOlderRows;
-    const botChat = botView() !== 'ordinary';
-    const ws = workspace() || undefined;
-    const ready: Row[] = [];
-    for (const [key, pending] of [...deferredStreamingRows.entries()]) {
-      const candidate = resolvePreferredRow(pending, known, older);
-      if (onlyTurnNotEqual !== undefined && candidate.turnId === onlyTurnNotEqual) continue;
-      deferredStreamingRows.delete(key);
-      const best = recordObservedRow(candidate, botChat);
-      ready.push(best);
-    }
-    if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
-    if (
-      ready.length > 0 &&
-      upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true })
-    ) {
-      inspectorLinks.set(assetIndex.list());
-    }
   };
 
   const scheduleStreamingFlush = () => {
@@ -6145,32 +6077,67 @@ export function Conversation(props: ConversationProps) {
     rowsToMerge: readonly Row[],
     botChat: boolean,
     workspacePath: string | undefined,
-    options?: { flushStreaming?: boolean },
+    options?: { flushStreaming?: boolean; affectedBotTurns?: Set<string> },
   ): boolean => {
     const activeTurn = runTurn();
-    let changed = false;
     let deferredAny = false;
-    for (const row of rowsToMerge) {
-      const sourceKey = `row:${row.key}`;
-      if (!isScanEligibleHistoryRow(row, { botChat })) {
-        deferredStreamingRows.delete(row.key);
-        if (assetIndex.removeSource(sourceKey)) changed = true;
-        continue;
+    const changed = assetIndex.batch(() => {
+      for (const row of rowsToMerge) {
+        const sourceKey = `row:${row.key}`;
+        if (!options?.flushStreaming && isActiveStreamingRow(row, activeTurn)) {
+          if (isScanEligibleHistoryRow(row, { botChat })) {
+            stageDeferredStreamingRow(row);
+            deferredAny = true;
+          }
+          continue;
+        }
+        if (!options?.flushStreaming) deferredStreamingRows.delete(row.key);
+        const cov = rowTextCoverage(row);
+        const updatedTurn = recordWorkerReportRow(row, cov);
+        if (updatedTurn !== undefined) options?.affectedBotTurns?.add(updatedTurn);
+        if (!isScanEligibleHistoryRow(row, { botChat })) {
+          indexedRowCoverage.delete(row.key);
+          assetIndex.removeSource(sourceKey);
+          continue;
+        }
+        const summary = toRowCoverageSummary(row, cov);
+        const existingCov = indexedRowCoverage.get(row.key);
+        if (existingCov && !isMoreCompleteCoverage(existingCov, summary)) {
+          continue;
+        }
+        indexedRowCoverage.set(row.key, summary);
+        assetIndex.upsertSource(
+          sourceKey,
+          row,
+          () => extractRowAssets(row, botChat, workspacePath, cov),
+          { force: existingCov !== undefined },
+        );
       }
-      if (!options?.flushStreaming && isActiveStreamingRow(row, activeTurn)) {
-        stageDeferredStreamingRow(row);
-        deferredAny = true;
-        continue;
-      }
-      if (!options?.flushStreaming) deferredStreamingRows.delete(row.key);
-      if (
-        assetIndex.upsertSource(sourceKey, row, () => extractRowAssets(row, botChat, workspacePath))
-      ) {
-        changed = true;
-      }
-    }
+    });
     if (deferredAny) scheduleStreamingFlush();
     return changed;
+  };
+
+  const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
+    if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
+    const known = historyRows();
+    const botChat = botView() !== 'ordinary';
+    const ws = workspace() || undefined;
+    const ready: Row[] = [];
+    for (const [key, pending] of [...deferredStreamingRows.entries()]) {
+      if (onlyTurnNotEqual !== undefined && pending.turnId === onlyTurnNotEqual) continue;
+      const fromKnown = known.byKey.get(key);
+      const candidate = fromKnown ? preferMoreCompleteRow(pending, fromKnown) : pending;
+      deferredStreamingRows.delete(key);
+      ready.push(candidate);
+    }
+    if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
+    if (
+      ready.length > 0 &&
+      upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true })
+    ) {
+      inspectorLinks.set(assetIndex.list());
+    }
   };
 
   mergeInspectorRows = (changedRows: readonly Row[]) => {
@@ -6178,7 +6145,6 @@ export function Conversation(props: ConversationProps) {
     const view = botView();
     const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
-    const older = activeOlderRows;
     const activeTurn = runTurn();
     const known = historyRows();
     const readyRows: Row[] = [];
@@ -6191,93 +6157,87 @@ export function Conversation(props: ConversationProps) {
         }
         continue;
       }
-      const best = recordObservedRow(resolvePreferredRow(row, known, older), botChat);
-      readyRows.push(best);
+      const fromKnown = known.byKey.get(row.key);
+      readyRows.push(fromKnown && fromKnown !== row ? preferMoreCompleteRow(fromKnown, row) : row);
     }
     if (deferredAny) scheduleStreamingFlush();
-    let changed = readyRows.length > 0 ? upsertRowsIntoAssetIndex(readyRows, botChat, ws) : false;
-    if (view === 'bot') {
-      const affectedTurns = new Set<string>();
-      for (const row of changedRows) {
-        if (row.role === 'user' && row.field === 'body' && isWorkerReportOrigin(row.origin)) {
-          const turn = historyTurnKey(row);
-          if (turn !== undefined) affectedTurns.add(turn);
-        }
+    const affectedBotTurns = new Set<string>();
+    const changed = assetIndex.batch(() => {
+      if (readyRows.length > 0) {
+        upsertRowsIntoAssetIndex(readyRows, botChat, ws, { affectedBotTurns });
       }
-      if (affectedTurns.size > 0) {
+      if (view === 'bot' && affectedBotTurns.size > 0) {
         const coverage = buildBotWindowCoverage(known);
-        for (const turn of affectedTurns) {
+        for (const turn of affectedBotTurns) {
           const messages = bot.forTurn(turn);
-          if (messages.length > 0 && syncBotTurn(turn, messages, older, known, ws, coverage)) {
-            changed = true;
+          if (messages.length > 0) {
+            syncBotTurn(turn, messages, known, ws, coverage);
           }
         }
       }
-    }
+    });
     if (changed) {
       inspectorLinks.set(assetIndex.list());
     }
   };
 
-  const rebuildAssetIndex = (older: HistoryRows | null) => {
+  const syncWindowIntoAssetIndex = (fullReset: boolean) => {
     const known = historyRows();
     const view = botView();
     const botChat = view !== 'ordinary';
     const ws = workspace() || undefined;
     const activeTurn = runTurn();
-    botTurnReportState.clear();
-    assetIndex.clear();
-    assetSourceOrder.clear();
-    nextAssetSourceOrder = 0;
     indexedHistoryRef = known;
     indexedBotView = view;
     indexedWorkspace = ws;
-    const mergedByKey = new Map<string, Row>();
-    if (older) {
-      for (const row of older.ordered) mergedByKey.set(row.key, row);
+    if (fullReset) {
+      botTurnReportState.clear();
+      indexedRowCoverage.clear();
+      workerReportsByTurn.clear();
+      assetIndex.clear();
+      assetSourceOrder.clear();
+      nextAssetSourceOrder = 0;
     }
-    for (const row of observedInspectorRows.values()) {
-      mergedByKey.set(row.key, preferMoreCompleteRow(mergedByKey.get(row.key), row));
-    }
-    for (const row of known.ordered) {
-      if (isActiveStreamingRow(row, activeTurn)) {
-        if (isScanEligibleHistoryRow(row, { botChat })) {
-          stageDeferredStreamingRow(row);
-        }
-        continue;
-      }
-      const best = recordObservedRow(preferMoreCompleteRow(mergedByKey.get(row.key), row), botChat);
-      mergedByKey.set(row.key, best);
-    }
+    const readyFromDeferred: Row[] = [];
     let hasPendingStreaming = false;
     for (const [key, row] of [...deferredStreamingRows.entries()]) {
-      const stabilized = mergedByKey.get(key);
-      if (stabilized && !isActiveStreamingRow(stabilized, activeTurn)) {
+      const fromKnown = known.byKey.get(key);
+      const candidate = !fromKnown
+        ? row
+        : isActiveStreamingRow(fromKnown, activeTurn)
+          ? preferNewerStreamingRow(row, fromKnown)
+          : preferMoreCompleteRow(row, fromKnown);
+      if (!isActiveStreamingRow(candidate, activeTurn)) {
         deferredStreamingRows.delete(key);
-        continue;
-      }
-      if (!isActiveStreamingRow(row, activeTurn)) {
-        deferredStreamingRows.delete(key);
-        const best = recordObservedRow(preferMoreCompleteRow(mergedByKey.get(key), row), botChat);
-        mergedByKey.set(key, best);
+        readyFromDeferred.push(candidate);
       } else {
+        deferredStreamingRows.set(key, candidate);
         hasPendingStreaming = true;
       }
     }
     if (hasPendingStreaming && streamingFlushTimer === undefined) {
       scheduleStreamingFlush();
     }
-    upsertRowsIntoAssetIndex([...mergedByKey.values()], botChat, ws, { flushStreaming: true });
-    syncBotAssets(older, known, ws, true);
-    inspectorLinks.set(assetIndex.list());
+    const changed = assetIndex.batch(() => {
+      upsertRowsIntoAssetIndex(known.ordered, botChat, ws);
+      if (readyFromDeferred.length > 0) {
+        upsertRowsIntoAssetIndex(readyFromDeferred, botChat, ws, { flushStreaming: true });
+      }
+      if (fullReset || view === 'bot') {
+        syncBotAssets(known, ws, fullReset);
+      }
+    });
+    if (fullReset || changed) {
+      inspectorLinks.set(assetIndex.list());
+    }
   };
 
   effect(() => {
     if (!inspectorOpen()) {
       clearStreamingFlushTimer();
       deferredStreamingRows.clear();
-      observedInspectorRows.clear();
-      observedByTurn.clear();
+      indexedRowCoverage.clear();
+      workerReportsByTurn.clear();
       turnFallbackPositions.clear();
       botTurnReportState.clear();
       assetIndex.clear();
@@ -6286,14 +6246,16 @@ export function Conversation(props: ConversationProps) {
       indexedHistoryRef = null;
       indexedBotView = null;
       indexedWorkspace = undefined;
+      assetsScanError.set('');
       inspectorLinks.set([]);
       return;
     }
     const known = historyRows();
     const view = botView();
     const ws = workspace() || undefined;
-    if (indexedHistoryRef !== known || indexedBotView !== view || indexedWorkspace !== ws) {
-      untracked(() => rebuildAssetIndex(activeOlderRows));
+    const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
+    if (modeChanged || indexedHistoryRef !== known) {
+      untracked(() => syncWindowIntoAssetIndex(modeChanged));
     }
   });
 
@@ -6307,9 +6269,8 @@ export function Conversation(props: ConversationProps) {
     if (!inspectorOpen() || botView() !== 'bot') return;
     void bot.turns();
     void olderScanComplete();
-    const older = linkHistory() ?? activeOlderRows;
     untracked(() => {
-      if (syncBotAssets(older, historyRows(), workspace() || undefined)) {
+      if (syncBotAssets(historyRows(), workspace() || undefined)) {
         inspectorLinks.set(assetIndex.list());
       }
     });
@@ -6317,17 +6278,19 @@ export function Conversation(props: ConversationProps) {
 
   effect(() => {
     if (!inspectorOpen()) return;
+    const view = botView();
+    const ws = workspace() || undefined;
+    if (view === 'unknown') return;
     let current = true;
-    const olderRows = new HistoryRows();
-    activeOlderRows = olderRows;
     olderScanComplete.set(false);
+    assetsScanError.set('');
     cleanup(() => {
       current = false;
-      if (activeOlderRows === olderRows) activeOlderRows = null;
       olderScanComplete.set(false);
-      linkHistory.set(null);
     });
     void (async () => {
+      const botChat = view !== 'ordinary';
+      const pendingScanRows = new Map<string, Row>();
       let position: HistoryPosition = { kind: 'tail' };
       let fence: number | null = null;
       for (;;) {
@@ -6346,49 +6309,62 @@ export function Conversation(props: ConversationProps) {
               !chunk.work &&
               !chunk.sourceCitation,
           ),
-          (key) => olderRows.byKey.get(key),
+          (key) => pendingScanRows.get(key),
           true,
           fence,
         );
         if (pageChanged.length > 0) {
-          olderRows.put(pageChanged);
-          const known = historyRows();
-          const preferred: Row[] = [];
+          const pageReady: Row[] = [];
           for (const row of pageChanged) {
-            const best = resolvePreferredRow(row, known, olderRows);
-            if (best === row) preferred.push(row);
+            if (rowTextCoverage(row).complete) {
+              pendingScanRows.delete(row.key);
+              pageReady.push(row);
+            } else {
+              pendingScanRows.set(row.key, row);
+            }
           }
-          if (
-            preferred.length > 0 &&
-            upsertRowsIntoAssetIndex(preferred, botView() !== 'ordinary', workspace() || undefined)
-          ) {
-            inspectorLinks.set(assetIndex.list());
+          if (pageReady.length > 0) {
+            const affectedBotTurns = new Set<string>();
+            const changed = assetIndex.batch(() => {
+              upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
+              if (view === 'bot' && affectedBotTurns.size > 0) {
+                const known = historyRows();
+                const coverage = buildBotWindowCoverage(known);
+                for (const turn of affectedBotTurns) {
+                  const messages = bot.forTurn(turn);
+                  if (messages.length > 0) {
+                    syncBotTurn(turn, messages, known, ws, coverage);
+                  }
+                }
+              }
+            });
+            if (changed) {
+              inspectorLinks.set(assetIndex.list());
+            }
           }
         }
         if (page.before === null) break;
         position = { kind: 'before', cursor: page.before };
       }
       if (!current) return;
+      const leftovers = [...pendingScanRows.values()];
+      pendingScanRows.clear();
       const known = historyRows();
-      const ws = workspace() || undefined;
-      const botChat = botView() !== 'ordinary';
-      const reconciled: Row[] = [];
-      for (const row of olderRows.ordered) {
-        const best = resolvePreferredRow(row, known, olderRows);
-        if (best === row) reconciled.push(row);
+      let changed = false;
+      if (leftovers.length > 0) {
+        if (upsertRowsIntoAssetIndex(leftovers, botChat, ws)) changed = true;
       }
-      let changed =
-        reconciled.length > 0 ? upsertRowsIntoAssetIndex(reconciled, botChat, ws) : false;
       olderScanComplete.set(true);
-      linkHistory.set(olderRows);
-      if (botView() === 'bot' && syncBotAssets(olderRows, known, ws)) {
+      if (view === 'bot' && syncBotAssets(known, ws)) {
         changed = true;
       }
       if (changed) {
         inspectorLinks.set(assetIndex.list());
       }
     })().catch((reason) => {
-      if (current) report(reason);
+      if (!current || isObservationCancelled(reason)) return;
+      assetsScanError.set(errorText(reason, 'Could not load conversation history.'));
+      report(reason);
     });
   });
 
@@ -6423,25 +6399,43 @@ export function Conversation(props: ConversationProps) {
   const jumpToAsset = (link: SessionLink) => {
     if (!alive) return;
     const anchor = link.latestAnchor;
-    cancelPendingRestore();
-    cancelNavigation();
-    turnToc.cancelPendingJump();
-    const seq = ++assetJumpSeq;
-    const isCurrent = () => alive && seq === assetJumpSeq;
-    if (floatingInspector()) inspectorOpen.set(false);
+    const isFloating = floatingInspector();
+    const scanDone = olderScanComplete();
+    const notifyUnavailable = () => {
+      toast.show({
+        id: 'session-assets.jump-unavailable',
+        tone: 'info',
+        message: scanDone
+          ? tr('The original message is not available in this conversation.')
+          : tr('Original message is not yet loaded.'),
+      });
+    };
+
     if (anchor.sourceKind === 'bot') {
-      reading.set('chat');
       const turnId = anchor.turnId;
       const navItem = turnId
         ? navigationItems().find((item) => item.turnKey === turnId)
         : undefined;
+      // Read fallback positions before closing a floating inspector, whose cleanup clears them synchronously.
+      const turnFallback = turnId ? turnFallbackPositions.get(turnId) : undefined;
       const resolved = resolveBotTurnJumpTarget({
         anchor,
         loadedEntryKeys: displayKeys(),
         hasLandmark: navItem !== undefined,
-        turnFallback: turnId ? turnFallbackPositions.get(turnId) : undefined,
+        turnFallback,
         defaultThrough: latestKnown,
       });
+      if (resolved.kind === 'unavailable') {
+        notifyUnavailable();
+        return;
+      }
+      cancelPendingRestore();
+      cancelNavigation();
+      turnToc.cancelPendingJump();
+      const seq = ++assetJumpSeq;
+      const isCurrent = () => alive && seq === assetJumpSeq;
+      if (isFloating) inspectorOpen.set(false);
+      reading.set('chat');
       if (resolved.kind === 'loaded') {
         showAnchor(resolved.entryKey, true);
         return;
@@ -6495,9 +6489,20 @@ export function Conversation(props: ConversationProps) {
       }
       return;
     }
+
     const loaded =
       (anchor.rowId ? historyRows().byId.get(anchor.rowId) : undefined) ??
       historyRows().byKey.get(anchor.sourceKey);
+    if (!loaded && !anchor.position) {
+      notifyUnavailable();
+      return;
+    }
+    cancelPendingRestore();
+    cancelNavigation();
+    turnToc.cancelPendingJump();
+    const seq = ++assetJumpSeq;
+    const isCurrent = () => alive && seq === assetJumpSeq;
+    if (isFloating) inspectorOpen.set(false);
     if (loaded) {
       if (reading() === 'chat' && showAnchor(anchor.entryKey, true)) return;
       try {
@@ -7773,6 +7778,7 @@ export function Conversation(props: ConversationProps) {
             };
             return (
               <BotReply
+                highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => title() ?? undefined}
                 multiSelect={batchExport.selection}
                 bindToc={tocRow?.bindTextView}
@@ -8826,6 +8832,7 @@ export function Conversation(props: ConversationProps) {
                 sources={props.sources}
                 answerSources={inspectorSources}
                 links={inspectorLinks}
+                scanError={assetsScanError}
                 openSessionLink={props.openLink}
                 openHistoryAttachment={openHistoryAttachment}
                 jumpToAsset={jumpToAsset}

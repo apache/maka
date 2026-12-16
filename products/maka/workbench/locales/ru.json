@@ -4748,5 +4748,7 @@
   "No matching assets.": "Подходящие ресурсы не найдены.",
   "No workspace connected to this session.": "К этой сессии не подключена рабочая область.",
   "Inspector sections": "Разделы инспектора",
-  "Filter assets by type": "Фильтровать ресурсы по типу"
+  "Filter assets by type": "Фильтровать ресурсы по типу",
+  "Attachment {number}": "Вложение {number}",
+  "Original message is not yet loaded.": "Исходное сообщение ещё не загружено."
 }

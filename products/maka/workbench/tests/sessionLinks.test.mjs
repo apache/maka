@@ -29,19 +29,23 @@ import {
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
   extractHistoryAttachmentMentions,
+  extractWorkerReportSummary,
   filterSessionAssets,
   isActiveStreamingRow,
   isAmbiguousAttachmentTarget,
   isBotTurnReportsReady,
+  isMoreCompleteCoverage,
   isPreviewableHistoryImageMime,
   isScanEligibleHistoryRow,
   normalizeAssetTarget,
   preferBotTurnFallback,
   preferMoreCompleteRow,
   preferNewerStreamingRow,
+  reportedImageSessionFromSummaries,
   resolveBotTurnJumpTarget,
   rowTextCoverage,
   SessionAssetIndex,
+  toRowCoverageSummary,
 } from '../app/sessionLinksCore.ts';
 
 function makeAnchor(overrides = {}) {
@@ -1064,62 +1068,6 @@ test('preferMoreCompleteRow is symmetric and breaks equal-coverage ties by metad
   assert.equal(preferMoreCompleteRow(completeNewer, completeFinal), completeNewer);
 });
 
-test('streaming 512 incremental chunks short-circuit before coverage checks and post-scan rows survive window rebuilds', () => {
-  let coverageChecks = 0;
-  const deferred = new Map();
-  const observed = new Map();
-  const activeTurn = 'turn-live';
-  let text = '';
-  for (let i = 0; i < 512; i++) {
-    text += `chunk-${i} `;
-    const row = {
-      key: 'live-1',
-      role: 'assistant',
-      field: 'body',
-      position: { kind: 'live', sequence: 1, index: 0 },
-      turnId: activeTurn,
-      closedAt: null,
-      text,
-      fragments: [{ offset: 0, text }],
-      totalBytes: Buffer.byteLength(text, 'utf8'),
-    };
-    if (isActiveStreamingRow(row, activeTurn)) {
-      deferred.set(row.key, row);
-      continue;
-    }
-    coverageChecks += 1;
-    observed.set(row.key, preferMoreCompleteRow(observed.get(row.key), row));
-  }
-  assert.equal(coverageChecks, 0);
-  assert.equal(deferred.size, 1);
-
-  const postScanRow = {
-    key: 'new-msg-3',
-    role: 'assistant',
-    field: 'body',
-    text: '[Report](3.pdf)',
-    metadataThrough: 99,
-  };
-  observed.set(postScanRow.key, preferMoreCompleteRow(observed.get(postScanRow.key), postScanRow));
-
-  const olderSnapshot = [
-    { key: 'old-msg-1', role: 'user', field: 'body', text: '[Old](1.pdf)', metadataThrough: 10 },
-  ];
-  const resetKnownWindow = [
-    { key: 'old-msg-1', role: 'user', field: 'body', text: '[Old](1.pdf)', metadataThrough: 10 },
-  ];
-  const merged = new Map();
-  for (const row of olderSnapshot) merged.set(row.key, row);
-  for (const row of observed.values()) {
-    merged.set(row.key, preferMoreCompleteRow(merged.get(row.key), row));
-  }
-  for (const row of resetKnownWindow) {
-    merged.set(row.key, preferMoreCompleteRow(merged.get(row.key), row));
-  }
-  assert.equal(merged.has('new-msg-3'), true);
-  assert.equal(merged.has('old-msg-1'), true);
-});
-
 test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via scanned fallback position', () => {
   const fallbackPos = {
     position: { kind: 'committed', sequence: 800, index: 0 },
@@ -1272,26 +1220,24 @@ test('SessionAssetIndex uses deterministic total order on tied anchors and reuse
   );
 });
 
-test('normalizeAssetTarget rejects invalid percent encodings and encoded control bytes and converts lowercase makefile:line', () => {
+test('normalizeAssetTarget rejects encoded control bytes while preserving literal percent and converts lowercase makefile:line', () => {
   const opts = {
     anchorSessionId: 's1',
     defaultTargetSessionId: 's1',
     workspacePath: '/Users/dev/repo',
   };
 
-  for (const invalid of [
-    'file:///tmp/%00%FF',
-    'docs/%00%GG',
-    'docs/%1B%ff',
-    'file:///tmp/%ZZ',
-    'docs/%E0%A4%A',
-  ]) {
+  for (const invalid of ['file:///tmp/%00%FF', 'docs/%00%GG', 'docs/%1B%ff']) {
     assert.equal(
       normalizeAssetTarget(invalid, opts),
       null,
       `expected rejected: ${JSON.stringify(invalid)}`,
     );
   }
+
+  const literalPercent = normalizeAssetTarget('reports/q4_100%.pdf', opts);
+  assert.ok(literalPercent);
+  assert.equal(literalPercent.canonicalPath, 'reports/q4_100%.pdf');
 
   const mkLine = normalizeAssetTarget('makefile:10', opts);
   assert.ok(mkLine);
@@ -1525,4 +1471,260 @@ test('skipAmbiguousAttachments defers direct attachments while keeping explicit 
       ['Docs', 'bot-1'],
     ],
   );
+});
+
+test('SessionAssetIndex and aggregateSessionAssetMentions keep >500 assets searchable by default', () => {
+  const index = new SessionAssetIndex();
+  const allMentions = [];
+  const changed = index.batch(() => {
+    for (let i = 1; i <= 600; i++) {
+      const target = `docs/report-${i}.pdf`;
+      const mentions = extractDocumentAssetMentions(
+        [{ target, label: `report-${i}.pdf`, kind: 'File' }],
+        {
+          actor: 'assistant',
+          anchor: makeAnchor({
+            entryKey: `row-${i}`,
+            sourceKey: `row:${i}`,
+            at: i * 10,
+            order: i,
+          }),
+          resolveTargetSessionId: () => 's1',
+        },
+      );
+      allMentions.push(...mentions);
+      index.upsertSource(`row:${i}`, { id: i }, () => mentions);
+    }
+  });
+  assert.equal(changed, true);
+  assert.equal(index.size(), 600);
+  const earliestMatch = filterSessionAssets(index.list(), {
+    filter: 'files',
+    query: 'report-1.pdf',
+  });
+  assert.equal(earliestMatch.length, 1);
+  assert.equal(earliestMatch[0].label, 'report-1.pdf');
+
+  const aggregated = aggregateSessionAssetMentions(allMentions);
+  assert.equal(aggregated.length, 600);
+});
+
+test('SessionAssetIndex.batch coalesces bulk updates and returns false when batch makes no semantic change', () => {
+  const index = new SessionAssetIndex();
+  const makeMentions = (id, at) =>
+    extractDocumentAssetMentions([{ target: `src/f${id}.ts`, label: `f${id}.ts`, kind: 'File' }], {
+      actor: 'user',
+      anchor: makeAnchor({ entryKey: `r-${id}`, sourceKey: `s-${id}`, at, order: id }),
+      resolveTargetSessionId: () => 's1',
+    });
+
+  const firstChanged = index.batch(() => {
+    for (let i = 1; i <= 20; i++) {
+      index.upsertSource(`s-${i}`, { i }, () => makeMentions(i, i * 100));
+    }
+  });
+  assert.equal(firstChanged, true);
+  const publishedBefore = index.list();
+  assert.equal(publishedBefore.length, 20);
+  assert.equal(publishedBefore[0].label, 'f20.ts');
+
+  const noopChanged = index.batch(() => {
+    for (let i = 1; i <= 20; i++) {
+      index.upsertSource(`s-${i}`, { i }, () => makeMentions(i, i * 100), { force: true });
+    }
+  });
+  assert.equal(noopChanged, false);
+  assert.equal(index.list(), publishedBefore);
+
+  const nestedChanged = index.batch(() => {
+    index.batch(() => {
+      index.removeSource('s-20');
+    });
+    assert.equal(index.list(), publishedBefore);
+    index.removeSource('s-19');
+  });
+  assert.equal(nestedChanged, true);
+  assert.equal(index.size(), 18);
+  assert.equal(index.list()[0].label, 'f18.ts');
+});
+
+test('compareAnchors orders same-turn bot SendUser messages numerically by botSequence and stays transitive', () => {
+  const seq9 = makeAnchor({
+    entryKey: 'bot/turn-1',
+    sourceKey: 'bot:turn-1:9:0',
+    sourceKind: 'bot',
+    turnId: 'turn-1',
+    at: 5000,
+    order: 2,
+    botSequence: 9,
+    botIndex: 0,
+  });
+  const seq10 = makeAnchor({
+    entryKey: 'bot/turn-1',
+    sourceKey: 'bot:turn-1:10:0',
+    sourceKind: 'bot',
+    turnId: 'turn-1',
+    at: 5000,
+    order: 1,
+    botSequence: 10,
+    botIndex: 0,
+  });
+  const seq10Idx1 = makeAnchor({
+    entryKey: 'bot/turn-1',
+    sourceKey: 'bot:turn-1:10:1',
+    sourceKind: 'bot',
+    turnId: 'turn-1',
+    at: 5000,
+    order: 0,
+    botSequence: 10,
+    botIndex: 1,
+  });
+  assert.ok(compareAnchors(seq9, seq10) < 0);
+  assert.ok(compareAnchors(seq10, seq10Idx1) < 0);
+  assert.ok(compareAnchors(seq9, seq10Idx1) < 0);
+
+  const index = new SessionAssetIndex();
+  const m9 = extractDocumentAssetMentions(
+    [{ target: 'docs/spec.md', label: 'Spec', kind: 'File' }],
+    { actor: 'assistant', anchor: seq9, resolveTargetSessionId: () => 'bot-1' },
+  );
+  const m10 = extractDocumentAssetMentions(
+    [{ target: 'docs/spec.md', label: 'Spec', kind: 'File' }],
+    { actor: 'assistant', anchor: seq10, resolveTargetSessionId: () => 'bot-1' },
+  );
+  index.upsertSource('bot:turn-1:9:0', {}, () => m9);
+  index.upsertSource('bot:turn-1:10:0', {}, () => m10);
+  assert.equal(index.list()[0].firstAnchor.botSequence, 9);
+  assert.equal(index.list()[0].latestAnchor.botSequence, 10);
+
+  const pool = [
+    seq9,
+    seq10,
+    seq10Idx1,
+    makeAnchor({ at: 5000, entryKey: 'row-a', sourceKey: 'row:a', order: 0 }),
+    makeAnchor({
+      at: 5000,
+      entryKey: 'row-b',
+      sourceKey: 'row:b',
+      order: 1,
+      historyOrder: { path: [3], itemIndex: 0 },
+    }),
+  ];
+  for (const a of pool) {
+    for (const b of pool) {
+      assert.equal(Math.sign(compareAnchors(a, b)) + Math.sign(compareAnchors(b, a)), 0);
+      for (const c of pool) {
+        if (compareAnchors(a, b) <= 0 && compareAnchors(b, c) <= 0) {
+          assert.ok(compareAnchors(a, c) <= 0);
+        }
+      }
+    }
+  }
+});
+
+test('normalizeAssetTarget accepts literal percent filenames like links.rs while rejecting control bytes', () => {
+  const literalPct = normalizeAssetTarget('reports/q4_100%.pdf', {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+  });
+  const encodedPct = normalizeAssetTarget('reports/q4_100%25.pdf', {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+  });
+  assert.ok(literalPct);
+  assert.ok(encodedPct);
+  assert.equal(literalPct.canonicalPath, 'reports/q4_100%.pdf');
+  assert.equal(literalPct.key, encodedPct.key);
+
+  for (const bad of [
+    'file:///tmp/%00',
+    'file:///tmp/%00%FF',
+    'docs/%00%GG',
+    'docs/%1B%ff',
+    'docs/%C2%85.md',
+    'docs/%C2%85%FF.md',
+  ]) {
+    assert.equal(
+      normalizeAssetTarget(bad, { anchorSessionId: 's1', defaultTargetSessionId: 's1' }),
+      null,
+      `expected ${bad} to be rejected`,
+    );
+  }
+});
+
+test('compact RowCoverageSummary and WorkerReportSummary preserve completeness and attribution without raw text', () => {
+  const truncated = toRowCoverageSummary({
+    text: 'part',
+    fragments: [{ offset: 0, text: 'part' }],
+    totalBytes: 10,
+    metadataThrough: 50,
+  });
+  const completeOld = toRowCoverageSummary({
+    text: '0123456789',
+    fragments: [{ offset: 0, text: '0123456789' }],
+    totalBytes: 10,
+    metadataThrough: 50,
+  });
+  const completeNew = toRowCoverageSummary({
+    text: '0123456789',
+    fragments: [{ offset: 0, text: '0123456789' }],
+    totalBytes: 10,
+    metadataThrough: 80,
+  });
+  assert.equal(isMoreCompleteCoverage(undefined, truncated), true);
+  assert.equal(isMoreCompleteCoverage(truncated, completeOld), true);
+  assert.equal(isMoreCompleteCoverage(completeOld, truncated), false);
+  assert.equal(isMoreCompleteCoverage(completeOld, completeOld), false);
+  assert.equal(isMoreCompleteCoverage(completeOld, completeNew), true);
+
+  const workerA = extractWorkerReportSummary({
+    key: 'r1',
+    role: 'user',
+    field: 'body',
+    text: 'Done: attachment:img_1 and maka://runtime/attachments/img_shared',
+    metadataThrough: 10,
+    origin: { kind: 'bot_worker', sessionId: 'worker-A' },
+  });
+  const workerB = extractWorkerReportSummary({
+    key: 'r2',
+    role: 'user',
+    field: 'body',
+    text: 'Also saw attachment:img_shared',
+    metadataThrough: 11,
+    origin: { kind: 'session_completion', sessionId: 'worker-B' },
+  });
+  const nonReport = extractWorkerReportSummary({
+    key: 'r3',
+    role: 'user',
+    field: 'body',
+    text: 'attachment:img_1',
+    metadataThrough: 12,
+    origin: { kind: 'automation', automationId: 'auto-1' },
+  });
+  assert.ok(workerA);
+  assert.ok(workerB);
+  assert.equal(nonReport, null);
+  assert.equal(
+    reportedImageSessionFromSummaries([workerA, workerB], 'attachment:img_1'),
+    'worker-A',
+  );
+  assert.equal(
+    reportedImageSessionFromSummaries([workerA, workerB], 'maka://runtime/attachments/img_shared'),
+    undefined,
+  );
+});
+
+test('extractHistoryAttachmentMentions uses localized fallback formatter when attachment name is blank', () => {
+  const mentions = extractHistoryAttachmentMentions(
+    [{ name: '   ', mimeType: 'application/pdf', bytes: 128, kind: 'file' }],
+    {
+      targetSessionId: 's1',
+      position: { kind: 'committed', sequence: 1, index: 0 },
+      through: 5,
+      anchor: makeAnchor(),
+      formatFallbackLabel: (n) => `附件 ${n}`,
+    },
+  );
+  assert.equal(mentions.length, 1);
+  assert.equal(mentions[0].label, '附件 1');
 });

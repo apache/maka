@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, platform, signal, Text, untracked, View, type JSX } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+} from 'nsh';
 import { ContextMenu, MenuItem } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
@@ -61,8 +72,11 @@ import {
   IconButton,
   captionTextStyle,
   chatBodyTextStyle,
+  durations,
+  easeOut,
   floatingStyle,
   isTouchIdiom,
+  layered,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -91,6 +105,7 @@ export function BotReply(props: {
   worker?: { title: () => string; exists: () => boolean; open(): void };
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
+  highlighted?: () => boolean;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   onSubmitChoice?: BotChoiceSubmitHandler;
@@ -114,7 +129,18 @@ export function BotReply(props: {
   };
   return (
     <View
-      style={{ width: '100%', paddingVertical: props.metrics ? 0 : 8, gap: props.metrics ? 0 : 16 }}
+      class={
+        props.highlighted && !reduceMotion()
+          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+          : undefined
+      }
+      style={{
+        width: '100%',
+        paddingVertical: props.metrics ? 0 : 8,
+        gap: props.metrics ? 0 : 16,
+        borderRadius: radius(12),
+        backgroundColor: props.highlighted?.() ? layered(C.sheet, 'selected') : undefined,
+      }}
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {

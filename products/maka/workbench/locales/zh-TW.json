@@ -4748,5 +4748,7 @@
   "No matching assets.": "沒有符合的資產。",
   "No workspace connected to this session.": "目前工作階段未連接工作區。",
   "Inspector sections": "詳情分頁",
-  "Filter assets by type": "依類型篩選資產"
+  "Filter assets by type": "依類型篩選資產",
+  "Attachment {number}": "附件 {number}",
+  "Original message is not yet loaded.": "原訊息尚未載入完成。"
 }

@@ -49,6 +49,8 @@ export type SessionAssetAnchor = {
   at: number;
   order: number;
   historyOrder?: HistoryOrder;
+  botSequence?: number;
+  botIndex?: number;
 };
 
 export type SessionAssetHistoryAttachment = {
@@ -181,29 +183,68 @@ function hasControlChar(value: string): boolean {
   return false;
 }
 
+const HEX_PAIR_RE = /^[0-9a-fA-F]{2}$/;
+
 function safePercentDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
+  let out = '';
+  let i = 0;
+  while (i < value.length) {
+    if (value[i] === '%' && i + 2 < value.length && HEX_PAIR_RE.test(value.slice(i + 1, i + 3))) {
+      const start = i;
+      while (
+        i + 2 < value.length &&
+        value[i] === '%' &&
+        HEX_PAIR_RE.test(value.slice(i + 1, i + 3))
+      ) {
+        i += 3;
+      }
+      const chunk = value.slice(start, i);
+      try {
+        out += decodeURIComponent(chunk);
+      } catch {
+        out += chunk;
+      }
+      continue;
+    }
+    out += value[i];
+    i += 1;
   }
+  return out;
 }
 
-function decodePercentStrict(value: string): string | null {
-  for (let i = 0; i < value.length; i++) {
-    if (value[i] !== '%') continue;
-    const hex = value.slice(i + 1, i + 3);
-    if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
-    const byte = Number.parseInt(hex, 16);
-    if (byte <= 0x1f || byte === 0x7f) return null;
-    i += 2;
+function decodePercentPath(value: string): string | null {
+  if (hasControlChar(value)) return null;
+  let out = '';
+  let i = 0;
+  while (i < value.length) {
+    if (value[i] === '%' && i + 2 < value.length && HEX_PAIR_RE.test(value.slice(i + 1, i + 3))) {
+      const start = i;
+      let prevByte = -1;
+      while (
+        i + 2 < value.length &&
+        value[i] === '%' &&
+        HEX_PAIR_RE.test(value.slice(i + 1, i + 3))
+      ) {
+        const byte = Number.parseInt(value.slice(i + 1, i + 3), 16);
+        if (byte <= 0x1f || byte === 0x7f) return null;
+        if (prevByte === 0xc2 && byte >= 0x80 && byte <= 0x9f) return null;
+        prevByte = byte;
+        i += 3;
+      }
+      const chunk = value.slice(start, i);
+      try {
+        const decoded = decodeURIComponent(chunk);
+        if (hasControlChar(decoded)) return null;
+        out += decoded;
+      } catch {
+        out += chunk;
+      }
+      continue;
+    }
+    out += value[i];
+    i += 1;
   }
-  try {
-    const decoded = decodeURIComponent(value);
-    return hasControlChar(decoded) ? null : decoded;
-  } catch {
-    return null;
-  }
+  return hasControlChar(out) ? null : out;
 }
 
 const COLON_RANGE_SUFFIX_RE = /^(.+?):([1-9]\d*)(?::([1-9]\d*))?-([1-9]\d*)(?::[1-9]\d*)?$/;
@@ -283,7 +324,7 @@ function normalizeWorkspacePrefix(workspacePath: string | undefined): string | n
 function normalizeDiskCanonicalPath(raw: string, workspacePath?: string): string {
   const beforeQuery = raw.split(/[?#]/, 1)[0];
   const withoutLine = stripColonLineSuffix(beforeQuery);
-  const decoded = decodePercentStrict(withoutLine);
+  const decoded = decodePercentPath(withoutLine);
   if (decoded === null) return '';
   const slashed = decoded.replace(/\\/g, '/');
   const collapsed = normalizeDriveLetter(
@@ -641,6 +682,137 @@ export function preferMoreCompleteRow<
   return current;
 }
 
+export type RowCoverageSummary = {
+  hasPrefix: boolean;
+  complete: boolean;
+  coveredBytes: number;
+  finalOutput: boolean;
+  metadataThrough: number;
+  hasAttachments: boolean;
+};
+
+export function toRowCoverageSummary(
+  row: {
+    text: string;
+    fragments?: readonly { offset: number; text: string }[];
+    totalBytes?: number;
+    prefix?: boolean;
+    finalOutput?: boolean;
+    metadataThrough?: number | null;
+    attachments?: readonly unknown[];
+  },
+  coverage?: RowTextCoverage,
+): RowCoverageSummary {
+  const cov = coverage ?? rowTextCoverage(row);
+  return {
+    hasPrefix: cov.hasPrefix,
+    complete: cov.complete,
+    coveredBytes: cov.coveredBytes,
+    finalOutput: row.finalOutput === true,
+    metadataThrough: row.metadataThrough ?? -1,
+    hasAttachments: row.attachments !== undefined,
+  };
+}
+
+export function isMoreCompleteCoverage(
+  current: RowCoverageSummary | undefined,
+  candidate: RowCoverageSummary,
+): boolean {
+  if (!current) return true;
+  if (current.complete !== candidate.complete) return candidate.complete;
+  if (current.hasPrefix !== candidate.hasPrefix) return candidate.hasPrefix;
+  if (current.coveredBytes !== candidate.coveredBytes) {
+    return candidate.coveredBytes > current.coveredBytes;
+  }
+  if (current.finalOutput !== candidate.finalOutput) return candidate.finalOutput;
+  if (current.metadataThrough !== candidate.metadataThrough) {
+    return candidate.metadataThrough > current.metadataThrough;
+  }
+  if (candidate.hasAttachments && !current.hasAttachments) return true;
+  return false;
+}
+
+const REPORT_ATTACHMENT_REF_RE = /(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)/g;
+const EXACT_ATTACHMENT_TARGET_RE =
+  /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/;
+
+export type WorkerReportSummary = {
+  key: string;
+  senderSessionId: string;
+  originKind: string;
+  metadataThrough: number;
+  attachmentCount: number;
+  textLength: number;
+  attachmentIds: readonly string[];
+  coverage: RowCoverageSummary;
+};
+
+export function workerReportSenderSession(
+  origin: MessageOrigin | null | undefined,
+): string | undefined {
+  if (!origin) return undefined;
+  if (origin.kind === 'session') return origin.execution.sessionId;
+  if (
+    origin.kind === 'session_completion' ||
+    origin.kind === 'discovery_report' ||
+    origin.kind === 'bot_worker'
+  ) {
+    return origin.sessionId;
+  }
+  return undefined;
+}
+
+export function extractWorkerReportSummary(
+  row: {
+    key: string;
+    role: string;
+    field: string;
+    text: string;
+    fragments?: readonly { offset: number; text: string }[];
+    totalBytes?: number;
+    prefix?: boolean;
+    finalOutput?: boolean;
+    metadataThrough?: number | null;
+    attachments?: readonly unknown[];
+    origin?: MessageOrigin | null;
+  },
+  coverage?: RowTextCoverage,
+): WorkerReportSummary | null {
+  if (row.role !== 'user' || row.field !== 'body' || !row.origin) return null;
+  const senderSessionId = workerReportSenderSession(row.origin);
+  if (!senderSessionId) return null;
+  const idSet = new Set<string>();
+  for (const match of row.text.matchAll(REPORT_ATTACHMENT_REF_RE)) {
+    idSet.add(match[1]!);
+  }
+  return {
+    key: row.key,
+    senderSessionId,
+    originKind: row.origin.kind,
+    metadataThrough: row.metadataThrough ?? -1,
+    attachmentCount: row.attachments?.length ?? 0,
+    textLength: row.text.length,
+    attachmentIds: [...idSet],
+    coverage: toRowCoverageSummary(row, coverage),
+  };
+}
+
+export function reportedImageSessionFromSummaries(
+  summaries: Iterable<WorkerReportSummary>,
+  target: string,
+): string | undefined {
+  const address = EXACT_ATTACHMENT_TARGET_RE.exec(target);
+  if (!address) return undefined;
+  const wanted = address[1]!;
+  let source: string | undefined;
+  for (const summary of summaries) {
+    if (!summary.attachmentIds.includes(wanted)) continue;
+    if (source !== undefined && source !== summary.senderSessionId) return undefined;
+    source = summary.senderSessionId;
+  }
+  return source;
+}
+
 function startsAtZero(row: {
   fragments?: readonly { offset: number }[];
   prefix?: boolean;
@@ -832,6 +1004,7 @@ export function extractHistoryAttachmentMentions(
     position: HistoryRowAddress | undefined;
     through: number;
     anchor: SessionAssetAnchor;
+    formatFallbackLabel?: (number: number) => string;
   },
 ): SessionAssetMention[] {
   if (!attachments?.length || !options.position) return [];
@@ -839,7 +1012,11 @@ export function extractHistoryAttachmentMentions(
   const mentions: SessionAssetMention[] = [];
   for (let attachmentIndex = 0; attachmentIndex < attachments.length; attachmentIndex++) {
     const att = attachments[attachmentIndex]!;
-    const label = att.name.trim() || `Attachment ${attachmentIndex + 1}`;
+    const label =
+      att.name.trim() ||
+      (options.formatFallbackLabel
+        ? options.formatFallbackLabel(attachmentIndex + 1)
+        : `Attachment ${attachmentIndex + 1}`);
     const kind = classifyAssetKind(label, {
       mimeType: att.mimeType,
       attachmentKind: att.kind,
@@ -927,6 +1104,18 @@ export function compareAnchors(a: SessionAssetAnchor, b: SessionAssetAnchor): nu
     const ordered = compareHistoryOrder(a.historyOrder, b.historyOrder);
     if (ordered !== 0) return ordered;
   }
+  const aHasBotSeq = a.botSequence !== undefined ? 1 : 0;
+  const bHasBotSeq = b.botSequence !== undefined ? 1 : 0;
+  if (aHasBotSeq !== bHasBotSeq) return aHasBotSeq - bHasBotSeq;
+  if (a.botSequence !== undefined && b.botSequence !== undefined) {
+    if (a.botSequence !== b.botSequence) return a.botSequence - b.botSequence;
+  }
+  const aHasBotIdx = a.botIndex !== undefined ? 1 : 0;
+  const bHasBotIdx = b.botIndex !== undefined ? 1 : 0;
+  if (aHasBotIdx !== bHasBotIdx) return aHasBotIdx - bHasBotIdx;
+  if (a.botIndex !== undefined && b.botIndex !== undefined) {
+    if (a.botIndex !== b.botIndex) return a.botIndex - b.botIndex;
+  }
   const entryCmp = compareStrings(a.entryKey, b.entryKey);
   if (entryCmp !== 0) return entryCmp;
   const sourceCmp = compareStrings(a.sourceKey, b.sourceKey);
@@ -1008,7 +1197,9 @@ function sameAnchor(a: SessionAssetAnchor, b: SessionAssetAnchor): boolean {
     a.sourceKind !== b.sourceKind ||
     a.at !== b.at ||
     a.order !== b.order ||
-    a.positionField !== b.positionField
+    a.positionField !== b.positionField ||
+    a.botSequence !== b.botSequence ||
+    a.botIndex !== b.botIndex
   ) {
     return false;
   }
@@ -1076,7 +1267,7 @@ export function aggregateSessionAssetMentions(
   mentions: readonly SessionAssetMention[],
   options?: { maxAssets?: number },
 ): SessionLink[] {
-  const maxAssets = options?.maxAssets ?? DEFAULT_MAX_SESSION_ASSETS;
+  const maxAssets = options?.maxAssets ?? Number.POSITIVE_INFINITY;
   const grouped = new Map<string, SessionAssetMention[]>();
   for (const mention of mentions) {
     let bucket = grouped.get(mention.key);
@@ -1087,20 +1278,24 @@ export function aggregateSessionAssetMentions(
     bucket.push(mention);
   }
   const result = [...grouped.values()].map(materializeAsset).sort(compareAssetsDesc);
-  return maxAssets > 0 && result.length > maxAssets ? result.slice(0, maxAssets) : result;
+  return Number.isFinite(maxAssets) && maxAssets > 0 && result.length > maxAssets
+    ? result.slice(0, maxAssets)
+    : result;
 }
 
 export function recentLinks(
   mentions: SessionLink[],
   options?: { maxAssets?: number },
 ): SessionLink[] {
-  const maxAssets = options?.maxAssets ?? DEFAULT_MAX_SESSION_ASSETS;
+  const maxAssets = options?.maxAssets ?? Number.POSITIVE_INFINITY;
   const links = new Map<string, SessionLink>();
   for (const mention of [...mentions].reverse().sort((a, b) => b.at - a.at)) {
     if (!links.has(mention.key)) links.set(mention.key, mention);
   }
   const values = [...links.values()];
-  return maxAssets > 0 && values.length > maxAssets ? values.slice(0, maxAssets) : values;
+  return Number.isFinite(maxAssets) && maxAssets > 0 && values.length > maxAssets
+    ? values.slice(0, maxAssets)
+    : values;
 }
 
 type AssetRecord = {
@@ -1121,9 +1316,12 @@ export class SessionAssetIndex {
   #publishedList: SessionLink[] = [];
   #visibleKeys = new Set<string>();
   #visibleCutoff: SessionLink | null = null;
+  #batchDepth = 0;
+  #batchDirty = false;
 
   constructor(options?: { maxAssets?: number }) {
-    this.#maxAssets = Math.max(1, options?.maxAssets ?? DEFAULT_MAX_SESSION_ASSETS);
+    this.#maxAssets =
+      options?.maxAssets === undefined ? Number.POSITIVE_INFINITY : Math.max(1, options.maxAssets);
   }
 
   size(): number {
@@ -1141,6 +1339,21 @@ export class SessionAssetIndex {
     this.#publishedList = [];
     this.#visibleKeys.clear();
     this.#visibleCutoff = null;
+    this.#batchDirty = false;
+  }
+
+  batch(fn: () => void): boolean {
+    this.#batchDepth += 1;
+    try {
+      fn();
+    } finally {
+      this.#batchDepth -= 1;
+    }
+    if (this.#batchDepth === 0 && this.#batchDirty) {
+      this.#batchDirty = false;
+      return this.#syncPublishedList();
+    }
+    return false;
   }
 
   upsertSource(
@@ -1212,7 +1425,7 @@ export class SessionAssetIndex {
       if (!record) continue;
       if (record.bySource.size === 0) {
         this.#assets.delete(assetKey);
-        if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
+        if (this.#batchDepth > 0 || this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
         continue;
       }
       let recordChanged = newlyCreated.has(assetKey);
@@ -1234,6 +1447,7 @@ export class SessionAssetIndex {
       }
       if (!recordChanged) continue;
       if (
+        this.#batchDepth > 0 ||
         this.#publishedList.length < this.#maxAssets ||
         this.#visibleKeys.has(assetKey) ||
         this.#visibleCutoff === null ||
@@ -1244,6 +1458,10 @@ export class SessionAssetIndex {
     }
 
     if (!mayAffectVisible) return false;
+    if (this.#batchDepth > 0) {
+      this.#batchDirty = true;
+      return true;
+    }
     return this.#syncPublishedList();
   }
 
@@ -1253,7 +1471,7 @@ export class SessionAssetIndex {
     this.#sources.delete(sourceKey);
     let mayAffectVisible = false;
     for (const assetKey of existing.assetKeys) {
-      if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
+      if (this.#batchDepth > 0 || this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
       const record = this.#assets.get(assetKey);
       if (!record) continue;
       record.bySource.delete(sourceKey);
@@ -1268,18 +1486,22 @@ export class SessionAssetIndex {
       }
     }
     if (!mayAffectVisible) return false;
+    if (this.#batchDepth > 0) {
+      this.#batchDirty = true;
+      return true;
+    }
     return this.#syncPublishedList();
   }
 
   pruneSources(activeSourceKeys: ReadonlySet<string>, prefix?: string): boolean {
-    let changed = false;
-    for (const key of [...this.#sources.keys()]) {
-      if (prefix && !key.startsWith(prefix)) continue;
-      if (!activeSourceKeys.has(key)) {
-        if (this.removeSource(key)) changed = true;
+    return this.batch(() => {
+      for (const key of [...this.#sources.keys()]) {
+        if (prefix && !key.startsWith(prefix)) continue;
+        if (!activeSourceKeys.has(key)) {
+          this.removeSource(key);
+        }
       }
-    }
-    return changed;
+    });
   }
 
   list(): readonly SessionLink[] {
@@ -1290,7 +1512,9 @@ export class SessionAssetIndex {
     const ranked: SessionLink[] = [];
     for (const record of this.#assets.values()) ranked.push(record.asset);
     ranked.sort(compareAssetsDesc);
-    const nextTop = ranked.length > this.#maxAssets ? ranked.slice(0, this.#maxAssets) : ranked;
+    const bounded = Number.isFinite(this.#maxAssets);
+    const nextTop =
+      bounded && ranked.length > this.#maxAssets ? ranked.slice(0, this.#maxAssets) : ranked;
     if (
       nextTop.length === this.#publishedList.length &&
       nextTop.every((item, idx) => item === this.#publishedList[idx])
@@ -1300,7 +1524,7 @@ export class SessionAssetIndex {
     this.#publishedList = nextTop;
     this.#visibleKeys = new Set(nextTop.map((item) => item.key));
     this.#visibleCutoff =
-      nextTop.length >= this.#maxAssets ? (nextTop[this.#maxAssets - 1] ?? null) : null;
+      bounded && nextTop.length >= this.#maxAssets ? (nextTop[this.#maxAssets - 1] ?? null) : null;
     return true;
   }
 }

@@ -70,6 +70,7 @@ import {
   IconButton,
   ink,
   isTouchIdiom,
+  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
@@ -86,6 +87,8 @@ import {
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
 
 type InspectorTab = 'assets' | 'workspace';
+
+const ASSET_PAGE_SIZE = 100;
 
 const ASSET_FILTERS: readonly {
   id: SessionAssetFilter;
@@ -140,6 +143,7 @@ export function SessionInspector(props: {
   sources?(): readonly WorkspaceSourceItem[];
   answerSources(): readonly AnswerSource[];
   links(): readonly SessionLink[];
+  scanError?(): string;
   openSessionLink(
     target: string,
     restoreFocus: () => boolean,
@@ -165,10 +169,10 @@ export function SessionInspector(props: {
   const pulls = signal<GitHubPullSummary[]>([]);
   const githubRepo = signal<GitHubRepoRef | null>(null);
   const repoMenuOpen = signal(false);
-  const manualTab = signal<InspectorTab | null>(null);
   const query = signal('');
   const searchFocused = signal(false);
   const assetFilter = signal<SessionAssetFilter>('all');
+  const visibleLimit = signal(ASSET_PAGE_SIZE);
   const scrollY = signal(0);
   const viewportHeight = signal(0);
   const contentHeight = signal(0);
@@ -184,9 +188,19 @@ export function SessionInspector(props: {
 
   const selectedWorktree = () => props.activeWorktree?.() ?? null;
   const effectivePath = () => selectedWorktree() ?? props.workspacePath ?? '';
+  const openSources = () => props.sources?.() ?? [];
+
+  // Lock the opening tab once so background asset scanning never hijacks an active Workspace view.
+  const activeTab = signal<InspectorTab>(
+    untracked(() => {
+      if (props.answerSources().length > 0 || props.links().length > 0) return 'assets';
+      if (Boolean(effectivePath()) || openSources().length > 0) return 'workspace';
+      return 'assets';
+    }),
+  );
 
   const selectTab = (tab: InspectorTab) => {
-    manualTab.set(tab);
+    activeTab.set(tab);
     scrollY.set(0);
     bodyScroll?.scrollTo({ y: 0, animated: false });
   };
@@ -197,6 +211,12 @@ export function SessionInspector(props: {
       lastAssetsFocusTick = tick;
       selectTab('assets');
     }
+  });
+
+  effect(() => {
+    void query();
+    void assetFilter();
+    visibleLimit.set(ASSET_PAGE_SIZE);
   });
 
   const refreshGit = async () => {
@@ -308,16 +328,6 @@ export function SessionInspector(props: {
     if (mainWt) return mainWt.name;
     return basenameLabel(effectivePath()) || tr('Files');
   };
-  const openSources = () => props.sources?.() ?? [];
-
-  const activeTab = computed<InspectorTab>(() => {
-    const chosen = manualTab();
-    if (chosen !== null) return chosen;
-    if (props.answerSources().length > 0 || props.links().length > 0) return 'assets';
-    if (Boolean(effectivePath()) || openSources().length > 0) return 'workspace';
-    return 'assets';
-  });
-
   const filteredLinks = computed(() =>
     filterSessionAssets(props.links(), {
       filter: assetFilter(),
@@ -325,6 +335,8 @@ export function SessionInspector(props: {
       resolveKind: attachmentKind.resolve,
     }),
   );
+
+  const visibleLinks = computed(() => filteredLinks().slice(0, visibleLimit()));
 
   const hasActiveFilter = () => query().trim().length > 0 || assetFilter() !== 'all';
 
@@ -526,6 +538,12 @@ export function SessionInspector(props: {
           </View>
         </View>
 
+        <If when={Boolean(props.scanError?.())}>
+          <View style={{ paddingHorizontal: 12 }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.danger }}>{props.scanError!()}</Text>
+          </View>
+        </If>
+
         <If
           when={props.links().length > 0}
           else={
@@ -587,7 +605,7 @@ export function SessionInspector(props: {
             }
           >
             <View style={{ paddingHorizontal: 8, gap: 2 }}>
-              <Each of={filteredLinks()} key={(link) => link.key}>
+              <Each of={visibleLinks()} key={(link) => link.key}>
                 {(link) => {
                   let ref: ViewRef | undefined;
                   cleanup(() => {
@@ -600,7 +618,10 @@ export function SessionInspector(props: {
                   const accessibleName = () => accessibleNames().get(link().key) || name();
                   const actorSummary = () => link().actors.map(actorLabel).join(' · ');
                   const canCopyLink = () => !link().historyAttachment;
+                  const rowHighlighted = () => !isTouchIdiom() && (hovered() || focused());
                   const actionsVisible = () => hovered() || focused() || isTouchIdiom();
+                  const rowSurfaceColor = () =>
+                    rowHighlighted() ? layered(panelColor(), 'hover') : panelColor();
                   const restoreFocus = () => {
                     if (!ref) return false;
                     ref.focus();
@@ -625,6 +646,7 @@ export function SessionInspector(props: {
                         alignItems: 'center',
                         minHeight: 40,
                         borderRadius: radius(8),
+                        backgroundColor: rowHighlighted() ? rowSurfaceColor() : undefined,
                       }}
                     >
                       <LinkContextMenu
@@ -660,7 +682,7 @@ export function SessionInspector(props: {
                               alignItems: 'center',
                               gap: 8,
                             }}
-                            hoverStyle={quietHoverStyle()}
+                            hoverStyle={isTouchIdiom() ? quietHoverStyle() : undefined}
                             activeStyle={quietActiveStyle()}
                             focusStyle={quietFocusStyle()}
                           >
@@ -740,7 +762,7 @@ export function SessionInspector(props: {
                             gap: 2,
                             paddingLeft: 8,
                             borderRadius: radius(6),
-                            backgroundColor: actionsVisible() ? panelColor() : 'transparent',
+                            backgroundColor: actionsVisible() ? rowSurfaceColor() : 'transparent',
                             opacity: actionsVisible() ? 1 : 0,
                           },
                           { pointerEvents: actionsVisible() ? 'auto' : 'none' },
@@ -769,6 +791,28 @@ export function SessionInspector(props: {
                   );
                 }}
               </Each>
+              <If when={filteredLinks().length > visibleLimit()}>
+                <Button
+                  onPress={() => visibleLimit.set(visibleLimit() + ASSET_PAGE_SIZE)}
+                  style={{
+                    marginTop: 6,
+                    height: 28,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    paddingHorizontal: 10,
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                  }}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                    {`${tr('Show more')} (${formatCount(filteredLinks().length - visibleLimit())})`}
+                  </Text>
+                </Button>
+              </If>
             </View>
           </If>
         </If>

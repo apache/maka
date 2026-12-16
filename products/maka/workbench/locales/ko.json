@@ -4748,5 +4748,7 @@
   "No matching assets.": "일치하는 자산이 없습니다.",
   "No workspace connected to this session.": "이 세션에 연결된 워크스페이스가 없습니다.",
   "Inspector sections": "인스펙터 섹션",
-  "Filter assets by type": "유형별 자산 필터링"
+  "Filter assets by type": "유형별 자산 필터링",
+  "Attachment {number}": "첨부 파일 {number}",
+  "Original message is not yet loaded.": "원본 메시지를 아직 불러오지 않았습니다."
 }

@@ -4748,5 +4748,7 @@
   "No matching assets.": "一致するアセットがありません。",
   "No workspace connected to this session.": "このセッションに接続されたワークスペースはありません。",
   "Inspector sections": "インスペクターセクション",
-  "Filter assets by type": "種類でアセットを絞り込み"
+  "Filter assets by type": "種類でアセットを絞り込み",
+  "Attachment {number}": "添付ファイル {number}",
+  "Original message is not yet loaded.": "元のメッセージはまだ読み込まれていません。"
 }

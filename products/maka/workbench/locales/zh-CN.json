@@ -4748,5 +4748,7 @@
   "No matching assets.": "没有匹配的资产。",
   "No workspace connected to this session.": "当前会话未关联工作区。",
   "Inspector sections": "详情分栏",
-  "Filter assets by type": "按类型筛选资产"
+  "Filter assets by type": "按类型筛选资产",
+  "Attachment {number}": "附件 {number}",
+  "Original message is not yet loaded.": "原消息尚未加载完成。"
 }

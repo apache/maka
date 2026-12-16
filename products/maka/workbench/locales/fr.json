@@ -4748,5 +4748,7 @@
   "No matching assets.": "Aucune ressource correspondante.",
   "No workspace connected to this session.": "Aucun espace de travail connecté à cette session.",
   "Inspector sections": "Sections de l’inspecteur",
-  "Filter assets by type": "Filtrer les ressources par type"
+  "Filter assets by type": "Filtrer les ressources par type",
+  "Attachment {number}": "Pièce jointe {number}",
+  "Original message is not yet loaded.": "Le message d’origine n’est pas encore chargé."
 }
