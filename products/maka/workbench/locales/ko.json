@@ -4738,5 +4738,15 @@
   "Task text is too long (max {max} characters)": "할 일이 너무 깁니다(최대 {max}자)",
   "Unable to add task to today's note.": "오늘 노트에 할 일을 추가할 수 없습니다.",
   "Mark as incomplete": "미완료로 표시",
-  "Reopened note as To Do": "노트를 할 일로 다시 열었습니다"
+  "Reopened note as To Do": "노트를 할 일로 다시 열었습니다",
+  "Assets": "자산",
+  "Media": "미디어",
+  "Filter assets…": "자산 필터링…",
+  "Jump to message": "메시지로 이동",
+  "No assets in this session yet.": "이 세션에 아직 자산이 없습니다.",
+  "Links, files, and attachments shared in messages appear here.": "메시지에서 공유된 링크, 파일 및 첨부 파일이 여기에 표시됩니다.",
+  "No matching assets.": "일치하는 자산이 없습니다.",
+  "No workspace connected to this session.": "이 세션에 연결된 워크스페이스가 없습니다.",
+  "Inspector sections": "인스펙터 섹션",
+  "Filter assets by type": "유형별 자산 필터링"
 }

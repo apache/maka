@@ -4738,5 +4738,15 @@
   "Task text is too long (max {max} characters)": "タスクが長すぎます（最大 {max} 文字）",
   "Unable to add task to today's note.": "今日のノートにタスクを追加できませんでした。",
   "Mark as incomplete": "未完了にする",
-  "Reopened note as To Do": "ノートを未着手に再オープンしました"
+  "Reopened note as To Do": "ノートを未着手に再オープンしました",
+  "Assets": "アセット",
+  "Media": "メディア",
+  "Filter assets…": "アセットを絞り込み…",
+  "Jump to message": "メッセージへ移動",
+  "No assets in this session yet.": "このセッションにはまだアセットがありません。",
+  "Links, files, and attachments shared in messages appear here.": "メッセージで共有されたリンク、ファイル、添付ファイルがここに表示されます。",
+  "No matching assets.": "一致するアセットがありません。",
+  "No workspace connected to this session.": "このセッションに接続されたワークスペースはありません。",
+  "Inspector sections": "インスペクターセクション",
+  "Filter assets by type": "種類でアセットを絞り込み"
 }

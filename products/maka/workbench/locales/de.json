@@ -4738,5 +4738,15 @@
   "Task text is too long (max {max} characters)": "Aufgabentext zu lang (max. {max} Zeichen)",
   "Unable to add task to today's note.": "Aufgabe konnte der heutigen Notiz nicht hinzugefügt werden.",
   "Mark as incomplete": "Als unerledigt markieren",
-  "Reopened note as To Do": "Notiz wieder als Zu erledigen geöffnet"
+  "Reopened note as To Do": "Notiz wieder als Zu erledigen geöffnet",
+  "Assets": "Ressourcen",
+  "Media": "Medien",
+  "Filter assets…": "Ressourcen filtern…",
+  "Jump to message": "Zur Nachricht springen",
+  "No assets in this session yet.": "Noch keine Ressourcen in dieser Sitzung.",
+  "Links, files, and attachments shared in messages appear here.": "Links, Dateien und Anhänge aus Nachrichten erscheinen hier.",
+  "No matching assets.": "Keine passenden Ressourcen.",
+  "No workspace connected to this session.": "Kein Arbeitsbereich mit dieser Sitzung verbunden.",
+  "Inspector sections": "Inspektor-Bereiche",
+  "Filter assets by type": "Ressourcen nach Typ filtern"
 }

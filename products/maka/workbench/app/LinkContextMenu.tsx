@@ -136,6 +136,7 @@ export function openInlineLinkContextMenu(
 export function LinkContextMenu(props: {
   url(): string | null | undefined;
   onOpen?(): void;
+  onJump?(): void;
   onError?(reason: unknown): void;
   style?: StyleProp<ViewStyle>;
   trigger: JSX.Element;
@@ -146,10 +147,10 @@ export function LinkContextMenu(props: {
       margin={8}
       style={props.style}
       popupStyle={floatingStyle()}
-      disabled={!isCopyableLinkUrl(props.url())}
+      disabled={!isCopyableLinkUrl(props.url()) && !props.onJump}
       trigger={props.trigger}
     >
-      <If when={Boolean(props.onOpen)}>
+      <If when={Boolean(props.onOpen) && isCopyableLinkUrl(props.url())}>
         <MenuItem
           accessibilityLabel={tr('Open link')}
           onSelect={() => {
@@ -162,17 +163,32 @@ export function LinkContextMenu(props: {
           <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open link')}</Text>
         </MenuItem>
       </If>
-      <MenuItem
-        accessibilityLabel={tr('Copy link')}
-        onSelect={() => {
-          void copyLinkToClipboard(props.url(), { onError: props.onError });
-        }}
-        style={{ ...menuRowStyle(), minWidth: 160 }}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
-      >
-        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy link')}</Text>
-      </MenuItem>
+      <If when={isCopyableLinkUrl(props.url())}>
+        <MenuItem
+          accessibilityLabel={tr('Copy link')}
+          onSelect={() => {
+            void copyLinkToClipboard(props.url(), { onError: props.onError });
+          }}
+          style={{ ...menuRowStyle(), minWidth: 160 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Copy link')}</Text>
+        </MenuItem>
+      </If>
+      <If when={Boolean(props.onJump)}>
+        <MenuItem
+          accessibilityLabel={tr('Jump to message')}
+          onSelect={() => {
+            props.onJump?.();
+          }}
+          style={{ ...menuRowStyle(), minWidth: 160 }}
+          hoverStyle={menuRowHoverStyle()}
+          focusStyle={menuRowHoverStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Jump to message')}</Text>
+        </MenuItem>
+      </If>
     </ContextMenu>
   );
 }

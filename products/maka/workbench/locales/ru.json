@@ -4738,5 +4738,15 @@
   "Task text is too long (max {max} characters)": "Текст задачи слишком длинный (макс. {max} символов)",
   "Unable to add task to today's note.": "Не удалось добавить задачу в сегодняшнюю заметку.",
   "Mark as incomplete": "Отметить как невыполненное",
-  "Reopened note as To Do": "Заметка снова открыта со статусом «К выполнению»"
+  "Reopened note as To Do": "Заметка снова открыта со статусом «К выполнению»",
+  "Assets": "Ресурсы",
+  "Media": "Медиа",
+  "Filter assets…": "Фильтровать ресурсы…",
+  "Jump to message": "Перейти к сообщению",
+  "No assets in this session yet.": "В этой сессии пока нет ресурсов.",
+  "Links, files, and attachments shared in messages appear here.": "Ссылки, файлы и вложения из сообщений появятся здесь.",
+  "No matching assets.": "Подходящие ресурсы не найдены.",
+  "No workspace connected to this session.": "К этой сессии не подключена рабочая область.",
+  "Inspector sections": "Разделы инспектора",
+  "Filter assets by type": "Фильтровать ресурсы по типу"
 }

@@ -4738,5 +4738,15 @@
   "Task text is too long (max {max} characters)": "Task text is too long (max {max} characters)",
   "Unable to add task to today's note.": "Unable to add task to today's note.",
   "Mark as incomplete": "Mark as incomplete",
-  "Reopened note as To Do": "Reopened note as To Do"
+  "Reopened note as To Do": "Reopened note as To Do",
+  "Assets": "Assets",
+  "Media": "Media",
+  "Filter assets…": "Filter assets…",
+  "Jump to message": "Jump to message",
+  "No assets in this session yet.": "No assets in this session yet.",
+  "Links, files, and attachments shared in messages appear here.": "Links, files, and attachments shared in messages appear here.",
+  "No matching assets.": "No matching assets.",
+  "No workspace connected to this session.": "No workspace connected to this session.",
+  "Inspector sections": "Inspector sections",
+  "Filter assets by type": "Filter assets by type"
 }

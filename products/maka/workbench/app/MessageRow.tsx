@@ -776,7 +776,18 @@ export function MessageRow({
                 <If
                   when={compact()}
                   else={
-                    <View style={{ gap: compactChat ? 0 : 8 }}>
+                    <View
+                      class={
+                        highlighted && !reduceMotion()
+                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+                          : undefined
+                      }
+                      style={{
+                        gap: compactChat ? 0 : 8,
+                        borderRadius: radius(12),
+                        backgroundColor: highlighted?.() ? layered(C.sheet, 'selected') : undefined,
+                      }}
+                    >
                       <If
                         when={sourceMode()}
                         else={

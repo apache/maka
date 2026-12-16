@@ -97,9 +97,15 @@ import {
 } from 'nsh';
 import type { JSX, ListRef, ReadonlyListSource, ViewRef } from 'nsh';
 import { MenuItem, TextView } from 'nsh/base';
+import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
   documentTargets,
-  recentLinks,
+  extractArtifactAttachmentMentions,
+  extractDocumentAssetMentions,
+  extractHistoryAttachmentMentions,
+  isScanEligibleHistoryRow,
+  SessionAssetIndex,
+  type SessionAssetAnchor,
   type SessionLink,
 } from '../../../../products/maka/workbench/app/sessionLinks';
 import { keymap, platform, reduceMotion, Storage } from 'nsh';
@@ -2638,12 +2644,14 @@ export function Conversation(props: ConversationProps) {
   ) => {
     if (alive) error.set(errorText(reason, fallback));
   };
+  let mergeInspectorRows: (changed: readonly Row[]) => void = () => {};
   const mergePage = (chunks: AgentHistoryChunk[], through: number, older = false) => {
     const current = historyRows();
     const changed = mergeHistoryPage(chunks, (key) => current.byKey.get(key), older, through);
     if (changed.length) {
       current.put(changed);
       historyRows.set(current);
+      mergeInspectorRows(changed);
     }
     return current;
   };
@@ -2689,8 +2697,10 @@ export function Conversation(props: ConversationProps) {
       if (next !== row) changed.set(key, next);
     }
     if (changed.size) {
-      current.put([...changed.values()].sort(compareRows));
+      const updated = [...changed.values()].sort(compareRows);
+      current.put(updated);
       historyRows.set(current);
+      mergeInspectorRows(updated);
     }
     if (!current.missingAttachments.size) attachmentMetadataFailed.set(false);
   };
@@ -5757,7 +5767,195 @@ export function Conversation(props: ConversationProps) {
     return '';
   });
   const inspectorOpen = signal(false);
+  const assetsFocusTick = signal(0);
   const linkHistory = signal<HistoryRows | null>(null);
+  const inspectorLinks = signal<readonly SessionLink[]>([]);
+  const assetIndex = new SessionAssetIndex();
+  const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
+  const assetSourceOrder = new Map<string, number>();
+  let nextAssetSourceOrder = 0;
+  let indexedHistoryRef: HistoryRows | null = null;
+  let indexedBotView: 'unknown' | 'bot' | 'ordinary' | null = null;
+  let indexedWorkspace: string | undefined;
+
+  const orderForAssetSource = (sourceKey: string): number => {
+    let order = assetSourceOrder.get(sourceKey);
+    if (order === undefined) {
+      order = nextAssetSourceOrder++;
+      assetSourceOrder.set(sourceKey, order);
+    }
+    return order;
+  };
+
+  const targetsForMessage = (message: { text: string }) => {
+    let targets = parsedTargets.get(message);
+    if (!targets) {
+      targets = documentTargets(TextView.parse(message.text));
+      parsedTargets.set(message, targets);
+    }
+    return targets;
+  };
+
+  const extractRowAssets = (row: Row, botChat: boolean, workspacePath: string | undefined) => {
+    if (!isScanEligibleHistoryRow(row, { botChat })) return [];
+    const rowId = stableRowId(row);
+    const sourceKey = `row:${row.key}`;
+    const anchor: SessionAssetAnchor = {
+      anchorSessionId: sessionId,
+      entryKey: rowId,
+      rowId,
+      sourceKey: row.key,
+      position: row.position,
+      messageId: row.messageId,
+      through: row.metadataThrough ?? latestKnown,
+      turnId: historyTurnKey(row),
+      sourceKind: 'row',
+      at: row.timestamp ?? 0,
+      order: orderForAssetSource(sourceKey),
+      ...(row.order ? { historyOrder: row.order } : {}),
+    };
+    const defaultTargetSessionId =
+      row.role === 'user' ? (senderSession(row.origin) ?? sessionId) : sessionId;
+    const docMentions = extractDocumentAssetMentions(targetsForMessage(row), {
+      actor: row.role === 'assistant' ? 'assistant' : 'user',
+      anchor,
+      resolveTargetSessionId: () => defaultTargetSessionId,
+      workspacePath,
+    });
+    const attachmentMentions = extractHistoryAttachmentMentions(row.attachments, {
+      targetSessionId: sessionId,
+      position: row.position,
+      through: row.metadataThrough ?? latestKnown,
+      anchor,
+    });
+    return attachmentMentions.length > 0 ? [...docMentions, ...attachmentMentions] : docMentions;
+  };
+
+  const syncBotAssets = (
+    older: HistoryRows | null,
+    known: HistoryRows,
+    workspacePath: string | undefined,
+    forceReextract = false,
+  ): boolean => {
+    if (botView() !== 'bot') {
+      return assetIndex.pruneSources(new Set(), 'bot:');
+    }
+    const activeBotKeys = new Set<string>();
+    let changed = false;
+    for (const [turn, messages] of bot.turns()) {
+      const reports = [...(older?.byTurn.get(turn) ?? []), ...(known.byTurn.get(turn) ?? [])];
+      for (const message of messages) {
+        const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
+        activeBotKeys.add(sourceKey);
+        const ref = forceReextract ? {} : message;
+        const updated = assetIndex.upsertSource(sourceKey, ref, () => {
+          const anchor: SessionAssetAnchor = {
+            anchorSessionId: sessionId,
+            entryKey: `bot/${turn}`,
+            sourceKey,
+            turnId: turn,
+            sourceKind: 'bot',
+            at: message.at,
+            order: orderForAssetSource(sourceKey),
+          };
+          const docMentions = extractDocumentAssetMentions(targetsForMessage(message), {
+            actor: 'assistant',
+            anchor,
+            resolveTargetSessionId: (target) => reportedImageSession(reports, target) ?? sessionId,
+            workspacePath,
+          });
+          const attMentions = extractArtifactAttachmentMentions(message.attachments, {
+            targetSessionId: sessionId,
+            anchor,
+          });
+          return attMentions.length > 0 ? [...docMentions, ...attMentions] : docMentions;
+        });
+        if (updated) changed = true;
+      }
+    }
+    if (assetIndex.pruneSources(activeBotKeys, 'bot:')) changed = true;
+    return changed;
+  };
+
+  const upsertRowsIntoAssetIndex = (
+    rowsToMerge: readonly Row[],
+    botChat: boolean,
+    workspacePath: string | undefined,
+  ): boolean => {
+    let changed = false;
+    for (const row of rowsToMerge) {
+      const sourceKey = `row:${row.key}`;
+      if (!isScanEligibleHistoryRow(row, { botChat })) {
+        if (assetIndex.removeSource(sourceKey)) changed = true;
+      } else if (
+        assetIndex.upsertSource(sourceKey, row, () => extractRowAssets(row, botChat, workspacePath))
+      ) {
+        changed = true;
+      }
+    }
+    return changed;
+  };
+
+  mergeInspectorRows = (changedRows: readonly Row[]) => {
+    if (!inspectorOpen() || changedRows.length === 0) return;
+    const botChat = botView() !== 'ordinary';
+    const ws = workspace() || undefined;
+    if (upsertRowsIntoAssetIndex(changedRows, botChat, ws)) {
+      inspectorLinks.set(assetIndex.list());
+    }
+  };
+
+  const rebuildAssetIndex = (older: HistoryRows | null) => {
+    const known = historyRows();
+    const view = botView();
+    const botChat = view !== 'ordinary';
+    const ws = workspace() || undefined;
+    assetIndex.clear();
+    assetSourceOrder.clear();
+    nextAssetSourceOrder = 0;
+    indexedHistoryRef = known;
+    indexedBotView = view;
+    indexedWorkspace = ws;
+    if (older) {
+      const olderOnly = older.ordered.filter((row) => !known.byKey.has(row.key));
+      upsertRowsIntoAssetIndex(olderOnly, botChat, ws);
+    }
+    upsertRowsIntoAssetIndex(known.ordered, botChat, ws);
+    syncBotAssets(older, known, ws, true);
+    inspectorLinks.set(assetIndex.list());
+  };
+
+  effect(() => {
+    if (!inspectorOpen()) {
+      assetIndex.clear();
+      assetSourceOrder.clear();
+      nextAssetSourceOrder = 0;
+      indexedHistoryRef = null;
+      indexedBotView = null;
+      indexedWorkspace = undefined;
+      inspectorLinks.set([]);
+      return;
+    }
+    const known = historyRows();
+    const view = botView();
+    const ws = workspace() || undefined;
+    const older = untracked(() => linkHistory());
+    if (indexedHistoryRef !== known || indexedBotView !== view || indexedWorkspace !== ws) {
+      untracked(() => rebuildAssetIndex(older));
+    }
+  });
+
+  effect(() => {
+    if (!inspectorOpen() || botView() !== 'bot') return;
+    void bot.turns();
+    const older = linkHistory();
+    untracked(() => {
+      if (syncBotAssets(older, historyRows(), workspace() || undefined)) {
+        inspectorLinks.set(assetIndex.list());
+      }
+    });
+  });
+
   effect(() => {
     if (!inspectorOpen()) return;
     let current = true;
@@ -5766,80 +5964,160 @@ export function Conversation(props: ConversationProps) {
       linkHistory.set(null);
     });
     void (async () => {
-      const historyRows = new HistoryRows();
+      const olderRows = new HistoryRows();
       let position: HistoryPosition = { kind: 'tail' };
       let fence: number | null = null;
       for (;;) {
         const page = await history(fence, position, 'chat');
         if (!current) return;
         fence = page.through;
-        historyRows.put(
-          mergeHistoryPage(
-            page.chunks.filter((chunk) => chunk.role === 'user' && chunk.field === 'body'),
-            (key) => historyRows.byKey.get(key),
-            true,
-            fence,
+        const pageChanged = mergeHistoryPage(
+          page.chunks.filter(
+            (chunk) =>
+              (chunk.role === 'user' || chunk.role === 'assistant') &&
+              chunk.field === 'body' &&
+              !chunk.tool &&
+              !chunk.sourceCitation,
           ),
+          (key) => olderRows.byKey.get(key),
+          true,
+          fence,
         );
+        if (pageChanged.length > 0) {
+          olderRows.put(pageChanged);
+          const known = historyRows();
+          const olderOnly = pageChanged.filter((row) => !known.byKey.has(row.key));
+          if (
+            olderOnly.length > 0 &&
+            upsertRowsIntoAssetIndex(olderOnly, botView() !== 'ordinary', workspace() || undefined)
+          ) {
+            inspectorLinks.set(assetIndex.list());
+          }
+        }
         if (page.before === null) break;
         position = { kind: 'before', cursor: page.before };
       }
-      linkHistory.set(historyRows);
+      linkHistory.set(olderRows);
+      if (botView() === 'bot') {
+        if (syncBotAssets(olderRows, historyRows(), workspace() || undefined, true)) {
+          inspectorLinks.set(assetIndex.list());
+        }
+      }
     })().catch((reason) => {
       if (current) report(reason);
     });
   });
-  const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
-  const inspectorLinks = computed(() => {
-    const mentions: SessionLink[] = [];
-    if (!inspectorOpen()) return mentions;
-    const collect = (message: { text: string }, at: number, source: (target: string) => string) => {
-      let targets = parsedTargets.get(message);
-      if (!targets) {
-        targets = documentTargets(TextView.parse(message.text));
-        parsedTargets.set(message, targets);
-      }
-      for (const mention of targets) {
-        const { target } = mention;
-        if (!target || target.startsWith('#')) continue;
-        const web = /^https?:\/\//i.test(target);
-        if (
-          !web &&
-          /^[a-z][a-z0-9+.-]*:/i.test(target) &&
-          !/^(?:attachment:|file:\/\/|maka:\/\/runtime\/attachments\/|[a-z]:[\\/])/i.test(target)
-        )
-          continue;
-        const owner = source(target);
-        mentions.push({
-          ...mention,
-          at,
-          sessionId: owner,
-          key: web ? target : JSON.stringify([owner, target]),
-        });
-      }
+
+  const openHistoryAttachment = (link: SessionLink, restoreFocus: () => boolean) => {
+    const att = link.historyAttachment;
+    if (!att) return;
+    const source = {
+      kind: 'history' as const,
+      through: att.through,
+      position: { ...att.position },
+      attachmentIndex: att.attachmentIndex,
     };
-    const older = linkHistory();
-    const known = historyRows();
-    const user = (row: Row) => {
-      if (row.role !== 'user' || row.field !== 'body' || botChatHidesRow(row)) return;
-      collect(row, row.timestamp ?? 0, () => senderSession(row.origin) ?? sessionId);
-    };
-    for (const row of older?.ordered ?? []) if (!known.byKey.has(row.key)) user(row);
-    for (const row of known.ordered) user(row);
-    if (botView() === 'bot' && older) {
-      for (const [turn, messages] of bot.turns()) {
-        const reports = [...(older.byTurn.get(turn) ?? []), ...(known.byTurn.get(turn) ?? [])];
-        for (const message of messages) {
-          collect(
-            message,
-            message.at,
-            (target) => reportedImageSession(reports, target) ?? sessionId,
-          );
+    if (att.mimeType.toLowerCase().startsWith('image/') || att.attachmentKind === 'image') {
+      const read = { sessionId: link.targetSessionId, offset: 0, source };
+      props.previewImage({
+        source: { kind: 'attachment-image', read },
+        uri: host.assetUri(immutableAsset('attachment-image', read)),
+        width: 0,
+        height: 0,
+        restoreFocus,
+      });
+      return;
+    }
+    props.openAttachment?.({
+      sessionId: link.targetSessionId,
+      source,
+      name: att.name,
+      restoreFocus,
+    });
+  };
+
+  const jumpToAsset = (link: SessionLink) => {
+    if (!alive) return;
+    const anchor = link.latestAnchor;
+    if (floatingInspector()) inspectorOpen.set(false);
+    if (anchor.sourceKind === 'bot') {
+      reading.set('chat');
+      if (showAnchor(anchor.entryKey, true)) return;
+      if (anchor.turnId) {
+        const navItem = navigationItems().find((item) => item.turnKey === anchor.turnId);
+        if (navItem) {
+          void navigateTurn(navItem, 'select');
+          return;
         }
       }
+      return;
     }
-    return recentLinks(mentions);
-  });
+    const loaded =
+      (anchor.rowId ? historyRows().byId.get(anchor.rowId) : undefined) ??
+      historyRows().byKey.get(anchor.sourceKey);
+    if (loaded) {
+      if (reading() === 'chat' && showAnchor(anchor.entryKey, true)) return;
+      try {
+        revealRow(loaded);
+        showAnchor(anchor.entryKey, true);
+      } catch (reason) {
+        report(reason);
+      }
+      return;
+    }
+    if (anchor.position && anchor.messageId) {
+      void reveal(
+        {
+          messageId: anchor.messageId,
+          position: anchor.position,
+          through: anchor.through ?? latestKnown,
+        },
+        () => alive,
+      )
+        .then(() => {
+          if (alive) showAnchor(anchor.entryKey, true);
+        })
+        .catch(() => {});
+      return;
+    }
+    if (anchor.position) {
+      const targetPosition = anchor.position;
+      const through = anchor.through ?? latestKnown;
+      void resetHistory(
+        { kind: 'row', position: targetPosition, field: 'body' },
+        through,
+        (page) => {
+          if (
+            !page.chunks.some(
+              (chunk) =>
+                chunk.field === 'body' &&
+                chunk.offset === 0 &&
+                sameHistoryRow(chunk.position, targetPosition),
+            )
+          )
+            throw new UiError('The original message could not be verified.');
+        },
+        () => alive,
+        'conversation',
+      )
+        .then((opened) => {
+          if (!opened || !alive) return;
+          const row = rows().find(
+            (candidate) =>
+              candidate.field === 'body' &&
+              candidate.position &&
+              sameHistoryRow(candidate.position, targetPosition),
+          );
+          if (!row) return;
+          revealRow(row);
+          showAnchor(anchor.entryKey, true);
+        })
+        .catch((reason) => {
+          if (alive) report(reason);
+        });
+    }
+  };
+
   const selectedSourceKey = signal<string | null>(null);
   const inspectorSources = () => {
     const key = selectedSourceKey();
@@ -5851,6 +6129,7 @@ export function Conversation(props: ConversationProps) {
     const item = displayEntry(key);
     if (item?.kind !== 'row' && item?.kind !== 'sources') return;
     selectedSourceKey.set(item.sources === latestAnswerSources() ? null : key);
+    assetsFocusTick.set(assetsFocusTick() + 1);
     inspectorOpen.set(true);
   };
   const inspectorSideBySide = signal(false);
@@ -8083,12 +8362,15 @@ export function Conversation(props: ConversationProps) {
                 sessionId={sessionId}
                 workspacePath={workspace() || undefined}
                 floating={!inspectorSideBySide()}
+                assetsFocusTick={assetsFocusTick}
                 activeWorktree={props.activeWorktree}
                 selectWorktree={props.selectWorktree}
                 sources={props.sources}
                 answerSources={inspectorSources}
                 links={inspectorLinks}
                 openSessionLink={props.openLink}
+                openHistoryAttachment={openHistoryAttachment}
+                jumpToAsset={jumpToAsset}
                 openLink={openLink}
                 openChanges={
                   props.openChangesWithWorktree ??

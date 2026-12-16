@@ -4738,5 +4738,15 @@
   "Task text is too long (max {max} characters)": "Le texte de la tâche est trop long ({max} caractères max.)",
   "Unable to add task to today's note.": "Impossible d’ajouter la tâche à la note du jour.",
   "Mark as incomplete": "Marquer comme incomplet",
-  "Reopened note as To Do": "Note rouverte en À faire"
+  "Reopened note as To Do": "Note rouverte en À faire",
+  "Assets": "Ressources",
+  "Media": "Médias",
+  "Filter assets…": "Filtrer les ressources…",
+  "Jump to message": "Aller au message",
+  "No assets in this session yet.": "Aucune ressource dans cette session pour le moment.",
+  "Links, files, and attachments shared in messages appear here.": "Les liens, fichiers et pièces jointes partagés dans les messages apparaissent ici.",
+  "No matching assets.": "Aucune ressource correspondante.",
+  "No workspace connected to this session.": "Aucun espace de travail connecté à cette session.",
+  "Inspector sections": "Sections de l’inspecteur",
+  "Filter assets by type": "Filtrer les ressources par type"
 }

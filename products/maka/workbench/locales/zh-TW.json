@@ -4738,5 +4738,15 @@
   "Task text is too long (max {max} characters)": "任務內容過長（最多 {max} 個字元）",
   "Unable to add task to today's note.": "無法新增任務至今日筆記。",
   "Mark as incomplete": "標記為未完成",
-  "Reopened note as To Do": "已將筆記重新標記為待辦"
+  "Reopened note as To Do": "已將筆記重新標記為待辦",
+  "Assets": "資產",
+  "Media": "媒體",
+  "Filter assets…": "篩選資產…",
+  "Jump to message": "跳回原訊息",
+  "No assets in this session yet.": "目前工作階段尚無資產。",
+  "Links, files, and attachments shared in messages appear here.": "訊息中分享的連結、檔案與附件會彙整於此。",
+  "No matching assets.": "沒有符合的資產。",
+  "No workspace connected to this session.": "目前工作階段未連接工作區。",
+  "Inspector sections": "詳情分頁",
+  "Filter assets by type": "依類型篩選資產"
 }
