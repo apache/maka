@@ -310,8 +310,11 @@ function MainTabShell() {
 
   const insets = safeAreaInsets();
   const nativeTabs = isAvailable && platform.os === 'ios';
+  // Full-width root actions replace both the tab bar and its accessory.
+  const tabBarHidden = signal(false);
   // Large-title scroll views already adjust for the bar and its accessory.
-  const rootBottomPadding = () => (nativeTabs ? 16 : insets().bottom + spacing.tabBarClearance);
+  const rootBottomPadding = () =>
+    nativeTabs ? 16 : insets().bottom + (tabBarHidden() ? 16 : spacing.tabBarClearance);
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
@@ -1034,6 +1037,7 @@ function MainTabShell() {
         style={{ flex: 1, backgroundColor: token('grouped-bg') }}
         items={tabItems()}
         selectedIndex={activeTab()}
+        tabBarHidden={tabBarHidden()}
         minimizeBehavior="onScrollDown"
         onChange={({ index }) => handleTabChange(index)}
         onReselect={({ index }) => handleTabChange(index)}
@@ -1072,7 +1076,7 @@ function MainTabShell() {
       <NavStack state={settingsNav} style={tabStyle(2)}>
         {settingsPage}
       </NavStack>
-      <If when={stacks[activeTab()].routes().length === 1}>
+      <If when={!tabBarHidden() && stacks[activeTab()].routes().length === 1}>
         <View
           testID="main-tab-bar"
           style={{

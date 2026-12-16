@@ -249,6 +249,9 @@ pub struct TabViewProps {
     /// The selected stack, starting at zero.
     #[prop(default)]
     pub selected_index: Prop<u32>,
+    /// Hide the tab bar and its accessory together (for example while selecting rows).
+    #[prop(default)]
+    pub tab_bar_hidden: Prop<bool>,
     /// When to minimize the bar on iOS 26 and later.
     #[prop(default)]
     pub minimize_behavior: Prop<TabBarMinimizeBehavior>,
@@ -305,6 +308,9 @@ pub fn TabView(props: TabViewProps, cx: Scope<TabViewEvent>) -> impl IntoElement
                 .prop("items", move || props.items.with(|items| tabs_json(items)))
                 .prop("selectedIndex", move || {
                     JsonValue::from(props.selected_index.get())
+                })
+                .prop("tabBarHidden", move || {
+                    JsonValue::Bool(props.tab_bar_hidden.get())
                 })
                 .prop("minimizeBehavior", move || {
                     JsonValue::from(props.minimize_behavior.get().js_name())

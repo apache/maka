@@ -209,7 +209,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 - **iOS tabs and glass:** `nsh/mobile` adds `TabView`, a `UITabBarController`
   hosting existing navigation stacks. On iOS 26 it follows scroll minimization
   and `UITabAccessory` placement traits; older systems host the accessory
-  above the bar. Moving its content out of the hidden layout wrapper keeps
+  above the bar or safe bottom. `tabBarHidden` hides both without unmounting
+  the accessory. Moving its content out of the hidden layout wrapper keeps
   dialog zoom sources visible. `hasLiquidGlass` reports native material support.
 - **iOS dialog zoom:** Full-screen dialogs accept the page `ios.zoomTransition`
   shared key. A matching dialog element aligns the fitted picture with the

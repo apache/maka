@@ -1,19 +1,21 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
 
 //! UIKit owns navigation, scroll minimization and the accessory's presentation.
 //! The layout wrappers stay in NSH's tree; only their content moves into UIKit.
@@ -27,7 +29,7 @@ use std::{
 use block2::RcBlock;
 use nsh_core::{JsonValue, NodeId};
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
     sel,
@@ -49,14 +51,35 @@ use crate::{
     system_tab_bar::{TabItems, set_tint},
 };
 
+const CLASSIC_HEIGHT: f64 = 52.0;
+const CLASSIC_CLEARANCE: f64 = CLASSIC_HEIGHT + 8.0;
+
+#[derive(Clone)]
+enum Accessory {
+    Native {
+        item: Retained<AnyObject>,
+        view: Retained<NshTabAccessoryView>,
+    },
+    Classic(Retained<NshTabAccessoryView>),
+}
+
+impl Accessory {
+    fn view(&self) -> &NshTabAccessoryView {
+        match self {
+            Self::Native { view, .. } | Self::Classic(view) => view,
+        }
+    }
+}
+
 struct TabIvars {
     id: NodeId,
     mounter: SharedMounter,
     context: ComponentContext,
     applying: Cell<bool>,
+    tab_bar_hidden: Cell<bool>,
     // UIKit keeps the accessory onscreen when a push hides just the tab bar.
     // Keep the mounted item alive while it is detached from the controller.
-    accessory: RefCell<Option<Retained<AnyObject>>>,
+    accessory: RefCell<Option<Accessory>>,
 }
 
 define_class!(
@@ -113,16 +136,97 @@ define_class!(
 
 impl TabController {
     fn sync_accessory(&self, animated: bool) {
-        let Some(item) = self.ivars().accessory.borrow().clone() else {
+        let Some(accessory) = self.ivars().accessory.borrow().clone() else {
             return;
         };
         // SAFETY: main-thread read of the selected child.
         let selected = unsafe { self.selectedViewController() };
-        let hidden = selected
-            .as_deref()
-            .and_then(|vc| vc.downcast_ref::<UINavigationController>())
-            .is_some_and(bottom_bar_hidden);
-        self.set_bottom_accessory((!hidden).then_some(&*item), animated);
+        let hidden = self.ivars().tab_bar_hidden.get()
+            || selected
+                .as_deref()
+                .and_then(|vc| vc.downcast_ref::<UINavigationController>())
+                .is_some_and(bottom_bar_hidden);
+        match accessory {
+            Accessory::Native { item, .. } => {
+                self.set_bottom_accessory((!hidden).then_some(&*item), animated);
+            }
+            Accessory::Classic(view) => {
+                // A navigation coordinator animates the alpha and settles hidden on completion.
+                view.setHidden(hidden && !animated);
+                view.setAlpha(if hidden { 0.0 } else { 1.0 });
+                self.set_classic_inset(if hidden { 0.0 } else { CLASSIC_CLEARANCE });
+            }
+        }
+    }
+
+    // Before iOS 26 UIKit only reserves space for the tab bar itself.
+    fn set_classic_inset(&self, clearance: f64) {
+        // Hiding UITabBar directly on iOS 15–17 can leave its old safe area.
+        // Subtract only UIKit's excess, excluding our own previous adjustment.
+        let hidden_bottom = if self.ivars().tab_bar_hidden.get()
+            && !self.respondsToSelector(sel!(setTabBarHidden:animated:))
+        {
+            self.viewIfLoaded().map(|v| v.safeAreaInsets().bottom)
+        } else {
+            None
+        };
+        self.update_root_insets(clearance, hidden_bottom);
+    }
+
+    fn clear_classic_insets(&self) {
+        self.update_root_insets(0.0, None);
+    }
+
+    fn update_root_insets(&self, clearance: f64, hidden_bottom: Option<f64>) {
+        if let Some(controllers) = self.viewControllers() {
+            for vc in controllers.iter() {
+                if let Some(nav) = vc.downcast_ref::<UINavigationController>()
+                    && let Some(root) = nav.viewControllers().firstObject()
+                {
+                    let mut inset = root.additionalSafeAreaInsets();
+                    let bottom = match (hidden_bottom, root.viewIfLoaded()) {
+                        (Some(safe), Some(view)) if view.window().is_some() => {
+                            (safe - (view.safeAreaInsets().bottom - inset.bottom)).min(0.0)
+                        }
+                        _ => clearance,
+                    };
+                    if inset.bottom != bottom {
+                        inset.bottom = bottom;
+                        root.setAdditionalSafeAreaInsets(inset);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_bar_hidden(&self, hidden: bool) {
+        if self.ivars().tab_bar_hidden.replace(hidden) == hidden {
+            return;
+        }
+        let animated = self.viewIfLoaded().and_then(|view| view.window()).is_some()
+            && !objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled();
+        if self.respondsToSelector(sel!(setTabBarHidden:animated:)) {
+            self.setTabBarHidden_animated(hidden, animated);
+        } else {
+            self.tabBar().setHidden(hidden);
+            if let Some(root) = self.viewIfLoaded() {
+                root.setNeedsLayout();
+            }
+        }
+        if animated && matches!(*self.ivars().accessory.borrow(), Some(Accessory::Classic(_))) {
+            let tabs = self.retain();
+            let changes = RcBlock::new(move || tabs.sync_accessory(true));
+            let tabs = self.retain();
+            let done = RcBlock::new(move |_: objc2::runtime::Bool| tabs.sync_accessory(false));
+            UIView::animateWithDuration_animations_completion(
+                0.25,
+                &changes,
+                Some(&done),
+                self.mtm(),
+            );
+        } else {
+            self.sync_accessory(animated);
+        }
     }
 
     fn set_bottom_accessory(&self, accessory: Option<&AnyObject>, animated: bool) {
@@ -287,7 +391,6 @@ pub(crate) struct TabHost {
     items_changed: bool,
     selection: Option<usize>,
     wants_accessory: bool,
-    accessory: Option<Retained<NshTabAccessoryView>>,
     size: CGSize,
 }
 
@@ -303,6 +406,7 @@ impl TabHost {
             mounter,
             context,
             applying: Cell::new(false),
+            tab_bar_hidden: Cell::new(false),
             accessory: RefCell::new(None),
         });
         // SAFETY: UIViewController's designated initializer, without a nib.
@@ -326,7 +430,6 @@ impl TabHost {
             items_changed: false,
             selection: None,
             wants_accessory: false,
-            accessory: None,
             size: CGSize::new(0.0, 0.0),
         }
     }
@@ -353,6 +456,7 @@ impl TabHost {
                 self.selection = Some(value.and_then(JsonValue::as_u64).unwrap_or(0) as usize)
             }
             "accessory" => self.wants_accessory = value.and_then(JsonValue::as_bool) == Some(true),
+            "tabBarHidden" => tabs.set_bar_hidden(value.and_then(JsonValue::as_bool) == Some(true)),
             "minimizeBehavior" if tabs.respondsToSelector(sel!(setTabBarMinimizeBehavior:)) => {
                 let behavior: isize = match value.and_then(JsonValue::as_str) {
                     Some("never") => 1,
@@ -368,8 +472,8 @@ impl TabHost {
     }
 
     pub(crate) fn set_stacks(&mut self, controllers: &[Retained<UIViewController>]) {
-        if self.accessory.is_some() && self.native_accessory().is_none() {
-            self.set_classic_inset(0.0);
+        if self.native_accessory().is_none() {
+            self.controller.clear_classic_insets();
         }
         let controllers = NSArray::from_retained_slice(controllers);
         self.apply_items(&controllers);
@@ -416,7 +520,7 @@ impl TabHost {
     }
 
     pub(crate) fn needs_accessory(&self) -> bool {
-        self.wants_accessory && self.accessory.is_none()
+        self.wants_accessory && self.controller.ivars().accessory.borrow().is_none()
     }
 
     pub(crate) fn sync_accessory(&mut self, wrapper: &UIView) {
@@ -434,8 +538,8 @@ impl TabHost {
             view.addSubview(&content);
             view.setNeedsLayout();
         };
-        if let Some(view) = &self.accessory {
-            mount(view);
+        if let Some(accessory) = self.controller.ivars().accessory.borrow().clone() {
+            mount(accessory.view());
             return;
         }
         let view = NshTabAccessoryView::new(
@@ -443,50 +547,43 @@ impl TabHost {
             self.controller.ivars().context.clone(),
         );
         mount(&view);
-        if let Some(class) = self.native_accessory() {
+        let mounted = if let Some(class) = self.native_accessory() {
             // SAFETY: dynamically found UITabAccessory, initialized with its content view.
             let accessory: Retained<AnyObject> = unsafe {
                 let alloc: Allocated<AnyObject> = msg_send![class, alloc];
                 msg_send![alloc, initWithContentView: &*view]
             };
-            *self.controller.ivars().accessory.borrow_mut() = Some(accessory);
-            self.controller.sync_accessory(true);
-        } else if let Some(root) = self.controller.view() {
-            root.addSubview(&view);
+            Accessory::Native {
+                item: accessory,
+                view,
+            }
+        } else {
+            self.controller
+                .view()
+                .expect("loaded tab controller")
+                .addSubview(&view);
             view.report_placement("regular");
-        }
-        self.accessory = Some(view);
+            Accessory::Classic(view)
+        };
+        self.controller.ivars().accessory.replace(Some(mounted));
+        self.controller
+            .sync_accessory(self.native_accessory().is_some());
     }
 
     fn remove_accessory(&mut self, animated: bool) {
-        let Some(view) = self.accessory.take() else {
+        let Some(accessory) = self.controller.ivars().accessory.take() else {
             return;
         };
-        if self.controller.ivars().accessory.take().is_some() {
-            self.controller.set_bottom_accessory(None, animated);
-        } else {
-            view.removeFromSuperview();
-            self.set_classic_inset(0.0);
+        let view = accessory.view();
+        match &accessory {
+            Accessory::Native { .. } => self.controller.set_bottom_accessory(None, animated),
+            Accessory::Classic(_) => {
+                view.removeFromSuperview();
+                self.controller.set_classic_inset(0.0);
+            }
         }
         view.report_placement("none");
         view.ivars().placement.set(None);
-    }
-
-    // Before iOS 26 UIKit only reserves space for the tab bar itself.
-    fn set_classic_inset(&self, bottom: f64) {
-        if let Some(controllers) = self.controller.viewControllers() {
-            for vc in controllers.iter() {
-                if let Some(nav) = vc.downcast_ref::<UINavigationController>()
-                    && let Some(root) = nav.viewControllers().firstObject()
-                {
-                    let mut inset = root.additionalSafeAreaInsets();
-                    if inset.bottom != bottom {
-                        inset.bottom = bottom;
-                        root.setAdditionalSafeAreaInsets(inset);
-                    }
-                }
-            }
-        }
     }
 
     pub(crate) fn report_sizes(&mut self) {
@@ -501,37 +598,54 @@ impl TabHost {
                 json!({ "width": size.width, "height": size.height }),
             );
         }
-        if let Some(view) = &self.accessory
-            && self.native_accessory().is_none()
+        let mounted = self.controller.ivars().accessory.borrow().clone();
+        if !self.controller.respondsToSelector(sel!(setTabBarHidden:animated:))
+            && (self.controller.ivars().tab_bar_hidden.get() || mounted.is_none())
         {
+            self.controller.set_classic_inset(0.0);
+        }
+        if let Some(Accessory::Classic(view)) = mounted {
             let bar = self.controller.tabBar();
-            let top = bar.convertRect_toView(bar.bounds(), Some(&root)).origin.y;
-            view.setHidden(bar.isHidden() || top >= size.height);
+            let frame = bar.convertRect_toView(bar.bounds(), Some(&root));
             let safe = root.safeAreaInsets();
+            // On iPadOS the tab bar can be at the top, or replaced by a sidebar.
+            let top = if !bar.isHidden()
+                && bar.superview().is_some()
+                && frame.size.height > 0.0
+                && frame.origin.y >= size.height / 2.0
+                && frame.origin.y < size.height
+            {
+                frame.origin.y
+            } else {
+                size.height - safe.bottom
+            };
             let left = safe.left + 16.0;
-            const HEIGHT: f64 = 52.0;
-            const CLEARANCE: f64 = HEIGHT + 8.0;
             let frame = CGRect::new(
-                CGPoint::new(left, top - CLEARANCE),
-                CGSize::new((size.width - left - safe.right - 16.0).max(0.0), HEIGHT),
+                CGPoint::new(left, top - CLASSIC_CLEARANCE),
+                CGSize::new((size.width - left - safe.right - 16.0).max(0.0), CLASSIC_HEIGHT),
             );
             if view.frame() != frame {
                 view.setFrame(frame);
             }
-            let accessory: &UIView = view;
+            let accessory: &UIView = &view;
             if root
                 .subviews()
                 .lastObject()
                 .is_some_and(|last| !std::ptr::eq(&*last, accessory))
             {
-                root.bringSubviewToFront(view);
+                root.bringSubviewToFront(&view);
             }
-            self.set_classic_inset(CLEARANCE);
+            if view.alpha() > 0.0 {
+                self.controller.set_classic_inset(CLASSIC_CLEARANCE);
+            }
         }
     }
 
     pub(crate) fn release(&mut self) {
         self.remove_accessory(false);
+        if self.controller.ivars().tab_bar_hidden.get() && self.native_accessory().is_none() {
+            self.controller.clear_classic_insets();
+        }
         let tabs = &self.controller;
         tabs.setDelegate(None);
         tabs.setViewControllers(None);

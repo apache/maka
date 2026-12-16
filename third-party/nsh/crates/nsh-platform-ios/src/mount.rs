@@ -7240,6 +7240,9 @@ impl Mounter {
 
 impl Drop for Mounter {
     fn drop(&mut self) {
+        for tabs in self.tab_views.values_mut() {
+            tabs.release();
+        }
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
         // The link retains its target; invalidating breaks the cycle.
