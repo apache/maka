@@ -297,13 +297,17 @@ pub(super) struct Completion {
 }
 
 impl Metadata {
-    pub(super) fn completion(
+    /// Acquires the per-(profile, URL) in-flight guard before synchronizing the
+    /// Chrome download list so baseline capture, Fetch release, and completion
+    /// waiting all execute within a single exclusive window.
+    pub(super) async fn prepare_completion(
         &self,
         url: String,
         timeout: Duration,
     ) -> Result<Completion, ToolError> {
         let guard =
             InFlightGuard::acquire(self.provider.identity().generation.clone(), url.clone())?;
+        self.synchronize().await?;
         let baseline_ids = self
             .state
             .lock()

@@ -754,13 +754,13 @@ impl Armed {
         self.access.check(access, self.cancellation.clone()).await?;
         self.shared.pending(&response.id)?;
         check_input(&self.cancellation)?;
-        self.metadata.synchronize().await?;
+        let completion = self
+            .metadata
+            .prepare_completion(response.url.clone(), self.timeout)
+            .await?;
         self.shared.pending(&response.id)?;
         self.check_origin_current(&proof).await?;
         check_input(&self.cancellation)?;
-        let completion = self
-            .metadata
-            .completion(response.url.clone(), self.timeout)?;
         // The listener exists before release; a same-call Started/Complete cannot be lost.
         let result = self
             .shared
