@@ -30,7 +30,7 @@ use objc2_foundation::NSString;
 use super::{Begin, SpeechControl, SpeechError, SpeechRequest, SpeechSink};
 
 #[cfg(target_os = "ios")]
-mod ios;
+pub(super) mod ios;
 
 /// The usage descriptions the system requires before it asks the user.
 const USAGE_KEYS: [&str; 2] = [

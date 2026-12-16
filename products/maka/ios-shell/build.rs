@@ -40,6 +40,8 @@ fn main() {
     let entries = [("app/Entry.tsx", "ios-shell")];
     for (entry, name) in entries {
         println!("cargo:rerun-if-changed={entry}");
+        let mut ios = nsh_core::element::Registry::ui_set("maka/ios");
+        ios.native_values(&["iosDictation"]);
         let module = maka_ui_build::compile_cached_with_modules(
             std::path::Path::new(entry),
             &output.join(name),
@@ -48,6 +50,7 @@ fn main() {
             vec![
                 nsh_system_controls::registry().into(),
                 nsh_extra::registry().into(),
+                ios.into(),
             ],
         )
         .unwrap_or_else(|error| panic!("bundle {entry}: {error}"));

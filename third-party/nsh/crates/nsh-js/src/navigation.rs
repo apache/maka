@@ -230,8 +230,9 @@ export interface DialogProps extends DialogHostProps {
    * for one that asks the user to confirm something or tells them
    * something urgent. */
   role?: "dialog" | "alertdialog";
-  /** It finished appearing. */
-  onOpen?: () => void;
+  /** It finished appearing. On iOS, `iosZoomTransition` says whether UIKit
+   * installed a zoom transition for this presentation. Other platforms omit it. */
+  onOpen?: (event?: { iosZoomTransition?: boolean }) => void;
   /** It went away: the user closed it, or the app removed it. */
   onClose?: () => void;
   /** The user tried to close it (Escape, back, a backdrop press, a swipe

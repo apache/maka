@@ -22,7 +22,8 @@ import { mount, signal, Text, View } from 'nsh';
 import type { AgentHistoryChunk } from '../app/bridge';
 import { ReplyActions } from '../app/screens/chats/ChatQuotes';
 import { createMessageSelection } from '../app/screens/chats/messageSelection';
-import { replyShare, shareSelection } from '../app/screens/chats/replyShare';
+import { MessageSelectionBar } from '../app/screens/chats/MessageSelectionBar';
+import { finalReply, projectReply, replyShare } from '../app/screens/chats/replyShare';
 import { currentToastMessage } from '../app/state/hostPool';
 import { Button } from '../app/ui';
 
@@ -66,12 +67,12 @@ mount(() => {
       messageId: 'private-id',
     }),
   ];
-  const share = replyShare(bodies);
+  const complete = finalReply(bodies);
   if (
-    !share ||
-    replyShare(excluded) ||
-    replyShare([final, row('partial', { offset: 1 })]) ||
-    replyShare([final, row('other', { turnId: 'other' })])
+    !complete ||
+    finalReply(excluded) ||
+    finalReply([final, row('partial', { offset: 1 })]) ||
+    finalReply([final, row('other', { turnId: 'other' })])
   ) {
     throw new Error('Unexpected reply scope');
   }
@@ -91,7 +92,18 @@ mount(() => {
     ],
   } as const;
   const reply = { key: 'a', role: 'assistant', bodies } as const;
+  const preview = signal('');
+  let previews = 0;
+  const previewImage = (rows: Parameters<typeof projectReply>[0]) =>
+    preview.set('Preview ' + ++previews + ': ' + projectReply(rows, 'txt').replaceAll('\n\n', ' '));
+  const share = replyShare(complete, () => () => true, previewImage);
   const batch = createMessageSelection({
+    previewImage,
+    canQuote: () => true,
+    quote: async (selected) => {
+      status.set('quoted: ' + selected.map((turn) => turn.key).join(','));
+      return true;
+    },
     generation: () => 1,
     turns: () => [question, skipped, reply],
     hasMoreBefore: () => false,
@@ -104,6 +116,20 @@ mount(() => {
   return (
     <View>
       <Text>{status()}</Text>
+      <Text>{preview()}</Text>
+      <If when={batch.active()}>
+        <MessageSelectionBar selection={batch} />
+      </If>
+      <Button
+        accessibilityLabel="Single pick"
+        onPress={async () => {
+          batch.enter(batch.candidate(reply));
+          await batch.share();
+          status.set('picked: ' + batch.count());
+        }}
+      >
+        <Text>Single pick</Text>
+      </Button>
       <Button
         accessibilityLabel="Batch"
         onPress={async () => {
@@ -132,7 +158,7 @@ mount(() => {
       <Button
         accessibilityLabel="Selection"
         onPress={async () => {
-          await shareSelection('world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===');
+          await share.onSelection('world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===');
           didClose();
         }}
       >

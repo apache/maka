@@ -117,6 +117,8 @@ interface ViewToken<T> {
 }
 
 interface ViewabilityConfig {
+  /** 沿滚动轴，视口各边被遮挡的点数，默认 0。 */
+  viewportInset?: Partial<Edges>;
   /** 条目需覆盖视口的比例（0 到 1）才算可见。 */
   viewAreaCoverageThreshold?: number;
   /** 条目自身需可见的比例（0 到 1）。两个阈值都不设时，只要有一个像素可见就算。 */
