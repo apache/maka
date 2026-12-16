@@ -203,7 +203,7 @@ type SavedRoot = {
 type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
 
 type SidePane = {
-  id: Signal<string>;
+  id(): string;
   handle: Signal<ConversationSessionHandle | null>;
   render(): JSX.Element;
 };
@@ -778,14 +778,15 @@ function App(
     } catch {
       return;
     }
+    const existing = !options?.overrideRoot
+      ? roots().find((root) => root.kind === 'wsl' && root.wslDistro === distro && root.connected)
+      : undefined;
+    if (!existing && session()?.hasUnsavedDraft?.()) return;
     const gen = ++wslActivationGen;
     // Capture navigation intent at selection time so if the user navigates elsewhere while WSL
     // is activating, the connection still finishes in the background without hijacking the view.
     const navGen = ++navigationGeneration;
 
-    const existing = !options?.overrideRoot
-      ? roots().find((root) => root.kind === 'wsl' && root.wslDistro === distro && root.connected)
-      : undefined;
     if (existing) {
       const pending = activatingWsl();
       if (pending && pending.distro !== distro) {
@@ -804,9 +805,14 @@ function App(
             .catch(() => {});
         }
         if (!alive || wslActivationGen !== gen || navigationGeneration !== navGen) return;
+        const message = renderText(errorText(reason, 'Could not connect to WSL.'));
+        if (session()?.hasUnsavedDraft?.()) {
+          toast.show({ tone: 'danger', message });
+          return;
+        }
         batch(() => {
           activatingWsl.set({ distro });
-          wslError.set(renderText(errorText(reason, 'Could not connect to WSL.')));
+          wslError.set(message);
         });
         return;
       }
@@ -1428,12 +1434,12 @@ function App(
           const room = sideRoom();
           if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false, sideCardBudget()) === 0)
             sidebarExpanded.set(false);
-          if (index >= room && index > 0) {
-            const reordered = sides().filter((side) => side !== pane);
-            reordered.splice(Math.max(0, room - 1), 0, pane);
-            sides.set(reordered);
+          const destination = Math.min(index, Math.max(0, room - 1));
+          if (id !== original || index !== destination) {
+            const next = sides().filter((side) => side !== pane);
+            next.splice(destination, 0, id === original ? pane : createSide(id));
+            sides.set(next);
           }
-          pane.id.set(id);
         }
       });
       return true;
@@ -1506,27 +1512,29 @@ function App(
     const original = selection();
     const current = () => isLatest() && selection() === original;
     const changesRoot = original.rootId !== next.rootId;
+    const leavingPanes = changesRoot || next.kind === 'room';
+    const panes = () => [
+      session(),
+      ...sides().map((pane) => pane.handle()),
+      sideCard()?.pane()?.handle(),
+    ];
     try {
+      if (leavingPanes) {
+        if ((await Promise.all(panes().map((pane) => pane?.leave(current)))).includes(false))
+          return false;
+        if (!current() || !(await closeLauncher(undefined, current)) || !current()) return false;
+      }
       if (original.kind === 'room') {
         if (!(await leaveRoomWorkspace(current))) return false;
         if (!current()) return false;
         // Rooms stays mounted while Conversations shows; its side conversation must not, or the
         // session would be open in two panes.
-        const side = next.kind === 'room' ? undefined : roomWorkspace()?.agentPane?.();
+        const side = leavingPanes ? undefined : roomWorkspace()?.agentPane?.();
         const sideId = side?.sessionId() ?? null;
         if (side && sideId !== null && !(await side.close(sideId))) return false;
         if (!current()) return false;
       }
-      if (changesRoot || next.kind === 'room') {
-        const panes = [
-          session(),
-          ...sides().map((pane) => pane.handle()),
-          sideCard()?.pane()?.handle(),
-        ];
-        if ((await Promise.all(panes.map((pane) => pane?.leave(current)))).includes(false))
-          return false;
-        if (!current() || !(await closeLauncher(undefined, current))) return false;
-      } else {
+      if (!leavingPanes) {
         const id = next.sessionId;
         if (!current() || !(await releaseAssistant(id, current))) return false;
         if (id !== null) {
@@ -1548,6 +1556,23 @@ function App(
           session()?.closeAutomations?.();
         }
       }
+      if (
+        original.kind === 'agent' &&
+        (leavingPanes || (original.sessionId !== next.sessionId && !session()))
+      ) {
+        const stage = preview();
+        if (stage?.confirmLeaveSession) {
+          const valid = () => current() && preview() === stage;
+          const ids = leavingPanes
+            ? [original.sessionId, ...besides(), sideCard()?.pane()?.id()]
+            : [original.sessionId];
+          for (const id of ids) {
+            if (id && !(await stage.confirmLeaveSession(id, valid))) return false;
+          }
+          if (!valid()) return false;
+        }
+      }
+      if (leavingPanes && panes().some((pane) => pane?.hasUnsavedDraft?.())) return false;
       if (!current()) return false;
       if (changesRoot) {
         closePreview();

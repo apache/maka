@@ -19,6 +19,7 @@
 
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { DataTableSelection } from 'nsh/base';
+import { csvGridRow, type ParsedCsv } from './viewers/csvParser.ts';
 import type { SpreadsheetPreviewReady } from './viewers/SpreadsheetView';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
@@ -141,14 +142,14 @@ export function buildStageFileQuote(options: {
   };
 }
 
-export type WorkbookRange = {
+export type TableRange = {
   firstRow: number;
   lastRow: number;
   columns: number[];
   address: string;
 };
 
-export function workbookQuoteSource(
+export function tableQuoteSource(
   { title, path }: Pick<WorkspaceFileTarget, 'title' | 'path'>,
   attachmentLabel: string,
 ): string {
@@ -161,7 +162,7 @@ export function workbookRange(
   selection: DataTableSelection | null,
   headers: readonly string[],
   order: readonly number[] | null,
-): WorkbookRange | null {
+): TableRange | null {
   if (selection?.row == null || selection.column == null) return null;
   const { row, column, range } = selection;
   const start = range?.start ?? { row, column };
@@ -176,10 +177,10 @@ export function workbookRange(
   const columns = order
     ? order.slice(left, right + 1)
     : Array.from({ length: right - left + 1 }, (_, i) => left + i);
+  const rows = firstRow === lastRow ? String(firstRow + 1) : `${firstRow + 1}–${lastRow + 1}`;
   const contiguous = columns.every((c, i) => c === columns[0] + i);
   const first = headers[columns[0]] + (firstRow + 1);
   const last = headers[columns[columns.length - 1]] + (lastRow + 1);
-  const rows = firstRow === lastRow ? String(firstRow + 1) : `${firstRow + 1}–${lastRow + 1}`;
   const address = contiguous
     ? first === last
       ? first
@@ -188,26 +189,32 @@ export function workbookRange(
   return { firstRow, lastRow, columns, address };
 }
 
-type WorkbookQuoteResult =
+type TableQuoteResult =
   | { kind: 'ready'; quote: QuoteRef; truncated: boolean }
   | { kind: 'missing' | 'tooLarge' };
 
-function workbookString(value: string): string {
+function tableString(value: string): string {
   return JSON.stringify(value).replaceAll('[', '\\u005b');
 }
 
-export function buildWorkbookQuote(
-  range: WorkbookRange,
-  active: SpreadsheetPreviewReady,
-  cached: Iterable<SpreadsheetPreviewReady>,
-  source: string,
-  previewLabel: string,
-  truncatedLabel: string,
-): WorkbookQuoteResult {
-  const { firstRow, lastRow, columns, address } = range;
-  const height = lastRow - firstRow + 1;
-  const tooLarge = { kind: 'tooLarge' } as const;
-  if (height * (3 * columns.length + 4) > MAX_QUOTE_UTF8_BYTES) return tooLarge;
+type TableData =
+  | ParsedCsv
+  | {
+      active: SpreadsheetPreviewReady;
+      cached: Iterable<SpreadsheetPreviewReady>;
+    };
+
+function tableRowReader(table: TableData, columns: readonly number[]) {
+  if (!('active' in table)) {
+    return (r: number) => {
+      const shortened = table.truncatedColumnsByRow?.get(r);
+      return {
+        values: csvGridRow(table, r),
+        truncated: !!shortened && columns.some((c) => shortened.has(c)),
+      };
+    };
+  }
+  const { active, cached } = table;
   const pages = [active];
   for (const page of cached) {
     if (
@@ -217,42 +224,69 @@ export function buildWorkbookQuote(
     )
       pages.push(page);
   }
-  const encoder = new TextEncoder();
-  const file = workbookString(source).slice(1, -1);
-  const sheet = workbookString(active.activeSheet).slice(1, -1);
-  const header = [file, sheet, address, previewLabel].join(' · ');
-  let remaining = MAX_QUOTE_UTF8_BYTES - encoder.encode(header).length;
-  let truncated = false;
-  const lines = [header];
-  for (let r = firstRow; r <= lastRow; r++) {
+  return (r: number) => {
     const page = pages.find((p) => r >= p.rowOffset && r < p.rowOffset + p.rows.length);
-    if (!page) return { kind: 'missing' };
-    const row = page.rows[r - page.rowOffset];
-    if (page.cellsTruncated && !truncated) {
-      truncated = true;
-      const warning = ' · ' + truncatedLabel;
-      lines[0] += warning;
+    if (!page) return;
+    return { values: page.rows[r - page.rowOffset], truncated: page.cellsTruncated };
+  };
+}
+
+export function buildTableQuote(
+  range: TableRange,
+  table: TableData,
+  source: string,
+  previewLabel: string,
+  truncatedLabel: string,
+): TableQuoteResult {
+  const { firstRow, lastRow, columns, address } = range;
+  const height = lastRow - firstRow + 1;
+  const tooLarge = { kind: 'tooLarge' } as const;
+  if (height * (3 * columns.length + 4) > MAX_QUOTE_UTF8_BYTES) return tooLarge;
+  const encoder = new TextEncoder();
+  const file = tableString(source).slice(1, -1);
+  const sheet = 'active' in table ? [tableString(table.active.activeSheet).slice(1, -1)] : [];
+  const separator = ' · ';
+  const header = [file, ...sheet, address, previewLabel].join(separator);
+  let remaining = MAX_QUOTE_UTF8_BYTES - encoder.encode(header).length;
+  let warning = '';
+  const lines = [header];
+  const rowAt = tableRowReader(table, columns);
+  const encodeRow = (r: number, prefix: string) => {
+    const row = rowAt(r);
+    if (!row?.values) return { kind: 'missing' } as const;
+    if (row.truncated && !warning) {
+      warning = separator + truncatedLabel;
       remaining -= encoder.encode(warning).length;
     }
-    const prefix = `${r + 1} [`;
-    remaining -= prefix.length + columns.length + 1;
+    remaining -= encoder.encode(prefix).length + columns.length + 1;
     const values: string[] = [];
     for (const c of columns) {
-      const value = row[c];
-      if (value === undefined) return { kind: 'missing' };
+      const value = row.values[c];
+      if (value === undefined) return { kind: 'missing' } as const;
       if (value.length + 2 > remaining) return tooLarge;
-      const encoded = workbookString(value);
+      const encoded = tableString(value);
       remaining -= encoder.encode(encoded).length;
       if (remaining < 0) return tooLarge;
       values.push(encoded);
     }
-    lines.push(prefix + values.join(',') + ']');
+    return prefix + '[' + values.join(',') + ']';
+  };
+  if ('headerRow' in table && firstRow > 0) {
+    const headings = encodeRow(0, separator);
+    if (typeof headings !== 'string') return headings;
+    lines[0] = [file, address + headings, previewLabel].join(separator);
   }
-  const label = [address, sheet, file].join(' · ');
+  for (let r = firstRow; r <= lastRow; r++) {
+    const line = encodeRow(r, `\n${r + 1} `);
+    if (typeof line !== 'string') return line;
+    lines.push(line);
+  }
+  lines[0] += warning;
+  const label = [address, ...sheet, file].join(separator);
   const compact = `${firstRow + 1}–${lastRow + 1} × ${columns.length}`;
   return {
     kind: 'ready',
-    truncated,
+    truncated: !!warning,
     quote: {
       label:
         encoder.encode(label).length <= 64
@@ -260,7 +294,7 @@ export function buildWorkbookQuote(
           : encoder.encode(address).length <= 64
             ? address
             : compact,
-      text: lines.join('\n'),
+      text: lines.join(''),
     },
   };
 }

@@ -4577,6 +4577,7 @@
   "Ask about this file": "このファイルについて質問",
   "Discard the unsent question?": "未送信の質問を破棄しますか？",
   "Select cells again to use your unsent question.": "未送信の質問を続けるには、セルを選択し直してください。",
+  "Unsaved preview values": "未保存のプレビュー値",
   "Preview values": "プレビューの値",
   "Some cells may be shortened.": "一部のセルの内容は省略されている場合があります。",
   "Selection exceeds 4,000 bytes. Select fewer cells.": "選択範囲が 4,000 バイトを超えています。セルを減らしてください。",

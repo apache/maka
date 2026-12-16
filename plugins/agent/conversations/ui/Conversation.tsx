@@ -494,6 +494,7 @@ export type ConversationHandle = Omit<
   activeTurn(): string | null;
   activityTurn(): string | null;
   flushDraft(): Promise<boolean>;
+  hasUnsavedDraft(): boolean;
   captureScrollPosition(): Promise<void>;
   focus(): void;
   /** A null target follows the current live turn; `reload` reads the tail again. */
@@ -6899,6 +6900,8 @@ export function Conversation(props: ConversationProps) {
       const group = projection().entries.findLast((entry) => entry.kind === 'process');
       return group?.kind === 'process' ? group.turnKey : null;
     },
+    hasUnsavedDraft: () =>
+      saveTask !== null || pendingDraft !== null || heldDraft !== null || savingFailed(),
     async flushDraft() {
       if (!draftReady()) return true;
       await flushDraft();

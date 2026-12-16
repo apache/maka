@@ -17,33 +17,24 @@
  * under the License.
  */
 
-import { computed, platform, signal, Text, View } from 'nsh';
-import {
-  DataTable,
-  type DataTableColumn,
-  type DataTableRange,
-  type DataTableStyles,
-} from 'nsh/base';
+import { cleanup, computed, platform, signal, Text, untracked, View } from 'nsh';
+import type { DataTableColumn, DataTableRange } from 'nsh/base';
+import type { CurrentFileModel } from '../CurrentFile';
+import { PreviewTable } from './PreviewTable';
+import { spreadsheetColumnName } from './spreadsheet';
+import { createTableAsk, type TableAskController, type TableAsk } from './TableAsk';
 import { InlineCallout } from '../Feedback';
 import type { FileView } from '../host';
 import { Icon } from '../Icon';
 import { tr } from '../locale';
 import { formatCount } from '../numberFormat';
-import {
-  bodyTextStyle,
-  C,
-  captionTextStyle,
-  fontSizes,
-  fontWeights,
-  ink,
-  lineWidth,
-  radius,
-  stateLayer,
-} from '../ui';
+import { bodyTextStyle, C, captionTextStyle, lineWidth, radius } from '../ui';
 import {
   type CsvDelimiter,
   type CsvTruncationInfo,
   type ParsedCsv,
+  csvGridRow,
+  csvGridRowCount,
   parseCsvLines,
   parseCsvText,
 } from './csvParser';
@@ -102,7 +93,7 @@ function truncationMessage(parsed: ParsedCsv, info: CsvTruncationInfo): string {
   switch (info.reason) {
     case 'max_rows':
       return tr('Showing the first {rows} rows. Switch to Source to view the full file.', {
-        rows: formatCount(info.parsedRows),
+        rows: formatCount(csvGridRowCount(parsed)),
       });
     case 'max_cols':
       return tr(
@@ -116,7 +107,7 @@ function truncationMessage(parsed: ParsedCsv, info: CsvTruncationInfo): string {
       return tr(
         'Preview stopped at the size limit after {rows} rows. Switch to Source to view the full file.',
         {
-          rows: formatCount(info.parsedRows),
+          rows: formatCount(csvGridRowCount(parsed)),
         },
       );
     case 'max_field_chars':
@@ -124,119 +115,6 @@ function truncationMessage(parsed: ParsedCsv, info: CsvTruncationInfo): string {
         'Some cells exceeded the preview length limit and were shortened. Switch to Source to view the full file.',
       );
   }
-}
-
-export function dataTableStyles(): DataTableStyles {
-  if (platform.idiom === 'terminal') {
-    return {
-      root: {
-        borderWidth: 1,
-        borderColor: C.line,
-        color: C.text,
-      },
-      header: {
-        color: C.secondary,
-      },
-      headerCellSelected: {
-        backgroundColor: stateLayer('selected'),
-      },
-      rowSelected: {
-        backgroundColor: stateLayer('selected'),
-      },
-      cellSelected: {
-        backgroundColor: stateLayer('selected'),
-      },
-      rowHeader: {
-        color: C.muted,
-      },
-      rowHeaderHighlighted: {
-        color: C.text,
-      },
-      selectionFill: {
-        backgroundColor: stateLayer('selected'),
-      },
-    };
-  }
-
-  return {
-    root: {
-      backgroundColor: C.card,
-      borderRadius: radius(8),
-      borderWidth: lineWidth(),
-      borderColor: C.line,
-      color: C.text,
-    },
-    header: {
-      backgroundColor: C.surface,
-      borderBottomWidth: lineWidth(),
-      borderColor: C.line,
-      color: C.secondary,
-    },
-    headerCell: {
-      paddingHorizontal: 8,
-      fontWeight: fontWeights.medium,
-    },
-    headerCellSelected: {
-      backgroundColor: stateLayer('selected'),
-    },
-    headerCellDragging: {
-      opacity: 0.6,
-    },
-    resizeHandle: {
-      backgroundColor: C.lineSoft,
-    },
-    moveIndicator: {
-      backgroundColor: C.accent,
-    },
-    row: {
-      borderBottomWidth: lineWidth(),
-      borderColor: C.lineSoft,
-    },
-    rowOdd: {
-      backgroundColor: ink(0.025),
-    },
-    rowHover: {
-      backgroundColor: stateLayer('hover'),
-    },
-    rowSelected: {
-      backgroundColor: stateLayer('selected'),
-    },
-    cell: {
-      paddingHorizontal: 8,
-    },
-    cellSelected: {
-      borderWidth: 1,
-      borderColor: C.accent,
-    },
-    cellColumnSelected: {
-      backgroundColor: ink(0.04),
-    },
-    rowHeader: {
-      color: C.muted,
-      paddingHorizontal: 6,
-      borderRightWidth: lineWidth(),
-      borderColor: C.lineSoft,
-    },
-    rowHeaderCorner: {
-      backgroundColor: C.surface,
-      borderRightWidth: lineWidth(),
-      borderColor: C.lineSoft,
-    },
-    rowHeaderHighlighted: {
-      backgroundColor: stateLayer('selected'),
-      color: C.text,
-    },
-    selectionFill: {
-      backgroundColor: stateLayer('selected'),
-    },
-    selectionOutline: {
-      borderWidth: 1,
-      borderColor: C.accent,
-    },
-    fixedEdge: {
-      backgroundColor: C.line,
-    },
-  };
 }
 
 function parseCapturedView(fileName: string, view: TextFile, edited: string | null): ParsedCsv {
@@ -250,32 +128,54 @@ function parseCapturedView(fileName: string, view: TextFile, edited: string | nu
   return parseCsvLines(view.rows, options);
 }
 
+export type CsvPage = {
+  parsed: ParsedCsv;
+  headers: string[];
+  input: TextFile | NonNullable<ReturnType<CurrentFileModel['buffer']>>;
+  dirty: boolean;
+};
+
 export function CsvTableView(props: {
-  fileName: string;
+  model: CurrentFileModel;
   view: () => TextFile;
-  editedText?: () => string | null;
+  ask: TableAsk;
+  register(ask: TableAskController): () => void;
   onOpenSource: () => void;
 }) {
   const terminal = platform.idiom === 'terminal';
-  const parsed = computed(() =>
-    parseCapturedView(props.fileName, props.view(), props.editedText?.() ?? null),
-  );
+  const model = props.model;
+  const active = computed<CsvPage>(() => {
+    const view = props.view();
+    const buffer = model.buffer();
+    const input = buffer ?? view;
+    const frozen = untracked(props.ask.question.snapshot)?.page;
+    if (frozen && 'parsed' in frozen && frozen.input === input) return frozen;
+    const parsed = parseCapturedView(model.target.title, view, buffer?.text ?? null);
+    return {
+      parsed,
+      headers: parsed.headers.map((_, index) => spreadsheetColumnName(index)),
+      input,
+      dirty: model.dirty(),
+    };
+  });
+  const parsed = () => active().parsed;
+  const ask = createTableAsk(props.ask, { csv: active });
+  cleanup(props.register(ask));
   const windowRange = signal<{ start: number; end: number }>({ start: 0, end: PAGE_WINDOW_ROWS });
 
   const page = computed(() => {
     const data = parsed();
-    const total = data.rowCount;
-    if (total === 0) return { start: 0, rows: [] as string[][] };
-    if (total <= PAGE_WINDOW_ROWS) return { start: 0, rows: data.rows };
+    const total = csvGridRowCount(data);
     const held = windowRange();
     const span = Math.max(PAGE_WINDOW_ROWS, held.end - held.start);
     const start = Math.max(0, Math.min(held.start, Math.max(0, total - span)));
     const end = Math.min(total, start + span);
-    return { start, rows: data.rows.slice(start, end) };
+    const rows = Array.from({ length: end - start }, (_, i) => csvGridRow(data, start + i)!);
+    return { start, rows };
   });
 
   const handleVisibleRowsChange = (range: DataTableRange) => {
-    const total = parsed().rowCount;
+    const total = csvGridRowCount(parsed());
     if (total <= PAGE_WINDOW_ROWS) return;
     const held = windowRange();
     const nearStart = held.start > 0 && range.start < held.start + PAGE_REFILL_MARGIN;
@@ -287,7 +187,7 @@ export function CsvTableView(props: {
 
   const columns = computed<DataTableColumn[]>(() => {
     const data = parsed();
-    return data.headers.map((title, index) => {
+    return active().headers.map((title, index) => {
       const numeric = isNumericColumn(data.rows, index);
       return {
         key: `c${index}`,
@@ -314,7 +214,7 @@ export function CsvTableView(props: {
   const summary = () => {
     const data = parsed();
     return tr('{rows} rows × {cols} columns · {delimiter}', {
-      rows: formatCount(data.rowCount),
+      rows: formatCount(csvGridRowCount(data)),
       cols: formatCount(data.columnCount),
       delimiter: delimiterLabel(data.delimiter),
     });
@@ -322,6 +222,7 @@ export function CsvTableView(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      {ask.status()}
       <If when={parsed().truncated !== null}>
         <InlineCallout
           tone="warning"
@@ -381,32 +282,15 @@ export function CsvTableView(props: {
           </View>
         }
       >
-        <DataTable
-          columns={columns()}
-          data={page().rows}
-          dataStart={page().start}
-          rowCount={parsed().rowCount}
-          onVisibleRowsChange={({ range }) => handleVisibleRowsChange(range)}
-          rowHeight={terminal ? undefined : 28}
-          headerHeight={terminal ? undefined : 30}
-          fontSize={fontSizes.secondary}
-          stripe={!terminal}
-          rowHeader
-          rowSelectable
-          columnSelectable
-          cellSelectable
-          cellRangeSelectable
-          resizableColumns
-          movableColumns
-          loopSelection={false}
-          accessibilityLabel={tr('CSV table')}
-          styles={dataTableStyles()}
-          style={{ flex: 1, minHeight: 0 }}
-          empty={
-            <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No data rows')}</Text>
-            </View>
-          }
+        <PreviewTable
+          ask={ask}
+          identity={parsed}
+          columns={columns}
+          rows={() => page().rows}
+          offset={() => page().start}
+          total={() => csvGridRowCount(parsed())}
+          onVisibleRowsChange={handleVisibleRowsChange}
+          label={tr('CSV table')}
         />
       </If>
 

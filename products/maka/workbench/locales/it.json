@@ -4577,6 +4577,7 @@
   "Ask about this file": "Chiedi informazioni su questo file",
   "Discard the unsent question?": "Eliminare la domanda non inviata?",
   "Select cells again to use your unsent question.": "Seleziona di nuovo le celle per riprendere la domanda.",
+  "Unsaved preview values": "Valori di anteprima non salvati",
   "Preview values": "Valori in anteprima",
   "Some cells may be shortened.": "Il contenuto di alcune celle potrebbe essere troncato.",
   "Selection exceeds 4,000 bytes. Select fewer cells.": "La selezione supera i 4000 byte. Seleziona meno celle.",
