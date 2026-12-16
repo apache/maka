@@ -509,9 +509,14 @@ async fn start_browser_mock_ai(state: Arc<Mutex<Peer>>, stop: CancellationToken)
                                 check_image(images[1]);
                                 wait_for_presentation=Some(peer.resume_model.take().unwrap());
                                 peer.canonical_sent.take().unwrap().send(()).unwrap();
-                                TurnPlan::new().with_response_id("browser-stack").push_tool_call(
-                                    "release_owned","Browser",json!({"steps":[{"op":"tabs","action":"release"}],"observe":"none"})
-                                ).with_usage(Usage::new(100,10)).finish(FinishReason::ToolCalls)
+                                if peer.full_access {
+                                    TurnPlan::new().with_response_id("browser-stack").push_text("owned Browser regression complete")
+                                        .with_usage(Usage::new(100,10)).finish(FinishReason::Stop)
+                                } else {
+                                    TurnPlan::new().with_response_id("browser-stack").push_tool_call(
+                                        "release_owned","Browser",json!({"steps":[{"op":"tabs","action":"release"}],"observe":"none"})
+                                    ).with_usage(Usage::new(100,10)).finish(FinishReason::ToolCalls)
+                                }
                             }
                             6 => {
                                 assert_eq!(result["tool_call_id"],"release_owned");
@@ -1033,12 +1038,76 @@ async fn scenario(
             json!({"operationId":foreground_id,"kind":presented["kind"],"cleanup":"confirmed"});
     }
     phase("viewport subscription closed", frames.close()).await?;
-    phase("stage subscription closed", stage.close()).await?;
+    if !full_access {
+        phase("stage subscription closed", stage.close()).await?;
+    }
     presentation_done
         .send(())
         .map_err(|_| "held model response disappeared")?;
     progress["phase"] = json!("original Run completed");
     let execution = execution(client, sid, &work_target, None, None).await?;
+    if full_access {
+        progress["phase"] =
+            json!("verify Finished stage retains last frame under DangerFullAccess");
+        let finished_snapshot = loop {
+            match phase("finished stage snapshot", stage.next()).await? {
+                Some(maka_app_client::SubscriptionEvent::Item(value)) => {
+                    if value["phase"] == "finished" {
+                        break value;
+                    }
+                    assert_ne!(
+                        value["phase"], "stopped",
+                        "Finished stage was unexpectedly cleared under DangerFullAccess: {value}"
+                    );
+                }
+                _ => {
+                    return Err("stage subscription ended before Finished phase".into());
+                }
+            }
+        };
+        assert_eq!(finished_snapshot["bindingId"], binding);
+        assert!(
+            finished_snapshot["targets"]
+                .as_array()
+                .is_some_and(|targets| targets.iter().any(|t| t["id"] == target["id"])),
+            "Finished stage lost browser target: {finished_snapshot}"
+        );
+        let finished_frames = client
+            .subscribe(
+                "computer",
+                "watchFrames",
+                json!({"sessionId":sid,"bindingId":binding,"targetIds":[target["id"]],"selectedTargetId":target["id"]}),
+            )
+            .await?;
+        let finished_notice = match phase("finished frame notice", finished_frames.next()).await? {
+            Some(maka_app_client::SubscriptionEvent::Item(value)) => value,
+            _ => return Err("finished watchFrames ended before frame notice".into()),
+        };
+        let finished_frame = client
+            .query(
+                "computer",
+                "readFrame",
+                json!({"sessionId":sid,"bindingId":binding,"feedId":finished_notice["feedId"],"targetId":target["id"],"after":0}),
+            )
+            .await?;
+        phase(
+            "finished viewport subscription closed",
+            finished_frames.close(),
+        )
+        .await?;
+        assert_eq!(
+            finished_frame["kind"], "frame",
+            "Finished stage last frame unreadable under DangerFullAccess: {finished_frame}"
+        );
+        assert_eq!(finished_frame["frame"]["mimeType"], "image/jpeg");
+        assert!(
+            !finished_frame["frame"]["dataBase64"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+        );
+        phase("stage subscription closed", stage.close()).await?;
+    }
     assert_eq!(
         execution["runId"], held_run,
         "presentation must not replace the original Run"
@@ -1114,24 +1183,30 @@ async fn scenario(
                 && recorded["fact"]["tool"]["call"] == "release_owned"
         })
         .collect();
-    assert_eq!(
-        release_results.len(),
-        1,
-        "fresh release call has one canonical result"
-    );
-    assert_eq!(
-        release_results[0]["item"]["recorded"]["fact"]["is_error"],
-        false
-    );
-    let release_tool = &release_results[0]["item"]["recorded"]["fact"]["tool"];
-    for kind in ["tool_admitted", "tool_result_accepted"] {
+    if full_access {
+        assert!(release_results.is_empty());
+    } else {
         assert_eq!(
-            facts
-                .iter()
-                .filter(|row| row["fact"]["kind"] == kind && row["fact"]["tool"] == *release_tool)
-                .count(),
-            1
+            release_results.len(),
+            1,
+            "fresh release call has one canonical result"
         );
+        assert_eq!(
+            release_results[0]["item"]["recorded"]["fact"]["is_error"],
+            false
+        );
+        let release_tool = &release_results[0]["item"]["recorded"]["fact"]["tool"];
+        for kind in ["tool_admitted", "tool_result_accepted"] {
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|row| {
+                        row["fact"]["kind"] == kind && row["fact"]["tool"] == *release_tool
+                    })
+                    .count(),
+                1
+            );
+        }
     }
     let fact = &returned[0]["item"]["recorded"]["fact"];
     assert_eq!(fact["is_error"], false);
@@ -1250,10 +1325,10 @@ async fn scenario(
     );
     {
         let state = peer.lock().unwrap();
-        assert_eq!(state.model_requests, 6);
+        assert_eq!(state.model_requests, if full_access { 5 } else { 6 });
         assert!(!state.created);
         assert!(!state.methods.iter().any(|m| m == "Page.close"));
-        assert!(state.release_result_seen);
+        assert_eq!(state.release_result_seen, !full_access);
         assert!(state.preview_screenshots > 0);
         for method in [
             "Target.createTarget",
