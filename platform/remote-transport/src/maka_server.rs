@@ -59,19 +59,26 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-pub struct WebUi {
-    pub assets: &'static [WebAsset],
-    pub version: String,
-    pub updates: WebUpdates,
-}
+pub type CommitServerUpdate = futures_util::future::BoxFuture<'static, Result<()>>;
 
-pub enum WebUpdates {
+pub type ApplyServerUpdate = Box<
+    dyn Fn(String) -> futures_util::future::BoxFuture<'static, Result<CommitServerUpdate>>
+        + Send
+        + Sync,
+>;
+
+pub enum ServerUpdates {
     Builtin,
     Development,
-    Standalone(fn() -> futures_util::future::BoxFuture<'static, Result<Option<String>>>),
+    Standalone {
+        check: fn() -> futures_util::future::BoxFuture<'static, Result<Option<String>>>,
+        apply: std::result::Result<ApplyServerUpdate, String>,
+    },
 }
 
 pub struct MakaServerConfig {
+    pub version: String,
+    pub updates: ServerUpdates,
     pub state_dir: PathBuf,
     pub relay_http: Option<SocketAddr>,
     pub relay_https: Option<SocketAddr>,
@@ -93,7 +100,7 @@ pub struct MakaServerConfig {
     pub web_origins: Vec<String>,
     pub web_limits: WebGatewayLimits,
     /// Optional embedded Web App static assets served on `/`.
-    pub web_ui: Option<WebUi>,
+    pub web_ui: Option<&'static [WebAsset]>,
     /// Allow plaintext HTTP control API and Web Gateway on non-loopback interfaces
     /// (for private encrypted networks such as Tailscale or WireGuard).
     pub allow_insecure_http: bool,
@@ -515,6 +522,7 @@ impl MakaServer {
                     }
                 }
                 api::Public {
+                    update: api::Update::new(options.version, options.updates, stop.clone()),
                     web_ui: options.web_ui,
                     server_url,
                     server_urls,

@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+import type { ServerUpdateRequest, ServerUpdateStatus } from '../../../workbench/app/ServerUpdates';
 import type {
   MirrorReader,
   MirrorReply,
@@ -217,8 +218,11 @@ export class MakaServerApi {
     return this.request<WhoAmI>('/api/v1/whoami');
   }
 
-  checkServerUpdate(): Promise<string | null> {
-    return this.request<string | null>('/api/v1/web/server-update', { method: 'POST' });
+  serverUpdate(request: ServerUpdateRequest): Promise<ServerUpdateStatus> {
+    return this.request<ServerUpdateStatus>('/api/v1/server/update', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   directory(): Promise<DirectorySnapshot> {

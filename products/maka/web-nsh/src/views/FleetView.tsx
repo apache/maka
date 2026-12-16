@@ -18,6 +18,7 @@
  */
 
 import { cleanup, signal, Text, View } from 'nsh';
+import { ServerUpdates } from '../../../workbench/app/ServerUpdates';
 import { HostUpdates } from '../../../workbench/app/HostUpdates';
 import { tr } from '../../../workbench/app/locale';
 import {
@@ -30,8 +31,13 @@ import {
   SettingsSection,
   SettingsSegmented,
 } from '../../../workbench/app/SettingsPage';
-import { C, captionTextStyle, fontSizes, fontWeights } from '../../../workbench/app/ui';
-import type { IssuedInvite, ServerDeviceEntry, ServerHostEntry } from '../lib/api';
+import { C, fontSizes, fontWeights } from '../../../workbench/app/ui';
+import {
+  ApiError,
+  type IssuedInvite,
+  type ServerDeviceEntry,
+  type ServerHostEntry,
+} from '../lib/api';
 import { buildServerInviteLink } from '../lib/crypto';
 import { HostOfflineError } from '../lib/webRpc';
 import { copyBrowserText } from '../webBridge';
@@ -57,36 +63,6 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const isAdmin = () => whoami()?.role === 'admin';
   const busy = signal(false);
   const error = signal('');
-  const update = signal<
-    | { kind: 'idle' | 'checking' }
-    | { kind: 'checked'; version: string | null }
-    | { kind: 'failed'; error: string }
-  >({ kind: 'idle' });
-  const checking = () => update().kind === 'checking';
-  const checkServerUpdate = async () => {
-    const api = webHostRuntime.apiClient();
-    if (!api || checking()) return;
-    update.set({ kind: 'checking' });
-    try {
-      const version = await api.checkServerUpdate();
-      if (alive && api === webHostRuntime.apiClient()) {
-        update.set({ kind: 'checked', version });
-      }
-    } catch (cause) {
-      if (alive && api === webHostRuntime.apiClient()) {
-        update.set({ kind: 'failed', error: String(cause) });
-      }
-    }
-  };
-  const updateMessage = () => {
-    const result = update();
-    if (result.kind === 'failed') return `${tr('Update check failed.')} ${result.error}`;
-    if (result.kind === 'checked') {
-      return result.version
-        ? tr('Version {version} is available for manual download.', { version: result.version })
-        : tr('Already up to date.');
-    }
-  };
   const updateTarget = signal<{
     authRevision: number;
     rootId: string;
@@ -201,49 +177,28 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
 
   return (
     <SettingsBody accessibilityLabel={tr('Fleet')}>
-      <If when={whoami()?.server}>
-        {(server) => (
-          <SettingsSection
-            title={server().mode === 'builtin' ? tr('Built-in Maka Server') : tr('Maka Server')}
-            trailing={
-              <If when={server().mode === 'standalone'}>
-                <SettingsButton
-                  label={checking() ? tr('Checking for updates…') : tr('Check for updates')}
-                  disabled={checking()}
-                  onPress={() => void checkServerUpdate()}
-                />
-              </If>
-            }
-          >
-            <SettingsRow
-              label={tr('Version {version}', { version: server().version })}
-              description={
-                server().mode === 'builtin'
-                  ? tr('Update Maka Desktop to update this server.')
-                  : server().mode === 'development'
-                    ? tr('Automatic updates are disabled for local development builds.')
-                    : tr(
-                        'On the server, stop Maka Server, run maka update, then restart it with the same command.',
-                      )
-              }
-              detail={
-                <If when={updateMessage()}>
-                  {(message) => (
-                    <Text
-                      style={{
-                        ...captionTextStyle,
-                        color: update().kind === 'failed' ? C.danger : C.muted,
-                      }}
-                    >
-                      {message()}
-                    </Text>
-                  )}
-                </If>
-              }
+      <Each
+        of={whoami()?.server ? [webHostRuntime.authRevision()] : []}
+        key={(revision) => revision}
+      >
+        {() => {
+          const api = webHostRuntime.apiClient()!;
+          return (
+            <ServerUpdates
+              send={(request) => api.serverUpdate(request)}
+              classify={(cause, request) => {
+                if (cause instanceof TypeError) return 'disconnected';
+                if (cause instanceof ApiError) {
+                  if ([404, 405].includes(cause.status)) return 'unsupported';
+                  if (request.kind === 'status' && [502, 503, 504].includes(cause.status))
+                    return 'disconnected';
+                }
+                return 'failed';
+              }}
             />
-          </SettingsSection>
-        )}
-      </If>
+          );
+        }}
+      </Each>
       <If when={Boolean(error())}>
         <SettingsProblem message={error()} retry={() => void refresh()} />
       </If>

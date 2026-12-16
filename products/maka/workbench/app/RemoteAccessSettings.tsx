@@ -18,7 +18,8 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, Text, View, platform, signal } from 'nsh';
+import { Canvas, Text, View, effect, platform, signal } from 'nsh';
+import { ServerUpdates } from './ServerUpdates';
 import { HostUpdates } from './HostUpdates';
 import { SettingsSkeleton } from './Loading';
 import { messageDateTime } from './localDayClock';
@@ -262,6 +263,7 @@ function RemoteAccessForm({ owner }: Props) {
         <If when={mode() === 'join'}>
           <JoinServerSection owner={owner} />
           <If when={owner.fleetServer()?.serverUrl}>
+            <ExternalServerUpdates owner={owner} />
             <ServerMembersSection owner={owner} scope="external" />
           </If>
         </If>
@@ -1332,6 +1334,32 @@ function JoinServerSection({ owner }: Props) {
         <SettingsRow label={tr('Notice')} description={owner.joinNotice()} />
       </If>
     </SettingsSection>
+  );
+}
+
+function ExternalServerUpdates({ owner }: Props) {
+  const connection = signal<string | null>(null);
+  effect(() => {
+    const directory = owner.directoryFor('external');
+    if (directory) connection.set(directory.instanceId);
+  });
+  return (
+    <Each of={connection() ? [connection()!] : []} key={(id) => id}>
+      {(id) => (
+        <ServerUpdates
+          send={(request) => owner.serverUpdate(id(), request)}
+          classify={(cause) => {
+            const message = cause instanceof Error ? cause.message : cause;
+            if (message === 'This Server version does not support remote updates.')
+              return 'unsupported';
+            return message === 'Maka Server HTTP request failed' ||
+              message === 'Maka Server temporarily unavailable'
+              ? 'disconnected'
+              : 'failed';
+          }}
+        />
+      )}
+    </Each>
   );
 }
 

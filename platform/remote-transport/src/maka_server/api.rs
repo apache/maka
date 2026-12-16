@@ -18,7 +18,7 @@
  */
 
 use super::{
-    MakaServerLimits, WebUi, WebUpdates,
+    MakaServerLimits,
     directory::{self, Error, HostJoinMode, Store, TokenHash},
     wire::*,
 };
@@ -40,6 +40,8 @@ use tokio::sync::mpsc;
 mod config;
 mod mirror;
 mod storage;
+mod update;
+pub(super) use update::Update;
 pub(super) mod web;
 
 #[derive(Clone)]
@@ -84,7 +86,8 @@ impl CoLocatedRelay {
 }
 
 pub(super) struct Public {
-    pub(super) web_ui: Option<WebUi>,
+    pub(super) update: Update,
+    pub(super) web_ui: Option<&'static [WebAsset]>,
     pub(super) server_url: String,
     pub(super) server_urls: Vec<String>,
     pub(super) cert_sha256: Option<String>,
@@ -270,6 +273,7 @@ fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
 pub(super) fn router(api: Api, https: bool, scope: ListenerScope) -> Router {
     let router = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/server/update", post(update::handle))
         .route("/api/v1/whoami", get(whoami))
         .route("/api/v1/invites", post(invite))
         .route("/api/v1/hosts/join", post(host_join))
@@ -285,7 +289,7 @@ pub(super) fn router(api: Api, https: bool, scope: ListenerScope) -> Router {
         .merge(mirror::router())
         .merge(config::router())
         .merge(storage::router());
-    let web_ui = api.public.web_ui.as_ref().map(|ui| ui.assets);
+    let web_ui = api.public.web_ui;
     let mount_web = https || web_ui.is_some();
     let router = match api.web.as_ref().filter(|_| mount_web) {
         Some(gateway) => web::router(router, gateway.clone(), web_ui).with_state(api),
@@ -301,14 +305,7 @@ async fn whoami(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json<Wh
         .transaction(move |db, _| directory::web::whoami(db, token))
         .await?;
     Ok(Json(WhoAmI {
-        server: api.public.web_ui.as_ref().map(|ui| WebServerInfo {
-            version: ui.version.clone(),
-            mode: match ui.updates {
-                WebUpdates::Builtin => ServerMode::Builtin,
-                WebUpdates::Development => ServerMode::Development,
-                WebUpdates::Standalone(_) => ServerMode::Standalone,
-            },
-        }),
+        server: api.public.web_ui.as_ref().map(|_| api.public.update.info()),
         role,
         peer_id,
         display_name,

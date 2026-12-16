@@ -1058,6 +1058,25 @@ impl FleetClient {
         })
     }
 
+    pub async fn server_update(&self, expected_instance_id: &str, request: Value) -> Result<Value> {
+        let (server, _, _) = self
+            .server_for_instance(ServerScope::External, expected_instance_id)
+            .await?;
+        let polling = request["kind"] == "status";
+        server
+            .server_update(request)
+            .await
+            .map_err(|err| match err {
+                ServerReadError::Status(code) if matches!(code.as_u16(), 404 | 405) => {
+                    "This Server version does not support remote updates.".to_owned()
+                }
+                ServerReadError::Status(code) if polling && matches!(code.as_u16(), 502..=504) => {
+                    "Maka Server temporarily unavailable".to_owned()
+                }
+                other => error(other),
+            })
+    }
+
     pub async fn server_host_update(
         &self,
         scope: ServerScope,

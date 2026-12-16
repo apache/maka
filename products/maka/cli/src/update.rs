@@ -107,15 +107,12 @@ impl Args {
             println!("Download: {}", available.url);
             return Ok(());
         }
-        let installation = maka_updater::current_installation()
-            .map_err(|error| HostError::from(error.to_string()))?;
-        if !installation.can_install() {
-            return Err(format!(
-                "This installation directory is not writable; download manually from {}",
-                available.url
-            )
-            .into());
-        }
+        let installation = tokio::task::spawn_blocking(|| {
+            let installation = maka_updater::current_installation()?;
+            installation.check_installable()?;
+            Ok::<_, maka_updater::Error>(installation)
+        })
+        .await??;
 
         let root = crate::application::root_path(self.root)?;
         // Fast check before downloading; authoritative state is re-probed after staging.
@@ -145,7 +142,8 @@ impl Args {
         // remove the private download file unconditionally right away.
         let _ = tokio::fs::remove_file(&archive).await;
         archive_guard.0 = None;
-        let staged = staged_result.map_err(|error| HostError::from(error.to_string()))?;
+        let staged = staged_result?.lock().await?;
+        let original_executable = std::env::current_exe()?;
 
         let fence_deadline = Instant::now() + maka_updater::HOST_STOP_TIMEOUT;
         let (lease, launch_lock, stopped_host) = loop {
@@ -266,28 +264,33 @@ impl Args {
             }
         };
 
-        // Move the Root lease and launch lock into the blocking swap thread so
-        // they remain held until staged.finish() actually returns.
-        let new_executable = maka_updater::finish_with_guard(staged, (lease, launch_lock))
-            .await
-            .map_err(|error| HostError::from(error.to_string()))?;
-
+        let swap = staged.finish_with_guard((lease, launch_lock)).await;
         if stopped_host {
-            println!("Starting updated Maka Host to resume durable runs...");
-            match startup::connect_root(&new_executable, &root).await {
-                Ok(mut client) => {
-                    let _ = client.close().await;
-                    println!("Updated Maka to {} and restarted Host.", available.version);
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "Updated Maka to {}, but failed to restart Host: {error}",
-                        available.version
-                    )
-                    .into());
-                }
+            let executable = swap.as_ref().unwrap_or(&original_executable);
+            let restart = async {
+                let mut client = startup::connect_root(executable, &root)
+                    .await
+                    .map_err(|error| format!("failed to restart Host: {error}"))?;
+                client.close().await.map_err(|error| {
+                    format!("Host restarted but closing the startup session failed: {error}")
+                })
             }
+            .await;
+            if let Err(error) = restart {
+                let outcome = match swap {
+                    Ok(_) => format!("Updated Maka to {}", available.version),
+                    Err(reason) => format!("Maka update failed: {reason}"),
+                };
+                return Err(format!("{outcome}; {error}").into());
+            }
+            if let Err(error) = swap {
+                return Err(
+                    format!("Maka update failed: {error}. Restarted the existing Host.").into(),
+                );
+            }
+            println!("Updated Maka to {} and restarted Host.", available.version);
         } else {
+            swap?;
             println!("Updated Maka to {}.", available.version);
         }
         Ok(())
