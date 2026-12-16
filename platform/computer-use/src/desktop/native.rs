@@ -336,6 +336,14 @@ struct Input {
     path: Vec<Point>,
     geometry: Geometry,
 }
+impl Input {
+    fn same_target(&self, other: &Self) -> bool {
+        self.evidence == other.evidence
+            && self.point == other.point
+            && self.geometry == other.geometry
+            && self.path == other.path
+    }
+}
 impl Desktop {
     fn observe(
         &mut self,
@@ -880,15 +888,12 @@ impl Desktop {
                                 return Err(e);
                             }
                         };
-                        if let Some(expected) = expected {
-                            if input.evidence != expected.evidence
-                                || input.point != expected.point
-                                || input.geometry != expected.geometry
-                                || input.path != expected.path
-                            {
+                        let recheck = if let Some(expected) = expected {
+                            if !input.same_target(&expected) {
                                 stop = Some("target_changed");
                                 break;
                             }
+                            false
                         } else {
                             match rt.block_on(safety.assess(&input.evidence))? {
                                 Decision::Deny => {
@@ -906,15 +911,6 @@ impl Desktop {
                                     }
                                     if !rt.block_on(safety.confirm(&input.evidence))? {
                                         stop = Some("denied");
-                                        break;
-                                    }
-                                    let now = self.prepare(id, id.geometry()?, &step, &[])?;
-                                    if now.evidence != input.evidence
-                                        || now.point != input.point
-                                        || now.geometry != input.geometry
-                                        || now.path != input.path
-                                    {
-                                        stop = Some("target_changed");
                                         break;
                                     }
                                 }
@@ -987,7 +983,8 @@ impl Desktop {
                                     break;
                                 }
                             }
-                        }
+                            true
+                        };
                         if lock.is_none() {
                             let local = rt.block_on(async {
                                 tokio::select! {
@@ -1038,6 +1035,19 @@ impl Desktop {
                         if id.geometry()? != g {
                             stop = Some("geometry_changed");
                             break;
+                        }
+                        if recheck {
+                            let now = match self.prepare(id, g, &step, &held.keys) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    stop = Some("element_unavailable");
+                                    return Err(e);
+                                }
+                            };
+                            if !now.same_target(&input) {
+                                stop = Some("target_changed");
+                                break;
+                            }
                         }
                         ensure!(!cancel.is_cancelled(), "Cancelled");
                         if matches!(step, Step::Drag { .. }) {
