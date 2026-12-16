@@ -44,8 +44,9 @@ const glyphs = {
     { tag: 'path', d: 'M20.5 14.5v2' },
   ],
   link: [
-    { tag: 'path', d: 'M10 13a5 5 0 0 0 7.54.54l2-2a5 5 0 0 0-7.07-7.07l-1.5 1.5' },
-    { tag: 'path', d: 'M14 11a5 5 0 0 0-7.54-.54l-2 2a5 5 0 0 0 7.07 7.07l1.5-1.5' },
+    { tag: 'path', d: 'M9.5 8H6.5a4 4 0 0 0 0 8h3' },
+    { tag: 'path', d: 'M14.5 8h3a4 4 0 0 1 0 8h-3' },
+    { tag: 'line', x1: 8.5, y1: 12, x2: 15.5, y2: 12 },
   ],
   mic: [
     { tag: 'rect', x: 9, y: 2, width: 6, height: 13, rx: 3 },

@@ -74,7 +74,7 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/crates/nsh-platform-macos/tests/host/clip.mp4`: Unmodified NSH macOS video test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-macos/tests/native/window_escape.rs`: Unmodified NSH macOS Rust test containing a literal ASCII ESC (0x1b) character for escape-key testing; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-web/tests/video/clip.mp4`: Unmodified NSH web video test fixture from the pinned upstream snapshot; Apache-2.0.
-- `third-party/nsh/crates/nsh-platform-windows/src/text_input.rs`: Unmodified NSH Windows Rust source containing a literal NUL (0x00) character in a `trim_end_matches` call; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-windows/src/text_input.rs`: Locally modified NSH Windows Rust source (from the pinned `longbridge/nsh` snapshot, containing a literal NUL (0x00) character in a `trim_end_matches` call); Apache-2.0.
 - `third-party/nsh/examples/gallery-rs/icon-macos.png`: Unmodified NSH example macOS application artwork; source and revision are recorded in `third-party/nsh/upstream.json`.
 - `third-party/nsh/examples/gallery-rs/icon.png`: Unmodified NSH example application artwork; source and revision are recorded in `third-party/nsh/upstream.json`.
 - `third-party/nsh/examples/gallery-rs/native/assets/bounce.gif`: Unmodified NSH gallery animation fixture from the same source snapshot.
