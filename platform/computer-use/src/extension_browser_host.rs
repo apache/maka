@@ -71,3 +71,21 @@ pub async fn run_setup(arguments: Vec<std::ffi::OsString>) -> std::process::Exit
         std::process::ExitCode::FAILURE
     }
 }
+
+/// Idempotently register or refresh the current executable path for the
+/// official Chrome Web Store Maka extension across installed Chromium browsers
+/// on a background OS thread without blocking startup.
+pub fn sync_official_registration_in_background() {
+    #[cfg(feature = "native-desktop")]
+    {
+        let _ = std::thread::Builder::new()
+            .name("maka-ext-reg".into())
+            .spawn(|| {
+                if let Err(error) =
+                    cua_driver_core::browser::extension_process::sync_official_registration()
+                {
+                    tracing::debug!(%error, "official browser extension registration sync skipped");
+                }
+            });
+    }
+}
