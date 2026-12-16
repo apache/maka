@@ -90,11 +90,16 @@ function makeCsvModel(
   const checks = signal(0);
   const digest = (data: string) => 'sha256:' + createHash('sha256').update(data).digest('hex');
   const range = () => digest('range-' + version);
-  const content = () => digest('content-' + version);
+  let content = digest(initialText);
   const fileVersion = () =>
-    digest((opts?.external === 'swapped' ? digest('other') : range()) + content());
+    digest((opts?.external === 'swapped' ? digest('other') : range()) + content);
   let rows = opts?.captured ?? makeCapturedFile(initialText);
   let bytes = opts?.bytesOverride ?? initialText.length;
+  const overwrite = (text: string) => {
+    content = digest(text);
+    rows = makeCapturedFile(text);
+    bytes = text.length;
+  };
   const target = {
     sessionId: 'session-csv',
     path: opts?.external ? { absolute: '/tmp/private/' + title } : { bytesBase64: 'c2FsZXMuY3N2' },
@@ -139,21 +144,22 @@ function makeCsvModel(
       const conflict = input.expectedVersion !== fileVersion();
       if (!conflict) {
         version += 1;
-        rows = makeCapturedFile(text);
-        bytes = text.length;
+        overwrite(text);
       }
       const value = conflict ? { kind: 'conflict' } : { kind: 'saved', version: fileVersion() };
       const outcome = { kind: 'returned', result: { kind: 'success', value } };
       return { reply: { receipt: { kind: 'recorded', outcome } } };
     },
-    async readFile() {
+    async readFile(input: { expectedVersion?: string }) {
       return {
         async readFile() {
+          if (input.expectedVersion && input.expectedVersion !== fileVersion())
+            return { kind: 'changed' };
           return {
             kind: 'text',
             bytes,
             rows,
-            digest: content(),
+            digest: content,
             version: fileVersion(),
           };
         },
@@ -164,8 +170,7 @@ function makeCsvModel(
   const model = createCurrentFile(host, target);
   const reload = (nextText: string) => {
     version += 1;
-    rows = makeCapturedFile(nextText);
-    bytes = nextText.length;
+    overwrite(nextText);
     model.refresh();
   };
   return {
@@ -176,6 +181,7 @@ function makeCsvModel(
     hint: () => notify?.({ kind: 'changed' }),
     finish: () => release?.(),
     reload,
+    overwrite,
     replace: () => {
       version += 1;
     },
@@ -245,6 +251,16 @@ mount(() => {
         </View>
         <View role="button" accessibilityLabel="Replace CSV" onPress={csvFixture.replace}>
           <Text>Replace CSV</Text>
+        </View>
+        <View
+          role="button"
+          accessibilityLabel="Overwrite"
+          onPress={() => {
+            if (scenario() === 'external') fixtures.external.overwrite('Key,Value\nItem,90\n');
+            else csvFixture.overwrite('Region,Revenue\nAPAC,9250\nEU,980\n');
+          }}
+        >
+          <Text>Overwrite</Text>
         </View>
         <View role="button" accessibilityLabel="Swap" onPress={() => scenario.set('swapped')}>
           <Text>Swap</Text>

@@ -204,10 +204,15 @@ type TableData =
       cached: Iterable<SpreadsheetPreviewReady>;
     };
 
-function tableRowReader(table: TableData) {
+function tableRowReader(table: TableData, columns: readonly number[]) {
   if (!('active' in table)) {
-    const truncated = !!table.truncated?.truncatedCells;
-    return (r: number) => ({ values: csvGridRow(table, r), truncated });
+    return (r: number) => {
+      const shortened = table.truncatedColumnsByRow?.get(r);
+      return {
+        values: csvGridRow(table, r),
+        truncated: !!shortened && columns.some((c) => shortened.has(c)),
+      };
+    };
   }
   const { active, cached } = table;
   const pages = [active];
@@ -243,13 +248,20 @@ export function buildTableQuote(
   const separator = ' · ';
   const header = [file, ...sheet, address, previewLabel].join(separator);
   let remaining = MAX_QUOTE_UTF8_BYTES - encoder.encode(header).length;
-  let truncated = false;
+  let warning = '';
   const lines = [header];
-  const encodeRow = (row: string[], prefix: string) => {
+  const rowAt = tableRowReader(table, columns);
+  const encodeRow = (r: number, prefix: string) => {
+    const row = rowAt(r);
+    if (!row?.values) return { kind: 'missing' } as const;
+    if (row.truncated && !warning) {
+      warning = separator + truncatedLabel;
+      remaining -= encoder.encode(warning).length;
+    }
     remaining -= encoder.encode(prefix).length + columns.length + 1;
     const values: string[] = [];
     for (const c of columns) {
-      const value = row[c];
+      const value = row.values[c];
       if (value === undefined) return { kind: 'missing' } as const;
       if (value.length + 2 > remaining) return tooLarge;
       const encoded = tableString(value);
@@ -259,30 +271,22 @@ export function buildTableQuote(
     }
     return prefix + '[' + values.join(',') + ']';
   };
-  if ('headers' in table && firstRow > 0) {
-    const headings = encodeRow(table.headers, separator);
+  if ('headerRow' in table && firstRow > 0) {
+    const headings = encodeRow(0, separator);
     if (typeof headings !== 'string') return headings;
     lines[0] = [file, address + headings, previewLabel].join(separator);
   }
-  const rowAt = tableRowReader(table);
   for (let r = firstRow; r <= lastRow; r++) {
-    const row = rowAt(r);
-    if (!row?.values) return { kind: 'missing' };
-    if (row.truncated && !truncated) {
-      truncated = true;
-      const warning = separator + truncatedLabel;
-      lines[0] += warning;
-      remaining -= encoder.encode(warning).length;
-    }
-    const line = encodeRow(row.values, `\n${r + 1} `);
+    const line = encodeRow(r, `\n${r + 1} `);
     if (typeof line !== 'string') return line;
     lines.push(line);
   }
+  lines[0] += warning;
   const label = [address, ...sheet, file].join(separator);
   const compact = `${firstRow + 1}–${lastRow + 1} × ${columns.length}`;
   return {
     kind: 'ready',
-    truncated,
+    truncated: !!warning,
     quote: {
       label:
         encoder.encode(label).length <= 64

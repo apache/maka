@@ -52,6 +52,7 @@ export type ParsedCsv = {
   readonly columnCount: number;
   readonly rowCount: number;
   readonly truncated: CsvTruncationInfo | null;
+  readonly truncatedColumnsByRow?: ReadonlyMap<number, ReadonlySet<number>>;
 };
 
 export function csvGridRowCount(data: ParsedCsv): number {
@@ -340,6 +341,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
   let field = '';
   let fieldTruncated = false;
   let truncatedCells = 0;
+  const truncatedColumnsByRow = new Map<number, Set<number>>();
   let state: ParserState = 'field_start';
   let pendingCr = false;
   let recordHasContent = false;
@@ -376,6 +378,10 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
     if (currentRecordCols < maxCols) {
       if (fieldTruncated) {
         truncatedCells += 1;
+        const row = stateBox.header === null ? 0 : rows.length + 1;
+        const columns = truncatedColumnsByRow.get(row);
+        if (columns) columns.add(currentRecordCols);
+        else truncatedColumnsByRow.set(row, new Set([currentRecordCols]));
         currentRecord.push(truncateFieldText(field, maxFieldChars));
       } else {
         currentRecord.push(field);
@@ -622,6 +628,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
     columnCount,
     rowCount: rows.length,
     truncated,
+    truncatedColumnsByRow,
   };
 }
 

@@ -319,13 +319,16 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       limit: 1,
       expectedVersion,
     });
-  const matchesCapture = (file: TextFile, rangeVersion: string) =>
+  const matchesRangeHint = (file: TextFile, rangeVersion: string) =>
     file.version ===
     'sha256:' +
       createHash('sha256')
         .update(rangeVersion + file.digest)
         .digest('hex');
-  const verifyTable = async (version: string, retry = true): Promise<boolean> => {
+  const verifyTable = async (
+    version: string,
+    phase: 'watch' | 'submit' | 'retry' = 'submit',
+  ): Promise<boolean> => {
     const file = state();
     if (!alive || !active || stale()) return false;
     if (file.kind === 'text') {
@@ -333,14 +336,29 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     } else if (file.kind !== 'spreadsheet' || file.preview.version !== version) return false;
     const diskText = file.kind === 'text' && !isAttachment;
     const changes = watching?.changes;
-    const result = await probeVersion(diskText ? undefined : version);
+    let matches: boolean;
+    if (diskText && phase !== 'watch') {
+      const opened = await host.readFile({
+        sessionId: target.sessionId,
+        path: target.path,
+        expectedVersion: version,
+      });
+      try {
+        const result = await opened.readFile();
+        matches = result.kind === 'text' && result.version === version;
+      } finally {
+        await opened.close();
+      }
+    } else {
+      const result = await probeVersion(diskText ? undefined : version);
+      matches =
+        result.kind === 'ready' &&
+        (diskText ? matchesRangeHint(file, result.version) : result.version === version);
+    }
     if (!alive || !active || file !== state() || stale() || saving()) return false;
-    if (
-      result.kind === 'ready' &&
-      (diskText ? matchesCapture(file, result.version) : result.version === version)
-    ) {
+    if (matches) {
       if (changes === watching?.changes) return true;
-      return retry && verifyTable(version, false);
+      return phase === 'submit' && verifyTable(version, 'retry');
     }
     stale.set(true);
     return false;
@@ -354,7 +372,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         if (file.kind !== 'spreadsheet' && file.kind !== 'text') break;
         const changes = watch.changes;
         try {
-          await verifyTable(file.kind === 'text' ? file.version : file.preview.version, false);
+          await verifyTable(file.kind === 'text' ? file.version : file.preview.version, 'watch');
         } catch (reason) {
           if (ownsWatch(watch) && state() === file)
             console.warn('Could not verify table version', reason);
@@ -542,7 +560,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
             console.warn('Could not verify external CSV version', reason);
           });
           if (!ownsRead(request, watch)) return;
-          changed = probe?.kind !== 'ready' || !matchesCapture(result, probe.version);
+          changed = probe?.kind !== 'ready' || !matchesRangeHint(result, probe.version);
         }
         const previous = captured(state());
         const b = buffer();

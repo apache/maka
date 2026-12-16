@@ -412,6 +412,31 @@ fn csv_silent_replacements_block_delivery() {
 }
 
 #[test]
+fn csv_same_metadata_overwrites_block_submission_and_preserve_the_question() {
+    for (external, value) in [(false, "1250"), (true, "10")] {
+        for action in ["Send", "Add to draft"] {
+            let mut app = start_csv_viewer_app(Idiom::Desktop);
+            if external {
+                app.wait_for("role:button[Open external]").unwrap();
+                app.press("role:button[Open external]").unwrap();
+            }
+            let cell = format!("text:{value}");
+            app.wait_for(&cell).unwrap();
+            app.press(&cell).unwrap();
+            app.press_key("enter").unwrap();
+            app.type_text("label:Ask about these cells…", "Keep")
+                .unwrap();
+            app.press("role:button[Overwrite]").unwrap();
+            app.press(&format!("role:button[{action}]")).unwrap();
+            app.wait_for("text:Select cells again to use your unsent question.")
+                .unwrap();
+            app.wait_for("text:Keep").unwrap();
+            app.wait_for("text:idle").unwrap();
+        }
+    }
+}
+
+#[test]
 fn csv_conflict_revokes_the_quote_before_a_directory_hint() {
     let mut app = start_csv_viewer_app(Idiom::Desktop);
     app.wait_for("text:APAC").unwrap();
