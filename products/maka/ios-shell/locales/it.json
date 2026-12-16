@@ -960,5 +960,6 @@
   "No available projects": "Nessun progetto disponibile",
   "Maka Bot can’t be edited in bulk.": "Non puoi modificare Maka Bot in blocco.",
   "Only the group changes. The workspace stays the same.": "Cambia solo il gruppo. L’area di lavoro resta la stessa.",
-  "Already in this project: {count}": "Già in questo progetto: {count}"
+  "Already in this project: {count}": "Già in questo progetto: {count}",
+  "The project directory is unavailable.": "La cartella del progetto non è disponibile."
 }

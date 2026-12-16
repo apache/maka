@@ -35,6 +35,7 @@ type Chat = {
   hostName: string;
   session: Source &
     Pick<AgentSession, 'id' | 'revision' | 'activity'> & {
+      hasActiveChildren?: boolean;
       workspace: { path: string };
     };
 };
@@ -55,6 +56,7 @@ export function selectableChats(
     if (
       generation === undefined ||
       row.session.activity !== 'idle' ||
+      row.session.hasActiveChildren ||
       row.session.archived !== archived
     )
       continue;

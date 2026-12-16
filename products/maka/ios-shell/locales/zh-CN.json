@@ -960,5 +960,6 @@
   "No available projects": "没有可用的项目",
   "Maka Bot can’t be edited in bulk.": "无法批量编辑 Maka Bot。",
   "Only the group changes. The workspace stays the same.": "只更改分组，工作区不变。",
-  "Already in this project: {count}": "已在此项目中：{count} 项"
+  "Already in this project: {count}": "已在此项目中：{count} 项",
+  "The project directory is unavailable.": "项目目录不可用。"
 }

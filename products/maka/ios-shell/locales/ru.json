@@ -960,5 +960,6 @@
   "No available projects": "Нет доступных проектов",
   "Maka Bot can’t be edited in bulk.": "Массовое редактирование недоступно для Maka Bot.",
   "Only the group changes. The workspace stays the same.": "Изменится только группа. Рабочая область останется прежней.",
-  "Already in this project: {count}": "Уже в этом проекте: {count}"
+  "Already in this project: {count}": "Уже в этом проекте: {count}",
+  "The project directory is unavailable.": "Каталог проекта недоступен."
 }

@@ -60,6 +60,15 @@ const side = row('a', 'side', { branch: { side: true } });
 const child = row('a', 'child', { parentSessionId: 'shared' });
 const archived = row('b', 'archived', { archived: true });
 
+test('an idle parent becomes ineligible while a child is active', () => {
+  const selected = selectableChats([chat], hosts, false);
+  const busy = row('a', 'shared', { hasActiveChildren: true });
+  const available = selectableChats([busy, other], hosts, false);
+  assert.deepEqual([...available.keys()], [other.key]);
+  assert.equal(reconcile(selected, available).size, 0);
+  assert.deepEqual(planBatch(selected, available, 'delete').unavailable, [...selected.values()]);
+});
+
 test('Select All includes only online idle rows in the current view; toggling preserves host identity', () => {
   const choices = selectableChats(
     [

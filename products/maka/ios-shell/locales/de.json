@@ -960,5 +960,6 @@
   "No available projects": "Keine Projekte verfügbar",
   "Maka Bot can’t be edited in bulk.": "Maka Bot kann nicht zusammen mit anderen Chats bearbeitet werden.",
   "Only the group changes. The workspace stays the same.": "Nur die Gruppe ändert sich. Der Arbeitsbereich bleibt gleich.",
-  "Already in this project: {count}": "Bereits in diesem Projekt: {count}"
+  "Already in this project: {count}": "Bereits in diesem Projekt: {count}",
+  "The project directory is unavailable.": "Das Projektverzeichnis ist nicht verfügbar."
 }

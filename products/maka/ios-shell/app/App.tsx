@@ -282,6 +282,8 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
 function MainTabShell() {
   const activeTab = signal(0);
+  const chatSelection = signal<Selection | null>(null);
+  const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
   const selectTab = (index: number) => {
     if (index === untracked(activeTab)) return;
@@ -309,8 +311,7 @@ function MainTabShell() {
   });
 
   const insets = safeAreaInsets();
-  const chatSelection = signal<Selection | null>(null);
-  const tabHeight = signal(isAvailable ? 0 : 54);
+  const tabHeight = signal(0);
   const accessoryHeight = signal<number>(spacing.rowMinHeight);
   const atRoot = () =>
     (activeTab() === 0 && chatsNav.routes().length === 1) ||
@@ -318,7 +319,7 @@ function MainTabShell() {
     (activeTab() === 2 && settingsNav.routes().length === 1);
   const showAccessory = () =>
     atRoot() &&
-    !(activeTab() === 0 && chatSelection()) &&
+    !selectingChats() &&
     !keyboardFrame().height &&
     !isPairingModalOpen() &&
     tabHeight() > 0;
@@ -741,9 +742,6 @@ function MainTabShell() {
                 active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
                 bottomPadding={rootBottomPadding()}
                 selectedChats={chatSelection}
-                selectionBarBottom={
-                  Math.max(tabHeight(), insets().bottom, keyboardFrame().height) + 8
-                }
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
                   openConversation(item.rootId, item.session.id, item.hostName, item, {
@@ -1114,10 +1112,11 @@ function MainTabShell() {
         />
       </If>
 
-      {/* The visible UIKit stack owns the bar’s visibility; keep the bar mounted. */}
+      {/* Keep the bar mounted so UIKit can combine navigation and selection visibility. */}
       {isAvailable ? (
         <TabBar
           testID="main-tab-bar"
+          hidden={selectingChats()}
           onLayout={({ bounds }) => tabHeight.set(bounds.size.height)}
           items={tabItems()}
           selectedIndex={activeTab()}
@@ -1130,7 +1129,7 @@ function MainTabShell() {
           }}
         />
       ) : (
-        <If when={atRoot()}>
+        <If when={atRoot() && !selectingChats()}>
           <View
             testID="main-tab-bar"
             style={{
@@ -1138,7 +1137,7 @@ function MainTabShell() {
               left: 0,
               right: 0,
               bottom: 0,
-              height: tabHeight(),
+              height: 54,
               backgroundColor: token('surface'),
               borderTopWidth: 0.5,
               borderTopColor: token('separator'),

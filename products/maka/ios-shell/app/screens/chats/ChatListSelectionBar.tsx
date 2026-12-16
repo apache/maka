@@ -23,6 +23,7 @@ import {
   effect,
   fontScale,
   LayoutAnimation,
+  platform,
   reduceMotion,
   safeAreaInsets,
   Scroll,
@@ -95,6 +96,10 @@ export function createChatSelection(
   cleanup(reset);
   effect(() => {
     const available = choices();
+    if (!available.size && phase() === 'idle' && editing()) {
+      reset();
+      return;
+    }
     untracked(() => {
       const before = selected();
       if (!before || !active()) return;
@@ -182,13 +187,9 @@ export function createChatSelection(
         [...plan.byHost.values()].map(async (items) => {
           const outcomes: Outcome[] = [];
           for (const target of items) {
-            if (typeof change !== 'string' && target.session.workspace.path === change.path) {
-              outcomes.push({ target, kind: 'unchanged' });
-              continue;
-            }
             try {
-              await editCatalogSession(target, change);
-              outcomes.push({ target, kind: 'changed' });
+              const kind = await editCatalogSession(target, change);
+              outcomes.push({ target, kind });
             } catch (cause) {
               outcomes.push({ target, kind: 'failed', error: message(cause) });
             }
@@ -338,7 +339,6 @@ function Tool(props: {
         alignItems: 'center',
         justifyContent: 'center',
         borderRadius: spacing.panelRadius - 4,
-        backgroundColor: props.danger ? token('surface-elevated') : 'transparent',
         padding: 4,
       }}
     >
@@ -370,13 +370,16 @@ export function ChatListSelectionBar(props: {
   const selection = props.selection;
   const insets = safeAreaInsets();
   const disabled = () => !selection.count() || selection.busy();
+  const hasLiquidGlass = platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 26;
   return (
     <View
       role="toolbar"
       accessibilityLabel={tr('{count} selected', { count: formatCount(selection.count()) })}
       onLayout={({ bounds }) => props.onHeight(bounds.size.height)}
       style={{
-        ...glassSurfaceStyle(spacing.panelRadius),
+        ...(hasLiquidGlass
+          ? { borderRadius: spacing.panelRadius, borderCurve: 'continuous', glassEffect: 'regular' }
+          : glassSurfaceStyle(spacing.panelRadius)),
         position: 'absolute',
         left: Math.max(spacing.pageX, insets().left),
         right: Math.max(spacing.pageX, insets().right),

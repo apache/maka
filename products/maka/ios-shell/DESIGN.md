@@ -50,4 +50,4 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
 | Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
 | Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |
-| Chat selection | Swap the running accessory for the selection toolbar above the measured tab bar. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
+| Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |

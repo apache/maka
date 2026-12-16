@@ -28,6 +28,7 @@ import {
   type Bounds,
   type ScrollRef,
   type Signal,
+  keyboardFrame,
   safeAreaInsets,
   Scroll,
   signal,
@@ -668,7 +669,6 @@ export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
-  selectionBarBottom: number;
   onOpenMirror(rootId?: string): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
@@ -733,10 +733,9 @@ export function ChatListScreen(props: {
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
   const barHeight = signal(spacing.rowMinHeight + 8);
+  const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
   const bottomPadding = () =>
-    selection.editing()
-      ? props.selectionBarBottom + barHeight() + spacing.pageX
-      : props.bottomPadding;
+    selection.editing() ? selectionBarBottom() + barHeight() + spacing.pageX : props.bottomPadding;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -1526,7 +1525,7 @@ export function ChatListScreen(props: {
           <ChatListSelectionBar
             selection={selection}
             archived={showingArchivedSessions()}
-            bottom={props.selectionBarBottom}
+            bottom={selectionBarBottom()}
             onHeight={barHeight.set}
           />
         </If>

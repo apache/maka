@@ -960,5 +960,6 @@
   "No available projects": "No available projects",
   "Maka Bot can’t be edited in bulk.": "Maka Bot can’t be edited in bulk.",
   "Only the group changes. The workspace stays the same.": "Only the group changes. The workspace stays the same.",
-  "Already in this project: {count}": "Already in this project: {count}"
+  "Already in this project: {count}": "Already in this project: {count}",
+  "The project directory is unavailable.": "The project directory is unavailable."
 }

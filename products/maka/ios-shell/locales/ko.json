@@ -960,5 +960,6 @@
   "No available projects": "사용 가능한 프로젝트 없음",
   "Maka Bot can’t be edited in bulk.": "Maka Bot은 일괄 편집할 수 없습니다.",
   "Only the group changes. The workspace stays the same.": "그룹만 변경되며 워크스페이스는 그대로 유지됩니다.",
-  "Already in this project: {count}": "이미 이 프로젝트에 있는 대화: {count}개"
+  "Already in this project: {count}": "이미 이 프로젝트에 있는 대화: {count}개",
+  "The project directory is unavailable.": "프로젝트 디렉터리를 사용할 수 없습니다."
 }

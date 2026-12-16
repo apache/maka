@@ -832,6 +832,8 @@ function changeRejection(
       return tr('Maka is shutting down. Try again after it restarts.');
     case 'session_unavailable':
       return tr('This conversation is no longer available.');
+    case 'workspace_unavailable':
+      return tr('The project directory is unavailable.');
     default:
       return deleting
         ? tr('The computer rejected deletion: {reason}', { reason })
@@ -890,10 +892,10 @@ export async function editCatalogSession(
   }: {
     rootId: string;
     generation: number;
-    session: Pick<AgentSession, 'id' | 'revision' | 'kind'>;
+    session: Pick<AgentSession, 'id' | 'revision' | 'kind'> & { workspace: { path: string } };
   },
   action: SessionChange['input']['action'] | { path: string },
-) {
+): Promise<'changed' | 'unchanged'> {
   const sessionId = session.id;
   const expectedRevision = session.revision;
   // The catalog can arrive before the Bot outbox. Archiving a Bot also archives its descendants.
@@ -905,7 +907,20 @@ export async function editCatalogSession(
       rootId,
       generation,
     );
-    if (head.isBot !== false) throw new Error(tr('Maka Bot can’t be edited in bulk.'));
+    if (head.sessionId === sessionId) throw new Error(tr('Maka Bot can’t be edited in bulk.'));
+  }
+  // The visible catalog can be frozen while scrolling. Confirm a no-op without writing.
+  if (typeof action !== 'string' && session.workspace.path === action.path) {
+    const { session: live } = await hostQuery<{ session: AgentSession }>(
+      'agent',
+      'observe',
+      { sessionId },
+      rootId,
+      generation,
+    );
+    if (live.revision !== expectedRevision || live.workspace.path !== action.path)
+      throw new Error(tr('Refresh and try again.'));
+    return 'unchanged';
   }
   const deleting = action === 'remove';
   let result: SessionChange['output'] | WorkspaceChange['output'];
@@ -916,14 +931,15 @@ export async function editCatalogSession(
         expectedRevision,
         action,
       });
-      if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId) return;
+      if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId)
+        return 'changed';
       if (
         lifecycle.kind === 'changed' &&
         !deleting &&
         lifecycle.session.id === sessionId &&
         lifecycle.session.archived === (action === 'archive')
       )
-        return;
+        return 'changed';
       result = lifecycle;
     } else {
       result = await hostMutate<WorkspaceChange['output']>(
@@ -932,7 +948,7 @@ export async function editCatalogSession(
         { sessionId, expectedRevision, path: action.path } satisfies WorkspaceChange['input'],
         { rootId, generation },
       );
-      if (result.kind === 'changed') return;
+      if (result.kind === 'changed') return 'changed';
     }
   } catch (cause) {
     if (cause instanceof MutationNotSubmitted) throw cause;
