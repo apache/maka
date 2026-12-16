@@ -138,6 +138,24 @@ fn label(deployment: &Deployment, role: Role) -> String {
     format!("org.apache.maka.host.{}{suffix}", deployment.root_id)
 }
 
+pub(super) async fn kick_update(deployment: Deployment) -> Result<(), HostError> {
+    tokio::task::spawn_blocking(move || platform::Service::new(&deployment, Role::Updater)?.start())
+        .await?
+}
+
+pub(super) async fn finish_update(
+    deployment: Deployment,
+    lease: Arc<FileLease>,
+) -> Result<(), HostError> {
+    tokio::task::spawn_blocking(move || {
+        lease.validate()?;
+        platform::Service::new(&deployment, Role::Updater)?.finish_update()?;
+        lease.validate()?;
+        Ok::<_, HostError>(())
+    })
+    .await?
+}
+
 pub(super) async fn schedule(
     deployment: Deployment,
     enabled: bool,

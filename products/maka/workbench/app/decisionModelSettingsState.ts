@@ -60,7 +60,7 @@ export const DECISION_PROTOCOL_PRESETS: readonly DecisionProtocolPreset[] = [
     protocol: 'gemini_decisions',
     label: 'Gemini Decisions',
     defaultUrl: 'https://generativelanguage.googleapis.com/v1beta/decisions',
-    defaultModel: 'gemini-decision-1',
+    defaultModel: 'gemini-decision-2',
     apiKeyUrl: 'https://aistudio.google.com/apikey',
   },
 ];

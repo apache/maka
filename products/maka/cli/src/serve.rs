@@ -246,6 +246,9 @@ async fn run_owned_timed(
         owner,
         Options {
             lifecycle_mode: LifecycleMode::Service,
+            update: deployment
+                .as_ref()
+                .and_then(crate::deployment::remote_update::handler),
             generation: deployment
                 .as_ref()
                 .map(|deployment| deployment.generation()),

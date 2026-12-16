@@ -209,6 +209,7 @@ impl WslSlot {
             connected,
             connecting,
             mirrored: false,
+            update_supported: false,
             admission,
             endpoints,
         })
@@ -1114,6 +1115,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {
