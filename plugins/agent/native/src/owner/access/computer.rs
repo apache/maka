@@ -449,7 +449,6 @@ impl ComputerPreviewAccess for RetainedPreview {
         target: &'a maka_agent_facts::interaction::GrantTarget,
     ) -> BoxFuture<'a, Result<(), ToolError>> {
         Box::pin(async move {
-            self.current().await?;
             let access = self.access()?;
             let grant = access
                 .owner()

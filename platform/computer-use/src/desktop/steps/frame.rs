@@ -58,9 +58,31 @@ impl Source {
         &self,
         subscription: &mut Option<FrameSubscription>,
         cancel: &CancellationToken,
+        since: Option<Instant>,
     ) -> Result<Option<Arc<Frame>>> {
         if let Some(sub) = subscription {
-            let frame = tokio::select! {biased; _=cancel.cancelled()=>bail!("Capture stopped"),result=async{match sub.latest()?{Some(frame)=>Ok(frame),None=>sub.next().await}}=>result};
+            let read = async {
+                let mut frame = match sub.latest()? {
+                    Some(frame) => frame,
+                    None => sub.next().await?,
+                };
+                if let Some(since) = since {
+                    let deadline =
+                        tokio::time::Instant::from_std(since + Duration::from_millis(150));
+                    while frame.timestamp < since {
+                        match tokio::time::timeout_at(deadline, sub.next()).await {
+                            Ok(next) => frame = next?,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(frame)
+            };
+            let frame = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("Capture stopped"),
+                result = read => result,
+            };
             match frame {
                 Ok(frame) => return Ok(Some(frame)),
                 Err(error) => {
@@ -203,7 +225,10 @@ impl preview::Capture for Window {
         Box::pin(async move {
             a.authorize(PreviewSubject::Native, stop.clone()).await?;
             let mut stream = source.subscribe();
-            let frame = source.latest(&mut stream, &stop).await.map_err(failed)?;
+            let frame = source
+                .latest(&mut stream, &stop, None)
+                .await
+                .map_err(failed)?;
             let (bytes, _, _) = tokio::task::spawn_blocking(move || source.encode(frame, None))
                 .await
                 .map_err(failed)?

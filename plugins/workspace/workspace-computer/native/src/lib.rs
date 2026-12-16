@@ -113,7 +113,6 @@ impl Computer {
             stopping: CancellationToken::new(),
             tasks,
         });
-        sessions::watch(&owner);
         Ok(owner)
     }
     async fn call(
@@ -264,8 +263,8 @@ impl Computer {
                 value["stop"]["reason"].as_str(),
                 Some("emergency" | "user_input" | "cancelled")
             ) {
-                epoch.end(false);
-                self.sessions.preview_changed.notify_waiters()
+                self.sessions
+                    .end(&invocation.session_id, &epoch, sessions::End::Interrupted);
             }
             let frame = value["frame"].take();
             let mut reply: api::ComputerReply = serde_json::from_value(value).map_err(failed)?;

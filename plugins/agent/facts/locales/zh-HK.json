@@ -73,6 +73,9 @@
     "native_omitted_no_search": "縮小配置的集合範圍以發現未列出的技能。"
   },
   "tool_title": {
-    "search_web": "搜尋網絡"
+    "search_web": "搜尋網絡",
+    "move_pointer": "移動滑鼠指標",
+    "hold": "撳住",
+    "release": "鬆開"
   }
 }

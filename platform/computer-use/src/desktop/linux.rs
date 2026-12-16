@@ -22,6 +22,7 @@ use cua_driver_core::interactive_input::{
     InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputEvent as Event, KeyState,
     PointerButton, PointerPhase,
 };
+pub(super) use platform_linux::proc_fs::process_instance_id;
 use platform_linux::{
     atspi,
     input::{
@@ -56,6 +57,7 @@ fn window(w: x11::WindowInfo) -> Option<Window> {
         owner: Identity {
             id: w.xid,
             pid,
+            generation: None,
             app: w.app_name,
         },
         title: w.title,
@@ -84,13 +86,28 @@ pub(super) fn geometry(id: &Identity) -> Result<Geometry> {
     }
     .context("Window closed")?;
     ensure!(
-        w.owner == *id && w.geometry.width > 0 && w.geometry.height > 0,
+        w.owner.pid == id.pid
+            && w.owner.app == id.app
+            && w.geometry.width > 0
+            && w.geometry.height > 0,
         "Window replaced or unavailable"
     );
     Ok(w.geometry)
 }
 pub(super) fn front() -> Result<Option<u64>> {
-    if wl::is_wayland() && wl::hyprland::is_session() {
+    if let Some(reason) = wl::wayland_input_unavailable_reason() {
+        bail!(reason);
+    }
+    if !wl::is_wayland() {
+        return Ok(x11::active_window());
+    }
+    if wl::niri::is_session() {
+        return Ok(wl::niri::list_windows()?
+            .into_iter()
+            .find(|w| w.focused)
+            .map(|w| w.id));
+    }
+    if wl::hyprland::is_session() {
         let output = std::process::Command::new("hyprctl")
             .args(["-j", "activewindow"])
             .output()?;
@@ -102,7 +119,13 @@ pub(super) fn front() -> Result<Option<u64>> {
             .transpose()
             .map_err(Into::into);
     }
-    Ok(x11::active_window())
+    if std::env::var_os("SWAYSOCK").is_some() {
+        return Ok(
+            wl::sway_ipc::focused(std::time::Instant::now() + Duration::from_secs(1))?
+                .map(|(_, id)| id),
+        );
+    }
+    Ok(None)
 }
 pub(super) fn activate(id: &Identity) -> Result<()> {
     if wl::is_wayland() {
@@ -213,50 +236,6 @@ pub(super) fn click([x, y]: Point, b: Button, count: u8) -> Result<()> {
         input::send_click_xtest_desktop(x, y, button(b), count as usize)
     }
 }
-pub(super) fn move_to([x, y]: Point) -> Result<()> {
-    if wl::is_wayland() {
-        wl::move_cursor_desktop(&DesktopInputSpace::current()?, x, y)
-    } else {
-        input::send_move_xtest_desktop(x, y)
-    }
-}
-pub(super) fn drag_path(points: &[Point]) -> Result<()> {
-    ensure!(points.len() >= 2, "Drag requires at least two points");
-    if points.len() == 2 {
-        let ([x, y], [a, b]) = (points[0], points[1]);
-        return if wl::is_wayland() {
-            wl::drag_desktop(&DesktopInputSpace::current()?, (x, y), (a, b), 12, 180, 1)
-        } else {
-            input::send_drag_xtest_desktop_with_modifiers((x, y), (a, b), 1, 180, 12, &[])
-        };
-    }
-    let mut device = Device::default();
-    move_to(points[0])?;
-    std::thread::sleep(Duration::from_millis(8));
-    device.edge("mouse_left", points[0], true)?;
-    let result = (|| -> Result<()> {
-        std::thread::sleep(Duration::from_millis(12));
-        let segments = points.len() - 1;
-        let max_per_seg = (120usize / segments).clamp(3, 18);
-        for pair in points.windows(2) {
-            let ([x0, y0], [x1, y1]) = (pair[0], pair[1]);
-            let dist = (((x1 - x0) as f64).hypot((y1 - y0) as f64)).ceil() as usize;
-            let steps = (dist / 12).clamp(3, max_per_seg);
-            for i in 1..=steps {
-                let t = i as f64 / steps as f64;
-                let px = x0 + ((x1 - x0) as f64 * t).round() as i32;
-                let py = y0 + ((y1 - y0) as f64 * t).round() as i32;
-                move_to([px, py])?;
-                std::thread::sleep(Duration::from_millis(6));
-            }
-            // Pause briefly at each vertex so X11/Wayland motion coalescing does not clip corners.
-            std::thread::sleep(Duration::from_millis(16));
-        }
-        Ok(())
-    })();
-    let release = device.edge("mouse_left", *points.last().unwrap(), false);
-    result.and(release)
-}
 pub(super) fn scroll([x, y]: Point, dx: i32, dy: i32) -> Result<()> {
     for (d, dir) in [
         (dy, if dy > 0 { "down" } else { "up" }),
@@ -290,56 +269,188 @@ pub(super) fn press(keys: &str) -> Result<()> {
     let key = parts.pop().unwrap();
     input::send_key_xtest(key, &parts)
 }
+struct WaylandPointer {
+    session: wl::VptrSession,
+    space: DesktopInputSpace,
+    start: std::time::Instant,
+}
+impl WaylandPointer {
+    fn time(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+    fn frame(&self) -> Result<()> {
+        self.session.vptr.frame();
+        self.session.conn.roundtrip()?;
+        Ok(())
+    }
+    fn move_to(&self, [x, y]: Point) -> Result<()> {
+        let (x, y) = self.space.input_layout(x, y)?;
+        let s = &self.session;
+        let (px, py) = s.abs(x, y);
+        s.vptr
+            .motion_absolute(self.time(), px, py, s.output_w, s.output_h);
+        self.frame()
+    }
+    fn button(&self, button: u8, down: bool) -> Result<()> {
+        // wl_pointer.button_state uses 0 for released and 1 for pressed.
+        let state = u32::from(down)
+            .try_into()
+            .expect("valid wl_pointer button state");
+        self.session
+            .vptr
+            .button(self.time(), wl::evdev_pointer_button(button), state);
+        self.frame()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Device {
-    session: Option<InteractiveInputSession>,
+    session: Option<(InteractiveInputSession, Geometry)>,
+    wayland: Option<WaylandPointer>,
     point: Point,
 }
+
 impl Device {
-    pub(super) fn edge(&mut self, key: &str, point: Point, down: bool) -> Result<()> {
-        let g = screen()?;
-        let session = match &self.session {
-            Some(s) => s,
-            None => self
-                .session
-                .insert(InteractiveInputSession::open(InteractiveInputConfig {
-                    window: None,
-                    region: Some((0, 0, g.width, g.height)),
-                    delivery_mode: InteractiveDeliveryMode::PersistentForeground,
-                })?),
-        };
-        let event = if let Some(b) = key.strip_prefix("mouse_") {
-            if down {
-                self.point = point
-            }
-            Event::Pointer {
-                phase: if down {
-                    PointerPhase::Down
-                } else {
-                    PointerPhase::Up
-                },
-                button: Some(match b {
-                    "left" => PointerButton::Left,
-                    "right" => PointerButton::Right,
-                    "middle" => PointerButton::Middle,
-                    _ => bail!("Unknown mouse button"),
-                }),
-                x_normalized: self.point[0] as f64 / (g.width - 1) as f64,
-                y_normalized: self.point[1] as f64 / (g.height - 1) as f64,
-                modifiers: vec![],
-            }
+    pub(super) fn release(&mut self, key: &str) -> Result<()> {
+        self.edge(key, self.point, false)
+    }
+    pub(super) fn move_to(&mut self, point: Point) -> Result<()> {
+        let [x, y] = point;
+        if let Some(pointer) = &self.wayland {
+            pointer.move_to(point)?;
+        } else if wl::is_wayland() {
+            wl::move_cursor_desktop(&DesktopInputSpace::current()?, x, y)?;
+        } else if self.session.is_some() {
+            self.x11(|g| pointer_event(g, point, PointerPhase::Move, None))?;
         } else {
-            Event::Key {
+            input::send_move_xtest_desktop(x, y)?;
+        }
+        self.point = point;
+        Ok(())
+    }
+    pub(super) fn edge(&mut self, key: &str, point: Point, down: bool) -> Result<()> {
+        let Some(name) = key.strip_prefix("mouse_") else {
+            ensure!(
+                !wl::is_wayland(),
+                "Wayland does not support separate keyboard down/up events"
+            );
+            return self.x11(|_| Event::Key {
                 key: key.into(),
                 state: if down { KeyState::Down } else { KeyState::Up },
                 modifiers: vec![],
                 repeat: false,
+            });
+        };
+        let b = match name {
+            "left" => Button::Left,
+            "right" => Button::Right,
+            "middle" => Button::Middle,
+            _ => bail!("Unknown mouse button"),
+        };
+        if wl::is_wayland() {
+            // Hyprland's native address is not a foreign-toplevel handle. The desktop
+            // already owns focus, so keep one untargeted pointer until release.
+            let pointer = match &self.wayland {
+                Some(pointer) => pointer,
+                None => self.wayland.insert(WaylandPointer {
+                    session: wl::open_vptr_session(None)?,
+                    space: DesktopInputSpace::current()?,
+                    start: std::time::Instant::now(),
+                }),
+            };
+            if down {
+                pointer.move_to(point)?;
+            }
+            pointer.button(button(b), down)?;
+        } else {
+            let button = match b {
+                Button::Left => PointerButton::Left,
+                Button::Right => PointerButton::Right,
+                Button::Middle => PointerButton::Middle,
+            };
+            let phase = if down {
+                PointerPhase::Down
+            } else {
+                PointerPhase::Up
+            };
+            self.x11(|g| pointer_event(g, point, phase, Some(button)))?;
+        }
+        self.point = point;
+        Ok(())
+    }
+
+    fn x11(&mut self, event: impl FnOnce(Geometry) -> Event) -> Result<()> {
+        let (session, g) = match &self.session {
+            Some(s) => s,
+            None => {
+                let g = screen()?;
+                let session = InteractiveInputSession::open(InteractiveInputConfig {
+                    window: None,
+                    region: Some((0, 0, g.width, g.height)),
+                    delivery_mode: InteractiveDeliveryMode::PersistentForeground,
+                })?;
+                self.session.insert((session, g))
             }
         };
         session.dispatch(&InteractiveInputBatch {
             first_sequence: 1,
-            events: vec![event],
+            events: vec![event(*g)],
         })?;
         Ok(())
     }
+}
+
+fn pointer_event(
+    g: Geometry,
+    point: Point,
+    phase: PointerPhase,
+    button: Option<PointerButton>,
+) -> Event {
+    Event::Pointer {
+        phase,
+        button,
+        x_normalized: point[0] as f64 / (g.width - 1) as f64,
+        y_normalized: point[1] as f64 / (g.height - 1) as f64,
+        modifiers: vec![],
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn x11_releases_an_open_drag_at_the_last_pixel() {
+    use cua_driver_core::interactive_input::denormalize;
+    tokio::task::spawn_blocking(|| {
+        let g = Geometry {
+            origin: [0, 0],
+            width: 1920,
+            height: 1080,
+            scale: 1.,
+        };
+        let mut releases = vec![];
+        drag_path(
+            &[[20, 30], [32, 30], [32, 45]],
+            &CancellationToken::new(),
+            |event| {
+                if let DragEvent::Up(point) = event {
+                    let Event::Pointer {
+                        x_normalized,
+                        y_normalized,
+                        ..
+                    } = pointer_event(g, point, PointerPhase::Up, Some(PointerButton::Left))
+                    else {
+                        unreachable!()
+                    };
+                    releases.push([
+                        denormalize(x_normalized, g.width),
+                        denormalize(y_normalized, g.height),
+                    ]);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(releases, [[32, 45]]);
+    })
+    .await
+    .unwrap();
 }

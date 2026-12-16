@@ -276,7 +276,6 @@ impl PreviewRegistry {
             return;
         }
         let mode = Some(match kind {
-            PreviewKind::App if state.mode == Some(StageMode::Drive) => StageMode::Drive,
             PreviewKind::App => StageMode::Background,
             PreviewKind::Tab(_) => StageMode::Browser,
         });

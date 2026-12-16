@@ -65,7 +65,7 @@ impl Authority {
             network: browser_access::ceiling(call.scope.sandbox_floor()),
         })
     }
-    async fn current(&self, cancellation: &CancellationToken) -> Result<Arc<Computer>, ToolError> {
+    fn check_open(&self, cancellation: &CancellationToken) -> Result<(), ToolError> {
         if cancellation.is_cancelled()
             || self
                 .effect
@@ -81,8 +81,7 @@ impl Authority {
         if owner.stopping.is_cancelled() {
             return Err(failed("Computer preview owner closed"));
         }
-        self.access.current().await?;
-        Ok(owner)
+        Ok(())
     }
 }
 impl PreviewAuthority for Authority {
@@ -93,15 +92,15 @@ impl PreviewAuthority for Authority {
     ) -> AuthorizationFuture {
         let this = self.clone();
         Box::pin(async move {
-            this.current(&cancellation).await?;
+            this.check_open(&cancellation)?;
+            let configuration = this.access.current().await?;
             match subject {
                 PreviewSubject::Native => {
-                    if !this.access.current().await?.host_capabilities.desktop {
+                    if !configuration.host_capabilities.desktop {
                         return Err(failed("Desktop preview revoked"));
                     }
                 }
                 PreviewSubject::Browser { access: browser } => {
-                    let configuration = this.access.current().await?;
                     if !configuration.host_capabilities.browser {
                         return Err(failed("Browser preview revoked"));
                     }
@@ -113,8 +112,7 @@ impl PreviewAuthority for Authority {
                     }
                 }
             }
-            this.current(&cancellation).await?;
-            Ok(())
+            this.check_open(&cancellation)
         })
     }
     fn browser_effect_scope(&self) -> Option<Arc<dyn BrowserEffectScope>> {
@@ -140,14 +138,14 @@ impl BrowserEffectScope for Authority {
                 &maka_computer_use::ExecutionCorrelation::new(invocation.run_id.to_string())
                     .map_err(failed)?,
             )?;
-            this.current(&cancellation).await?;
+            this.check_open(&cancellation)?;
+            this.access.current().await?;
             if this.network != maka_sandbox::Network::Allowed {
                 return Err(failed(
                     "Browser preview preparation exceeds the workspace network ceiling",
                 ));
             }
-            this.current(&cancellation).await?;
-            Ok(())
+            this.check_open(&cancellation)
         })
     }
 }
@@ -256,7 +254,7 @@ async fn stage(
         });
     };
     if epoch.phase() == StagePhase::Finished && !epoch.allowed(owner, session).await? {
-        epoch.end(false)
+        owner.sessions.end(session, &epoch, sessions::End::Stopped);
     }
     let snapshot = epoch.snapshot();
     stage.binding_id = Some(epoch.id.clone());

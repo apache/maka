@@ -19,19 +19,30 @@
 
 use super::*;
 use api::{StageFrame, StagePhase};
-use maka_agent_facts::durable::{RunId, Terminal};
+use maka_agent_facts::durable::{RunId, RunOwner, Terminal};
+use maka_agent_state::session_catalog::{RunStatus, SessionCatalog};
 use maka_computer_use::{
     Session,
     preview::{PreviewRegistry, PreviewSnapshot},
 };
 use maka_sandbox::workspace::PermissionBasis;
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 
 #[derive(Default)]
 pub(super) struct Sessions {
     driver: Arc<tokio::sync::Mutex<maka_computer_use::Driver>>,
-    entries: Mutex<BTreeMap<String, Arc<Epoch>>>,
+    registry: Mutex<Registry>,
     pub preview_changed: tokio::sync::Notify,
+}
+#[derive(Default)]
+struct Registry {
+    entries: BTreeMap<String, Arc<Epoch>>,
+    interrupted: BTreeSet<RunId>,
+}
+pub(super) enum End {
+    Finished,
+    Stopped,
+    Interrupted,
 }
 pub(super) struct Live {
     pub native: Arc<tokio::sync::Mutex<Session>>,
@@ -120,7 +131,7 @@ impl Epoch {
         );
         self.changed.send_replace(());
     }
-    pub fn end(&self, finished: bool) {
+    fn end(&self, finished: bool) {
         let mut state = self.state.lock().unwrap();
         if let State::Live { run, .. } = &*state {
             run.stop.cancel()
@@ -133,6 +144,7 @@ impl Epoch {
             snapshot
                 .targets
                 .retain(|t| frames.get(&t.id).is_some_and(|f| f.revision == t.revision));
+            frames.retain(|id, _| snapshot.targets.iter().any(|t| t.id == *id));
             snapshot.active_target = snapshot.targets.last().map(|t| t.id.clone());
             State::Finished(snapshot)
         } else {
@@ -187,7 +199,38 @@ impl Epoch {
 }
 impl Sessions {
     pub fn preview_epoch(&self, id: &str) -> Option<Arc<Epoch>> {
-        self.entries.lock().unwrap().get(id).cloned()
+        self.registry.lock().unwrap().entries.get(id).cloned()
+    }
+    pub fn end(&self, session: &str, epoch: &Arc<Epoch>, reason: End) {
+        let mut registry = self.registry.lock().unwrap();
+        if !registry
+            .entries
+            .get(session)
+            .is_some_and(|current| Arc::ptr_eq(current, epoch))
+        {
+            return;
+        }
+        let finished = matches!(reason, End::Finished);
+        epoch.end(finished);
+        if finished {
+            registry.entries.retain(|id, other| {
+                if id == session
+                    || other.phase() != StagePhase::Finished
+                    || other.changed.receiver_count() != 0
+                {
+                    return true;
+                }
+                other.end(false);
+                false
+            });
+        } else {
+            registry.entries.remove(session);
+            if matches!(reason, End::Interrupted) {
+                registry.interrupted.insert(epoch.run);
+            }
+        }
+        drop(registry);
+        self.preview_changed.notify_waiters();
     }
     pub async fn begin(
         &self,
@@ -198,9 +241,11 @@ impl Sessions {
         let source = &call.authority.call().execution;
         let session = source.session_id.clone();
         let authority = Arc::new(preview::Authority::new(owner, call, basis).await?);
-        let mut changes = call.authority.changes().map_err(failed)?;
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(epoch) = entries.get(&session)
+        let mut registry = self.registry.lock().unwrap();
+        if registry.interrupted.contains(&source.run_id) {
+            return Err(failed("Computer run interrupted"));
+        }
+        if let Some(epoch) = registry.entries.get(&session)
             && epoch.run == source.run_id
         {
             let mut state = epoch.state.lock().unwrap();
@@ -219,6 +264,7 @@ impl Sessions {
             }
             return Ok((epoch.clone(), run.clone()));
         }
+        let mut changes = owner.store.subscribe_session(&session).map_err(failed)?;
         let native = Session::new(self.driver.clone());
         let preview = native.preview.clone();
         let id = native.epoch.to_string();
@@ -240,8 +286,8 @@ impl Sessions {
             changed: tokio::sync::watch::channel(()).0,
             producers: Default::default(),
         });
-        let previous = entries.insert(session.clone(), epoch.clone());
-        drop(entries);
+        let previous = registry.entries.insert(session.clone(), epoch.clone());
+        drop(registry);
         if let Some(previous) = previous {
             previous.end(false);
         }
@@ -258,26 +304,19 @@ impl Sessions {
                         return Ok(false);
                     }
                     match access.run_current().await {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if !observed.allowed(&service, &session).await? {
+                                return Ok(false);
+                            }
+                        }
                         Err(ToolError::Failed(_)) => {
-                            let source = access.run_owner();
-                            let prefix = maka_agent_authority::session_namespace(
-                                service.store.owned_root().map_err(failed)?.root_id(),
-                                source.deployment,
-                                &source.namespace,
-                            );
-                            let catalog = maka_agent_state::session_catalog::SessionCatalog::new(
-                                service.store.data_writer().map_err(failed)?,
-                                source.clone(),
-                                prefix,
-                            )
-                            .map_err(failed)?;
-                            let record = catalog.record(&session).await.map_err(failed)?;
-                            let completed = record.and_then(|r| r.status.latest).is_some_and(|r| {
-                                r.run == observed.run
-                                    && !r.stopped
-                                    && r.terminal == Some(Terminal::Completed)
-                            });
+                            let completed = latest(&service, access.run_owner(), &session)
+                                .await?
+                                .is_some_and(|r| {
+                                    r.run == observed.run
+                                        && !r.stopped
+                                        && r.terminal == Some(Terminal::Completed)
+                                });
                             return Ok(completed && observed.allowed(&service, &session).await?);
                         }
                         Err(error) => return Err(error),
@@ -293,8 +332,20 @@ impl Sessions {
             if let Err(e) = &result {
                 tracing::error!("Computer Run observation failed: {e}")
             }
-            observed.end(matches!(result, Ok(true)));
-            service.sessions.preview_changed.notify_waiters();
+            let reason = if matches!(result, Ok(true)) {
+                End::Finished
+            } else {
+                End::Stopped
+            };
+            service.sessions.end(&session, &observed, reason);
+            let interrupted_owner = service
+                .sessions
+                .registry
+                .lock()
+                .unwrap()
+                .interrupted
+                .contains(&observed.run)
+                .then(|| access.run_owner().clone());
             drop(access);
             if let Err(e) = active.native.lock().await.close().await {
                 tracing::error!("Computer cleanup failed: {e}")
@@ -302,32 +353,86 @@ impl Sessions {
             if let Err(e) = active.files.close().await {
                 tracing::error!("Browser files cleanup failed: {e}")
             }
+            drop(active);
+            watch(
+                &service,
+                &session,
+                &observed,
+                interrupted_owner.as_ref(),
+                changes,
+            )
+            .await;
         });
         Ok((epoch, run))
     }
 }
-pub(super) fn watch(owner: &Arc<Computer>) {
-    let mut changes = owner.store.subscribe_catalog_changes();
-    let weak = Arc::downgrade(owner);
-    let stop = owner.stopping.clone();
-    owner.tasks.spawn(async move {
-        loop {
-            tokio::select! {_=stop.cancelled()=>return,r=changes.changed()=>if r.is_err(){return}}
-            let Some(owner) = weak.upgrade() else { return };
-            let entries = owner.sessions.entries.lock().unwrap().clone();
-            for (id, epoch) in entries {
-                if epoch.phase() == StagePhase::Stopped {
-                    continue;
-                }
-                let allowed = epoch
-                    .allowed(&owner, &id)
-                    .await
-                    .inspect_err(|e| tracing::error!(%e,"Stage authority observation failed"));
-                if !matches!(allowed, Ok(true)) {
-                    epoch.end(false);
-                    owner.sessions.preview_changed.notify_waiters();
-                }
+
+async fn watch(
+    service: &Computer,
+    session: &str,
+    observed: &Arc<Epoch>,
+    interrupted_owner: Option<&RunOwner>,
+    mut changes: maka_event_log::SessionSubscription,
+) {
+    let run = observed.run;
+    let mut registry = observed.preview.subscribe();
+    loop {
+        changes.borrow_and_update();
+        let keep = if let Some(source) = interrupted_owner {
+            latest(service, source, session).await.map(|latest| {
+                latest.is_some_and(|r| r.run == run && !r.stopped && r.terminal.is_none())
+            })
+        } else if observed.phase() == StagePhase::Finished {
+            observed.allowed(service, session).await
+        } else {
+            return;
+        };
+        match keep {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::error!(%error, "Stage Session observation failed");
+                break;
             }
         }
-    });
+        tokio::select! {
+            _ = service.stopping.cancelled() => break,
+            _ = registry.changed() => break,
+            result = changes.changed() => if result.is_err() { break },
+        }
+    }
+    if interrupted_owner.is_some() {
+        service
+            .sessions
+            .registry
+            .lock()
+            .unwrap()
+            .interrupted
+            .remove(&run);
+    } else {
+        service.sessions.end(session, observed, End::Stopped);
+    }
+}
+
+async fn latest(
+    service: &Computer,
+    source: &RunOwner,
+    session: &str,
+) -> Result<Option<RunStatus>, ToolError> {
+    let prefix = maka_agent_authority::session_namespace(
+        service.store.owned_root().map_err(failed)?.root_id(),
+        source.deployment,
+        &source.namespace,
+    );
+    let catalog = SessionCatalog::new(
+        service.store.data_writer().map_err(failed)?,
+        source.clone(),
+        prefix,
+    )
+    .map_err(failed)?;
+    Ok(catalog
+        .record(session)
+        .await
+        .map_err(failed)?
+        .and_then(|r| r.status.latest))
 }

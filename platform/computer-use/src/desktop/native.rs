@@ -72,6 +72,7 @@ impl Geometry {
 struct Identity {
     id: u64,
     pid: u32,
+    generation: Option<u64>,
     app: String,
 }
 struct Window {
@@ -121,6 +122,7 @@ impl Identity {
                 return Ok(Self {
                     id: 0,
                     pid: 0,
+                    generation: None,
                     app: name,
                 });
             }
@@ -151,8 +153,26 @@ impl Identity {
             .context("No matching window")?
             .owner
             .clone();
-        owner.check()?;
-        Ok(owner)
+        owner.bind()
+    }
+    fn bind(mut self) -> Result<Self> {
+        self.check()?;
+        self.generation = os::process_instance_id(self.pid);
+        Ok(self)
+    }
+    fn observation_after_focus_change(&self, front: Option<Self>) -> Option<Self> {
+        let generation = self.generation?;
+        front.filter(|w| w.pid == self.pid && w.generation == Some(generation))
+    }
+    fn foreground(&self) -> Result<Option<Self>> {
+        let Some(front) = os::front()? else {
+            return Ok(None);
+        };
+        os::windows(Some(self.pid))?
+            .into_iter()
+            .find(|w| w.owner.id == front)
+            .map(|w| w.owner.bind())
+            .transpose()
     }
     fn check(&self) -> Result<()> {
         ensure!(
@@ -164,6 +184,12 @@ impl Identity {
     fn geometry(&self) -> Result<Geometry> {
         if self.id == 0 {
             return os::screen();
+        }
+        if let Some(generation) = self.generation {
+            ensure!(
+                os::process_instance_id(self.pid) == Some(generation),
+                "Window owner changed"
+            );
         }
         os::geometry(self)
     }
@@ -501,14 +527,84 @@ impl Desktop {
     }
 }
 
+fn interrupted() -> anyhow::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "Cancelled").into()
+}
+
 fn wait(cancel: &CancellationToken, ms: u64) -> Result<()> {
     Handle::current().block_on(async {
         tokio::select! {biased;
-            _=cancel.cancelled()=>bail!("Cancelled"),
+            _=cancel.cancelled()=>Err(interrupted()),
             _=tokio::time::sleep(Duration::from_millis(ms))=>Ok(())
         }
     })
 }
+#[derive(Debug, PartialEq)]
+enum DragEvent {
+    Move(Point),
+    Down(Point),
+    Up(Point),
+}
+
+fn drag_path(
+    points: &[Point],
+    cancel: &CancellationToken,
+    mut send: impl FnMut(DragEvent) -> Result<()>,
+) -> Result<()> {
+    let check = || -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        Ok(())
+    };
+    let mut last = points[0];
+    check()?;
+    send(DragEvent::Move(last))?;
+    wait(cancel, 8)?;
+    check()?;
+    send(DragEvent::Down(last))?;
+    let result = (|| -> Result<()> {
+        wait(cancel, 12)?;
+        let segments = points.len() - 1;
+        let max_steps = (120 / segments).clamp(3, 18);
+        for pair in points.windows(2) {
+            check()?;
+            let ([x, y], [a, b]) = (pair[0], pair[1]);
+            let dx = f64::from(a) - f64::from(x);
+            let dy = f64::from(b) - f64::from(y);
+            let steps = if segments == 1 {
+                12
+            } else {
+                (dx.hypot(dy).ceil() as usize / 12).clamp(3, max_steps)
+            };
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let next = [
+                    (f64::from(x) + dx * t).round() as i32,
+                    (f64::from(y) + dy * t).round() as i32,
+                ];
+                check()?;
+                send(DragEvent::Move(next))?;
+                last = next;
+                wait(cancel, if segments == 1 { 15 } else { 6 })?;
+            }
+            // X11 and Win32 can coalesce motion across a corner.
+            if segments > 1 {
+                wait(cancel, 16)?;
+            }
+        }
+        check()
+    })();
+    if let Err(e) = send(DragEvent::Up(last)) {
+        let cause = match result {
+            Ok(()) => format!("mouse_left UP: {e}"),
+            Err(cause) => format!("{cause}; mouse_left UP: {e}"),
+        };
+        return Err(ToolError::CleanupUnconfirmed(cause).into());
+    }
+    result
+}
+
 #[derive(Default)]
 struct HeldState {
     device: os::Device,
@@ -527,14 +623,14 @@ impl HeldState {
             .iter()
             .position(|k| k == key)
             .context("Input not held")?;
-        self.device.edge(key, [0, 0], false)?;
+        self.device.release(key)?;
         self.keys.remove(index);
         Ok(())
     }
     fn clear(&mut self) -> Result<()> {
         let mut errors = vec![];
         for key in self.keys.drain(..).rev() {
-            if let Err(e) = self.device.edge(&key, [0, 0], false) {
+            if let Err(e) = self.device.release(&key) {
                 errors.push(e.to_string())
             }
         }
@@ -544,7 +640,7 @@ impl HeldState {
     fn dispatch(&mut self, step: &Step, input: &Input, cancel: &CancellationToken) -> Result<()> {
         let p = input.point;
         match step {
-            Step::Move { .. } => os::move_to(p),
+            Step::Move { .. } => self.device.move_to(p),
             Step::Click { button, count, .. } => os::click(p, *button, count.unwrap_or(1)),
             Step::Type {
                 text,
@@ -599,7 +695,17 @@ impl HeldState {
             }
             Step::Hold { target, .. } => self.down(&target.to_ascii_lowercase(), p),
             Step::Scroll { dx, dy, .. } => os::scroll(p, *dx, *dy),
-            Step::Drag { .. } => os::drag_path(&input.path),
+            Step::Drag { .. } => {
+                ensure!(
+                    !self.keys.iter().any(|k| k == "mouse_left"),
+                    "Input already held"
+                );
+                drag_path(&input.path, cancel, |event| match event {
+                    DragEvent::Move(point) => self.device.move_to(point),
+                    DragEvent::Down(point) => self.device.edge("mouse_left", point, true),
+                    DragEvent::Up(point) => self.device.edge("mouse_left", point, false),
+                })
+            }
             _ => unreachable!(),
         }
     }
@@ -631,8 +737,8 @@ impl Desktop {
         let mut error = None;
         let mut include = request.observe;
         let mut rect = None;
-        let mut held = HeldState::default();
         let mut lock = None;
+        let mut held = HeldState::default();
         #[cfg(windows)]
         let mut monitor = None;
         let mut state = None;
@@ -667,9 +773,17 @@ impl Desktop {
                         keys: String::new(),
                         secure: false,
                     };
-                    if rt.block_on(safety.assess(&evidence))? != Decision::Allow {
-                        stop = Some("denied");
-                        break;
+                    match rt.block_on(safety.assess(&evidence))? {
+                        Decision::Allow => {}
+                        Decision::Confirm if rt.block_on(safety.confirm(&evidence))? => {}
+                        Decision::HandOver => {
+                            stop = Some("hand_over");
+                            break;
+                        }
+                        Decision::Confirm | Decision::Deny => {
+                            stop = Some("denied");
+                            break;
+                        }
                     }
                     ensure!(!cancel.is_cancelled(), "Cancelled");
                     sent = true;
@@ -682,9 +796,8 @@ impl Desktop {
                             w.visible && (Some(w.owner.pid) == pid || os::owns(&info, &w.owner))
                         });
                         if let Some(w) = window {
-                            w.owner.check()?;
                             results.last_mut().unwrap()["pid"] = json!(w.owner.pid);
-                            target = Some(w.owner);
+                            target = Some(w.owner.bind()?);
                             stop = Some("window_changed");
                             break;
                         }
@@ -796,13 +909,18 @@ impl Desktop {
                             Decision::Allow => {}
                         }
                         if lock.is_none() {
-                            lock = Some(rt.block_on(async {
+                            let local = rt.block_on(async {
                                 tokio::select! {
                                     biased;
                                     _ = cancel.cancelled() => bail!("Cancelled"),
                                     guard = DEVICE.lock() => Ok(guard),
                                 }
-                            })?);
+                            })?;
+                            lock = Some((
+                                #[cfg(windows)]
+                                os::DeviceLock::acquire(&cancel)?,
+                                local,
+                            ));
                             #[cfg(windows)]
                             if monitor.is_none() {
                                 monitor = Some(os::listen(cancel.clone())?);
@@ -849,6 +967,7 @@ impl Desktop {
                 }
                 results.push(Value::Null);
                 if held.keys.is_empty() {
+                    held.device = Default::default();
                     lock.take();
                 }
                 if matches!(
@@ -876,6 +995,7 @@ impl Desktop {
             Ok(())
         })();
         let releases = held.clear();
+        drop(held);
         drop(lock);
         #[cfg(windows)]
         let stopped = monitor.map(|m| m.close()).transpose();
@@ -886,6 +1006,10 @@ impl Desktop {
         #[cfg(windows)]
         stopped.map_err(ToolError::CleanupUnconfirmed)?;
         if let Err(e) = work {
+            if let Some(cleanup @ ToolError::CleanupUnconfirmed(_)) = e.downcast_ref::<ToolError>()
+            {
+                return Err(cleanup.clone());
+            }
             error = Some(e.to_string());
             unknown = sent.then_some(results.len());
             stop.get_or_insert(if cancel.is_cancelled() {
@@ -902,23 +1026,34 @@ impl Desktop {
         let executed = results.len();
         let mut reply =
             json!({"executed":executed,"results":results,"elements":[],"unknownStep":unknown});
-        if let Some(mut id) = target {
-            if matches!(
-                stop,
-                Some("dialog_opened" | "front_window_changed" | "window_closed")
-            ) && let Ok(front) = Identity::resolve(None, None)
+        if matches!(stop, Some("dialog_opened" | "front_window_changed")) {
+            let id = target.as_ref().unwrap();
+            if id.id != 0
+                && let Err(e) = id.geometry()
             {
-                id = front;
-                rect = None
+                stop = Some("window_closed");
+                error = Some(e.to_string());
+            } else {
+                target = match id.foreground() {
+                    Ok(front) => id.observation_after_focus_change(front),
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        None
+                    }
+                };
+                rect = None;
             }
-            if self.current.as_ref() != Some(&id) {
+        }
+        if let Some(id) = target {
+            let closed = stop == Some("window_closed");
+            if closed || self.current.as_ref() != Some(&id) {
                 self.refs.clear();
                 self.geometry = None;
                 self.observation = None;
             }
             let key = id.key();
             reply["target"] = json!(key);
-            if stop == Some("window_closed") && self.current.as_ref() == Some(&id) {
+            if closed {
                 preview.remove(epoch, &key);
                 self.current = None;
             } else if !matches!(stop, Some("cancelled" | "denied" | "hand_over")) {
@@ -947,5 +1082,103 @@ impl Desktop {
         ));
         reply["error"] = json!(error);
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn open_polyline_releases_at_its_last_vertex() {
+        tokio::task::spawn_blocking(|| {
+            let mut events = vec![];
+            drag_path(
+                &[[10, 20], [40, 20], [40, 80]],
+                &CancellationToken::new(),
+                |event| {
+                    events.push(event);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(events[1], DragEvent::Down([10, 20]));
+            assert!(events.contains(&DragEvent::Move([40, 20])));
+            assert_eq!(events.pop(), Some(DragEvent::Up([40, 80])));
+            assert_eq!(events.pop(), Some(DragEvent::Move([40, 80])));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_drag_releases_without_another_motion() {
+        tokio::task::spawn_blocking(|| {
+            let cancel = CancellationToken::new();
+            let mut events = vec![];
+            let error = drag_path(&[[0, 3], [36, 3], [36, 39]], &cancel, |event| {
+                if event == DragEvent::Move([12, 3]) {
+                    cancel.cancel();
+                }
+                events.push(event);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+            assert_eq!(
+                events,
+                [
+                    DragEvent::Move([0, 3]),
+                    DragEvent::Down([0, 3]),
+                    DragEvent::Move([12, 3]),
+                    DragEvent::Up([12, 3]),
+                ]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drag_release_failure_takes_precedence_over_cancellation() {
+        tokio::task::spawn_blocking(|| {
+            let cancel = CancellationToken::new();
+            let error = drag_path(&[[1, 2], [33, 2], [33, 24]], &cancel, |event| {
+                match event {
+                    DragEvent::Down(_) => cancel.cancel(),
+                    DragEvent::Up(_) => bail!("release rejected"),
+                    _ => {}
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(matches!(error.downcast_ref::<ToolError>(),
+                Some(ToolError::CleanupUnconfirmed(cause)) if cause.contains("release rejected")));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn focus_change_only_exposes_a_frame_target_from_the_bound_process() {
+        let window = |id, pid, generation| Identity {
+            id,
+            pid,
+            generation,
+            app: "Editor".into(),
+        };
+        let original = window(11, 42, Some(100));
+        let target = |front| {
+            original
+                .observation_after_focus_change(Some(front))
+                .map(|id| id.key())
+        };
+        assert_eq!(target(window(12, 42, Some(100))).as_deref(), Some("w12"));
+        assert_eq!(target(window(13, 43, Some(100))), None);
+        assert_eq!(target(window(14, 42, Some(101))), None);
+        assert_eq!(target(window(15, 42, None)), None);
     }
 }

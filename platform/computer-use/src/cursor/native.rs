@@ -140,6 +140,8 @@ enum Request {
         window: Option<u64>,
     },
     #[cfg(target_os = "macos")]
+    PrepareConfirm,
+    #[cfg(target_os = "macos")]
     ShowConfirm {
         prompt: crate::ConfirmPrompt,
     },
@@ -153,6 +155,10 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Response {
+    #[cfg(target_os = "macos")]
+    Prepared {
+        window_id: Result<u32, String>,
+    },
     #[cfg(target_os = "macos")]
     Confirm {
         outcome: crate::ConfirmOutcome,
@@ -173,8 +179,9 @@ pub(crate) struct Host {
 }
 struct Job {
     command: Request,
-    reply: tokio::sync::oneshot::Sender<Result<Response, ToolError>>,
+    reply: Reply,
 }
+type Reply = tokio::sync::oneshot::Sender<Result<Response, ToolError>>;
 impl Default for Host {
     fn default() -> Self {
         Self {
@@ -196,7 +203,9 @@ impl Host {
                 tokio::spawn(async move {
                     while let Some(mut job) = receiver.recv().await {
                         let result = transport.request(&mut job).await;
-                        let _ = job.reply.send(result);
+                        if let Err(Err(error)) = job.reply.send(result) {
+                            tracing::warn!(%error, "cancelled cursor request failed");
+                        }
                     }
                     if let Err(error) = transport.stop().await {
                         tracing::error!(%error, "cursor helper final cleanup was not confirmed");
@@ -234,10 +243,6 @@ impl Host {
     #[cfg(target_os = "macos")]
     pub(super) async fn confirm(&self, prompt: crate::ConfirmPrompt) -> crate::ConfirmOutcome {
         use crate::ConfirmOutcome;
-        static VISIBLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let Ok(_visible) = VISIBLE.try_lock() else {
-            return ConfirmOutcome::Dismissed;
-        };
         match self.schedule(Request::ShowConfirm { prompt }).await {
             Ok(Response::Confirm { outcome }) => outcome,
             Ok(_) => {
@@ -268,7 +273,9 @@ impl Host {
             match response.await? {
                 Response::Render { state } => Ok(state),
                 #[cfg(target_os = "macos")]
-                Response::Confirm { .. } => Err(failed("unexpected confirmation response")),
+                Response::Confirm { .. } | Response::Prepared { .. } => {
+                    Err(failed("unexpected confirmation response"))
+                }
                 Response::UpdateFailed { error } => Err(failed(error)),
             }
         }
@@ -323,12 +330,17 @@ impl Drop for Process {
 }
 
 impl Process {
-    async fn exchange(&mut self, job: &mut Job, timeout: Duration) -> Result<Response, ToolError> {
+    async fn exchange(
+        &mut self,
+        command: &Request,
+        timeout: Duration,
+        _reply: &mut Reply,
+    ) -> Result<Response, ToolError> {
         let input = self.input.as_mut().ok_or_else(|| {
             cleanup_unconfirmed("cursor renderer input is closed before cleanup was confirmed")
         })?;
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut bytes = serde_json::to_vec(&job.command).map_err(failed)?;
+        let mut bytes = serde_json::to_vec(command).map_err(failed)?;
         bytes.push(b'\n');
         tokio::time::timeout_at(deadline, input.write_all(&bytes))
             .await
@@ -338,7 +350,7 @@ impl Process {
         let mut line = String::new();
         let mut output = (&mut self.output).take(MAX_MESSAGE + 1);
         let read = output.read_line(&mut line);
-        match &job.command {
+        match command {
             #[cfg(target_os = "macos")]
             Request::ShowConfirm { .. } => {
                 // read_line is not cancellation-safe. Finish the same frame even if
@@ -346,7 +358,7 @@ impl Process {
                 tokio::pin!(read);
                 tokio::select! {
                     result = &mut read => result.map_err(failed)?,
-                    _ = job.reply.closed() => {
+                    _ = _reply.closed() => {
                         let mut dismiss = serde_json::to_vec(&Request::DismissConfirm).map_err(failed)?;
                         dismiss.push(b'\n');
                         tokio::time::timeout(timeout, async {
@@ -360,10 +372,11 @@ impl Process {
                 }
             }
             _ => {
-                let name = if matches!(job.command, Request::Update { .. }) {
-                    "cursor update"
-                } else {
-                    "cursor removal"
+                let name = match command {
+                    Request::Update { .. } => "cursor update",
+                    Request::Remove { .. } => "cursor removal",
+                    #[cfg(target_os = "macos")]
+                    _ => "confirmation preparation",
                 };
                 tokio::time::timeout_at(deadline, read)
                     .await
@@ -383,14 +396,29 @@ impl Process {
         {
             return Err(failed(error));
         }
-        match (&job.command, &response) {
+        match (command, &response) {
             (Request::Update { .. }, Response::Render { .. } | Response::UpdateFailed { .. })
             | (Request::Remove { .. }, Response::Render { .. }) => Ok(response),
             #[cfg(target_os = "macos")]
-            (Request::ShowConfirm { .. }, Response::Confirm { .. }) => Ok(response),
+            (Request::PrepareConfirm, Response::Prepared { .. })
+            | (Request::ShowConfirm { .. }, Response::Confirm { .. }) => Ok(response),
             _ => Err(failed("display host returned an unexpected reply")),
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn exclude_panel(id: Option<u32>) -> Result<(), ToolError> {
+    tokio::task::spawn_blocking(move || {
+        platform_macos::confirm_pill::set_external_excluded_window(id)
+    })
+    .await
+    .map_err(failed)?
+    .map_err(|e| {
+        failed(format!(
+            "updating display exclusion for confirmation panel {id:?}: {e:#}"
+        ))
+    })
 }
 
 impl Transport {
@@ -469,13 +497,40 @@ impl Transport {
         Ok(())
     }
     async fn request(&mut self, job: &mut Job) -> Result<Response, ToolError> {
-        let request = &job.command;
         #[cfg(target_os = "macos")]
-        if matches!(request, Request::ShowConfirm { .. }) && job.reply.is_closed() {
-            return Ok(Response::Confirm {
+        if matches!(job.command, Request::ShowConfirm { .. }) {
+            static VISIBLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let dismissed = Response::Confirm {
                 outcome: crate::ConfirmOutcome::Dismissed,
-            });
+            };
+            let Ok(_visible) = VISIBLE.try_lock() else {
+                return Ok(dismissed);
+            };
+            if job.reply.is_closed() {
+                return Ok(dismissed);
+            }
+            let Response::Prepared { window_id } =
+                self.send(&Request::PrepareConfirm, &mut job.reply).await?
+            else {
+                unreachable!()
+            };
+            exclude_panel(Some(window_id.map_err(failed)?)).await?;
+            let result = if job.reply.is_closed() {
+                Ok(dismissed)
+            } else {
+                self.send(&job.command, &mut job.reply).await
+            };
+            if let Err(cleanup) = exclude_panel(None).await {
+                return Err(cleanup_unconfirmed(match result {
+                    Err(error) => format!("{error}; {cleanup}"),
+                    Ok(_) => cleanup.to_string(),
+                }));
+            }
+            return result;
         }
+        self.send(&job.command, &mut job.reply).await
+    }
+    async fn send(&mut self, request: &Request, reply: &mut Reply) -> Result<Response, ToolError> {
         if matches!(request, Request::Remove { .. }) && self.process.is_none() {
             return Ok(Response::Render {
                 state: RenderState::default(),
@@ -497,7 +552,7 @@ impl Transport {
             .as_mut()
             .expect("successful renderer start retains its child");
         let timeout = Duration::from_secs(if starting { 10 } else { 3 });
-        let result = process.exchange(job, timeout).await;
+        let result = process.exchange(request, timeout, reply).await;
         match result {
             Ok(value) => Ok(value),
             Err(error) => {

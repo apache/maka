@@ -7019,7 +7019,7 @@ export interface BrowserRequest {
    */
   observation?: string | null;
   /**
-   * Sequential steps; stops automatically on navigation, dialog, or user input. Omit to observe the active tab.
+   * Steps run in order and stop on navigation or changes to the document, dialog, tab visibility, or geometry. Same-page clicks may go undetected. Omit to observe the active tab.
    */
   steps?: BrowserStep[];
   /**

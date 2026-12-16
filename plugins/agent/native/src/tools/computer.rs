@@ -105,7 +105,11 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
             (false, "observe") => (t::observe_desktop, target),
             (true, "observe") => (t::observe_page, target),
             (_, "inspect") => (t::inspect_region, target),
-            (_, "click" | "move") => (
+            (_, "move") => (
+                t::move_pointer,
+                target.or_else(|| format_step_target(&step["target"])),
+            ),
+            (_, "click") => (
                 t::click,
                 target.or_else(|| format_step_target(&step["target"])),
             ),
@@ -113,15 +117,9 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
                 t::type_text,
                 target.or_else(|| format_step_target(&step["target"])),
             ),
-            (_, "press" | "hold" | "release") => (
-                t::press_key,
-                step["keys"]
-                    .as_str()
-                    .or_else(|| step["target"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or(target),
-            ),
+            (_, "press") => (t::press_key, format_step_target(&step["keys"]).or(target)),
+            (_, "hold") => (t::hold, format_step_target(&step["target"]).or(target)),
+            (_, "release") => (t::release, format_step_target(&step["target"]).or(target)),
             (_, "scroll") => (t::scroll, target),
             (_, "drag") => (t::drag, target),
             (true, "tabs") => match step["action"].as_str() {

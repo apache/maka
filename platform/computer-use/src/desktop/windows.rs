@@ -25,6 +25,7 @@ use platform_windows::{
     uia,
     win32::{self, InstalledApp},
 };
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
@@ -39,17 +40,86 @@ use windows::{
     },
     core::Interface,
 };
+use windows_sys::Win32::{
+    Foundation::{FILETIME, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{
+        CreateMutexW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        ReleaseMutex, WaitForSingleObject,
+    },
+};
+
+pub(super) struct DeviceLock(OwnedHandle, std::marker::PhantomData<*mut ()>);
+
+impl DeviceLock {
+    pub(super) fn acquire(cancel: &CancellationToken) -> Result<Self> {
+        // SAFETY: Default security, a static NUL-terminated name and no initial ownership.
+        let raw = unsafe {
+            CreateMutexW(
+                std::ptr::null(),
+                0,
+                windows_sys::w!("Local\\MakaCuaDesktopDeviceLock"),
+            )
+        };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: CreateMutexW returned a new owned handle even if the mutex existed.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        loop {
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            // SAFETY: handle keeps the mutex live while waiting. Abandonment transfers ownership.
+            match unsafe { WaitForSingleObject(raw, 25) } {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                    return Ok(Self(handle, std::marker::PhantomData));
+                }
+                WAIT_TIMEOUT => continue,
+                _ => return Err(std::io::Error::last_os_error().into()),
+            }
+        }
+    }
+}
+
+impl Drop for DeviceLock {
+    fn drop(&mut self) {
+        // SAFETY: The guard is !Send and owns the mutex on this thread until release.
+        if unsafe { ReleaseMutex(self.0.as_raw_handle()) } == 0 {
+            tracing::error!(
+                "Failed to release desktop mutex: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+fn process(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: OpenProcess returns a uniquely owned handle or null.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    // SAFETY: A successful OpenProcess transfers ownership to the caller.
+    (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+pub(super) fn process_instance_id(pid: u32) -> Option<u64> {
+    let process = process(pid)?;
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: The process handle stays open and each FILETIME output is distinct.
+    let ok = unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    (ok != 0).then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+}
 
 pub(super) fn apps() -> Vec<InstalledApp> {
     win32::list_installed_apps()
 }
 pub(super) fn owns(app: &InstalledApp, owner: &Identity) -> bool {
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::{
-        Storage::Packaging::Appx::{
-            APPLICATION_USER_MODEL_ID_MAX_LENGTH, GetApplicationUserModelId,
-        },
-        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    use windows_sys::Win32::Storage::Packaging::Appx::{
+        APPLICATION_USER_MODEL_ID_MAX_LENGTH, GetApplicationUserModelId,
     };
     let Some(aumid) = app.launch_path.strip_prefix("shell:appsFolder\\") else {
         return std::path::Path::new(&app.bundle_id)
@@ -60,14 +130,12 @@ pub(super) fn owns(app: &InstalledApp, owner: &Identity) -> bool {
     let pid = win32::resolve_uwp_app_pid(owner.pid, owner.id).unwrap_or(owner.pid);
     let mut buffer = [0u16; APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize + 1];
     let mut len = buffer.len() as u32;
-    // SAFETY: OpenProcess returns an owned handle. The supplied capacity counts UTF-16 units.
+    let Some(process) = process(pid) else {
+        return false;
+    };
+    // SAFETY: The handle stays open and the supplied capacity counts UTF-16 units.
     unsafe {
-        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if raw.is_null() {
-            return false;
-        }
-        let _process = std::os::windows::io::OwnedHandle::from_raw_handle(raw);
-        GetApplicationUserModelId(raw, &mut len, buffer.as_mut_ptr()) == 0
+        GetApplicationUserModelId(process.as_raw_handle(), &mut len, buffer.as_mut_ptr()) == 0
             && buffer[..len as usize]
                 .iter()
                 .copied()
@@ -126,6 +194,7 @@ pub(super) fn windows(pid: Option<u32>) -> Result<Vec<Window>> {
                 owner: Identity {
                     id: w.hwnd,
                     pid: w.pid,
+                    generation: None,
                     app,
                 },
                 title: w.title,
@@ -279,52 +348,6 @@ pub(super) fn click([x, y]: Point, b: Button, count: u8) -> Result<()> {
         &[],
     )
 }
-pub(super) fn move_to([x, y]: Point) -> Result<()> {
-    mouse::move_cursor_desktop(x, y)
-}
-pub(super) fn drag_path(points: &[Point]) -> Result<()> {
-    ensure!(points.len() >= 2, "Drag requires at least two points");
-    if points.len() == 2 {
-        let ([x, y], [a, b]) = (points[0], points[1]);
-        return mouse::send_drag_synthesized_active(
-            mouse::foreground_window()?,
-            x,
-            y,
-            a,
-            b,
-            180,
-            12,
-            "left",
-            &[],
-        );
-    }
-    let mut device = Device;
-    mouse::move_cursor_desktop(points[0][0], points[0][1])?;
-    std::thread::sleep(Duration::from_millis(8));
-    device.edge("mouse_left", points[0], true)?;
-    let result = (|| -> Result<()> {
-        std::thread::sleep(Duration::from_millis(12));
-        let segments = points.len() - 1;
-        let max_per_seg = (120usize / segments).clamp(3, 18);
-        for pair in points.windows(2) {
-            let ([x0, y0], [x1, y1]) = (pair[0], pair[1]);
-            let dist = (((x1 - x0) as f64).hypot((y1 - y0) as f64)).ceil() as usize;
-            let steps = (dist / 12).clamp(3, max_per_seg);
-            for i in 1..=steps {
-                let t = i as f64 / steps as f64;
-                let px = x0 + ((x1 - x0) as f64 * t).round() as i32;
-                let py = y0 + ((y1 - y0) as f64 * t).round() as i32;
-                mouse::move_cursor_desktop(px, py)?;
-                std::thread::sleep(Duration::from_millis(6));
-            }
-            // Pause briefly at each vertex so Win32 WM_MOUSEMOVE coalescing does not clip corners.
-            std::thread::sleep(Duration::from_millis(16));
-        }
-        Ok(())
-    })();
-    let release = device.edge("mouse_left", *points.last().unwrap(), false);
-    result.and(release)
-}
 pub(super) fn scroll([x, y]: Point, dx: i32, dy: i32) -> Result<()> {
     let r = mouse::send_pixel_wheel_synthesized(x, y, dx, dy)?;
     ensure!(r.inserted == r.requested, "Partial wheel input");
@@ -380,6 +403,12 @@ fn vk(key: &str) -> Result<VIRTUAL_KEY> {
 #[derive(Default)]
 pub(super) struct Device;
 impl Device {
+    pub(super) fn move_to(&mut self, [x, y]: Point) -> Result<()> {
+        mouse::move_cursor_desktop(x, y)
+    }
+    pub(super) fn release(&mut self, key: &str) -> Result<()> {
+        self.edge(key, [0, 0], false)
+    }
     pub(super) fn edge(&mut self, key: &str, [x, y]: Point, down: bool) -> Result<()> {
         let event = if let Some(button) = key.strip_prefix("mouse_") {
             let (press, release) = match button {

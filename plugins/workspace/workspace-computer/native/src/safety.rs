@@ -38,6 +38,15 @@ fn local(e: &Evidence) -> Decision {
     Decision::Allow
 }
 
+fn semantics(e: &Evidence) -> &str {
+    match e.action {
+        "press" | "hold" | "release" if !e.keys.is_empty() => &e.keys,
+        _ if !e.name.is_empty() => &e.name,
+        _ if !e.keys.is_empty() => &e.keys,
+        _ => &e.application,
+    }
+}
+
 impl Safety for Policy {
     fn assess<'a>(&'a self, e: &'a Evidence) -> BoxFuture<'a, Result<Decision, ToolError>> {
         Box::pin(async move {
@@ -52,13 +61,6 @@ impl Safety for Policy {
                 return Ok(Decision::Allow);
             }
             let role = e.role.to_lowercase();
-            let semantics = if !e.name.is_empty() {
-                e.name.as_str()
-            } else if !e.keys.is_empty() {
-                e.keys.as_str()
-            } else {
-                e.application.as_str()
-            };
             let score = self
                 .call
                 .authority
@@ -66,7 +68,7 @@ impl Safety for Policy {
                     ComputerRiskEvidence {
                         action: e.action,
                         control_role: &role,
-                        control_semantics: semantics,
+                        control_semantics: semantics(e),
                     },
                     &self.context,
                     &self.stop,
@@ -124,6 +126,26 @@ mod tests {
         assert_eq!(local(&e), Decision::Deny);
         e.application = "maka://session/123".into();
         assert_eq!(local(&e), Decision::Deny);
+    }
+
+    #[test]
+    fn keyboard_risk_keeps_the_chord_on_a_named_control() {
+        let mut e = Evidence {
+            action: "press",
+            application: "Editor".into(),
+            role: "AXTextField".into(),
+            keys: "cmd+w".into(),
+            name: "Document title".into(),
+            secure: false,
+            anchor: None,
+        };
+        for action in ["press", "hold", "release"] {
+            e.action = action;
+            assert_eq!(semantics(&e), "cmd+w");
+        }
+        e.action = "click";
+        e.keys = "mouse_left".into();
+        assert_eq!(semantics(&e), "Document title");
     }
 
     #[test]

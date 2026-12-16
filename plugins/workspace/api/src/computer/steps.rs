@@ -138,7 +138,7 @@ pub struct BrowserRequest {
     pub tab: Option<String>,
     /// Latest observation ID from a prior reply; aborts with stale_observation if the document changed.
     pub observation: Option<String>,
-    /// Sequential steps; stops automatically on navigation, dialog, or user input. Omit to observe the active tab.
+    /// Steps run in order and stop on navigation or changes to the document, dialog, tab visibility, or geometry. Same-page clicks may go undetected. Omit to observe the active tab.
     #[serde(default)]
     pub steps: VecDeque<BrowserStep>,
     /// Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).

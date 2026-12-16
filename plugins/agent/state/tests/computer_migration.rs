@@ -238,3 +238,227 @@ async fn upgrade_retires_approvals_and_settles_only_unresolved_computer_calls()
     root.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn upgrade_binds_and_observes_pending_cua_repl_from_original_intent()
+-> Result<(), Box<dyn std::error::Error>> {
+    use maka_agent_facts::{
+        accounting::Outcome,
+        durable::{
+            Fact, ModelAttemptId, SCHEMA_VERSION, StepId, ToolDecision, ToolDisplay, ToolKey,
+            UnixMillis,
+        },
+        input::{MessageInput, RunInput},
+        model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+        tools::ToolSemantics,
+    };
+    use maka_agent_state::{Admission, Change, ContentBlob};
+    use maka_event_log::applications::operations::OperationRequest;
+    use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
+
+    let temp = tempfile::tempdir()?;
+    let owner = Arc::new(RootOwner::create(
+        &temp.path().join("root"),
+        &RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        },
+    )?);
+    let mut all: Vec<_> = ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    all.sort_by_key(|m| m.version);
+    let old = RootStore::open(
+        owner.clone(),
+        &all[..all.partition_point(|m| m.version < 101)],
+    )
+    .await?;
+    let deployment = Uuid::new_v4();
+    let consumer = json!([Uuid::new_v4()]);
+    let input = json!({"code":"await computer.observe()"});
+    let request: OperationRequest = serde_json::from_value(json!({
+        "source":{"stateDomain":owner.root_id(),"deployment":deployment,"revision":1},
+        "namespace":[Uuid::new_v4()], "consumer":consumer,
+        "export":"computer","method":"evaluate","operation":Uuid::new_v4(),
+        "input":input,"capture":null,"origin":null,
+        "contract":{"name":"maka.workspace.Computer","version":1,"transport":"local",
+            "interface":{"kind":"service","methods":{"evaluate":{
+                "mode":"mutation","input":{},"output":{},"resources":{}
+            }}}}
+    }))?;
+    let reference = request.reference()?;
+    let binding = json!({"connection_id":"fixture","connection_slug":"fixture","model":"fixture"});
+    let empty = ContentBlob::json(&json!({}))?;
+    let blob = empty.reference();
+    let message = ContentBlob::json(&RunInput::Message {
+        content: MessageInput::from("Observe the desktop".to_owned()),
+        request_fingerprint: None,
+        source_messages: vec![],
+    })?;
+    let spec = serde_json::from_value(json!({
+        "schemaVersion":SCHEMA_VERSION, "sessionId":"s","turnId":"turn",
+        "owner":{"deployment":deployment,"namespace":consumer},"origin":{"kind":"local"},
+        "trigger":{"kind":"message","message_id":"m"},"workspace":"/tmp",
+        "permissionBasis":{"boundaryRevision":1,"binding":{"id":Uuid::new_v4(),"permissionEpoch":1}},
+        "permissionCeiling":{"sandbox":{"kind":"disabled"},"approval":{"kind":"never"}},
+        "backend":{"kind":"model","descriptor":blob,"binding":binding},
+        "collaboration":"agent","language":"en","toolDiscovery":false,"allowedTools":["cua_repl"],
+        "systemPrompt":blob,"toolSelection":blob,"input":message.reference(),"budget":{"retries":0}
+    }))?;
+    let step = StepId::new();
+    let surface = ContentBlob::json(&json!({"tools":[],"sources":[]}))?;
+    let prepared = ContentBlob::json(&json!({
+        "schemaVersion":SCHEMA_VERSION,"step":step,"composition":{
+            "surface":surface.reference(),"dynamicContext":[],"toolCatalogDigest":blob.digest
+        },
+        "sourceCapture":blob,"sourceDigest":blob.digest,"effectiveSourceDigest":blob.digest,
+        "provenance":blob,"adjudications":[],"steering":[],"request":blob,
+        "protocol":"maka.agent.native.model/v1","protocolVersion":1,
+        "recoveryContract":blob,"requestContents":[blob],
+        "accounting":{"binding":binding,"modelId":"fixture","purpose":"main"}
+    }))?;
+    let admission = Admission::new(spec, UnixMillis(1), vec![empty, message]);
+    let run = admission.run();
+    let attempt = ModelAttemptId::new();
+    let tool = ToolKey {
+        attempt,
+        call: "call-cua".into(),
+    };
+    let arguments = ContentBlob::json(&input)?;
+    let facts = [
+        Fact::StepPrepared {
+            step,
+            request: prepared.reference().clone(),
+            adjudications: vec![],
+        },
+        Fact::ModelAttemptPrepared { step, attempt },
+        Fact::ModelAttemptAdmitted {
+            attempt,
+            upstream: json!({}),
+        },
+        Fact::ModelObserved {
+            attempt,
+            index: 0,
+            part: ModelPart::ToolCall {
+                call: ModelToolCall {
+                    id: tool.call.clone(),
+                    name: "cua_repl".into(),
+                    input: ToolInput::from_json(input.to_string()),
+                    provider_executed: false,
+                    provider_options: None,
+                },
+            },
+            continuation: None,
+        },
+        Fact::ModelClosed {
+            attempt,
+            outcome: Outcome::Success,
+            diagnostic: None,
+            usage: ModelUsage::default(),
+            protocol: json!({}),
+        },
+        Fact::ToolDecided {
+            tool: tool.clone(),
+            decision: ToolDecision::Approved {
+                input: arguments.reference().clone(),
+                resources: vec![],
+                approval: None,
+                display: ToolDisplay::default(),
+                semantics: ToolSemantics::ExclusiveStep,
+            },
+        },
+        Fact::ToolAdmitted { tool: tool.clone() },
+    ];
+    let head = {
+        let data = old.data_writer()?;
+        let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
+        let head = store.admit(admission).await?.head;
+        let claim = store.claim(run).await?;
+        store
+            .append(
+                &claim,
+                head,
+                facts
+                    .into_iter()
+                    .map(|fact| Change::new(fact, UnixMillis(2)))
+                    .collect(),
+                vec![surface, prepared, arguments],
+            )
+            .await?
+            .head
+    };
+    old.shutdown().await?;
+    drop(old);
+
+    let operation_id = format!("{attempt}:call-cua");
+    let target = json!({"kind":"import","name":"computer"});
+    let recovery = json!({
+        "kind":"agent_native_tool","version":1,
+        "correlation":{"execution":{"sessionId":"s","turnId":"turn","runId":run},
+            "operationId":operation_id,"toolUseId":maka_agent_facts::tool_call::tool_use_id(run, &operation_id)},
+        "selection":{"name":"cua_repl","description":"Control computer","target":target,
+            "method":"evaluate","result":"computer","confirmation":"preapproved"},
+        "target":target,"method":"evaluate","input":input,"binding":"original",
+        "resources":{"descriptors":[],"reacquisition":{"kind":"none"}}
+    });
+    let mut journal = serde_json::to_value(&request)?;
+    journal["contract"] = serde_json::to_value(&reference.contract)?;
+    let c = Connection::open(owner.canonical_path().join(ROOT_DATABASE))?;
+    c.execute(
+        "INSERT INTO application_operation_contracts VALUES(?,?,0)",
+        params![
+            reference.contract.digest,
+            serde_json::to_vec(&request.contract)?
+        ],
+    )?;
+    c.execute(r#"INSERT INTO application_operations(deployment,namespace,operation,source_revision,request_json,request_encoding,outcome_json,cleanup_json,contract_digest)
+        VALUES(?,?,?,1,?,0,'{"kind":"unresolved"}','{"kind":"unconfirmed"}',?)"#,
+        params![deployment.to_string(),journal["namespace"].to_string(),request.operation.to_string(),serde_json::to_vec(&journal)?,reference.contract.digest])?;
+    c.execute("INSERT INTO application_intents(deployment,consumer,operation,source_revision,reference_json,recovery_json)
+        VALUES(?,?,?,1,?,?)",params![deployment.to_string(),consumer.to_string(),request.operation.to_string(),serde_json::to_vec(&reference)?,serde_json::to_vec(&recovery)?])?;
+    drop(c);
+
+    let root = RootStore::open(owner, &all).await?;
+    let data = root.data_writer()?;
+    let store = Store::new(data.clone(), DriverDomain::new(data)?)?;
+    let facts = store.history(run, head.revision, 3).await?;
+    assert_eq!(facts.len(), 2);
+    assert_eq!(
+        facts[0].fact,
+        Fact::ToolOriginalBound {
+            tool: tool.clone(),
+            reference: reference.clone()
+        }
+    );
+    let Fact::OperationObserved {
+        tool: observed,
+        reply,
+    } = &facts[1].fact
+    else {
+        panic!("missing observation for the original computer tool");
+    };
+    assert_eq!(observed, &tool);
+    assert_eq!(reply.reference, reference);
+    let operation = root
+        .operation(&reference)?
+        .operation_observation()
+        .await?
+        .unwrap();
+    let OperationOutcome::Unknown { diagnostic } = operation.outcome else {
+        panic!("expected an unknown outcome for the interrupted evaluator");
+    };
+    assert!(diagnostic.contains("Check the current state"));
+    assert_eq!(operation.cleanup, OperationCleanup::Confirmed);
+    assert_eq!(
+        reply.receipt,
+        Receipt::Recorded {
+            outcome: OperationOutcome::Unknown { diagnostic },
+            cleanup: OperationCleanup::Confirmed,
+        }
+    );
+    assert_eq!(store.rebuild(run).await?.revision, head.revision + 2);
+    root.shutdown().await?;
+    Ok(())
+}

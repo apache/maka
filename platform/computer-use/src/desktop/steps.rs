@@ -34,12 +34,17 @@ use platform_macos::{
         tree::{DEFAULT_MAX_DEPTH, walk_tree_budgeted},
     },
     capture::stream::{FrameGeometry, FrameTarget},
-    input::desktop::{DesktopBatch, DesktopInput, ElementAction, Route, Stop, TargetedDelivery},
+    input::desktop::{
+        DesktopBatch, DesktopInput, ElementAction, Route, Stop, TargetedDelivery, UnknownOutcome,
+    },
     security_prompt,
     windows::{self, describe_window},
 };
 use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use tokio::runtime::Handle;
 mod frame;
 use frame::Source;
@@ -500,6 +505,25 @@ fn evidence(step: &Step, id: &Identity, point: Option<[f64; 2]>) -> Result<Evide
     Ok(e)
 }
 
+struct Prepared<'a> {
+    evidence: Option<Evidence>,
+    geometry: FrameGeometry,
+    hits: Vec<Hit<'a>>,
+    center: [f64; 2],
+}
+
+impl Prepared<'_> {
+    fn same_target(&self, other: &Self) -> bool {
+        self.evidence == other.evidence
+            && self.geometry == other.geometry
+            && self
+                .hits
+                .iter()
+                .map(|h| h.point)
+                .eq(other.hits.iter().map(|h| h.point))
+    }
+}
+
 fn dispatch(
     batch: &mut DesktopBatch<'_>,
     step: &Step,
@@ -585,6 +609,13 @@ fn dispatch(
         _ => unreachable!(),
     }
 }
+fn track_held(held: &mut Vec<String>, step: &Step) {
+    match step {
+        Step::Hold { target, .. } => held.push(target.clone()),
+        Step::Release { target } => held.retain(|h| h != target),
+        _ => {}
+    }
+}
 static DEVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 impl Desktop {
     pub fn run(
@@ -599,6 +630,19 @@ impl Desktop {
         crate::macos::ensure_background_process();
         let rt = Handle::current();
 
+        let authorize = |ev: &Evidence| -> Result<Option<&'static str>, ToolError> {
+            Ok(match rt.block_on(safety.assess(ev))? {
+                Decision::Allow => None,
+                Decision::HandOver => Some("hand_over"),
+                Decision::Deny => Some("denied"),
+                Decision::Confirm => {
+                    if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
+                        tracing::warn!("Cursor retirement failed: {e}")
+                    }
+                    (!rt.block_on(safety.confirm(ev))?).then_some("denied")
+                }
+            })
+        };
         let mut results = vec![];
         let mut stop = None;
         let mut error = None;
@@ -621,8 +665,10 @@ impl Desktop {
                         keys: String::new(),
                         secure: false,
                     };
-                    if !matches!(rt.block_on(safety.assess(&launch))?, Decision::Allow) {
-                        return Err(failed("Protected application"));
+                    if let Some(reason) = authorize(&launch)? {
+                        return Ok(
+                            json!({"executed":results.len(),"stop":{"reason":reason,"nextStep":results.len()},"results":results,"elements":[]}),
+                        );
                     }
 
                     if cancel.is_cancelled() {
@@ -732,17 +778,18 @@ impl Desktop {
         };
         if stream.is_some()
             && let Some(f) = rt
-                .block_on(source.latest(&mut stream, &cancel))
+                .block_on(source.latest(&mut stream, &cancel, None))
                 .map_err(failed)?
         {
             geometry = f.geometry.clone()
         }
         let mut state = ContextState::read(&id);
-        if matches!(id.target, FrameTarget::Display(_)) {
-            preview.mode(StageMode::Drive)
-        }
-        let mut confirmed = None;
-        let mut acted = false;
+        let mut mode = match id.target {
+            FrameTarget::Display(_) => StageMode::Drive,
+            FrameTarget::Window(_) => StageMode::Background,
+        };
+        preview.mode(mode);
+        let mut last_action = None;
         while stop.is_none() && !request.steps.is_empty() {
             if cancel.is_cancelled() {
                 stop = Some("cancelled");
@@ -779,224 +826,205 @@ impl Desktop {
                     stop = state.change(&ContextState::read(&id));
                 }
                 _ => {
-                    let input = match &mut self.input {
-                        Some(i) => i,
-                        None => self.input.insert(DesktopInput::listen().map_err(failed)?),
-                    };
-                    let device = rt.block_on(async {
-                        tokio::select! {biased;_=cancel.cancelled()=>None,g=DEVICE.lock()=>Some(g)}
-                    });
-                    if device.is_none() {
-                        stop = Some("cancelled");
-                        break;
-                    }
-                    let mut pending = None;
-                    let mut sent = false;
-                    let work = |batch: &mut DesktopBatch<'_>| -> Result<()> {
-                        let mut held = Vec::<String>::new();
-
-                        let token = batch.cancellation();
-                        let cancelled = cancel.clone();
-                        let guard = rt.spawn(async move {
-                            cancelled.cancelled().await;
-                            token.cancel();
-                        });
-                        let _guard = tokio_util::task::AbortOnDropHandle::new(guard);
-                        while let Some(step) = request.steps.front() {
-                            if (held.is_empty() && matches!(step, Step::Wait { .. }))
-                                || matches!(
-                                    step,
-                                    Step::Apps
-                                        | Step::Windows
-                                        | Step::Observe { .. }
-                                        | Step::Inspect { .. }
-                                        | Step::Open { .. }
-                                )
-                            {
-                                break;
-                            }
-                            batch.check()?;
-                            ensure!(!cancel.is_cancelled(), "Cancelled");
-                            if id.check().is_err() {
-                                stop = Some("window_closed");
-                                break;
-                            }
-                            if let Some(reason) = state.change(&ContextState::read(&id)) {
-                                stop = Some(reason);
-                                break;
-                            }
-                            let step_targets = targets(step);
-                            if matches!(step, Step::Drag { .. }) && step_targets.len() < 2 {
-                                error = Some(
-                                    "Drag requires from+to or a path with at least two points"
-                                        .into(),
-                                );
-                                stop = Some("step_failed");
-                                break;
-                            }
-                            let now = FrameGeometry {
-                                bounds: id.target.bounds()?,
-                                display_scale: stream
-                                    .as_ref()
-                                    .map(|s| s.latest())
-                                    .transpose()?
-                                    .flatten()
-                                    .map_or(geometry.display_scale, |f| f.geometry.display_scale),
-                            };
-                            if step_targets.iter().any(|t| matches!(t, Target::Point(_)))
-                                && self.geometry.as_ref().unwrap_or(&geometry) != &now
-                            {
-                                stop = Some("geometry_changed");
-                                break;
-                            }
-                            let hits = match step_targets
-                                .iter()
-                                .map(|t| locate(&self.refs, t, &now, &id))
-                                .collect::<Result<Vec<_>>>()
-                            {
-                                Ok(hits) => hits,
-                                Err(e) => {
-                                    error = Some(e.to_string());
-                                    stop = Some("element_unavailable");
-                                    break;
-                                }
-                            };
-                            let center = [now.bounds.width / 2., now.bounds.height / 2.];
-                            let point = hits.first().map(|h| h.point).or_else(|| {
+                    let prepare = |step: &Step,
+                                   held: &[String],
+                                   stop: &mut Option<&'static str>|
+                     -> Result<_> {
+                        let step_targets = targets(step);
+                        if matches!(step, Step::Drag { .. }) && step_targets.len() < 2 {
+                            bail!("Drag requires from+to or a path with at least two points");
+                        }
+                        let now = FrameGeometry {
+                            bounds: id.target.bounds()?,
+                            display_scale: stream
+                                .as_ref()
+                                .map(|s| s.latest())
+                                .transpose()?
+                                .flatten()
+                                .map_or(geometry.display_scale, |f| f.geometry.display_scale),
+                        };
+                        if step_targets.iter().any(|t| matches!(t, Target::Point(_)))
+                            && self.geometry.as_ref().unwrap_or(&geometry) != &now
+                        {
+                            *stop = Some("geometry_changed");
+                            bail!("Target geometry changed");
+                        }
+                        let hits = step_targets
+                            .iter()
+                            .map(|t| locate(&self.refs, t, &now, &id))
+                            .collect::<Result<Vec<_>>>()
+                            .inspect_err(|_| *stop = Some("element_unavailable"))?;
+                        let center = [now.bounds.width / 2., now.bounds.height / 2.];
+                        let point = hits.first().map(|h| h.point).or_else(|| {
                                 matches!(step, Step::Hold { target, .. } if target.starts_with("mouse_"))
                                     .then_some(center)
                             });
-                            let screen = point.map(|p| now.screen_point(p)).transpose()?;
-                            if !matches!(step, Step::Wait { .. } | Step::Release { .. }) {
-                                let mut ev = evidence(step, &id, screen)?;
-                                if ev.anchor.is_none() {
-                                    ev.anchor = Some(now.screen_point(center)?);
-                                }
-                                if ev.action == "press" && !held.is_empty() {
-                                    ev.keys = format!("{}+{}", held.join("+"), ev.keys)
-                                }
-
-                                if let Some(previous) = confirmed.take() {
-                                    if previous != (ev, screen, now.clone()) {
-                                        stop = Some("target_changed");
-                                        break;
-                                    }
-                                } else {
-                                    match rt
-                                        .block_on(safety.assess(&ev))
-                                        .map_err(|e| anyhow::anyhow!(e.to_string()))?
-                                    {
-                                        Decision::Confirm => {
-                                            if !held.is_empty() {
-                                                stop = Some("confirmation_requires_separate_step")
-                                            } else {
-                                                pending = Some((ev, screen, now))
-                                            }
-                                            break;
-                                        }
-                                        Decision::HandOver => {
-                                            stop = Some("hand_over");
-                                            break;
-                                        }
-                                        Decision::Deny => {
-                                            stop = Some("denied");
-                                            break;
-                                        }
-                                        Decision::Allow => {}
-                                    }
-                                }
-                                use cursor_overlay::CursorAction as Cue;
-                                let action = match step {
-                                    Step::Click { .. } => Cue::Click,
-                                    Step::Drag { .. } => Cue::Drag,
-                                    Step::Type { .. } => Cue::Text,
-                                    Step::Scroll { .. } => Cue::Scroll,
-                                    _ => Cue::Key,
-                                };
-                                let window = match id.target {
-                                    FrameTarget::Window(w) => Some(w as u64),
-                                    _ => None,
-                                };
-                                if let Err(e) = rt.block_on(self.cursor.update(
-                                    cursor,
-                                    Some(screen.unwrap_or(now.screen_point(center)?)),
-                                    action,
-                                    window,
-                                )) {
-                                    tracing::warn!("Cursor unavailable: {e}")
-                                }
+                        let screen = point.map(|p| now.screen_point(p)).transpose()?;
+                        let evidence = if !matches!(step, Step::Wait { .. } | Step::Release { .. })
+                        {
+                            let mut ev = evidence(step, &id, screen)?;
+                            if ev.anchor.is_none() {
+                                ev.anchor = Some(now.screen_point(center)?);
                             }
-                            batch.check()?;
-                            if let Some(reason) = state.change(&ContextState::read(&id)) {
-                                stop = Some(reason);
+                            if ev.action == "press" && !held.is_empty() {
+                                ev.keys = format!("{}+{}", held.join("+"), ev.keys)
+                            }
+
+                            Some(ev)
+                        } else {
+                            None
+                        };
+                        Ok(Prepared {
+                            evidence,
+                            geometry: now,
+                            hits,
+                            center,
+                        })
+                    };
+                    let mut sent = false;
+                    let mut run = || -> Result<()> {
+                        let mut held = Vec::new();
+                        let mut approved = Vec::new();
+                        for step in &request.steps {
+                            if matches!(
+                                step,
+                                Step::Apps
+                                    | Step::Windows
+                                    | Step::Observe { .. }
+                                    | Step::Inspect { .. }
+                                    | Step::Open { .. }
+                            ) {
                                 break;
                             }
                             ensure!(!cancel.is_cancelled(), "Cancelled");
-                            let route = batch.route()?;
-                            sent = true;
-                            dispatch(batch, step, &hits, center)?;
-                            sent = false;
-                            if !matches!(step, Step::Wait { .. }) {
-                                acted = true;
+                            let proof = prepare(step, &held, &mut stop)?;
+                            if let Some(ev) = &proof.evidence
+                                && let Some(reason) = authorize(ev)?
+                            {
+                                stop = Some(reason);
+                                return Ok(());
                             }
-                            match step {
-                                Step::Hold { target, .. } => held.push(target.clone()),
-                                Step::Release { target } => held.retain(|h| h != target),
-                                _ => {}
+                            approved.push(proof);
+                            track_held(&mut held, step);
+                            if held.is_empty() {
+                                break;
                             }
-                            results.push(Value::Null);
-                            request.steps.pop_front();
-                            if batch.route()? == Route::Drive {
-                                preview.mode(StageMode::Drive);
-                                if route != Route::Drive {
+                        }
+                        held.clear();
+                        let input = match &mut self.input {
+                            Some(i) => i,
+                            None => self.input.insert(DesktopInput::listen()?),
+                        };
+                        let Some(_device) = rt.block_on(async {
+                            tokio::select! {biased;_=cancel.cancelled()=>None,g=DEVICE.lock()=>Some(g)}
+                        }) else {
+                            stop = Some("cancelled");
+                            return Ok(());
+                        };
+                        let work = |batch: &mut DesktopBatch<'_>| -> Result<()> {
+                            let token = batch.cancellation();
+                            let cancelled = cancel.clone();
+                            let guard = rt.spawn(async move {
+                                cancelled.cancelled().await;
+                                token.cancel();
+                            });
+                            let _guard = tokio_util::task::AbortOnDropHandle::new(guard);
+
+                            for previous in approved {
+                                let step = request.steps.front().unwrap();
+                                batch.check()?;
+                                ensure!(!cancel.is_cancelled(), "Cancelled");
+                                if let Some(ev) = &previous.evidence {
+                                    use cursor_overlay::CursorAction as Cue;
+                                    let action = match step {
+                                        Step::Click { .. } => Cue::Click,
+                                        Step::Drag { .. } => Cue::Drag,
+                                        Step::Type { .. } => Cue::Text,
+                                        Step::Scroll { .. } => Cue::Scroll,
+                                        _ => Cue::Key,
+                                    };
+                                    let window = match id.target {
+                                        FrameTarget::Window(w) => Some(w as u64),
+                                        _ => None,
+                                    };
+                                    if let Err(e) = rt.block_on(
+                                        self.cursor.update(cursor, ev.anchor, action, window),
+                                    ) {
+                                        tracing::warn!("Cursor unavailable: {e}")
+                                    }
+                                }
+
+                                if id.check().is_err() {
+                                    stop = Some("window_closed");
+                                    break;
+                                }
+                                let current = prepare(step, &held, &mut stop)?;
+                                if !current.same_target(&previous) {
+                                    stop = Some("target_changed");
+                                    break;
+                                }
+                                batch.check()?;
+                                if let Some(reason) = state.change(&ContextState::read(&id)) {
+                                    stop = Some(reason);
+                                    break;
+                                }
+                                ensure!(!cancel.is_cancelled(), "Cancelled");
+                                let route = batch.route()?;
+                                sent = true;
+                                dispatch(batch, step, &current.hits, current.center)?;
+                                sent = false;
+                                if !matches!(step, Step::Wait { .. }) {
+                                    last_action = Some(Instant::now());
+                                }
+
+                                track_held(&mut held, step);
+                                results.push(Value::Null);
+                                request.steps.pop_front();
+                                let actual = batch.route()?;
+                                mode = match actual {
+                                    Route::Drive => StageMode::Drive,
+                                    Route::Background(_) => StageMode::Background,
+                                };
+                                preview.mode(mode);
+                                if actual == Route::Drive && route != Route::Drive {
                                     let active = ContextState::read(&id);
                                     if matches!(id.target,FrameTarget::Window(w) if active.front==Some((id.pid,Some(w))))
                                     {
                                         state.front = active.front
                                     }
                                 }
+                                if !request.steps.is_empty()
+                                    && !matches!(request.steps.front(), Some(Step::Wait { .. }))
+                                {
+                                    batch.pace()?
+                                }
+                                if id.check().is_err() {
+                                    stop = Some("window_closed");
+                                    break;
+                                }
+                                if let Some(reason) = state.change(&ContextState::read(&id)) {
+                                    stop = Some(reason);
+                                    break;
+                                }
                             }
-                            if !request.steps.is_empty()
-                                && !matches!(request.steps.front(), Some(Step::Wait { .. }))
-                            {
-                                batch.pace()?
-                            }
-                            if id.check().is_err() {
-                                stop = Some("window_closed");
-                                break;
-                            }
-                            if let Some(reason) = state.change(&ContextState::read(&id)) {
-                                stop = Some(reason);
-                                break;
-                            }
-                        }
-                        Ok(())
+                            Ok(())
+                        };
+                        input.batch(id.target, &geometry, TargetedDelivery::Auto, work)
                     };
-                    let r = input.batch(id.target, &geometry, TargetedDelivery::Auto, work);
-                    drop(device);
-                    if let Err(e) = r {
-                        if sent {
+                    if let Err(e) = run() {
+                        if e.downcast_ref::<UnknownOutcome>().is_some() || sent {
                             unknown = Some(results.len())
                         }
-                        stop = Some(match e.downcast_ref::<Stop>() {
+                        stop.get_or_insert(match e.downcast_ref::<Stop>() {
                             Some(Stop::Emergency) => "emergency",
                             Some(Stop::UserInput) => "user_input",
                             Some(Stop::Cancelled) => "cancelled",
-                            None if sent => "outcome_unknown",
+                            None if unknown.is_some() => "outcome_unknown",
+                            None if cancel.is_cancelled() => "cancelled",
                             None => "step_failed",
                         });
                         error = Some(e.to_string());
                         break;
-                    }
-                    if let Some(proof) = pending {
-                        if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
-                            tracing::warn!("Cursor retirement failed: {e}")
-                        }
-                        if !rt.block_on(safety.confirm(&proof.0))? {
-                            stop = Some("confirmation_cancelled");
-                            break;
-                        }
-                        confirmed = Some(proof)
                     }
                     continue;
                 }
@@ -1051,6 +1079,7 @@ impl Desktop {
                     id.app.clone(),
                     Arc::new(frame::Window(source.clone())),
                 );
+                preview.mode(mode);
             }
         }
         if stop == Some("window_closed") {
@@ -1063,14 +1092,6 @@ impl Desktop {
         let mut elements = vec![];
         let mut frame = Value::Null;
         let mut observation = None;
-        if acted && stop.is_none() && include != Include::None && !cancel.is_cancelled() {
-            rt.block_on(async {
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
-                }
-            });
-        }
         if !cancel.is_cancelled()
             && !matches!(
                 stop,
@@ -1081,7 +1102,7 @@ impl Desktop {
             let capture = (|| -> Result<()> {
                 geometry.bounds = id.target.bounds()?;
                 if include != Include::Ax {
-                    let latest = rt.block_on(source.latest(&mut stream, &cancel))?;
+                    let latest = rt.block_on(source.latest(&mut stream, &cancel, last_action))?;
                     if let Some(f) = &latest {
                         geometry = f.geometry.clone()
                     }

@@ -70,7 +70,8 @@ fn status(id: &str, entries: &HashMap<String, Entry>) -> RenderState {
 }
 pub(super) fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    {
+    let window_id = {
+        use platform_macos::confirm_pill::ConfirmPill;
         if !platform_macos::session::has_graphic_access() {
             return Err("cursor_unavailable: no interactive graphic session".into());
         }
@@ -78,10 +79,12 @@ pub(super) fn run() -> Result<(), String> {
         objc2_app_kit::NSApplication::sharedApplication(
             objc2::MainThreadMarker::new().expect("cursor main thread"),
         );
-        if let Err(error) = platform_macos::confirm_pill::ConfirmPill::prepare() {
-            eprintln!("Maka confirmation panel unavailable: {error}");
-        }
-    }
+        ConfirmPill::prepare()
+            .map_err(|e| format!("preparing confirmation panel: {e:#}"))
+            .and_then(|()| {
+                ConfirmPill::window_id().ok_or_else(|| "confirmation panel has no window ID".into())
+            })
+    };
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return Err(
@@ -100,9 +103,14 @@ pub(super) fn run() -> Result<(), String> {
     });
     #[cfg(not(target_os = "macos"))]
     platform::run_on_thread();
-    let reader = || {
-        let result = std::panic::catch_unwind(serve)
-            .unwrap_or_else(|_| Err("cursor control worker panicked".into()));
+    let reader = move || {
+        let result = std::panic::catch_unwind(|| {
+            serve(
+                #[cfg(target_os = "macos")]
+                window_id,
+            )
+        })
+        .unwrap_or_else(|_| Err("cursor control worker panicked".into()));
         if let Err(error) = &result {
             let _ = writeln!(
                 std::io::stdout(),
@@ -132,7 +140,7 @@ pub(super) fn run() -> Result<(), String> {
         reader()
     }
 }
-fn serve() -> Result<(), String> {
+fn serve(#[cfg(target_os = "macos")] window_id: Result<u32, String>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     use platform_macos::confirm_pill::{ConfirmOutcome, ConfirmPill, ConfirmPrompt};
     #[cfg(not(target_os = "macos"))]
@@ -189,6 +197,10 @@ fn serve() -> Result<(), String> {
         }
         let request: Request = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         let response = match request {
+            #[cfg(target_os = "macos")]
+            Request::PrepareConfirm => Response::Prepared {
+                window_id: window_id.clone(),
+            },
             #[cfg(target_os = "macos")]
             Request::ShowConfirm { prompt } => {
                 if active.is_some() {
