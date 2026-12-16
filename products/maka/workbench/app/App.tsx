@@ -22,6 +22,7 @@ import {
   cleanup,
   computed,
   effect,
+  host as nativeShell,
   Image,
   keymap,
   platform,
@@ -1915,16 +1916,38 @@ function App(
     resumeRootWrites(root, navigation);
   }
   let pickerInstance = 0;
+  const pickingFolder = signal(false);
+  const creationBlocked = () =>
+    creating() || blocked() || picker() !== null || pickingFolder() || connection();
+  const openRootPicker = async (root: RootInfo) => {
+    if (!ownTitleBar || !root.hostFs) {
+      picker.set({ root, instance: ++pickerInstance });
+      return;
+    }
+    pickingFolder.set(true);
+    try {
+      const folderParams = root.wslDistro ? { wslDistro: root.wslDistro } : {};
+      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
+        timeout: 0,
+      });
+      if (!path || !alive) return;
+      const dest = roots().find((r) => r.rootId === root.rootId);
+      if (!dest?.connected || !dest.endpoints.includes('agent') || !canWrite(dest))
+        throw new UiError('Could not open the conversation.');
+      void createScoped(dest, { kind: 'directory', path });
+    } catch (reason) {
+      if (alive) reportRoots(reason);
+    } finally {
+      if (alive) pickingFolder.set(false);
+    }
+  };
   const newScoped = () => {
     const root = target();
     if (
       !root?.connected ||
       !root.endpoints.includes('agent') ||
       !canWrite(root) ||
-      creating() ||
-      blocked() ||
-      picker() ||
-      connection()
+      creationBlocked()
     )
       return;
     if (retryCreation()) {
@@ -1939,21 +1962,12 @@ function App(
         : { kind: 'directory', path };
       void createScoped(root, workspace);
     } else {
-      picker.set({ root, instance: ++pickerInstance });
+      void openRootPicker(root);
     }
   };
   const newConversationOn = (targetId: string, nextCheckout?: ProjectCheckout) => {
     const root = roots().find((r) => r.rootId === targetId);
-    if (
-      !root ||
-      !root.connected ||
-      !root.endpoints.includes('agent') ||
-      creating() ||
-      blocked() ||
-      picker() ||
-      connection()
-    )
-      return;
+    if (!root || !root.connected || !root.endpoints.includes('agent') || creationBlocked()) return;
     chooseTarget(root.rootId, nextCheckout);
     if (nextCheckout) {
       const workspace: AgentWorkspaceSelection = nextCheckout.projectId
@@ -1961,11 +1975,11 @@ function App(
         : { kind: 'directory', path: nextCheckout.path };
       void createScoped(root, workspace);
     } else {
-      picker.set({ root, instance: ++pickerInstance });
+      void openRootPicker(root);
     }
   };
   const newConversationMulti = () => {
-    if (creating() || blocked() || picker() || connection()) return;
+    if (creationBlocked()) return;
     const connected = roots().filter(
       (r) => r.connected && r.endpoints.includes('agent') && canWrite(r),
     );
