@@ -278,18 +278,22 @@ impl Boundary {
         access: &str,
         sandbox: Option<SandboxMode>,
     ) -> Self {
-        Self::open_full(mock, bot, access, sandbox, None).await
+        Self::open_full(mock, bot, access, sandbox, None, false).await
     }
 
     pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
-        Self::open_full(mock, false, "danger_full_access", None, external).await
+        Self::open_full(mock, false, "danger_full_access", None, external, false).await
     }
 
     pub(crate) async fn open_bot_with_external(
         mock: MockAiServer,
         external: Option<Value>,
     ) -> Self {
-        Self::open_full(mock, true, "danger_full_access", None, external).await
+        Self::open_full(mock, true, "danger_full_access", None, external, false).await
+    }
+
+    pub(crate) async fn open_with_scheduled_tasks(mock: MockAiServer) -> Self {
+        Self::open_full(mock, false, "danger_full_access", None, None, true).await
     }
 
     async fn open_full(
@@ -298,6 +302,7 @@ impl Boundary {
         access: &str,
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
+        scheduled_tasks: bool,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -422,8 +427,17 @@ impl Boundary {
 
         let deployment = Uuid::new_v4();
         let (store, state) = Self::open_state(root.clone()).await;
-        let (host, services) =
-            Self::activate(store, state, deployment, 0, access, bot, external).await;
+        let (host, services) = Self::activate(
+            store,
+            state,
+            deployment,
+            0,
+            access,
+            bot,
+            external,
+            scheduled_tasks,
+        )
+        .await;
         Self {
             services,
             host,
@@ -457,6 +471,7 @@ impl Boundary {
         (store, state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn activate(
         store: Arc<RootStore>,
         state: AgentStore,
@@ -465,6 +480,7 @@ impl Boundary {
         access: &str,
         bot: bool,
         external: Option<Value>,
+        scheduled_tasks: bool,
     ) -> (Arc<Host>, NativeServices) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -542,6 +558,9 @@ impl Boundary {
         });
         if bot {
             values["bot"] = json!(true);
+        }
+        if scheduled_tasks {
+            values["scheduledTasks"] = json!(true);
         }
         if let Some(external) = external {
             values["external"] = external;
@@ -641,6 +660,7 @@ impl Boundary {
             &self.access,
             self.bot,
             external,
+            false,
         )
         .await;
         self.revision += 1;

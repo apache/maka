@@ -56,6 +56,7 @@ pub enum Schedule {
         source: String,
         #[serde(default = "script_interval")]
         every_seconds: u32,
+        #[serde(default)]
         start_at: i64,
     },
     Once {

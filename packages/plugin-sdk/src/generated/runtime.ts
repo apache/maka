@@ -2698,7 +2698,7 @@ export type Schedule =
       kind: 'script';
       source: string;
       everySeconds?: number;
-      startAt: number;
+      startAt?: number;
     }
   | {
       kind: 'once';
@@ -8131,6 +8131,9 @@ export interface AgentScheduledDetail {
   misfire: Misfire;
   approved: boolean;
   pendingFire?: string | null;
+  scriptState?: unknown;
+  lastDedupeKey?: string | null;
+  consecutiveErrors?: number;
 }
 export interface AgentScheduledInvestigation {
   sessionId: string;

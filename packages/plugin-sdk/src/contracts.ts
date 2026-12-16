@@ -53748,10 +53748,11 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
+                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source', 'startAt'],
+                    required: ['kind', 'source'],
                   },
                   {
                     type: 'object',
@@ -54704,10 +54705,11 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
+                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source', 'startAt'],
+                    required: ['kind', 'source'],
                   },
                   {
                     type: 'object',
@@ -55239,6 +55241,15 @@ export const contracts: {
                   pendingFire: {
                     type: ['string', 'null'],
                   },
+                  scriptState: true,
+                  lastDedupeKey: {
+                    type: ['string', 'null'],
+                  },
+                  consecutiveErrors: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                 },
                 additionalProperties: false,
                 required: ['revision', 'task', 'timezone', 'misfire', 'approved'],
@@ -55381,10 +55392,11 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
+                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source', 'startAt'],
+                    required: ['kind', 'source'],
                   },
                   {
                     type: 'object',
@@ -73545,10 +73557,11 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
+                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source', 'startAt'],
+                    required: ['kind', 'source'],
                   },
                   {
                     type: 'object',
@@ -74080,6 +74093,15 @@ export const contracts: {
                   pendingFire: {
                     type: ['string', 'null'],
                   },
+                  scriptState: true,
+                  lastDedupeKey: {
+                    type: ['string', 'null'],
+                  },
+                  consecutiveErrors: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                 },
                 additionalProperties: false,
                 required: ['revision', 'task', 'timezone', 'misfire', 'approved'],
@@ -74222,10 +74244,11 @@ export const contracts: {
                       startAt: {
                         type: 'integer',
                         format: 'int64',
+                        default: 0,
                       },
                     },
                     additionalProperties: false,
-                    required: ['kind', 'source', 'startAt'],
+                    required: ['kind', 'source'],
                   },
                   {
                     type: 'object',

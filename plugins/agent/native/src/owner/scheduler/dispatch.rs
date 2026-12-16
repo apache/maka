@@ -605,6 +605,71 @@ impl Owner {
             dispatch_error,
         ))
     }
+    // Caller must hold scheduler.gate to preserve the scheduler.gate -> runs.ordered lock order.
+    pub(super) async fn retract_pending_fire(
+        &self,
+        fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+    ) -> Result<(), String> {
+        if matches!(fire.effect, ScheduledEffect::Discovery { .. }) {
+            return Err("scheduler_trigger_pending".into());
+        }
+        let (session_id, identity, message_id) = fire_delivery_target(&self.prefix, fire);
+        let queue = self.durable.queue();
+        let _ordered = self.runs.ordered(&session_id).await;
+        let request = RequestId(identity);
+        for _ in 0..2 {
+            match queue
+                .resolve_message(session_id.clone(), message_id.clone())
+                .await
+                .map_err(reason)?
+            {
+                MessageResolution::Missing
+                | MessageResolution::Delivered { .. }
+                | MessageResolution::Cancelled => return Ok(()),
+                MessageResolution::Pending => {
+                    let current = queue.read(session_id.clone()).await.map_err(reason)?;
+                    if !current
+                        .entries
+                        .iter()
+                        .any(|entry| entry.request.id == request)
+                    {
+                        continue;
+                    }
+                    match queue
+                        .execute(
+                            session_id.clone(),
+                            QueueCommand {
+                                id: FactId::try_from(Uuid::new_v4()).map_err(reason)?,
+                                at: UnixMillis(now() as i64),
+                                expected_revision: current.revision,
+                                edit: QueueEdit::Retract {
+                                    request: request.clone(),
+                                },
+                            },
+                            vec![],
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            self.wake_notify.notify_one();
+                            return Ok(());
+                        }
+                        Err(error)
+                            if matches!(
+                                error.underlying(),
+                                maka_event_log::StoreError::RevisionConflict { .. }
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(reason(error)),
+                    }
+                }
+            }
+        }
+        Err("scheduler_trigger_pending".into())
+    }
+
     async fn dispatch_scheduled(
         self: &Arc<Self>,
         fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
@@ -641,13 +706,7 @@ impl Owner {
                 ..
             }
         );
-        let identity = hex::encode(Sha256::digest(fire.id.as_bytes()));
-        let session_id = if new_session {
-            format!("{}{}", self.prefix, &identity[..32])
-        } else {
-            source_session.clone()
-        };
-        let message_id = format!("m_{identity}");
+        let (session_id, identity, message_id) = fire_delivery_target(&self.prefix, fire);
         let queue = self.durable.queue();
         let blocked = |reason| {
             settlement(
@@ -876,6 +935,20 @@ impl Owner {
         Ok(None)
     }
 }
+pub(super) fn fire_delivery_target(
+    prefix: &str,
+    fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
+) -> (String, String, String) {
+    let identity = hex::encode(Sha256::digest(fire.id.as_bytes()));
+    let session_id = if matches!(fire.effect, ScheduledEffect::AgentRun { .. }) {
+        format!("{prefix}{}", &identity[..32])
+    } else {
+        fire.effect.target().session_id.clone()
+    };
+    let message_id = format!("m_{identity}");
+    (session_id, identity, message_id)
+}
+
 fn settlement(
     fire: &maka_scheduler::plan::Fire<ScheduledEffect, Approval>,
     outcome: Outcome,
