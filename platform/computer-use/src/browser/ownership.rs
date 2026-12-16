@@ -17,8 +17,11 @@
  * under the License.
  */
 
+//! In-memory tab ownership preventing concurrent sessions from colliding on the same tab.
+
+use super::provider::Provider;
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BrowserIdentity {
@@ -31,10 +34,9 @@ pub(super) enum BrowserIdentity {
         extension: String,
         instance: String,
         generation: String,
-        host_pid: u32,
-        binding: uuid::Uuid,
     },
 }
+
 impl BrowserIdentity {
     pub(super) fn new(provider: &BrowserConnection, generation: &str) -> Result<Self, ToolError> {
         let url = Cdp::url(generation, provider)?;
@@ -46,38 +48,26 @@ impl BrowserIdentity {
             },
         })
     }
+
     pub(super) fn of(provider: &Provider, generation: &str) -> Result<Self, ToolError> {
         match provider {
-            Provider::Cdp(provider) => Self::new(provider, generation),
+            Provider::Cdp(cdp) => Self::new(cdp, generation),
             Provider::Extension { connection, .. } => {
-                let actual = connection.identity();
-                if actual.generation != generation {
-                    return Err(failed("extension provider generation changed"));
-                }
+                let id = connection.identity();
                 Ok(Self::Extension {
-                    adapter: actual.adapter.clone(),
-                    extension: actual.extension_id.clone(),
-                    instance: actual.instance_id.clone(),
-                    generation: actual.generation.clone(),
-                    host_pid: actual.host_pid,
-                    binding: connection.binding_id(),
+                    adapter: id.adapter.clone(),
+                    extension: id.extension_id.clone(),
+                    instance: id.instance_id.clone(),
+                    generation: id.generation.clone(),
                 })
             }
         }
     }
-    pub(super) fn same_extension_instance(&self, other: &Self) -> bool {
-        matches!((self, other),
-            (Self::Extension { adapter, extension, instance, .. },
-             Self::Extension { adapter: other_adapter, extension: other_extension, instance: other_instance, .. })
-            if adapter == other_adapter && extension == other_extension && instance == other_instance)
-    }
-    fn same_browser(&self, other: &Self) -> bool {
-        self == other || self.same_extension_instance(other)
-    }
+
     pub(super) fn tab(&self, id: &str) -> TabIdentity {
         TabIdentity {
             browser: self.clone(),
-            target: id.to_owned(),
+            tab: id.to_owned(),
         }
     }
 }
@@ -85,137 +75,33 @@ impl BrowserIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct TabIdentity {
     pub(super) browser: BrowserIdentity,
-    pub(super) target: String,
-}
-
-#[derive(Clone)]
-pub(super) struct Creator {
-    pub(super) owner: uuid::Uuid,
-    pub(super) turn: String,
-    pub(super) execution: crate::ExecutionCorrelation,
-    pub(super) provider: Provider,
-    pub(super) generation: String,
+    pub(super) tab: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TabMark {
-    Handoff,
-    Deliverable,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum Retention {
-    #[default]
-    Unmarked,
-    Marked(TabMark),
-    Handoff,
-}
-
-impl Retention {
-    pub(super) fn mark(&self) -> Result<Option<TabMark>, ToolError> {
-        match self {
-            Self::Unmarked => Ok(None),
-            Self::Marked(mark) => Ok(Some(*mark)),
-            Self::Handoff => Err(failed("handoff must resume under an actual new turn first")),
-        }
-    }
-}
-
-pub(super) enum Disposition {
-    Live,
-    Closing,
-    /// Physical resources and grants retired; logical origin/mark remain metadata.
-    Parked,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Origin {
     AgentCreated,
     UserClaimed,
 }
 
-#[derive(Clone)]
-pub(super) struct UncertainCreation {
-    pub(super) creator: Creator,
-    pub(super) extension: Option<cua_driver_core::browser::ExtensionCreationReceipt>,
-}
-
 pub(super) struct Lease {
-    pub(super) input: Option<std::sync::Arc<super::owned_input::Resource>>,
-    pub(super) extension_sequence: Option<u64>,
+    pub(super) owner: uuid::Uuid,
     pub(super) origin: Origin,
-    pub(super) extension: Option<super::extension::ClaimState>,
-    pub(super) creator: Creator,
-    pub(super) disposition: Disposition,
-    pub(super) retention: Retention,
-    pub(super) handoff_transfer: Option<Box<super::extension::HandoffTransfer>>,
-    pub(super) logical_lease: Option<cua_driver_core::browser::ExtensionLogicalLease>,
-    // Provider-issued page identity survives a native-port generation. It is
-    // provenance for retained origin/order, never attachment permission.
-    pub(super) provider_tab_id: Option<String>,
+    pub(super) provider: Option<Provider>,
+    pub(super) generation: String,
 }
 
 #[derive(Default)]
 pub(crate) struct Host {
-    pub(super) handoffs:
-        HashMap<uuid::Uuid, std::sync::Arc<tokio::sync::Mutex<Option<crate::host_handoff::Lease>>>>,
     pub(super) tabs: HashMap<TabIdentity, Lease>,
-    pub(super) extension: HashMap<(uuid::Uuid, BrowserIdentity), super::extension::ProviderState>,
-    pub(super) next_extension_sequence: u64,
-    pub(super) uncertain_creations: HashMap<(uuid::Uuid, BrowserIdentity), UncertainCreation>,
-    pub(super) cursor_scopes: HashMap<(uuid::Uuid, TabIdentity), super::cursor::CursorEndpoint>,
-    pub(super) download_metadata: super::downloads::Store,
+    pub(super) owned_inputs: HashMap<TabIdentity, std::sync::Arc<super::owned_input::Resource>>,
+    pub(super) downloads: super::downloads::Store,
+    pub(super) closed: HashSet<TabIdentity>,
 }
 
 impl Host {
-    pub(super) fn known(&self, browser: &BrowserIdentity) -> Result<(), ToolError> {
-        if self
-            .uncertain_creations
-            .keys()
-            .any(|(_, current)| current == browser)
-        {
-            return Err(ToolError::CleanupUnconfirmed(
-                "a browser tab creation has an unknown outcome; its targets cannot be reassigned"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub(super) fn visible(&self, tab: &TabIdentity, owner: uuid::Uuid) -> bool {
-        self.tabs.iter().all(|(identity, lease)| {
-            if identity.target != tab.target || !identity.browser.same_browser(&tab.browser) {
-                return true;
-            }
-            if identity != tab
-                && lease
-                    .creator
-                    .provider
-                    .extension()
-                    .is_some_and(|connection| connection.is_closed())
-            {
-                return true;
-            }
-            lease.handoff_transfer.is_none()
-                && (lease.creator.owner == owner || matches!(lease.retention, Retention::Handoff))
-        })
-    }
-
-    pub(super) fn check_extension_binding(&self, tab: &TabIdentity) -> Result<(), ToolError> {
-        if self.tabs.iter().any(|(identity, lease)| {
-            identity != tab
-                && identity.target == tab.target
-                && identity.browser.same_browser(&tab.browser)
-                && !matches!(lease.disposition, Disposition::Parked)
-                && lease
-                    .creator
-                    .provider
-                    .extension()
-                    .is_some_and(|connection| !connection.is_closed())
-        }) {
-            return Err(failed("tab_owned_by_another_session"));
-        }
-        Ok(())
+        !self.closed.contains(tab) && self.tabs.get(tab).is_none_or(|lease| lease.owner == owner)
     }
 
     pub(super) fn check_tab_owner(
@@ -223,309 +109,85 @@ impl Host {
         tab: &TabIdentity,
         owner: uuid::Uuid,
     ) -> Result<(), ToolError> {
-        self.known(&tab.browser)?;
-        if let Some(lease) = self.tabs.get(tab) {
-            if lease.handoff_transfer.is_some() {
-                return Err(ToolError::CleanupUnconfirmed(
-                    "explicit handoff claim remains unsettled; it was not replayed".into(),
-                ));
-            }
-            if lease.creator.owner != owner {
-                return Err(failed("tab_owned_by_another_session"));
-            }
-            if !matches!(lease.disposition, Disposition::Live) {
-                return Err(ToolError::CleanupUnconfirmed(
-                    "the tab's previous close has not settled".into(),
-                ));
-            }
+        if let Some(lease) = self.tabs.get(tab)
+            && lease.owner != owner
+        {
+            return Err(failed("Tab is owned by another session"));
         }
         Ok(())
     }
+
     pub(super) fn use_tab(
         &mut self,
         tab: &TabIdentity,
         owner: uuid::Uuid,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
     ) -> Result<(), ToolError> {
         self.check_tab_owner(tab, owner)?;
-        if let Some(lease) = self.tabs.get_mut(tab) {
-            if let Some(input) = &lease.input {
-                input.check_settled()?;
-            }
-            // Extension cleanup ownership comes from an actual preparation or
-            // creation receipt. Selecting metadata cannot move that obligation.
-            if lease.extension.is_none() {
-                lease.creator.turn = turn.to_owned();
-                lease.creator.execution = execution.clone();
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_owned_input(&self, identity: &TabIdentity) -> Result<(), ToolError> {
-        if let Some(input) = self
-            .tabs
-            .get(identity)
-            .and_then(|lease| lease.input.as_ref())
-        {
-            input.check_settled()?;
-        }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "lease identity, caller scope, provider generation and owned input are independent admission inputs"
-    )]
-    pub(super) fn reserve_owned_input(
-        &mut self,
-        identity: TabIdentity,
-        owner: uuid::Uuid,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-        provider: Provider,
-        generation: String,
-        input: std::sync::Arc<super::owned_input::Resource>,
-    ) -> Result<(), ToolError> {
-        self.use_tab(&identity, owner, turn, execution)?;
-        match self.tabs.entry(identity) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().input = Some(input);
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                if provider.extension().is_some() {
-                    return Err(failed("owned input lost its actual extension lease"));
-                }
-                // Configured-CDP existing user tabs had no cleanup lease before
-                // input. Record this admitted physical resource on the SAME
-                // canonical map; Stop must preserve the user's physical tab.
-                entry.insert(Lease {
-                    input: Some(input),
-                    extension_sequence: None,
-                    origin: Origin::UserClaimed,
-                    extension: None,
-                    creator: Creator {
-                        owner,
-                        turn: turn.to_owned(),
-                        execution: execution.clone(),
-                        provider,
-                        generation,
-                    },
-                    disposition: Disposition::Live,
-                    retention: Retention::Unmarked,
-                    handoff_transfer: None,
-                    logical_lease: None,
-                    provider_tab_id: None,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_owned_inputs(
-        &self,
-        owner: uuid::Uuid,
-        turn: Option<&str>,
-        execution: Option<&crate::ExecutionCorrelation>,
-        epoch: Option<crate::desktop::NativeEpochId>,
-    ) -> Result<(), ToolError> {
-        for lease in self
-            .tabs
-            .values()
-            .filter(|lease| lease.creator.owner == owner)
-        {
-            if let Some(input) = &lease.input
-                && input.belongs(turn, execution, epoch)
-            {
-                input.check_settled()?;
-            }
-        }
+        self.closed.remove(tab);
+        self.tabs.entry(tab.clone()).or_insert(Lease {
+            owner,
+            origin: Origin::UserClaimed,
+            provider: None,
+            generation: String::new(),
+        });
         Ok(())
     }
 
     pub(super) fn created(
         &mut self,
-        identity: TabIdentity,
+        tab: TabIdentity,
         owner: uuid::Uuid,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-        provider: impl Into<Provider>,
-        generation: String,
-    ) -> Result<(), ToolError> {
-        let provider = provider.into();
-        match self.tabs.entry(identity) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Lease {
-                    input: None,
-                    extension_sequence: None,
-                    origin: Origin::AgentCreated,
-                    extension: None,
-                    creator: Creator {
-                        owner,
-                        turn: turn.to_owned(),
-                        execution: execution.clone(),
-                        provider,
-                        generation,
-                    },
-                    disposition: Disposition::Live,
-                    retention: Retention::Unmarked,
-                    handoff_transfer: None,
-                    logical_lease: None,
-                    provider_tab_id: None,
-                });
-                Ok(())
-            }
-            std::collections::hash_map::Entry::Occupied(_) => Err(ToolError::CleanupUnconfirmed(
-                "the browser returned an already-owned target ID for a new tab".into(),
-            )),
-        }
-    }
-
-    pub(super) fn creation_unknown(
-        &mut self,
-        identity: BrowserIdentity,
-        owner: uuid::Uuid,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-        provider: impl Into<Provider>,
+        provider: Provider,
         generation: String,
     ) {
-        let provider = provider.into();
-        self.uncertain_creations.insert(
-            (owner, identity),
-            UncertainCreation {
-                creator: Creator {
-                    owner,
-                    turn: turn.to_owned(),
-                    execution: execution.clone(),
-                    provider,
-                    generation,
-                },
-                extension: None,
+        self.closed.remove(&tab);
+        self.tabs.insert(
+            tab,
+            Lease {
+                owner,
+                origin: Origin::AgentCreated,
+                provider: Some(provider),
+                generation,
             },
         );
     }
 
-    pub(super) async fn finish(
+    pub(super) fn check_owned_input(&self, identity: &TabIdentity) -> Result<(), ToolError> {
+        if let Some(existing) = self.owned_inputs.get(identity) {
+            existing.check_settled()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_owned_input(
+        &mut self,
+        identity: &TabIdentity,
+        pending: std::sync::Arc<super::owned_input::Resource>,
+    ) -> Result<(), ToolError> {
+        self.check_owned_input(identity)?;
+        self.owned_inputs.insert(identity.clone(), pending);
+        Ok(())
+    }
+
+    pub(super) fn take_agent_created(
         &mut self,
         owner: uuid::Uuid,
-        turn: Option<&str>,
-        execution: Option<&crate::ExecutionCorrelation>,
-    ) -> Result<Vec<TabIdentity>, ToolError> {
-        self.check_owned_inputs(owner, turn, execution, None)?;
-        let extension_finished = self.finish_extension(owner, turn, execution, None).await?;
-        let belongs = |creator: &Creator| {
-            creator.owner == owner
-                && turn.is_none_or(|turn| creator.turn == turn)
-                && execution.is_none_or(|execution| &creator.execution == execution)
-        };
-        let uncertain: Vec<_> = self
-            .uncertain_creations
-            .iter()
-            .filter(|(_, uncertain)| belongs(&uncertain.creator))
-            .map(|((_, identity), uncertain)| (identity.clone(), uncertain.clone()))
-            .collect();
-        for (identity, uncertain) in uncertain {
-            let creator = uncertain.creator;
-            let (generation, _) = creator.provider.inventory().await.map_err(cleanup)?;
-            if BrowserIdentity::of(&creator.provider, &generation)? == identity {
-                return Err(ToolError::CleanupUnconfirmed(
-                    "the browser tab creation outcome remains unknown; creation was not replayed"
-                        .into(),
-                ));
+    ) -> Vec<(TabIdentity, Provider, String)> {
+        let mut to_close = Vec::new();
+        self.tabs.retain(|id, lease| {
+            if lease.owner != owner {
+                return true;
             }
-            self.uncertain_creations.remove(&(owner, identity));
-        }
-        let user_inputs: Vec<_> = self
-            .tabs
-            .iter()
-            .filter(|(_, lease)| {
-                belongs(&lease.creator)
-                    && lease.extension.is_none()
-                    && lease.origin == Origin::UserClaimed
-                    && matches!(lease.disposition, Disposition::Live)
-            })
-            .map(|(identity, _)| identity.clone())
-            .collect();
-        // A Live user input resource needs no physical tab close. Closing user
-        // leases instead follow the existing inventory/gone-proof path below:
-        // input UP completion cannot erase an earlier explicit-close debt.
-        for identity in &user_inputs {
-            self.tabs.remove(identity);
-        }
-        let mut groups: HashMap<BrowserIdentity, Vec<TabIdentity>> = HashMap::new();
-        for (identity, lease) in &self.tabs {
-            if belongs(&lease.creator) && lease.extension.is_none() {
-                groups
-                    .entry(identity.browser.clone())
-                    .or_default()
-                    .push(identity.clone());
+            if lease.origin == Origin::AgentCreated
+                && let Some(provider) = lease.provider.take()
+            {
+                to_close.push((id.clone(), provider, std::mem::take(&mut lease.generation)));
             }
+            false
+        });
+        for (id, _, _) in &to_close {
+            self.closed.insert(id.clone());
         }
-        let mut finished = extension_finished;
-        finished.extend(user_inputs);
-        for (browser, identities) in groups {
-            let creator = self.tabs[&identities[0]].creator.clone();
-            let (generation, tabs) = creator.provider.inventory().await.map_err(cleanup)?;
-            if BrowserIdentity::of(&creator.provider, &generation)? != browser {
-                for identity in identities {
-                    self.tabs.remove(&identity);
-                    finished.push(identity);
-                }
-                continue;
-            }
-            let existing: HashSet<_> = tabs.into_iter().map(|tab| tab.id).collect();
-            let pending: Vec<_> = identities
-                .iter()
-                .filter(|identity| existing.contains(&identity.target))
-                .collect();
-            if !pending.is_empty() {
-                if pending.iter().any(|identity| {
-                    matches!(self.tabs[*identity].disposition, Disposition::Closing)
-                }) {
-                    return Err(ToolError::CleanupUnconfirmed(
-                        "a previous tab close has not settled; close was not replayed".into(),
-                    ));
-                }
-                let connection = Cdp::connect(&creator.generation, creator.provider.cdp()?)
-                    .await
-                    .map_err(cleanup)?;
-                for identity in &pending {
-                    self.tabs.get_mut(*identity).unwrap().disposition = Disposition::Closing;
-                    let result = connection
-                        .request("Target.closeTarget", json!({"targetId":identity.target}))
-                        .await
-                        .map_err(cleanup)?;
-                    if result["success"] != true {
-                        return Err(ToolError::CleanupUnconfirmed(
-                            "the browser did not acknowledge closing its temporary tab".into(),
-                        ));
-                    }
-                }
-                let (generation, tabs) = creator.provider.inventory().await.map_err(cleanup)?;
-                if BrowserIdentity::of(&creator.provider, &generation)? == browser
-                    && tabs
-                        .iter()
-                        .any(|tab| pending.iter().any(|identity| identity.target == tab.id))
-                {
-                    return Err(ToolError::CleanupUnconfirmed(
-                        "the temporary tab is still present after its close request".into(),
-                    ));
-                }
-            }
-            for identity in identities {
-                self.tabs.remove(&identity);
-                finished.push(identity);
-            }
-        }
-        if turn.is_none() {
-            self.download_metadata.close_owner(owner).await?;
-        }
-        Ok(finished)
+        to_close
     }
-}
-
-fn cleanup(error: ToolError) -> ToolError {
-    ToolError::CleanupUnconfirmed(error.to_string())
 }

@@ -27,7 +27,7 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use maka_agent_authority::computer::ComputerPreviewAccess;
 use maka_computer_use::{
-    AuthorizationFuture, BrowserEffectScope, BrowserPreparationBinding,
+    AuthorizationFuture,
     preview::{PreviewAuthority, PreviewKind, PreviewSubject},
 };
 use maka_plugin_core::runtime::Activation;
@@ -111,39 +111,6 @@ impl PreviewAuthority for Authority {
                             .await?;
                     }
                 }
-            }
-            this.check_open(&cancellation)
-        })
-    }
-    fn browser_effect_scope(&self) -> Option<Arc<dyn BrowserEffectScope>> {
-        self.effect
-            .as_ref()
-            .map(|_| Arc::new(self.clone()) as Arc<dyn BrowserEffectScope>)
-    }
-}
-impl BrowserEffectScope for Authority {
-    fn check_session_preparation(
-        &self,
-        binding: BrowserPreparationBinding,
-        cancellation: CancellationToken,
-    ) -> AuthorizationFuture {
-        let this = self.clone();
-        Box::pin(async move {
-            if this.effect.is_none() {
-                return Err(failed("Browser preview has no admitted effect"));
-            }
-            let invocation = this.access.execution();
-            binding.check_scope(
-                &invocation.turn_id,
-                &maka_computer_use::ExecutionCorrelation::new(invocation.run_id.to_string())
-                    .map_err(failed)?,
-            )?;
-            this.check_open(&cancellation)?;
-            this.access.current().await?;
-            if this.network != maka_sandbox::Network::Allowed {
-                return Err(failed(
-                    "Browser preview preparation exceeds the workspace network ceiling",
-                ));
             }
             this.check_open(&cancellation)
         })

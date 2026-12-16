@@ -27,7 +27,7 @@ pub mod theme;
 #[cfg(feature = "native-desktop")]
 pub use native::bootstrap;
 #[cfg(feature = "native-desktop")]
-pub(crate) use native::{Host, RenderState, Spec};
+pub(crate) use native::{Host, Spec};
 
 /// Call before starting runtime threads to dispatch a private cursor helper.
 #[cfg(not(feature = "native-desktop"))]

@@ -77,25 +77,6 @@ impl ForegroundAuthority for Foreground {
             this.current(&cancellation)
         })
     }
-    fn browser_effect_scope(&self) -> Option<Arc<dyn BrowserEffectScope>> {
-        Some(Arc::new(self.clone()))
-    }
-}
-impl BrowserEffectScope for Foreground {
-    fn check_session_preparation(
-        &self,
-        binding: BrowserPreparationBinding,
-        cancellation: CancellationToken,
-    ) -> AuthorizationFuture {
-        let this = self.clone();
-        Box::pin(async move {
-            this.current(&cancellation)?;
-            this.observation
-                .check_session_preparation(binding, cancellation.clone())
-                .await?;
-            this.current(&cancellation)
-        })
-    }
 }
 
 pub(super) async fn present_target(

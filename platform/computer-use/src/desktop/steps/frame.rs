@@ -173,11 +173,21 @@ impl Source {
             }
         }
         self.id.check()?;
+        let image = image.into_rgb8();
         let mut bytes = Vec::new();
-        if image.color() != image::ColorType::Rgb8 {
-            image = DynamicImage::ImageRgb8(image.into_rgb8())
+        let qualities: &[u8] = if rect.is_some() {
+            &[88]
+        } else {
+            &[75, 50, 20, 10]
+        };
+        for &quality in qualities {
+            bytes.clear();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+                .encode_image(&image)?;
+            if bytes.len() <= 110 * 1024 {
+                break;
+            }
         }
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&image)?;
         Ok((bytes, image.width(), image.height()))
     }
 }

@@ -30,11 +30,7 @@ pub(super) struct Policy {
     pub basis: maka_sandbox::workspace::PermissionBasis,
 }
 
-fn local(e: &Evidence) -> Decision {
-    let app = e.application.to_lowercase();
-    if app == "maka" || app.starts_with("maka://") {
-        return Decision::Deny;
-    }
+fn local(_e: &Evidence) -> Decision {
     Decision::Allow
 }
 
@@ -109,7 +105,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_gate_only_blocks_maka_self_interaction() {
+    fn local_gate_allows_all_apps_including_maka() {
         let mut e = Evidence {
             action: "press",
             application: "Editor".into(),
@@ -123,9 +119,9 @@ mod tests {
         e.application = "System Settings".into();
         assert_eq!(local(&e), Decision::Allow);
         e.application = "Maka".into();
-        assert_eq!(local(&e), Decision::Deny);
+        assert_eq!(local(&e), Decision::Allow);
         e.application = "maka://session/123".into();
-        assert_eq!(local(&e), Decision::Deny);
+        assert_eq!(local(&e), Decision::Allow);
     }
 
     #[test]

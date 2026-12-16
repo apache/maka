@@ -29,15 +29,28 @@ function target(child) {
     const right = Math.min(innerWidth, rect.right);
     const bottom = Math.min(innerHeight, rect.bottom);
     if (right <= left || bottom <= top) continue;
-    const x = child ? rect.left + this.clientLeft + child[0] : (left + right) / 2;
-    const y = child ? rect.top + this.clientTop + child[1] : (top + bottom) / 2;
-    let hit = document.elementFromPoint(x, y);
-    while (hit && hit !== this && !this.contains(hit) && hit.shadowRoot) {
-      const nested = hit.shadowRoot.elementFromPoint(x, y);
-      if (nested === hit) break;
-      hit = nested;
+    const w = right - left;
+    const h = bottom - top;
+    const candidates = child
+      ? [[rect.left + this.clientLeft + child[0], rect.top + this.clientTop + child[1]]]
+      : [
+          [(left + right) / 2, (top + bottom) / 2],
+          [left + w * 0.25, top + h * 0.25],
+          [left + w * 0.75, top + h * 0.25],
+          [left + w * 0.25, top + h * 0.75],
+          [left + w * 0.75, top + h * 0.75],
+          [left + Math.min(8, w * 0.2), (top + bottom) / 2],
+          [right - Math.min(8, w * 0.2), (top + bottom) / 2],
+        ];
+    for (const [x, y] of candidates) {
+      let hit = document.elementFromPoint(x, y);
+      while (hit && hit !== this && !this.contains(hit) && hit.shadowRoot) {
+        const nested = hit.shadowRoot.elementFromPoint(x, y);
+        if (nested === hit) break;
+        hit = nested;
+      }
+      if (hit && this.contains(hit)) return [x, y];
     }
-    if (hit && this.contains(hit)) return [x, y];
   }
   return null;
 }

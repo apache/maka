@@ -19,7 +19,7 @@
 
 # Computer Use
 
-The Host exposes two mutations, Desktop and Browser. Each accepts up to six steps. Omit steps to observe. Group short edits and put operations that navigate or open a window last. Read the returned stop and unknownStep before planning new input. An unknown step may already have taken effect.
+The Host exposes two mutations, Desktop and Browser. Omit steps to observe. Group short edits and put operations that navigate or open a window last. Read the returned stop and unknownStep before planning new input. An unknown step may already have taken effect.
 
 Desktop uses macOS Accessibility and ScreenCaptureKit with the native-desktop feature. Browser uses CDP or the Chrome extension. Both use logical pixels and accept an element ID or a point. Apps, windows and tab listings return results without opening Computer Stage. An active Run shares its five most recent targets with viewers. A completed Run can display the last frame. Stop and revocation clear it.
 

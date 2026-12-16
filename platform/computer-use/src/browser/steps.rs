@@ -80,12 +80,6 @@ impl Browsers {
             .get(id)
             .ok_or_else(|| failed("Tab is not attached"))?;
         let identity = tab.identity()?;
-        let provider = tab.provider.clone();
-        self.ensure_provider_handoff(&provider, call.cancellation)
-            .await?;
-        if provider.extension().is_some() {
-            self.reconcile_extension_provider(&provider).await?;
-        }
         if let Some(dialog) = tab.active_dialog().await {
             self.host()
                 .await
@@ -95,13 +89,8 @@ impl Browsers {
             let tab = self.targets.get_mut(id).unwrap();
             // A modal blocks even Page.getFrameTree. Bind the fresh Host admission
             // to the existing dialog and never transfer it to a replacement page.
-            tab.prepare_origin_transport(
-                call.invocation,
-                call.cancellation,
-                call.language,
-                extension::ClaimIntent::Implicit,
-            )
-            .await?;
+            tab.prepare_origin_transport(call.invocation, call.cancellation, call.language)
+                .await?;
             let proof = tab
                 .origin_proof
                 .as_ref()
@@ -110,10 +99,7 @@ impl Browsers {
             call.invocation
                 .authorize_browser(access.clone(), call.cancellation)
                 .await?;
-            let services = call
-                .invocation
-                .prepare_browser_services(access, call.cancellation)
-                .await?;
+
             if tab
                 .active_dialog()
                 .await
@@ -121,16 +107,10 @@ impl Browsers {
             {
                 return Err(failed("JavaScript dialog changed during admission"));
             }
-            tab.attachment_settlement = services.settlement;
+            tab.attachment_settlement = call.invocation.operation_settlement();
             return Ok(tab);
         }
-        self.use_tab(
-            &identity,
-            call.invocation.turn(),
-            call.invocation.execution_correlation(),
-            call.cancellation,
-        )
-        .await?;
+        self.use_tab(&identity).await?;
         let tab = self.targets.get_mut(id).unwrap();
         tab.last_turn = call.invocation.turn().into();
         tab.last_execution = call.invocation.execution_correlation().clone();
@@ -148,35 +128,30 @@ impl Browsers {
         let discovered = provider::discover(&self.driver, self.owner).await;
         self.extension_providers = discovered.providers;
         self.extension_errors = discovered.errors;
-        if !matches!(
-            step,
-            Step::Tabs {
-                action: Tabs::List,
-                ..
-            }
-        ) && self
-            .acquire_handoff(
-                &BrowserOptions {
-                    id: None,
-                    url: None,
-                    extension_instance_id: None,
-                },
-                call.cancellation,
-            )
-            .await?
-        {
-            let discovered = provider::discover(&self.driver, self.owner).await;
-            self.extension_providers = discovered.providers;
-            self.extension_errors = discovered.errors;
-        }
         let bound = match step {
             Step::Tabs {
                 action: Tabs::List, ..
             } => {
                 let mut tabs = vec![];
+                let mut succeeded = 0usize;
+                let mut first_error = None;
                 for provider in self.providers(None)? {
-                    let (_, rows) = self.visible_inventory(&provider).await?;
-                    tabs.extend(rows.iter().map(|t| tab_info(&provider, t)));
+                    match self.visible_inventory(&provider).await {
+                        Ok((_, rows)) => {
+                            succeeded += 1;
+                            tabs.extend(rows.iter().map(|t| tab_info(&provider, t)));
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                if succeeded == 0 {
+                    if let Some(err) = first_error {
+                        return Err(err);
+                    }
                 }
                 return Ok(Value::Array(tabs));
             }
@@ -226,25 +201,25 @@ impl Browsers {
         Ok(json!({"tab":self.active_tab,"id":bound["id"]}))
     }
 
-    async fn release_step_tab(&mut self, id: &str, call: BrowserCall<'_>) -> Result<(), ToolError> {
+    async fn release_step_tab(
+        &mut self,
+        id: &str,
+        _call: BrowserCall<'_>,
+    ) -> Result<(), ToolError> {
         let tab = self
             .targets
             .get(id)
             .ok_or_else(|| failed("Tab is not attached"))?;
         let identity = tab.identity()?;
-        self.use_tab(
-            &identity,
-            call.invocation.turn(),
-            call.invocation.execution_correlation(),
-            call.cancellation,
-        )
-        .await?;
+        self.use_tab(&identity).await?;
         self.targets.get_mut(id).unwrap().disconnect().await?;
         let host = self.host().await;
         let mut host = host.lock().await;
-        if host.tabs.get(&identity).is_some_and(|lease| {
-            lease.extension.is_none() && lease.origin == ownership::Origin::UserClaimed
-        }) {
+        if host
+            .tabs
+            .get(&identity)
+            .is_some_and(|lease| lease.origin == ownership::Origin::UserClaimed)
+        {
             host.tabs.remove(&identity);
         }
         self.targets.remove(id);
@@ -412,9 +387,9 @@ impl Browsers {
                                             .cursor_host
                                             .lock()
                                             .await
-                                            .tabs
+                                            .owned_inputs
                                             .get(&tab.identity()?)
-                                            .and_then(|l| l.input.clone());
+                                            .cloned();
                                         if let Some(input) = pending {
                                             input.after_dialog().await?;
                                         }

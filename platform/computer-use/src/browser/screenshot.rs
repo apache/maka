@@ -42,7 +42,6 @@ impl Tab {
                 .as_f64()
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .map_or(1.0, |value| 1.0 / value)),
-            Err(error) if Cdp::is_pre_dispatch_guard_failure(&error) => Err(Cdp::failure(error)),
             Err(error) => {
                 use cua_driver_core::browser::{CdpFailureDisposition, cdp_ws::CdpReplyError};
                 // A matched Chrome error makes this fixed scalar unavailable;

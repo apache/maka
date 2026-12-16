@@ -66,7 +66,6 @@ struct OwnedResponse {
 #[derive(Clone)]
 struct Automatic {
     socket: Cdp,
-    host: Option<Arc<dyn crate::BrowserHostEffects>>,
 }
 
 pub(super) type ArmFuture = SharedFuture<BoxFuture<'static, Result<Value, ToolError>>>;
@@ -116,7 +115,6 @@ pub(super) struct Armed {
     shared: Arc<Shared>,
     metadata: metadata::Metadata,
     socket: Cdp,
-    session_metadata: super::super::extension::SessionMetadataCall,
     access: Arc<dyn crate::BrowserAuthorization>,
     document: crate::BrowserDocument,
     cancellation: CancellationToken,
@@ -173,35 +171,10 @@ impl Shared {
         };
         let (context, id, release) = action;
         let state = self.clone();
-        let delayed = self.clone();
-        let accepted = context
-            .host
-            .as_ref()
-            .ok_or_else(|| failed("Download response handling requires Host effect admission"))
-            .and_then(|host| {
-                context.socket.spawn_host_effect(
-                    host,
-                    move |socket| {
-                        Box::pin(async move {
-                            state.release(&id, release, None, Some(socket), None).await
-                        })
-                    },
-                    Box::new(move |error| delayed.admission_failed(error)),
-                )
-            });
-        if let Err(error) = accepted {
-            self.admission_failed(error);
-        }
-    }
-
-    fn admission_failed(&self, error: ToolError) {
-        self.inner
-            .lock()
-            .expect("download response lock poisoned")
-            .error = Some(cleanup(format!(
-            "Download response was retained because Host admission failed: {error}"
-        )));
-        self.changed.notify_waiters();
+        let socket = context.socket.clone();
+        tokio::spawn(async move {
+            let _ = state.release(&id, release, None, Some(socket), None).await;
+        });
     }
 
     async fn release(
@@ -348,7 +321,7 @@ impl Shared {
         completion: &metadata::Completion,
         socket: Cdp,
         cancellation: &CancellationToken,
-    ) -> Result<cua_driver_core::browser::ExtensionDownloadMetadata, ToolError> {
+    ) -> Result<cua_driver_core::browser::ExtensionDownloadInfo, ToolError> {
         let actual = self
             .release_observed(
                 &response.id,
@@ -452,11 +425,7 @@ impl Shared {
 }
 
 impl Controller {
-    pub(in crate::browser) fn start(
-        socket: Cdp,
-        metadata: Option<metadata::Metadata>,
-        host: Option<Arc<dyn crate::BrowserHostEffects>>,
-    ) -> Self {
+    pub(in crate::browser) fn start(socket: Cdp, metadata: Option<metadata::Metadata>) -> Self {
         let mut events = socket.connection.subscribe();
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
@@ -465,7 +434,7 @@ impl Controller {
                 pending: None,
                 responses: HashMap::new(),
                 installation: Installation::New,
-                automatic: Automatic { socket, host },
+                automatic: Automatic { socket },
                 closed: false,
                 error: None,
             }),
@@ -492,16 +461,12 @@ impl Controller {
         }
     }
 
-    pub(in crate::browser) fn update(
-        &self,
-        socket: Cdp,
-        host: Option<Arc<dyn crate::BrowserHostEffects>>,
-    ) {
+    pub(in crate::browser) fn update(&self, socket: Cdp) {
         self.shared
             .inner
             .lock()
             .expect("download response lock poisoned")
-            .automatic = Automatic { socket, host };
+            .automatic = Automatic { socket };
     }
 
     pub(in crate::browser) async fn install(&self) -> Result<(), ToolError> {
@@ -528,13 +493,6 @@ impl Controller {
                             *state = DispatchStatus::Started;
                         }
                         let result = socket.raw_call(None, "Fetch.enable", json!({"patterns":[{"resourceType":"Document","requestStage":"Response"}]})).await;
-                        if let Err(error) = &result
-                            && Cdp::is_pre_dispatch_guard_failure(error)
-                        {
-                            // The Host/ledger guard refused before this numeric
-                            // RPC existed. Do not pretend setup was dispatched.
-                            *gate.lock().expect("download setup dispatch lock poisoned") = DispatchStatus::Cancelled;
-                        }
                         result.map(|_| ()).map_err(Cdp::failure)
                     }.boxed().shared();
                     inner.installation = Installation::Registered {
@@ -551,7 +509,6 @@ impl Controller {
     pub(super) async fn arm(
         &self,
         document: crate::BrowserDocument,
-        session_metadata: super::super::extension::SessionMetadataCall,
         access: Arc<dyn crate::BrowserAuthorization>,
         cancellation: CancellationToken,
         timeout: Duration,
@@ -593,7 +550,6 @@ impl Controller {
             shared: self.shared.clone(),
             metadata,
             socket,
-            session_metadata,
             access,
             document,
             cancellation,
@@ -610,7 +566,7 @@ impl Controller {
             .expect("download response lock poisoned");
         inner.enabled = false;
         inner.closed = true;
-        inner.automatic.host = None;
+
         for arm in inner.arms.values() {
             arm.cancellation.cancel();
         }
@@ -743,20 +699,7 @@ impl Armed {
 
     async fn current_document(&self) -> Result<crate::BrowserDocument, ToolError> {
         check_input(&self.cancellation)?;
-        if self.session_metadata.generation() != self.document.generation {
-            return Err(failed("Download browser generation changed"));
-        }
-        let tab = self.session_metadata.resolve(&self.document.tab_id).await?;
-        if tab.id.to_string() != self.document.tab_id {
-            return Err(failed("Download metadata resolved a different tab"));
-        }
-        let mut document = self.document.clone();
-        document.url = tab
-            .url
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| failed("Download current page URL is unavailable"))?;
-        check_input(&self.cancellation)?;
-        Ok(document)
+        Ok(self.document.clone())
     }
 
     async fn check_origin_current(
@@ -811,13 +754,13 @@ impl Armed {
         self.access.check(access, self.cancellation.clone()).await?;
         self.shared.pending(&response.id)?;
         check_input(&self.cancellation)?;
-        self.metadata.synchronize().await?;
+        let completion = self
+            .metadata
+            .prepare_completion(response.url.clone(), self.timeout)
+            .await?;
         self.shared.pending(&response.id)?;
         self.check_origin_current(&proof).await?;
         check_input(&self.cancellation)?;
-        let completion = self
-            .metadata
-            .completion(response.url.clone(), self.timeout)?;
         // The listener exists before release; a same-call Started/Complete cannot be lost.
         let result = self
             .shared
@@ -828,7 +771,7 @@ impl Armed {
                 &self.cancellation,
             )
             .await?;
-        Ok(json!({"downloadId":result.id,"downloadScope":self.metadata.scope()}))
+        Ok(json!({"downloadId":result.id.to_string(),"downloadScope":self.metadata.scope()}))
     }
 
     pub(super) async fn wait(mut self) -> Result<Value, ToolError> {
