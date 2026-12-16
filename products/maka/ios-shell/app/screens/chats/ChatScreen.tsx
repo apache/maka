@@ -2303,7 +2303,10 @@ export function ChatScreen(
         computer.set(computer() ? null : previewRun());
         return;
       case 'family':
-        if (familyAvailable()) familyOpen.set(true);
+        if (familyAvailable()) {
+          inputRef?.blur();
+          familyOpen.set(true);
+        }
         return;
       case 'fork':
         return fork(null);
@@ -4325,6 +4328,8 @@ export function ChatScreen(
             rootId={rootId}
             session={session()}
             childrenCatalog={childrenCatalog}
+            sides={canBranch() ? sideCatalog : undefined}
+            onOpenSide={openSide}
             onOpen={props.onFamily!}
             onClose={() => familyOpen.set(false)}
           />
