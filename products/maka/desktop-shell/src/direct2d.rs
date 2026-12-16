@@ -83,27 +83,31 @@ async fn connect_windows_initial(
         });
     }
     let connection = Connection::admit(host, endpoint, &location, runtime).await?;
-    attach_wsl_provider(&connection, &root_path, &target.launcher);
+    let initial_wsl_distro = std::env::var("MAKA_DESKTOP_WSL_DISTRO")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    attach_wsl_provider(
+        &connection.bindings,
+        &root_path,
+        &target.launcher,
+        initial_wsl_distro,
+    );
     let root = Root::new(root_path, location.root_id().to_owned(), target.launcher);
     Ok((connection, root))
 }
 
 fn attach_wsl_provider(
-    connection: &Connection,
+    bindings: &maka_workbench::bindings::Bindings,
     root: &std::path::Path,
     launcher: &std::path::Path,
+    initial_wsl_distro: Option<String>,
 ) {
-    let initial_wsl_distro = std::env::var("MAKA_DESKTOP_WSL_DISTRO")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
     let wsl_provider = Arc::new(wsl_stdio::DesktopWslProvider::new(
         root.to_owned(),
         launcher.to_owned(),
     ));
-    connection
-        .bindings
-        .attach_wsl_provider(wsl_provider, initial_wsl_distro);
-    connection.bindings.spawn_wsl_discovery();
+    bindings.attach_wsl_provider(wsl_provider, initial_wsl_distro);
+    bindings.spawn_wsl_discovery();
 }
 
 fn run_deferred(
@@ -130,7 +134,7 @@ fn run_deferred(
     let updater_store = Arc::clone(&updater_slot);
     let handle = runtime.handle().clone();
     let coordinator = runtime.spawn(async move {
-        let Some(outcome) = crate::startup_progress::await_with_progress(
+        let outcome = crate::startup_progress::await_with_progress(
             root_path,
             started,
             startup_host,
@@ -138,10 +142,7 @@ fn run_deferred(
             connect_rx,
             &mut quit_rx,
         )
-        .await
-        else {
-            return;
-        };
+        .await?;
         let (first, root) = match outcome {
             Ok(connected) => connected,
             Err(error) => {
@@ -149,7 +150,7 @@ fn run_deferred(
                     "maka-desktop-shell: startup failed: {error}"
                 ));
                 eprintln!("maka-desktop-shell: startup failed: {error}");
-                return;
+                return None;
             }
         };
         let Connection {
@@ -160,6 +161,7 @@ fn run_deferred(
         } = first;
         let (active_host_tx, active_host_rx) = watch::channel((endpoint.clone(), epoch));
         let (updating_tx, updating_rx) = watch::channel(false);
+        let updating_exit = updating_rx.clone();
         let data_dir = config
             .data_dir
             .clone()
@@ -185,7 +187,7 @@ fn run_deferred(
         with_running_view(move |view| {
             view.load_with_config(attached);
         });
-        follow(
+        let latest = follow(
             bindings,
             endpoint,
             epoch,
@@ -198,6 +200,7 @@ fn run_deferred(
             updating_rx,
         )
         .await;
+        Some((latest, updating_exit))
     });
     let result = run_app_with_config(startup_config, options, move |is_active| {
         active.send_replace(is_active);
@@ -205,13 +208,26 @@ fn run_deferred(
     crate::windows::key_mapping::clear_all();
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     quit_tx.send_replace(true);
-    let _ = runtime.block_on(coordinator);
-    let updater_exit = updater_slot
+    // Close updater admission before waiting for `coordinator` or quitting the Host.
+    if let Some(updater) = updater_slot
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(updater) = updater_exit {
+        .take()
+    {
         updater.wait_for_in_flight_swap();
+    }
+    let connected_exit = runtime.block_on(coordinator).ok().flatten();
+    if let Some(updater) = updater_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        updater.wait_for_in_flight_swap();
+    }
+    if let Some((Some(bindings), updating_rx)) = connected_exit
+        && !*updating_rx.borrow()
+    {
+        runtime.block_on(host::quit(bindings));
     }
     runtime.shutdown_background();
     if result == std::process::ExitCode::SUCCESS {
@@ -274,6 +290,7 @@ fn run(
     let (shell, requests) = Shell::new(foreground);
     let (active_host_tx, active_host_rx) = watch::channel((endpoint.clone(), epoch));
     let (updating_tx, updating_rx) = watch::channel(false);
+    let updating_exit = updating_rx.clone();
     let data_dir = config
         .data_dir
         .clone()
@@ -317,8 +334,14 @@ fn run(
     crate::windows::key_mapping::clear_all();
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     quit_tx.send_replace(true);
-    let _ = runtime.block_on(following);
+    // Close updater admission before waiting for `following` or quitting the Host.
     updater_exit.wait_for_in_flight_swap();
+    let latest_bindings = runtime.block_on(following).ok().flatten();
+    if let Some(bindings) = latest_bindings
+        && !*updating_exit.borrow()
+    {
+        runtime.block_on(host::quit(bindings));
+    }
     runtime.shutdown_background();
     if result == std::process::ExitCode::SUCCESS {
         Ok(())
@@ -509,6 +532,95 @@ fn next_reconnect_pause(current: Duration) -> Duration {
     (current * 2).min(RECONNECT_LIMIT)
 }
 
+struct ReconnectFallback {
+    host: nsh_engine::HostChannel,
+    ready_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    ready: bool,
+}
+
+impl ReconnectFallback {
+    fn build(
+        root: &std::path::Path,
+        started: Instant,
+        runtime: tokio::runtime::Handle,
+        exit_tx: mpsc::UnboundedSender<()>,
+        error: Option<&str>,
+    ) -> (nsh_engine::EngineConfig, Self) {
+        let (config, host, ready_rx) =
+            crate::startup_progress::build_startup_config(root, started, runtime, exit_tx);
+        if let Some(error) = error
+            && let JsonValue::Object(map) =
+                crate::startup_progress::progress_payload(root, started, Some(error))
+        {
+            config.host.set_params(map);
+        }
+        (
+            config,
+            Self {
+                host,
+                ready_rx: Some(ready_rx),
+                ready: false,
+            },
+        )
+    }
+
+    fn push_progress(&self, root: &std::path::Path, started: Instant, error: Option<&str>) {
+        let _ = self.host.send(
+            "startup.progress",
+            crate::startup_progress::progress_payload(root, started, error),
+        );
+    }
+}
+
+fn open_reconnect_fallback(
+    root: &std::path::Path,
+    started: Instant,
+    runtime: tokio::runtime::Handle,
+    exit_tx: mpsc::UnboundedSender<()>,
+    error: Option<&str>,
+) -> ReconnectFallback {
+    let (config, fallback) = ReconnectFallback::build(root, started, runtime, exit_tx, error);
+    with_running_view(move |view| {
+        view.load_with_config(config);
+    });
+    fallback
+}
+
+/// Requests a bounded UI state snapshot (`SavedRoot` / plugin `prepareReload`
+/// outputs) from the running workbench right before disconnecting so the active
+/// Root, session, and WSL selection survive a local Host restart.
+async fn capture_ui_state(host: &nsh_engine::HostChannel) -> Option<JsonValue> {
+    let token = uuid::Uuid::new_v4().to_string();
+    let expected = token.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = std::sync::Mutex::new(Some(tx));
+    host.handle("desktop.snapshotUiStateReply", move |call| {
+        let matched = call
+            .data()
+            .get("token")
+            .and_then(|value| value.as_str())
+            .is_some_and(|received| received == expected);
+        if matched && let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let state = call.data().get("state").cloned().unwrap_or(JsonValue::Null);
+            let _ = sender.send(state);
+        }
+        call.resolve(JsonValue::Null);
+    });
+    if host
+        .send(
+            "desktop.snapshotUiState",
+            serde_json::json!({ "token": token }),
+        )
+        .is_err()
+    {
+        return None;
+    }
+    match tokio::time::timeout(Duration::from_millis(500), rx).await {
+        Ok(Ok(state)) if !state.is_null() => Some(state),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn follow(
     bindings: maka_workbench::bindings::Bindings,
@@ -521,7 +633,7 @@ async fn follow(
     mut quit: watch::Receiver<bool>,
     active_host: watch::Sender<(std::path::PathBuf, uuid::Uuid)>,
     mut updating: watch::Receiver<bool>,
-) {
+) -> Option<maka_workbench::bindings::Bindings> {
     let mut bindings = Some(bindings);
     let mut pause = FIRST_PAUSE;
     'connected: loop {
@@ -554,24 +666,44 @@ async fn follow(
         if wait_while_updating(&mut updating, &mut quit).await {
             break 'connected;
         }
+        // Snapshot the workbench's active Root/session/WSL state before tearing
+        // down the old engine so it can be restored into the reconnected Host.
+        let mut saved_ui_state = capture_ui_state(&reload_config.host).await;
+        if *quit.borrow_and_update() {
+            break 'connected;
+        }
+        let reconnect_started = Instant::now();
+        let (fallback_config, candidate_fallback) = ReconnectFallback::build(
+            root.path(),
+            reconnect_started,
+            tokio::runtime::Handle::current(),
+            shell.exit_sender(),
+            None,
+        );
         // Main-thread barrier: stop the old engine and clear shell state before
-        // detaching the stale Host connection so no old UI survives into the
-        // next connection.
+        // detaching the stale Host connection. If the main window was visible,
+        // immediately load the Host-independent startup/reconnecting window so
+        // the user always has a visible, closable exit path.
         let (closed, closing) = tokio::sync::oneshot::channel();
         with_running_view(move |view| {
             let visible = view.is_window_visible("main");
-            view.stop();
             crate::windows::key_mapping::clear_all();
             crate::leases::clear_all(crate::leases::RevokeReason::ConnectionClosed);
+            if visible {
+                view.load_with_config(fallback_config);
+            } else {
+                view.stop();
+            }
             let _ = closed.send(visible);
         });
-        let was_shown = tokio::select! {
+        let mut was_shown = tokio::select! {
             _ = quit.changed() => break 'connected,
             shown = closing => match shown {
                 Ok(visible) => visible,
                 Err(_) => break 'connected,
             },
         };
+        let mut fallback = was_shown.then_some(candidate_fallback);
         host::detach(
             bindings.take().expect("a connected Host owns bindings"),
             &endpoint,
@@ -582,11 +714,39 @@ async fn follow(
         if !wait {
             pause = FIRST_PAUSE;
         }
+        let mut last_error: Option<String> = None;
+        let mut progress_tick =
+            tokio::time::interval(crate::startup_progress::PROGRESS_POLL_INTERVAL);
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let next = loop {
             if wait {
-                tokio::select! {
-                    _ = quit.changed() => break 'connected,
-                    _ = tokio::time::sleep(pause) => {}
+                let sleep = tokio::time::sleep(pause);
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = quit.changed() => break 'connected,
+                        _ = &mut sleep => break,
+                        ready = async {
+                            match fallback.as_mut().and_then(|f| f.ready_rx.as_mut()) {
+                                Some(rx) => rx.await.ok(),
+                                None => std::future::pending().await,
+                            }
+                        }, if fallback.as_ref().is_some_and(|f| f.ready_rx.is_some()) => {
+                            if let Some(fb) = fallback.as_mut() {
+                                fb.ready_rx = None;
+                                if ready.is_some() {
+                                    fb.ready = true;
+                                    fb.push_progress(root.path(), reconnect_started, last_error.as_deref());
+                                }
+                            }
+                        }
+                        _ = progress_tick.tick(), if fallback.as_ref().is_some_and(|f| f.ready) => {
+                            if let Some(fb) = fallback.as_ref() {
+                                fb.push_progress(root.path(), reconnect_started, last_error.as_deref());
+                            }
+                        }
+                    }
                 }
                 pause = next_reconnect_pause(pause);
             }
@@ -594,16 +754,74 @@ async fn follow(
                 break 'connected;
             }
             wait = true;
-            // Finish an admitted attempt even when quitting; then quit/detach it.
-            match root.connect(tokio::runtime::Handle::current()).await {
+            let connect_fut = root.connect(tokio::runtime::Handle::current());
+            tokio::pin!(connect_fut);
+            let fallback_deadline = tokio::time::sleep(crate::startup_progress::FAST_CONNECT_GRACE);
+            tokio::pin!(fallback_deadline);
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    _ = quit.changed() => break 'connected,
+                    result = &mut connect_fut => break result,
+                    _ = &mut fallback_deadline, if fallback.is_none() => {
+                        // The tray left with the old engine: if reconnection takes
+                        // longer than the fast grace window, surface a visible,
+                        // closable window so the process never stays invisible.
+                        fallback = Some(open_reconnect_fallback(
+                            root.path(),
+                            reconnect_started,
+                            tokio::runtime::Handle::current(),
+                            shell.exit_sender(),
+                            last_error.as_deref(),
+                        ));
+                        was_shown = true;
+                    }
+                    ready = async {
+                        match fallback.as_mut().and_then(|f| f.ready_rx.as_mut()) {
+                            Some(rx) => rx.await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    }, if fallback.as_ref().is_some_and(|f| f.ready_rx.is_some()) => {
+                        if let Some(fb) = fallback.as_mut() {
+                            fb.ready_rx = None;
+                            if ready.is_some() {
+                                fb.ready = true;
+                                fb.push_progress(root.path(), reconnect_started, last_error.as_deref());
+                            }
+                        }
+                    }
+                    _ = progress_tick.tick(), if fallback.as_ref().is_some_and(|f| f.ready) => {
+                        if let Some(fb) = fallback.as_ref() {
+                            fb.push_progress(root.path(), reconnect_started, last_error.as_deref());
+                        }
+                    }
+                }
+            };
+            match outcome {
                 Ok(connection) => break connection,
-                Err(error) => eprintln!("maka-desktop-shell: reconnecting: {error}"),
+                Err(error) => {
+                    eprintln!("maka-desktop-shell: reconnecting: {error}");
+                    last_error = Some(error);
+                    if let Some(fb) = fallback.as_ref() {
+                        if fb.ready {
+                            fb.push_progress(root.path(), reconnect_started, last_error.as_deref());
+                        }
+                    } else {
+                        fallback = Some(open_reconnect_fallback(
+                            root.path(),
+                            reconnect_started,
+                            tokio::runtime::Handle::current(),
+                            shell.exit_sender(),
+                            last_error.as_deref(),
+                        ));
+                        was_shown = true;
+                    }
+                }
             }
             if *quit.borrow() {
                 break 'connected;
             }
         };
-        attach_wsl_provider(&next, root.path(), root.launcher());
         let Connection {
             bindings: admitted,
             config,
@@ -616,6 +834,15 @@ async fn follow(
         active_host.send_replace((endpoint.clone(), epoch));
         if wait_while_updating(&mut updating, &mut quit).await {
             break 'connected;
+        }
+        // Attach the WSL provider only after confirming we are not quitting or
+        // updating, and never re-apply the initial `MAKA_DESKTOP_WSL_DISTRO`
+        // launch hint on reconnect.
+        if let Some(current) = bindings.as_ref() {
+            attach_wsl_provider(current, root.path(), root.launcher(), None);
+            if let Some(state) = saved_ui_state.take() {
+                current.reload().seed_restored(state);
+            }
         }
         reloading = config
             .context
@@ -633,11 +860,7 @@ async fn follow(
             view.load_with_config(config);
         });
     }
-    if let Some(bindings) = bindings
-        && !*updating.borrow()
-    {
-        host::quit(bindings).await;
-    }
+    bindings
 }
 
 fn handle_reload(request: Request, config: &nsh_engine::EngineConfig, alive: &Arc<AtomicBool>) {
@@ -776,5 +999,51 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         assert!(!host::runs(&missing, uuid::Uuid::new_v4()).await);
+    }
+
+    #[tokio::test]
+    async fn host_runs_reports_false_for_retiring_windows_pipe_while_draining() {
+        let endpoint = std::path::PathBuf::from(format!(
+            r"\\.\pipe\maka-retiring-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut listener =
+            maka_host_runtime::ipc::LocalListener::bind(&endpoint).expect("bind test pipe");
+        let (server_res, client_res) = tokio::join!(
+            listener.accept(),
+            maka_host_runtime::ipc::connect(&endpoint)
+        );
+        let _server = server_res.expect("accept test pipe");
+        let _client = client_res.expect("connect test pipe");
+        // Drop the listener while keeping the active server pipe handle alive
+        // (matching a retiring Windows Host draining in-flight connections).
+        drop(listener);
+        assert!(
+            !host::runs(&endpoint, uuid::Uuid::new_v4()).await,
+            "retiring Windows Host draining active pipe handles must resolve to false rather than timing out as true"
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_reload_seed_restored_preserves_snapshot_payload() {
+        let reload = UiReload::default();
+        assert_eq!(reload.restored(), JsonValue::Null);
+        let state = serde_json::json!({
+            "instances": [{
+                "instance": "root",
+                "state": {
+                    "selection": { "rootId": "local", "sessionId": "s-42", "kind": "agent" },
+                    "activeWslDistro": null
+                }
+            }]
+        });
+        reload.seed_restored(state.clone());
+        assert_eq!(reload.restored(), state);
+    }
+
+    #[tokio::test]
+    async fn capture_ui_state_returns_none_when_engine_not_attached() {
+        let host = nsh_engine::HostChannel::default();
+        assert_eq!(capture_ui_state(&host).await, None);
     }
 }

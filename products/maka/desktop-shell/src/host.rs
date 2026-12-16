@@ -31,7 +31,13 @@ use std::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-/// How long a check waits for the Host to answer.
+/// How long a check waits for the Host to answer. On Windows this must strictly
+/// exceed `maka_host_runtime::ipc::windows`'s 2s `PIPE_BUSY_TIMEOUT` so a
+/// retiring Host draining active pipe handles resolves to `ConnectionRefused`
+/// (`false`) instead of expiring the outer timeout (`true`).
+#[cfg(windows)]
+const STATUS_LIMIT: Duration = Duration::from_secs(3);
+#[cfg(not(windows))]
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 /// How long quitting waits for the Host connection to close.
 pub const DETACH_LIMIT: Duration = Duration::from_secs(5);

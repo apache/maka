@@ -1095,8 +1095,39 @@ export function createPlugins(
     retry,
     contextFor,
   };
+  const snapshotOff =
+    local && hasShell()
+      ? shell.on<{ token?: string }>('desktop.snapshotUiState', (payload) => {
+          const token = typeof payload?.token === 'string' ? payload.token : '';
+          if (!token || !alive) return;
+          void (async () => {
+            const instances: Array<InstanceIdentity & { state: unknown }> = [];
+            for (const entry of untracked(entries)) {
+              const state = entry.state();
+              if (state.kind !== 'active') continue;
+              let snapshot: unknown = null;
+              if (state.activation.prepareReload) {
+                try {
+                  snapshot = await Promise.race([
+                    state.activation.prepareReload(),
+                    new Promise<null>((resolve) => setTimeout(() => resolve(null), 300)),
+                  ]);
+                } catch {
+                  snapshot = null;
+                }
+              }
+              if (!alive) return;
+              instances.push({ ...identityFor(entry), state: snapshot ?? null });
+            }
+            void shell
+              .call('desktop.snapshotUiStateReply', { token, state: { instances } })
+              .catch(() => undefined);
+          })();
+        })
+      : null;
   cleanup(() => {
     alive = false;
+    snapshotOff?.();
     ++watchGeneration;
     entries().forEach((entry) => retire(entry, true));
     if (local) setDeployedDesktopCapabilities([]);
