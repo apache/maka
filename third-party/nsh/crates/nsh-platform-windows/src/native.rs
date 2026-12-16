@@ -760,8 +760,12 @@ impl Host {
 /// Content that takes the keyboard (a dialog, a modal) comes over the
 /// views: a page that had the focus gives it back to the window, as a web
 /// view resigns first responder when something is presented over it.
-pub(crate) fn take_keyboard(surface: &Surface) {
-    let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
+pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
+    let hwnd = if window == nsh_core::ROOT_ID {
+        surface.hwnd()
+    } else {
+        crate::app_window::hwnd_of(surface, window).unwrap_or_else(|| surface.hwnd())
+    };
     crate::window::reclaim_keyboard(hwnd);
 }
 

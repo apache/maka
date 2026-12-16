@@ -1916,7 +1916,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
     if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
         return true;
     }
-    if event.down && event.vk == 0x1B && !crate::text_input::composing_focused(surface) {
+    if event.down
+        && event.vk == 0x1B
+        && !crate::text_input::composing_focused_in(surface, surface.input_root().id())
+    {
         crate::text_input::disarm(surface);
     }
     if crate::text_input::hold_key(surface, &event) {

@@ -2300,6 +2300,27 @@ fn behind(surface: &Surface) -> bool {
     surface.events_handled() < after
 }
 
+#[cfg(test)]
+pub(crate) fn arm_behind_for_test(surface: &Surface) {
+    let after = surface.events_handled() + 1;
+    FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let focus = map.entry(surface.key()).or_default();
+        focus.armed = true;
+        focus.after = after;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_behind_for_test(surface: &Surface) {
+    let handled = surface.events_handled();
+    FOCUS.with(|f| {
+        if let Some(focus) = f.borrow_mut().get_mut(&surface.key()) {
+            focus.after = handled;
+        }
+    });
+}
+
 pub(crate) fn engine_caught_up(surface: &Rc<Surface>) {
     if is_armed(surface) && !behind(surface) {
         flush_pending(surface);
@@ -2375,7 +2396,35 @@ pub(crate) fn hold_key(surface: &Surface, event: &KeyEvent) -> bool {
     })
 }
 
+/// Drops any queued input and active-window state belonging to a closed or
+/// removed window `window`.
+pub(crate) fn forget_window(surface: &Surface, window: NodeId) {
+    FOCUS.with(|f| {
+        if let Some(focus) = f.borrow_mut().get_mut(&surface.key()) {
+            focus.pending.retain(|held| match held {
+                Held::Char { window: w, .. } | Held::Key { window: w, .. } => *w != window,
+                #[cfg(feature = "terminal")]
+                Held::Paste(_) | Held::TerminalComposition { .. } => true,
+            });
+            if focus.active_window == Some(Some(window)) {
+                focus.active_window = Some(None);
+            }
+        }
+    });
+}
+
+fn is_changing(surface: &Surface) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|focus| focus.changing)
+    })
+}
+
 pub(crate) fn removing(surface: &Rc<Surface>, view: &NshView) {
+    if crate::app_window::is_window(surface, view.id()) {
+        forget_window(surface, view.id());
+    }
     let inside = |candidate: &NshView| {
         let mut at = Some(candidate.clone());
         while let Some(node) = at {
@@ -2507,13 +2556,31 @@ fn flush_pending(surface: &Rc<Surface>) {
         let Some(next) = next else {
             break;
         };
-        let ready = match &next {
-            Held::Char { window, .. } => wants_text_in(surface, *window),
+        let (ready, drop_stale) = match &next {
+            Held::Char { window, .. } => {
+                if wants_text_in(surface, *window) {
+                    (true, false)
+                } else {
+                    let window_gone = *window != nsh_core::ROOT_ID
+                        && crate::app_window::root_view(surface, *window).is_none();
+                    let settled_elsewhere = wants_text(surface)
+                        || (!has_pending_auto_focus(surface) && !is_changing(surface));
+                    (false, window_gone || settled_elsewhere)
+                }
+            }
             #[cfg(feature = "terminal")]
-            Held::Paste(_) | Held::TerminalComposition { .. } => wants_text(surface),
-            Held::Key { .. } => true,
+            Held::Paste(_) | Held::TerminalComposition { .. } => (wants_text(surface), false),
+            Held::Key { window, .. } => {
+                let window_gone = *window != nsh_core::ROOT_ID
+                    && crate::app_window::root_view(surface, *window).is_none();
+                (!window_gone, window_gone)
+            }
         };
         if !ready {
+            if drop_stale {
+                taken = true;
+                continue;
+            }
             if is_armed(surface) {
                 FOCUS.with(|f| {
                     f.borrow_mut()
