@@ -307,8 +307,8 @@ export function Workbench(props: {
 }) {
   const preferredPreviewWidth = signal(platform.idiom === 'terminal' ? 48 * CELL : 62 * CELL);
   const fullscreen = () => props.previewFullscreen?.() ?? false;
-  const card = () => (fullscreen() ? null : (props.card?.() ?? null));
-  const cardWidth = () => (card() ? sideCardWidth() : 0);
+  const card = () => props.card?.() ?? null;
+  const cardWidth = () => (!fullscreen() && card() ? sideCardWidth() : 0);
   const preview = () => props.previewShown() && canDockPreview(cardWidth());
   const browser = () =>
     isBrowserDocked({

@@ -114,7 +114,7 @@ export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
   revealConversation?(): void;
-  leave(): Promise<boolean>;
+  leave(current?: () => boolean): Promise<boolean>;
   /** Finds or creates the Maka Bot conversation and returns its id. */
   openBot(): Promise<string>;
   /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
@@ -358,6 +358,7 @@ export interface QuickToolInput {
 
 export interface ConversationPreviewHandle {
   shown(): boolean;
+  confirmLeaveSession?(sessionId: string, current?: () => boolean): Promise<boolean>;
   selectionConversation?(): SelectionConversation | null;
   fullscreen?(): boolean;
   setFullscreen?(value: boolean): void;
@@ -429,9 +430,10 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
 
 export interface RoomWorkspaceHandle {
   title(): string;
+  overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
-  leave?(): Promise<boolean>;
+  leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
   /** Agent conversation currently inspected beside the room, if any. */

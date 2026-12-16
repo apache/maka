@@ -1169,17 +1169,15 @@ export function createConversationUi(
     const owner = stage?.stageSessionId?.();
     const previous = overlay();
     if (owner && stage?.shown() && stage.confirmLeaveSession) {
-      if (!(await stage.confirmLeaveSession(owner))) return;
-      if (
-        !alive ||
-        reloading() ||
-        selected() !== sessionId ||
-        workspace() !== stage ||
-        stage.stageSessionId?.() !== owner ||
-        overlay() !== previous ||
-        !shell()?.visible()
-      )
-        return;
+      const current = () =>
+        alive &&
+        !reloading() &&
+        selected() === sessionId &&
+        workspace() === stage &&
+        stage.stageSessionId?.() === owner &&
+        overlay() === previous &&
+        !!shell()?.visible();
+      if (!(await stage.confirmLeaveSession(owner, current)) || !current()) return;
     }
     resources.hide();
     status.set('');
@@ -1851,6 +1849,14 @@ export function createConversationUi(
   cleanup(() => {
     prefills.clear();
   });
+  const confirmRemoval = async (id: string, origin: string | null) => {
+    const stage = workspace();
+    const current = () =>
+      alive && !reloading() && !switching() && selected() === origin && workspace() === stage;
+    if (!current()) return false;
+    if (stage?.confirmLeaveSession && !(await stage.confirmLeaveSession(id, current))) return false;
+    return current();
+  };
   const changeBrowsedSession = async (
     action: SessionAction,
     origin: string | null,
@@ -1870,6 +1876,7 @@ export function createConversationUi(
         throw new UiError(
           'The draft is not ready to save. Return to the conversation before deleting it.',
         );
+      if (!(await confirmRemoval(action.session.id, origin))) return false;
     }
     if (!alive) throw new UiError('This conversation action is no longer current.');
     const source = { sessionId: selected(), instance: overlay()?.instance ?? null };
@@ -3572,6 +3579,7 @@ export function createConversationUi(
     const id = selected();
     if (id === null) return;
     const observed = await host.query('agent', 'observe', { sessionId: id });
+    if (!(await confirmRemoval(id, id))) return;
     const removed = await control('changeSession', {
       sessionId: id,
       expectedRevision: observed.session.revision,
@@ -3595,6 +3603,7 @@ export function createConversationUi(
     botSessionId: () => botSession() ?? null,
     botHead: notificationBotHead,
   };
+  let leaveGeneration = 0;
   const sessionHandle: ConversationSessionHandle = {
     title: () =>
       automationsOpen()
@@ -3734,7 +3743,9 @@ export function createConversationUi(
       if (automationsView() !== null) automationsView.set(null);
     },
     automationsOpen,
-    async leave() {
+    async leave(current = () => true) {
+      if (!current()) return false;
+      const generation = ++leaveGeneration;
       if (
         (pendingSending() && pendingHandoff() === null) ||
         pendingCreateUncertain() ||
@@ -3745,6 +3756,16 @@ export function createConversationUi(
       const origin = selected();
       const originalOverlay = overlay();
       const visible = shell()?.visible();
+      const stage = workspace();
+      const canLeave = () =>
+        alive &&
+        generation === leaveGeneration &&
+        current() &&
+        handle() === owner &&
+        selected() === origin &&
+        overlay() === originalOverlay &&
+        workspace() === stage &&
+        shell()?.visible() === visible;
       let shouldCloseAutomations = false;
       if (automationsOpen() && automationsLeaveGuard) {
         if (!(await confirmAutomationsLeave())) return false;
@@ -3754,16 +3775,16 @@ export function createConversationUi(
         await owner.captureScrollPosition();
         if (!(await owner.flushDraft())) return false;
       }
-      const confirmLeave = workspace()?.confirmLeaveSession;
-      if (origin && confirmLeave && !(await confirmLeave(origin))) return false;
-      const ok =
-        alive &&
-        handle() === owner &&
-        selected() === origin &&
-        overlay() === originalOverlay &&
-        shell()?.visible() === visible;
-      if (ok && shouldCloseAutomations) closeAutomations();
-      return ok;
+      if (!canLeave()) return false;
+      if (
+        origin &&
+        stage?.confirmLeaveSession &&
+        !(await stage.confirmLeaveSession(origin, canLeave))
+      )
+        return false;
+      if (!canLeave()) return false;
+      if (shouldCloseAutomations) closeAutomations();
+      return true;
     },
   };
   const computerSource = computed<ComputerFrameSource | null>(() => {
@@ -3848,6 +3869,8 @@ export function createConversationUi(
   };
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
+    confirmLeaveSession: (id: string, current?: () => boolean) =>
+      workspace()?.confirmLeaveSession?.(id, current) ?? Promise.resolve(true),
     selectionConversation: () => workspace()?.selectionConversation?.() ?? null,
     fullscreen: resources.fullscreen,
     setFullscreen: resources.setFullscreen,

@@ -129,9 +129,17 @@ export type ResourceTab = {
     }
 );
 
-export type StageOverlayEntry = {
+type WorkbookQuestion = NonNullable<CurrentFileModel['workbookQuestion']>;
+
+type StageOverlayEntry = {
   id: number;
-  render: (close: () => void) => JSX.Element;
+  render(): JSX.Element;
+  leave?: {
+    question: WorkbookQuestion;
+    text: string;
+    decision: Promise<boolean>;
+    cancel(): void;
+  };
 };
 
 type ImageViewerState = { tab: ResourceTab; image: ViewerImage; close(): void };
@@ -181,6 +189,10 @@ export function createResources(
   const instance = signal(0);
   const imageViewer = signal<ImageViewerState | null>(null);
   const overlays = signal<readonly StageOverlayEntry[]>([]);
+  const clearOverlays = () => {
+    for (const entry of overlays()) entry.leave?.cancel();
+    overlays.set([]);
+  };
   let nextOverlayId = 0;
   const reviewStore = createReviewStore();
   const navStack = signal<NavStep[]>([]);
@@ -262,7 +274,7 @@ export function createResources(
     const prev = scope();
     if (!sameScope(next, prev)) {
       imageViewer.set(null);
-      overlays.set([]);
+      clearOverlays();
       fullscreen.set(false);
       openSections.set([]);
       const drafts = tabs().filter(
@@ -957,22 +969,45 @@ export function createResources(
   const hide = () => {
     pendingPreview = null;
     imageViewer.set(null);
-    overlays.set([]);
+    clearOverlays();
     fullscreen.set(false);
     shown.set(false);
     focusRequest.set(false);
   };
 
-  const openOverlay = (render: (close: () => void) => JSX.Element): (() => void) => {
+  const openOverlay = (
+    render: (close: () => void) => JSX.Element,
+    leave?: StageOverlayEntry['leave'],
+  ): (() => void) => {
     const id = ++nextOverlayId;
     const dismiss = () => {
       overlays.set(overlays().filter((entry) => entry.id !== id));
     };
-    overlays.set([...overlays(), { id, render }]);
+    overlays.set([...overlays(), { id, render: () => render(dismiss), leave }]);
     return dismiss;
   };
 
-  const confirmLeaveSession = async (id: string) => {
+  const confirmDiscard = (question: WorkbookQuestion, title: string, text: string) => {
+    const pending = overlays().find((entry) => entry.leave?.question === question)?.leave;
+    if (pending) return pending.text === text ? pending.decision : false;
+    let finish!: (discard: boolean) => void;
+    const decision = new Promise<boolean>((resolve) => {
+      finish = resolve;
+    });
+    const cancel = () => finish(false);
+    const dismiss = openOverlay(
+      () => {
+        cleanup(cancel);
+        return workbookLeaveDialog(title, text, finish);
+      },
+      { question, text, decision, cancel },
+    );
+    void decision.then(dismiss);
+    return decision;
+  };
+
+  const confirmLeaveSession = async (id: string, current: () => boolean = () => true) => {
+    if (!alive || !current()) return false;
     const files = () => (session() === id ? tabs() : (parked.get(id) ?? []));
     for (const tab of files()) {
       if (tab.kind !== 'file') continue;
@@ -980,16 +1015,9 @@ export function createResources(
       if (!question?.hasText()) continue;
       question.verification.set(null);
       const text = question.text();
-      const discard = await new Promise<boolean>((resolve) => {
-        openOverlay((close) => {
-          cleanup(() => resolve(false));
-          return workbookLeaveDialog(tab.title, text, (ok) => {
-            resolve(ok);
-            close();
-          });
-        });
-      });
-      if (!alive || !discard || question.text() !== text) return false;
+      const discard = await confirmDiscard(question, tab.title, text);
+      if (!alive || !current() || !discard || !files().includes(tab) || question.text() !== text)
+        return false;
       question.text.set('');
     }
     const remaining = files();
@@ -1566,6 +1594,7 @@ export function createResources(
   cleanup(() => {
     unregisterMediaOpener();
     alive = false;
+    clearOverlays();
     imageViewer.set(null);
     tabs().forEach(dispose);
     for (const drafts of parked.values()) drafts.forEach(dispose);

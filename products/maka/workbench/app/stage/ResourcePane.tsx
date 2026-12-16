@@ -103,6 +103,18 @@ export function bindStageShortcuts(
   });
 }
 
+export function StageOverlays(props: { resources: Resources; visible?(): boolean }) {
+  const entries = () => {
+    const all = props.resources.overlays();
+    return props.visible?.() === false ? all.filter((entry) => entry.leave) : all;
+  };
+  return (
+    <Each of={entries()} key={(entry) => entry.id}>
+      {(entry) => entry().render()}
+    </Each>
+  );
+}
+
 export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const resources = props.resources;
   const sessionId = resources.sessionId();

@@ -96,7 +96,7 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
   fullscreen?(): boolean;
   stageSessionId?(): string | null;
   selectionConversation?(): SelectionConversation | null;
-  confirmLeaveSession?(sessionId: string): Promise<boolean>;
+  confirmLeaveSession?(sessionId: string, current?: () => boolean): Promise<boolean>;
   editingSelection?(): boolean;
   setFullscreen?(value: boolean): void;
   hide(): void;

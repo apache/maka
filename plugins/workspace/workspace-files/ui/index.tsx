@@ -37,6 +37,7 @@ import { SearchCapture } from './SearchCapture';
 import {
   bindStageShortcuts,
   ResourcePane,
+  StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
@@ -124,16 +125,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   );
                 }}
               </Each>
-              <Each of={resources.overlays()} key={(entry) => entry.id}>
-                {(entry) => {
-                  const current = entry();
-                  return current.render(() => {
-                    resources.overlays.set(
-                      resources.overlays().filter((item) => item.id !== current.id),
-                    );
-                  });
-                }}
-              </Each>
+              <StageOverlays resources={resources} />
             </HostProvider>
           );
         },

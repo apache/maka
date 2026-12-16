@@ -88,6 +88,69 @@ fn stage_isolation_app() -> nsh_testing::Headless {
     .unwrap()
 }
 
+fn ask_about_cell(app: &mut nsh_testing::Headless) {
+    app.wait_for("text:APAC").unwrap();
+    app.press("text:APAC").unwrap();
+    app.press_key("enter").unwrap();
+    app.type_text("label:Ask about these cells…", "Explain")
+        .unwrap();
+}
+
+#[test]
+fn overlapping_switches_share_one_question_and_only_the_latest_can_leave() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Open Workbook]").unwrap();
+    app.press("role:button[Open Workbook]").unwrap();
+    ask_about_cell(&mut app);
+    app.press("role:button[Supersede switch]").unwrap();
+    app.press("role:button[Discard]").unwrap();
+    app.wait_for("text:Cancelled navigation").unwrap();
+    app.wait_for("text:Explain").unwrap();
+    app.press("role:button[Switch twice]").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.wait_for("text:false,false").unwrap();
+    app.wait_for("text:Explain").unwrap();
+    app.press("role:button[Switch twice]").unwrap();
+    app.press("role:button[Discard]").unwrap();
+    app.wait_for("text:false,true").unwrap();
+}
+
+#[test]
+fn hidden_workspace_only_shows_the_leave_confirmation() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Open Workbook]").unwrap();
+    app.press("role:button[Open Workbook]").unwrap();
+    ask_about_cell(&mut app);
+    app.press("role:button[Leave hidden workspace]").unwrap();
+    app.wait_for("role:button[Keep editing]").unwrap();
+    assert!(
+        app.screen()
+            .layout("text:Hidden preview overlay")
+            .unwrap()
+            .is_none()
+    );
+    app.press("role:button[Keep editing]").unwrap();
+    app.wait_for("text:Retained workspace").unwrap();
+    app.wait_for("text:Explain").unwrap();
+    app.wait_for("text:Hidden preview overlay").unwrap();
+}
+
+#[test]
+fn a_side_card_stays_mounted_through_workbook_fullscreen() {
+    let mut app = stage_isolation_app();
+    app.set_viewport(Size::new(px(1440.), px(900.))).unwrap();
+    app.wait_for("role:button[Open with side card]").unwrap();
+    app.press("role:button[Open with side card]").unwrap();
+    app.wait_for("text:Side question").unwrap();
+    ask_about_cell(&mut app);
+    app.press("role:button[Fullscreen workbook]").unwrap();
+    app.wait_for("role:button[Restore workbook]").unwrap();
+    app.wait_for("text:Explain").unwrap();
+    app.press("role:button[Restore workbook]").unwrap();
+    app.wait_for("text:Side question").unwrap();
+    app.wait_for("text:Explain").unwrap();
+}
+
 #[test]
 fn a_pending_workbook_submission_cannot_cross_the_leave_confirmation() {
     for action in ["Send", "Add to draft"] {

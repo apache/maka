@@ -49,10 +49,11 @@ import { createResources } from '../../../../products/maka/workbench/app/stage/r
 import {
   bindStageShortcuts,
   ResourcePane,
+  StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
 
 export type RoomSidePaneHandle = {
-  leave(): Promise<boolean>;
+  leave(current?: () => boolean): Promise<boolean>;
   flushDraft?(): Promise<boolean>;
   refreshSession?(sessionId: string): Promise<void>;
 };
@@ -84,20 +85,23 @@ export function RoomView(props: {
   const sideAgentId = signal<string | null>(null);
   let sideHandle: RoomSidePaneHandle | null = null;
 
+  let sideNavigation = 0;
   const setSideAgent = async (next: string | null, expectedCurrent?: string): Promise<boolean> => {
     const current = sideAgentId();
     if (expectedCurrent !== undefined && current !== expectedCurrent) return true;
     if (next === current) return true;
+    const generation = ++sideNavigation;
+    const valid = () => generation === sideNavigation && sideAgentId() === current;
     if (current !== null && sideHandle) {
       try {
-        if (!(await sideHandle.leave())) return false;
+        if (!(await sideHandle.leave(valid))) return false;
       } catch {
         return false;
       }
     }
     if (expectedCurrent !== undefined && sideAgentId() !== expectedCurrent) return true;
-    if (current && !(await resources.confirmLeaveSession(current))) return false;
-    if (sideAgentId() !== current) return false;
+    if (current && !(await resources.confirmLeaveSession(current, valid))) return false;
+    if (!valid()) return false;
     if (next === null) sideHandle = null;
     sideAgentId.set(next);
     return true;
@@ -225,6 +229,11 @@ export function RoomView(props: {
   });
   input.attach({
     title: rooms.title,
+    overlays: () => (
+      <HostProvider value={props.host}>
+        <StageOverlays resources={resources} visible={input.visible} />
+      </HostProvider>
+    ),
     open: rooms.open,
     sidebar: {
       shown: () => navigationDocked() || floatingNavigation(),
@@ -242,15 +251,16 @@ export function RoomView(props: {
       }
       await whenSessionScrollIdle();
     },
-    async leave() {
-      if (sideAgentId() !== null && sideHandle) {
-        if (!(await sideHandle.leave())) return false;
-      }
-      await rooms.flush();
+    async leave(current = () => true) {
       const side = sideAgentId();
       const room = selected();
-      if (side && !(await resources.confirmLeaveSession(side))) return false;
-      return room === null || resources.confirmLeaveSession(room);
+      const valid = () => current() && side === sideAgentId() && room === selected();
+      if (side !== null && sideHandle) {
+        if (!(await sideHandle.leave(valid))) return false;
+      }
+      await rooms.flush();
+      if (side && !(await resources.confirmLeaveSession(side, valid))) return false;
+      return valid() && (room === null || resources.confirmLeaveSession(room, valid));
     },
     agentPane: () => ({
       sessionId: sideAgentId,
@@ -375,14 +385,6 @@ export function RoomView(props: {
         key={(viewer) => viewer}
       >
         {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
-      </Each>
-      <Each of={input.visible() ? resources.overlays() : []} key={(entry) => entry.id}>
-        {(entry) => {
-          const current = entry();
-          return current.render(() => {
-            resources.overlays.set(resources.overlays().filter((item) => item.id !== current.id));
-          });
-        }}
       </Each>
     </HostProvider>
   );

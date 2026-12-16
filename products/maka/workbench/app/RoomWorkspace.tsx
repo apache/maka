@@ -309,7 +309,7 @@ export function createRoomWorkspace(options: {
   host: Host;
   selected(): string | null;
   selectRoom(id: string | null): boolean;
-  confirmLeaveSession?(id: string): Promise<boolean>;
+  confirmLeaveSession?(id: string, current?: () => boolean): Promise<boolean>;
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
@@ -375,8 +375,11 @@ export function createRoomWorkspace(options: {
   const title = () => (selected() ? known().get(selected()!)?.title : undefined) ?? tr('Rooms');
 
   const canLeave = async (id: string) => {
-    if (options.confirmLeaveSession && !(await options.confirmLeaveSession(id))) return false;
-    return alive && selected() === id;
+    const generation = navigation;
+    const current = () => alive && generation === navigation && selected() === id;
+    if (options.confirmLeaveSession && !(await options.confirmLeaveSession(id, current)))
+      return false;
+    return current();
   };
   const open = async (id: string | null) => {
     const generation = ++navigation;
