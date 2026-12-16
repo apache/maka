@@ -3213,6 +3213,7 @@ export function ChatScreen(
           }}
           style={{
             display: hideComposer() ? 'none' : 'flex',
+            flexDirection: 'column',
             position: 'absolute',
             left: 0,
             right: 0,
