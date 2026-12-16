@@ -533,7 +533,7 @@ ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
 (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
 LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OR
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 d3-array and d3-hierarchy (ISC License)
@@ -615,8 +615,8 @@ Icon geometry from lucide-static 1.61.0
   products/maka/workbench/scripts/lucide.py; rendered by Icon.tsx on the
   original 24-point grid; generator and Canvas renderer adapted from NSH
   Gallery third-party/nsh/examples/gallery/scripts/lucide.py and icons.tsx).
-- third-party/nsh/examples/gallery/lucide.ts (116 icons generated from
-  lucide-static 1.61.0).
+- third-party/nsh/examples/gallery/lucide.ts (110 icons generated from
+  lucide-static 1.61.0, alongside 6 NSH-drawn table icons).
 - third-party/nsh/crates/nsh-base/src/data_table/view.rs (Lucide chevron
   geometry).
 
