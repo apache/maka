@@ -319,3 +319,25 @@ test('each background head races only its own Host, retaining waiting activity',
     ],
   );
 });
+
+test('completed background head stays visible while foreground refresh is pending', async () => {
+  const { connect, resume, store, lists } = sessions('B');
+  connect(1);
+  resume({
+    rootId: 'B',
+    peerId: 'B',
+    generation: 1,
+    page: { revision: 'background', sessions: [{ id: 'waiting', activity: 'waiting' }] },
+  });
+  await setImmediate();
+  assert.deepEqual(
+    store.catalogSessions().map(({ session }) => session.id),
+    ['waiting'],
+  );
+  lists.get('B')({ revision: 'foreground', sessions: [{ id: 'current', activity: 'working' }] });
+  await setImmediate();
+  assert.deepEqual(
+    store.catalogSessions().map(({ session }) => session.id),
+    ['current'],
+  );
+});
