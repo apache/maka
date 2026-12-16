@@ -760,6 +760,7 @@ export function createConversationUi(
           return;
         }
         if (
+          !result.temporary &&
           pending()?.rememberedModel &&
           selected() === null &&
           !pendingSending() &&

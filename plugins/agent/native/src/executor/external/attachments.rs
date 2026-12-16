@@ -38,21 +38,21 @@ pub(super) fn inline_media_frame_cost(raw_bytes: u64) -> u64 {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Image {
-    path: String,
-    media_type: String,
+pub(crate) struct Image {
+    pub(crate) path: String,
+    pub(crate) media_type: String,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct MaterializedFile {
+pub(crate) struct MaterializedFile {
     pub name: String,
     pub mime_type: String,
     pub bytes: u64,
     pub path: String,
 }
 
-pub(super) struct Materials {
+pub(crate) struct Materials {
     pub message: String,
     pub images: Vec<Image>,
     pub files: Vec<MaterializedFile>,
@@ -159,7 +159,7 @@ pub(super) fn render_message_text(
     Ok(sections.join("\n\n"))
 }
 
-pub(super) async fn prepare(
+pub(crate) async fn prepare(
     store: &ArtifactStore,
     scope: &SessionScope,
     content: &maka_agent_facts::input::MessageInput,
@@ -409,7 +409,7 @@ fn mark_read_only(path: &std::path::Path) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn remove_materialized_dir(dir: &std::path::Path) -> Result<(), std::io::Error> {
+pub(crate) fn remove_materialized_dir(dir: &std::path::Path) -> Result<(), std::io::Error> {
     #[cfg(not(unix))]
     clear_readonly_tree(dir);
     match std::fs::remove_dir_all(dir) {

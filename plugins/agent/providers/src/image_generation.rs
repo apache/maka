@@ -85,12 +85,18 @@ pub fn resolve_from_candidates(
     match policy {
         ImageGenerationPolicy::Disabled => None,
         ImageGenerationPolicy::Target {
+            host_root_id,
             connection_id,
             model_id,
-        } => candidates
-            .iter()
-            .find(|c| c.connection_id == *connection_id && c.model_id == *model_id)
-            .cloned(),
+        } => {
+            if host_root_id.is_some() {
+                return None;
+            }
+            candidates
+                .iter()
+                .find(|c| c.connection_id == *connection_id && c.model_id == *model_id)
+                .cloned()
+        }
         ImageGenerationPolicy::Auto => {
             if let Some(active) = active_connection_id
                 && let Some(same_connection) = candidates

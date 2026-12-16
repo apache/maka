@@ -182,6 +182,7 @@ fn parse_backend_yaml(value: &Yaml) -> Result<Option<RoleBackend>, String> {
                     .map_err(|_| "invalid backend executor settings".to_owned())?;
                 return Ok(Some(RoleBackend::Executor {
                     selection: ExecutorSelection {
+                        host_root_id: None,
                         executor: executor_name,
                         settings,
                     },
@@ -916,6 +917,7 @@ impl Owner {
                     .and_then(|m| m.info.display_name.clone())
                     .unwrap_or_else(|| model_id.clone());
                 let pref = BackendPreference::Model {
+                    host_root_id: None,
                     connection_id: row.connection_id.clone(),
                     model_id: model_id.clone(),
                     service_tier: service_tier.clone(),

@@ -459,6 +459,7 @@ mod tests {
             filesystem_approval_ceiling: None,
             backend: BackendSpec::Executor {
                 selection: Selection {
+                    host_root_id: None,
                     executor: "codex".into(),
                     settings: Default::default(),
                 },

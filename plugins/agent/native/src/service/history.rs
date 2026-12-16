@@ -1626,6 +1626,7 @@ mod readable_context_tail_tests {
                 filesystem_approval_ceiling: None,
                 backend: BackendSpec::Model {
                     binding: ModelBinding {
+                        host_root_id: None,
                         connection_id: "c1".into(),
                         connection_slug: "test".into(),
                         model: "test".into(),

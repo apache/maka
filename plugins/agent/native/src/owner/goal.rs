@@ -197,12 +197,14 @@ impl Owner {
         let kind = BackgroundKind::Goal(id);
         match approval.backend {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
             } => {
                 let model = ModelSelection {
+                    host_root_id,
                     connection_id,
                     model_id,
                     service_tier,

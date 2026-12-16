@@ -97,14 +97,28 @@ pub(crate) struct AcceptedModel {
 impl AcceptedModel {
     pub(crate) fn selection(&self) -> ModelSelection {
         ModelSelection {
+            host_root_id: self.binding.host_root_id.clone(),
             connection_id: self.binding.connection_id.clone(),
             model_id: self.binding.model.clone(),
             service_tier: self.service_tier.clone(),
         }
     }
 
+    pub(crate) fn provider_identity(&self) -> maka_agent_facts::provider::Identity {
+        self.provider.clone()
+    }
+
+    pub(crate) fn public_model_clone(&self) -> Option<ModelInfo> {
+        self.public_model.clone()
+    }
+
+    pub(crate) fn model_override_clone(&self) -> Option<ModelOverride> {
+        self.model_override.clone()
+    }
+
     pub(crate) fn same_execution_route(&self, current: &Self) -> bool {
-        self.binding.connection_id == current.binding.connection_id
+        self.binding.host_root_id == current.binding.host_root_id
+            && self.binding.connection_id == current.binding.connection_id
             && self.binding.model == current.binding.model
             && self.provider == current.provider
             && self.route == current.route
@@ -148,27 +162,52 @@ pub(crate) struct Credentials {
     pub executor: maka_model::ModelExecutor,
     pub refresh: Arc<oauth::Authority>,
     pub inventory: Arc<codex_inventory::Authority>,
+    pub router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     #[cfg(test)]
     pub observation: Option<Observation>,
 }
+struct RemoteSourceState {
+    router: Arc<dyn maka_host_runtime::application::RootRouter>,
+    host_root_id: String,
+    prepared: tokio::sync::Mutex<Option<crate::remote_inference::protocol::RemotePreparedModel>>,
+}
+
+pub(crate) struct PublicModelPreparation {
+    pub provider_id: String,
+    pub adapter: String,
+    pub protocol: maka_agent_facts::model::request::ProviderKind,
+    pub base_url: String,
+    pub capabilities: maka_agent_facts::configuration::ModelCapabilities,
+    pub input_modalities: maka_agent_facts::configuration::InputModalities,
+    pub media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
+    pub image_input: Option<maka_agent_facts::configuration::ImageInput>,
+    pub provider_tools: Option<maka_agent_facts::tools::ProviderToolProtocol>,
+    pub request_compression: maka_agent_facts::model::request::RequestCompression,
+    pub options: Value,
+    pub context: Option<ModelRequestContext>,
+    pub main_output_limit: Option<u64>,
+}
+
 pub(crate) struct Source {
     configuration: Arc<ConfigurationStore>,
     pricing: Arc<dyn maka_agent_engine::pricing::Pricing>,
     credentials: Credentials,
     pub accepted: AcceptedModel,
     pub input_modalities: Option<maka_agent_facts::configuration::InputModalities>,
-    definition: Arc<Definition>,
+    definition: Option<Arc<Definition>>,
+    remote: Option<RemoteSourceState>,
     session: String,
     revision: SourceRevision,
 }
 impl Source {
     pub(crate) fn for_compaction(&self, accepted: AcceptedModel) -> Result<Self, RunError> {
-        Self::restore(
+        Self::restore_with_router(
             self.configuration.clone(),
             self.credentials.clone(),
             accepted,
             self.session.clone(),
             self.revision.clone(),
+            self.remote.as_ref().map(|r| r.router.clone()),
         )
     }
 
@@ -179,8 +218,93 @@ impl Source {
         selection: ModelSelection,
         thinking_level: Option<ThinkingLevel>,
         session: String,
-        mut revision: SourceRevision,
+        revision: SourceRevision,
     ) -> Result<Self, RunError> {
+        let router = credentials.router.clone();
+        Self::select_with_router(
+            configuration,
+            catalog,
+            credentials,
+            selection,
+            thinking_level,
+            session,
+            revision,
+            router,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Model selection carries local store, credentials, and optional peer RootRouter"
+    )]
+    pub async fn select_with_router(
+        configuration: Arc<ConfigurationStore>,
+        catalog: Arc<maka_providers::catalog::Catalog>,
+        credentials: Credentials,
+        selection: ModelSelection,
+        thinking_level: Option<ThinkingLevel>,
+        session: String,
+        mut revision: SourceRevision,
+        router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    ) -> Result<Self, RunError> {
+        if let Some(host_root_id) = selection.host_root_id.clone() {
+            let router = router.ok_or(RunError::ModelUnavailable)?;
+            let prepared = crate::remote_inference::model::prepare_remote_model(
+                &router,
+                &host_root_id,
+                &selection.connection_id,
+                &selection.model_id,
+                selection.service_tier.clone(),
+                thinking_level,
+                &session,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%host_root_id, %error, "Remote model preparation failed");
+                RunError::ModelUnavailable
+            })?;
+            revision.name = prepared.provider.name.clone();
+            let accepted = AcceptedModel {
+                binding: ModelBinding {
+                    host_root_id: Some(host_root_id.clone()),
+                    connection_id: prepared.connection_id.clone(),
+                    connection_slug: prepared.connection_slug.clone(),
+                    model: prepared.model.clone(),
+                },
+                input_limit: prepared.input_limit,
+                service_tier: prepared.service_tier.clone(),
+                thinking_level: prepared.thinking_level,
+                tool_mode: ToolMode::CodeMode,
+                code_language: prepared.code_language,
+                editing_tools: prepared.editing_tools,
+                public_model: prepared.public_model.clone(),
+                provider: prepared.provider.clone(),
+                route: ExecutionRoute {
+                    adapter: prepared.adapter.clone(),
+                    protocol: prepared.protocol.clone(),
+                    base_url: prepared.route_fingerprint.clone(),
+                },
+                model_override: prepared.model_override.clone(),
+                body_overlay: None,
+            };
+            let input_modalities = Some(prepared.input_modalities);
+            return Ok(Self {
+                pricing: Arc::new(ConfigPricing(configuration.clone())),
+                configuration,
+                credentials,
+                accepted,
+                input_modalities,
+                definition: None,
+                remote: Some(RemoteSourceState {
+                    router,
+                    host_root_id,
+                    prepared: tokio::sync::Mutex::new(Some(prepared)),
+                }),
+                session,
+                revision,
+            });
+        }
         let span = tracing::warn_span!("agent_model_preparation", session_id = %session,
             connection_id = %selection.connection_id, activation = %revision.activation);
         async move {
@@ -218,6 +342,7 @@ impl Source {
                 && row.provider.name == "chatgpt"
             {
                 let binding = ModelBinding {
+                    host_root_id: None,
                     connection_id: row.connection_id.clone(),
                     connection_slug: row.slug.clone(),
                     model: selection.model_id.clone(),
@@ -248,6 +373,7 @@ impl Source {
             };
             let row = &material.connection;
             let binding = ModelBinding {
+                host_root_id: None,
                 connection_id: row.connection_id.clone(),
                 connection_slug: row.slug.clone(),
                 model: selection.model_id.clone(),
@@ -297,7 +423,8 @@ impl Source {
                         .and_then(|models| models.get(&model.info.id)).cloned(),
                     body_overlay: row.request_body_overlay.clone(),
                 },
-                definition,
+                definition: Some(definition),
+                remote: None,
                 session,
                 revision,
             };
@@ -312,11 +439,49 @@ impl Source {
         credentials: Credentials,
         accepted: AcceptedModel,
         session: String,
+        revision: SourceRevision,
+    ) -> Result<Self, RunError> {
+        let router = credentials.router.clone();
+        Self::restore_with_router(
+            configuration,
+            credentials,
+            accepted,
+            session,
+            revision,
+            router,
+        )
+    }
+
+    pub fn restore_with_router(
+        configuration: Arc<ConfigurationStore>,
+        credentials: Credentials,
+        accepted: AcceptedModel,
+        session: String,
         mut revision: SourceRevision,
+        router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     ) -> Result<Self, RunError> {
         let _span = tracing::warn_span!("agent_model_preparation", session_id = %session,
             connection_id = %accepted.binding.connection_id, activation = %revision.activation)
         .entered();
+        if let Some(host_root_id) = accepted.binding.host_root_id.clone() {
+            let router = router.ok_or_else(unavailable)?;
+            revision.name = accepted.provider.name.clone();
+            return Ok(Self {
+                pricing: Arc::new(ConfigPricing(configuration.clone())),
+                configuration,
+                credentials,
+                accepted,
+                input_modalities: None,
+                definition: None,
+                remote: Some(RemoteSourceState {
+                    router,
+                    host_root_id,
+                    prepared: tokio::sync::Mutex::new(None),
+                }),
+                session,
+                revision,
+            });
+        }
         let snapshot = maka_providers::catalog::Snapshot::for_model(
             &accepted.provider.name,
             &accepted.binding.model,
@@ -336,7 +501,8 @@ impl Source {
             credentials,
             accepted,
             input_modalities: None,
-            definition,
+            definition: Some(definition),
+            remote: None,
             session,
             revision,
         })
@@ -397,7 +563,7 @@ impl Source {
                         })?
                         .resolve_native(
                             self.accepted.provider.clone(),
-                            self.definition.clone(),
+                            self.definition.clone().ok_or_else(unavailable)?,
                             maka_agent_ports::provider::Context {
                                 transport: self.credentials.executor.transport(&network).map_err(
                                     |error| {
@@ -451,6 +617,8 @@ impl Source {
         }
         let credentials = self
             .definition
+            .as_ref()
+            .ok_or_else(unavailable)?
             .authorize(connection(row), credential, self.session.clone())
             .await
             .map_err(|error| {
@@ -478,6 +646,7 @@ impl Source {
         Ok(PreparedModel {
             provider_id: self.accepted.provider.name.clone(),
             provider: ProviderConfig {
+                remote: None,
                 adapter: Some(model.adapter),
                 connection_id: Some(self.accepted.binding.connection_id.clone()),
                 input_modalities: maka_agent_facts::configuration::InputModalities::resolve(
@@ -563,7 +732,7 @@ impl Source {
                 .ensure(
                     self.configuration.clone(),
                     self.credentials.clone(),
-                    self.definition.clone(),
+                    self.definition.clone().ok_or_else(unavailable)?,
                     self.accepted.binding.clone(),
                     &material,
                 )
@@ -591,8 +760,9 @@ impl Source {
             );
             return Err(unavailable());
         }
+        let definition = self.definition.as_ref().ok_or_else(unavailable)?;
         let model = resolve(
-            &self.definition,
+            definition,
             row,
             &self.accepted.binding.model,
             self.accepted.service_tier.as_deref(),
@@ -618,9 +788,149 @@ impl Source {
         }
         Ok((material, model))
     }
+    /// Resolve public model facts for remote peer preparation without running OAuth or exposing secrets.
+    pub(crate) async fn capture_public_without_auth(
+        &self,
+    ) -> Result<PublicModelPreparation, RunError> {
+        let (material, model) = self.observe().await?;
+        let capabilities = model.info.capabilities.unwrap_or_default();
+        if capabilities.chat == Some(false) {
+            return Err(unavailable());
+        }
+        let row = &material.connection;
+        let mut request_context =
+            request_context(row, &model.info, self.accepted.model_override.as_ref())?;
+        if self.accepted.provider.package_id == maka_providers::codex::ID
+            && self.accepted.provider.name == "chatgpt"
+        {
+            let mut provenance = self
+                .credentials
+                .inventory
+                .provenance(&material, &self.accepted.binding.model);
+            let account_id = material
+                .credential
+                .as_ref()
+                .map(|c| maka_providers::codex::credential_account_id(c.credential()))
+                .transpose()
+                .map_err(|_| RunError::InvalidInput("agent_authentication_unavailable".into()))?
+                .flatten();
+            if provenance.account_id != account_id {
+                provenance.compatibility = None;
+            }
+            provenance.account_id = account_id;
+            request_context.codex = Some(provenance);
+        }
+        let input_modalities = maka_agent_facts::configuration::InputModalities::resolve(
+            model.info.modalities.as_ref(),
+            Some(&capabilities),
+        );
+        let probe_config = ProviderConfig {
+            remote: None,
+            adapter: Some(model.adapter.clone()),
+            connection_id: Some(self.accepted.binding.connection_id.clone()),
+            capabilities,
+            input_modalities,
+            media_transport: model.media_transport,
+            image_input: model.info.image_input.clone(),
+            network: maka_network::Policy::default(),
+            kind: model.protocol.clone(),
+            model: self.accepted.binding.model.clone(),
+            base_url: model.base_url.clone(),
+            auth: ProviderAuth::ApiKey(String::new()),
+            headers: std::collections::BTreeMap::new(),
+            body_overlay: None,
+            request_compression: model.request_compression,
+        };
+        let provider_tools = probe_config.tool_context().provider_tools;
+        Ok(PublicModelPreparation {
+            provider_id: self.accepted.provider.name.clone(),
+            adapter: model.adapter,
+            protocol: model.protocol,
+            base_url: model.base_url,
+            capabilities,
+            input_modalities,
+            media_transport: model.media_transport,
+            image_input: model.info.image_input,
+            provider_tools,
+            request_compression: model.request_compression,
+            options: model.provider_options,
+            context: Some(request_context),
+            main_output_limit: model.main_output_limit,
+        })
+    }
+
+    async fn capture_remote(
+        &self,
+        remote: &RemoteSourceState,
+        thinking_level: Option<ThinkingLevel>,
+    ) -> Result<PreparedModel, RunError> {
+        let prepared = {
+            let cached = remote.prepared.lock().await.clone();
+            match cached {
+                Some(p) if p.thinking_level == thinking_level => p,
+                _ => {
+                    let fresh = crate::remote_inference::model::prepare_remote_model(
+                        &remote.router,
+                        &remote.host_root_id,
+                        &self.accepted.binding.connection_id,
+                        &self.accepted.binding.model,
+                        self.accepted.service_tier.clone(),
+                        thinking_level,
+                        &self.session,
+                    )
+                    .await
+                    .map_err(|_| unavailable())?;
+                    if fresh.adapter != self.accepted.route.adapter
+                        || fresh.protocol != self.accepted.route.protocol
+                        || fresh.route_fingerprint != self.accepted.route.base_url
+                    {
+                        return Err(unavailable());
+                    }
+                    *remote.prepared.lock().await = Some(fresh.clone());
+                    fresh
+                }
+            }
+        };
+        Ok(PreparedModel {
+            provider_id: prepared.provider_id,
+            provider: ProviderConfig {
+                remote: Some(maka_model::RemoteProviderRoute {
+                    host_root_id: remote.host_root_id.clone(),
+                    connection_id: prepared.connection_id,
+                    service_tier: prepared.service_tier,
+                    provider_tools: prepared.provider_tools,
+                }),
+                adapter: Some(prepared.adapter),
+                connection_id: Some(self.accepted.binding.connection_id.clone()),
+                capabilities: prepared.capabilities,
+                input_modalities: prepared.input_modalities,
+                media_transport: prepared.media_transport,
+                image_input: prepared.image_input,
+                network: maka_network::Policy::default(),
+                kind: prepared.protocol,
+                model: prepared.model,
+                base_url: String::new(),
+                auth: ProviderAuth::ApiKey(String::new()),
+                headers: std::collections::BTreeMap::new(),
+                body_overlay: None,
+                request_compression: prepared.request_compression,
+            },
+            options: prepared.options,
+            context: prepared.context,
+            main_output_limit: prepared.main_output_limit,
+            revision: self.revision.clone(),
+        })
+    }
+
     /// The original accepted route, with the least declared reasoning for a short auxiliary task.
     pub(crate) async fn capture_auxiliary(&self) -> Result<PreparedModel, RunError> {
         async {
+            if let Some(remote) = &self.remote {
+                return self
+                    .capture_remote(remote, self.accepted.thinking_level)
+                    .await;
+            }
+            let definition = self.definition.as_ref().ok_or_else(unavailable)?;
             let (material, model) = self.observe().await?;
             let least = ThinkingLevel::ALL
                 .into_iter()
@@ -628,7 +938,7 @@ impl Source {
             let model = match least {
                 Some(level) => {
                     resolve(
-                        &self.definition,
+                        definition,
                         &material.connection,
                         &self.accepted.binding.model,
                         self.accepted.service_tier.as_deref(),
@@ -649,6 +959,11 @@ impl ModelSource for Source {
     fn capture(&self) -> BoxFuture<'_, Result<PreparedModel, RunError>> {
         Box::pin(
             async move {
+                if let Some(remote) = &self.remote {
+                    return self
+                        .capture_remote(remote, self.accepted.thinking_level)
+                        .await;
+                }
                 let (material, model) = self.observe().await?;
                 self.prepare(material, model).await
             }
@@ -657,13 +972,30 @@ impl ModelSource for Source {
     }
 }
 
-/// Resolve tool compatibility without preparing credentials or starting execution.
-pub(crate) async fn candidate_editing_tools(
+pub(crate) async fn candidate_editing_tools_with_router(
     configuration: &Arc<ConfigurationStore>,
     catalog: &maka_providers::catalog::Catalog,
     selection: ModelSelection,
     thinking_level: Option<ThinkingLevel>,
+    router: Option<&Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<EditingTools, RunError> {
+    if let Some(host_root_id) = selection.host_root_id.as_deref() {
+        let router = router.ok_or_else(unavailable)?;
+        let prepared = crate::remote_inference::model::prepare_remote_model(
+            router,
+            host_root_id,
+            &selection.connection_id,
+            &selection.model_id,
+            selection.service_tier.clone(),
+            thinking_level,
+            "candidate",
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        return Ok(prepared
+            .editing_tools
+            .unwrap_or_else(|| EditingTools::for_model(&prepared.model, "", None)));
+    }
     let public_guard = catalog.snapshot.read().await;
     let snapshot = public_guard.as_ref().map_err(|_| unavailable())?.clone();
     let material = configuration

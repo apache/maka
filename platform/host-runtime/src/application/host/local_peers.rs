@@ -23,9 +23,11 @@ use super::{
     Host,
     access::Authority,
     client::{Channel, Client, OpenChannel},
+    protocol::{Opening, Request, Response, VERSION},
 };
 use crate::application::{
-    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, transport::wire::Reply,
+    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, RootStream,
+    transport::wire::{self, Reply},
 };
 use maka_capabilities::call::Attachments;
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt};
@@ -327,6 +329,36 @@ impl LocalPeerRouter {
         cleanup?;
         Ok(value)
     }
+
+    pub(crate) async fn open_stream(
+        &self,
+        root: &str,
+        channel: &str,
+    ) -> Result<RootStream, RootCallError> {
+        let (generation, sender) = self.opener_for(root).ok_or_else(|| {
+            RootCallError::Unavailable(format!("Co-located Root {root} is disconnected"))
+        })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        sender.send(reply_tx).await.map_err(|_| {
+            RootCallError::Unavailable(format!("Co-located Root {root} link closed"))
+        })?;
+        let stream = reply_rx.await.map_err(|_| {
+            RootCallError::Unavailable(format!("Co-located Root {root} link closed"))
+        })?;
+        let stream = open_root_stream(Box::new(stream), root, channel).await?;
+        let still_authorized = self
+            .links
+            .read()
+            .unwrap()
+            .get(root)
+            .is_some_and(|entry| entry.generation == generation);
+        if !still_authorized {
+            return Err(RootCallError::Unavailable(format!(
+                "Co-located Root {root} disconnected"
+            )));
+        }
+        Ok(stream)
+    }
 }
 
 pub(crate) struct CombinedRootRouter {
@@ -412,6 +444,60 @@ impl RootRouter for CombinedRootRouter {
             self.inner
                 .call(root, endpoint, method, input, attachments, mutation)
         }
+    }
+
+    fn open_stream<'a>(
+        &'a self,
+        root: &'a str,
+        channel: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<RootStream, RootCallError>> + Send + 'a>> {
+        if self.local.has_route(root) {
+            Box::pin(async move { self.local.open_stream(root, channel).await })
+        } else {
+            self.inner.open_stream(root, channel)
+        }
+    }
+}
+
+pub async fn open_root_stream(
+    stream: RootStream,
+    expected_root: &str,
+    channel: &str,
+) -> Result<RootStream, RootCallError> {
+    let (read, mut write) = tokio::io::split(stream);
+    wire::write(
+        &mut write,
+        &Opening {
+            version: VERSION,
+            epoch: None,
+            client_instance: None,
+            request: Request::OpenRootStream {
+                channel: channel.to_owned(),
+            },
+        },
+    )
+    .await
+    .map_err(RootCallError::Unavailable)?;
+    tokio::io::AsyncWriteExt::flush(&mut write)
+        .await
+        .map_err(|error| RootCallError::Unavailable(error.to_string()))?;
+    let mut reader = wire::Reader::new(read);
+    match reader
+        .read::<Response>()
+        .await
+        .map_err(RootCallError::Unavailable)?
+    {
+        Response::RootStream(Ok(state_domain)) if state_domain == expected_root => {
+            Ok(Box::new(tokio::io::join(reader.inner, write)))
+        }
+        Response::RootStream(Ok(_)) => Err(RootCallError::Rejected(format!(
+            "authenticated target did not publish Root {expected_root}"
+        ))),
+        Response::RootStream(Err(reason)) => Err(RootCallError::Rejected(reason)),
+        Response::PeerAccessRevoked => Err(RootCallError::Rejected("peer access revoked".into())),
+        _ => Err(RootCallError::Unavailable(
+            "unexpected Root stream handshake response".into(),
+        )),
     }
 }
 

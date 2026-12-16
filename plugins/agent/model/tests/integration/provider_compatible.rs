@@ -35,6 +35,7 @@ fn request(base_url: &str) -> ModelRequest {
         operation: maka_agent_facts::context::ModelOperation::Inference,
         language: maka_agent_facts::language::Language::EN,
         provider: ProviderConfig {
+            remote: None,
             image_input: None,
             adapter: None,
             connection_id: None,

@@ -278,6 +278,29 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn set_remote_model_sharing(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::RemoteModelSharingPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        let input =
+            maka_agent_facts::configuration::policy::normalize_mutation(serde_json::json!({
+                "expectedRevision": expected_revision,
+                "operation": { "kind": "set_remote_model_sharing", "value": value }
+            }))
+            .map_err(ConfigError::Invalid)?;
+        let maka_agent_facts::configuration::policy::RuntimePolicyMutation::SetRemoteModelSharing {
+            value,
+        } = input.operation
+        else {
+            unreachable!("normalized set_remote_model_sharing operation")
+        };
+        self.update_policy(expected_revision, move |policy| {
+            policy.remote_model_sharing = value
+        })
+        .await
+    }
+
     pub async fn set_shell(
         &self,
         expected_revision: u64,

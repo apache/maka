@@ -937,6 +937,7 @@ export type AgentModelsPage =
 export type AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -967,6 +968,7 @@ export type AgentModelResult =
   | {
       kind: 'unavailable';
       message: string;
+      temporary?: boolean;
     };
 export type AgentGlobalInstructionsView =
   | {
@@ -1941,6 +1943,7 @@ export type ImageGenerationPolicy =
     }
   | {
       mode: 'target';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
     };
@@ -2036,6 +2039,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'storage_lifecycle';
       value: StorageLifecyclePolicy;
+    }
+  | {
+      kind: 'remote_model_sharing';
+      value: RemoteModelSharingPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -6796,6 +6803,8 @@ export interface AgentModelsCursor {
   offset: number;
 }
 export interface AgentModelChoice {
+  hostRootId?: string | null;
+  hostName?: string | null;
   /**
    * Provider preset behind this connection, independent of its editable display name.
    */
@@ -6817,6 +6826,7 @@ export interface ModelServiceTier {
   [k: string]: unknown | undefined;
 }
 export interface AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: ExecutorSettings;
 }
@@ -7265,6 +7275,7 @@ export interface AgentAnswerPage {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -7338,6 +7349,7 @@ export interface AgentStepLink {
  * Public model identity. Credentials and provider handles never belong here.
  */
 export interface ModelBinding {
+  host_root_id?: string | null;
   connection_id: string;
   connection_slug: string;
   model: string;
@@ -7505,6 +7517,7 @@ export interface SettingsAssistantPreferences {
   imageGenerationChoices: SettingsImageGenerationChoice[];
   imageGenerationResolved?: SettingsImageGenerationChoice | null;
   storageLifecycle: StorageLifecyclePolicy;
+  remoteModelSharing: RemoteModelSharingPolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7547,6 +7560,11 @@ export interface StorageLifecyclePolicy {
   coldArchiveAfterDays?: number | null;
   archiveExplicitlyArchived?: boolean;
   pruneStaleTracesAfterDays?: number | null;
+}
+export interface RemoteModelSharingPolicy {
+  enabled?: boolean;
+  allowCoLocated?: boolean;
+  shareExternalAgents?: boolean;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;

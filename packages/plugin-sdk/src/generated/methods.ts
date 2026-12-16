@@ -126,6 +126,7 @@ export type AgentAgentRoleOutput_ExecutorEffort = string;
 export type AgentAgentRoleOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -711,6 +712,7 @@ export type AgentDeleteRoleOutput_ExecutorEffort = string;
 export type AgentDeleteRoleOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -819,6 +821,7 @@ export type AgentDeliverRootOperationInput_RoleLocation =
 export type AgentDeliverRootOperationInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -1158,6 +1161,7 @@ export type AgentListRootSessionsOutput_AgentSessionActivity = 'idle' | 'working
 export type AgentListRootSessionsOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2267,6 +2271,7 @@ export type AgentRestoreSessionCheckpointInput_AgentWorkspaceAccess =
 export type AgentRestoreSessionCheckpointInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2346,6 +2351,7 @@ export type AgentRoleOutput_ExecutorEffort = string;
 export type AgentRoleOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2433,6 +2439,7 @@ export type AgentRolesOutput_ExecutorEffort = string;
 export type AgentRolesOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2753,6 +2760,7 @@ export type AgentSaveRoleOutput_ExecutorEffort = string;
 export type AgentSaveRoleOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2805,6 +2813,7 @@ export type AgentSessionCheckpointRestoreReceiptInput_AgentWorkspaceAccess =
 export type AgentSessionCheckpointRestoreReceiptInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2929,6 +2938,7 @@ export type AgentSessionCreateInput_RoleLocation =
 export type AgentSessionCreateInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -2963,6 +2973,7 @@ export type AgentSessionListOutput_AgentSessionActivity = 'idle' | 'working' | '
 export type AgentSessionListOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -3102,6 +3113,7 @@ export type AgentSessionManageOutput_AgentSessionActivity = 'idle' | 'working' |
 export type AgentSessionManageOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -3498,6 +3510,7 @@ export type AgentSessionReadOutput_AgentSessionActivity = 'idle' | 'working' | '
 export type AgentSessionReadOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -3937,6 +3950,7 @@ export type AgentSessionSendInput_AgentSessionNotifyMode = 'notify_caller' | 'no
 export type AgentSessionSendInput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -4121,6 +4135,7 @@ export type AgentWatchRolesOutput_ExecutorEffort = string;
 export type AgentWatchRolesOutput_AgentBackendPreference =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
       serviceTier?: string | null;
@@ -4185,6 +4200,7 @@ export type SettingsAssistantPreferencesOutput_ImageGenerationPolicy =
     }
   | {
       mode: 'target';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
     };
@@ -4539,6 +4555,7 @@ export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
     }
   | {
       mode: 'target';
+      hostRootId?: string | null;
       connectionId: string;
       modelId: string;
     };
@@ -7364,6 +7381,7 @@ export interface ServiceMethods {
         imageGenerationChoices: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice[];
         imageGenerationResolved: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
         storageLifecycle: SettingsAssistantPreferencesOutput_StorageLifecyclePolicy;
+        remoteModelSharing: SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy;
       };
     };
     catalogModels: {
@@ -7930,6 +7948,7 @@ export interface ServiceMethods {
         imageGenerationChoices: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice[];
         imageGenerationResolved: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
         storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
+        remoteModelSharing: SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy;
       };
     };
   };
@@ -8993,6 +9012,7 @@ export interface AgentAgentRoleInput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentAgentRoleInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentAgentRoleInput_ExecutorSettings;
 }
@@ -9026,6 +9046,7 @@ export interface AgentAgentRoleOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentAgentRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentAgentRoleOutput_ExecutorSettings;
 }
@@ -9203,6 +9224,7 @@ export interface AgentChangeMemoryInput_MemoryResolution {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentChangeMemoryInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -9473,6 +9495,7 @@ export interface AgentDeleteRoleOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentDeleteRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentDeleteRoleOutput_ExecutorSettings;
 }
@@ -9541,6 +9564,7 @@ export interface AgentDeliverRootOperationInput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentDeliverRootOperationInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentDeliverRootOperationInput_ExecutorSettings;
 }
@@ -9627,6 +9651,7 @@ export interface AgentExternalUsageLimitsOutput_UsageQuantity {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentExtractMemoriesInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -10011,6 +10036,7 @@ export interface AgentListRootSessionsOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentListRootSessionsOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentListRootSessionsOutput_ExecutorSettings;
 }
@@ -10530,6 +10556,7 @@ export interface AgentReconcileMemoriesInput_MemoryResolution {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentReconcileMemoriesInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -10572,6 +10599,7 @@ export interface AgentRestoreSessionCheckpointInput_AgentWorkspacePermissions {
   requestPermissions: boolean;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentRestoreSessionCheckpointInput_ExecutorSettings;
 }
@@ -10623,6 +10651,7 @@ export interface AgentRoleOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentRoleOutput_ExecutorSettings;
 }
@@ -10666,6 +10695,7 @@ export interface AgentRolesOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentRolesOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentRolesOutput_ExecutorSettings;
 }
@@ -10740,6 +10770,7 @@ export interface AgentSampleInput_AgentSampleMessage {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentSampleInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -10763,6 +10794,7 @@ export interface AgentSaveRoleInput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentSaveRoleInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSaveRoleInput_ExecutorSettings;
 }
@@ -10801,6 +10833,7 @@ export interface AgentSaveRoleOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentSaveRoleOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSaveRoleOutput_ExecutorSettings;
 }
@@ -10873,6 +10906,7 @@ export interface AgentSessionCheckpointRestoreReceiptInput_AgentWorkspacePermiss
   requestPermissions: boolean;
 }
 export interface AgentSessionCheckpointRestoreReceiptInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionCheckpointRestoreReceiptInput_ExecutorSettings;
 }
@@ -10940,6 +10974,7 @@ export interface AgentSessionCreateInput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentSessionCreateInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionCreateInput_ExecutorSettings;
 }
@@ -10990,6 +11025,7 @@ export interface AgentSessionListOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentSessionListOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionListOutput_ExecutorSettings;
 }
@@ -11014,6 +11050,7 @@ export interface AgentSessionListOutput_AgentRemotePeerSummary {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface AgentSessionManageInput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -11044,6 +11081,7 @@ export interface AgentSessionManageOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentSessionManageOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionManageOutput_ExecutorSettings;
 }
@@ -11190,6 +11228,7 @@ export interface AgentSessionReadOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentSessionReadOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionReadOutput_ExecutorSettings;
 }
@@ -11412,6 +11451,7 @@ export interface AgentSessionReadOutput_AgentRoomReaction {
   actors: AgentSessionReadOutput_AgentRoomActor[];
 }
 export interface AgentSessionSendInput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentSessionSendInput_ExecutorSettings;
 }
@@ -11603,6 +11643,7 @@ export interface AgentWatchRolesOutput_HostCapabilities {
   browser?: boolean;
 }
 export interface AgentWatchRolesOutput_AgentExecutorSelection {
+  hostRootId?: string | null;
   executor: string;
   settings: AgentWatchRolesOutput_ExecutorSettings;
 }
@@ -11671,6 +11712,7 @@ export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface SettingsAssistantPreferencesOutput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -11708,6 +11750,11 @@ export interface SettingsAssistantPreferencesOutput_StorageLifecyclePolicy {
   coldArchiveAfterDays: number | null;
   archiveExplicitlyArchived: boolean;
   pruneStaleTracesAfterDays: number | null;
+}
+export interface SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy {
+  enabled: boolean;
+  allowCoLocated: boolean;
+  shareExternalAgents: boolean;
 }
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
@@ -11999,6 +12046,7 @@ export interface SettingsUsageOutput_DeploymentRef {
  * Public model identity. Credentials and provider handles never belong here.
  */
 export interface SettingsUsageOutput_ModelBinding {
+  host_root_id?: string | null;
   connection_id: string;
   connection_slug: string;
   model: string;
@@ -12170,6 +12218,7 @@ export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettin
  * Selected model and optional service tier, resolved from the connection at admission.
  */
 export interface SettingsWatchAssistantPreferencesOutput_ModelSelection {
+  hostRootId?: string | null;
   serviceTier?: string | null;
   connectionId: string;
   modelId: string;
@@ -12207,6 +12256,11 @@ export interface SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy 
   coldArchiveAfterDays: number | null;
   archiveExplicitlyArchived: boolean;
   pruneStaleTracesAfterDays: number | null;
+}
+export interface SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy {
+  enabled: boolean;
+  allowCoLocated: boolean;
+  shareExternalAgents: boolean;
 }
 export interface ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef {
   mediaId: string;

@@ -2842,6 +2842,7 @@ mod tests {
             filesystem_approval_ceiling: None,
             backend: BackendSpec::Model {
                 binding: ModelBinding {
+                    host_root_id: None,
                     connection_id: "conn-1".into(),
                     connection_slug: "fixture".into(),
                     model: "fixture".into(),

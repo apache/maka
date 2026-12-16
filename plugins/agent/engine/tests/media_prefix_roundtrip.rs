@@ -65,6 +65,7 @@ fn resources() -> ModelPreparationResources {
 
 fn provider() -> ProviderConfig {
     ProviderConfig {
+        remote: None,
         image_input: None,
         adapter: None,
         connection_id: None,
@@ -158,6 +159,7 @@ fn dummy_run_spec(
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Model {
             binding: ModelBinding {
+                host_root_id: None,
                 connection_id: "conn-1".into(),
                 connection_slug: "fixture".into(),
                 model: "fixture".into(),
@@ -408,6 +410,7 @@ async fn roundtrip(png_a_b64: &str, prov: ProviderConfig) {
         request_contents,
         accounting: ModelEvidence {
             binding: ModelBinding {
+                host_root_id: None,
                 connection_id: "conn-1".into(),
                 connection_slug: "fixture".into(),
                 model: "fixture".into(),

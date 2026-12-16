@@ -426,6 +426,7 @@ impl Fixture {
 
 fn test_binding() -> ModelBinding {
     ModelBinding {
+        host_root_id: None,
         connection_id: "conn-1".into(),
         connection_slug: "fixture".into(),
         model: "fixture".into(),
