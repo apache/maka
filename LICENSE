@@ -203,9 +203,9 @@
 
 THIRD-PARTY COMPONENTS
 
-Playwright browser injected script and keyboard data (Apache License 2.0)
+Playwright US keyboard data (Apache License 2.0)
 
-third-party/playwright contains the injected script and US keyboard data from
+third-party/playwright contains US keyboard data from
 playwright-core 1.58.2, revision ce480a952553175eae75342aad2c5e86cdf2cbba.
 Source: https://github.com/microsoft/playwright
 Copyright (c) Microsoft Corporation

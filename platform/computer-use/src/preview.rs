@@ -19,52 +19,24 @@
 
 //! Ephemeral presentation capabilities, independent of agent observation identities.
 
-use crate::{
-    AuthorizationFuture, BrowserAccess, BrowserEffectScope, ComputerAppTarget, NativeEpochId,
-};
+#[cfg(any(feature = "native-desktop", target_os = "linux"))]
+use crate::NativeEpochId;
+use crate::{AuthorizationFuture, BrowserAccess, BrowserEffectScope};
 use maka_agent_facts::tools::ToolError;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(feature = "native-desktop")]
-pub(crate) mod native;
-
 pub const MAX_PREVIEW_TARGETS: usize = 5;
-// Keep recent producers available when the viewer's five visible slots rotate.
-pub(crate) const MAX_RECENT_PREVIEW_TARGETS: usize = 16;
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_PREVIEW_DIMENSION: u32 = 1600;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum PreviewSubject {
-    Native {
-        operation_id: String,
-        target: ComputerAppTarget,
-        execution: crate::ExecutionCorrelation,
-    },
-    Browser {
-        access: BrowserAccess,
-    },
-    NativeWindow {
-        operation_id: String,
-        binding: crate::ComputerAppBinding,
-        execution: crate::ExecutionCorrelation,
-    },
+    Native,
+    Browser { access: BrowserAccess },
 }
-impl PreviewSubject {
-    #[cfg(feature = "native-desktop")]
-    pub(crate) fn native_execution(&self) -> Option<&crate::ExecutionCorrelation> {
-        match self {
-            Self::Native { execution, .. } | Self::NativeWindow { execution, .. } => {
-                Some(execution)
-            }
-            Self::Browser { .. } => None,
-        }
-    }
-}
-
 /// Implemented by the Host using its retained, actually admitted call. A subject
 /// describes the check; it is never itself a permission or a serialized grant.
 pub trait PreviewAuthority: Send + Sync {
@@ -112,11 +84,11 @@ pub enum PresentationResult {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
     App,
-    Tab,
+    Tab(crate::BrowserAttachmentOrigin),
 }
 
 #[cfg(feature = "native-desktop")]
@@ -182,18 +154,21 @@ pub struct PreviewFrame {
     pub height: u32,
 }
 
-pub(crate) enum CapturedImage {
-    #[cfg(feature = "native-desktop")]
-    Encoded(Vec<u8>),
-    Frame(PreviewFrame),
-}
-pub(crate) type CaptureFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<CapturedImage, ToolError>> + Send>>;
+pub(crate) type CaptureFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(Vec<u8>, u32, u32), ToolError>> + Send>,
+>;
 pub(crate) type PresentationFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<PresentationResult, ToolError>> + Send>,
 >;
+pub type Updates = futures_util::stream::BoxStream<'static, Result<(), ToolError>>;
 pub(crate) trait Capture: Send + Sync {
+    fn updates(&self) -> Option<Updates> {
+        None
+    }
+
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     fn as_any(&self) -> &dyn std::any::Any;
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     fn same_source(&self, other: &dyn Capture) -> bool;
     fn authorize(
         &self,
@@ -214,6 +189,7 @@ pub(crate) trait Capture: Send + Sync {
 }
 struct Entry {
     target: PreviewTarget,
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     epoch: NativeEpochId,
     key: String,
     capture: Arc<dyn Capture>,
@@ -221,11 +197,12 @@ struct Entry {
     busy: Arc<tokio::sync::Mutex<()>>,
     source: Arc<()>,
 }
+use maka_workspace_api::computer::StageMode;
 struct State {
+    mode: Option<StageMode>,
     revision: u64,
     closed: bool,
     entries: Vec<Entry>,
-    epochs: std::collections::HashMap<NativeEpochId, CancellationToken>,
 }
 #[derive(Clone)]
 pub struct PreviewRegistry {
@@ -237,10 +214,10 @@ impl Default for PreviewRegistry {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
+                mode: None,
                 revision: 0,
                 closed: false,
                 entries: Vec::new(),
-                epochs: Default::default(),
             })),
             changed: watch::channel(0).0,
             captures: Arc::new(tokio::sync::Semaphore::new(MAX_PREVIEW_TARGETS)),
@@ -248,9 +225,6 @@ impl Default for PreviewRegistry {
     }
 }
 impl PreviewRegistry {
-    pub(crate) fn open_epoch(&self, epoch: NativeEpochId) {
-        self.state.lock().unwrap().epochs.entry(epoch).or_default();
-    }
     pub fn snapshot(&self) -> PreviewSnapshot {
         let state = self.state.lock().unwrap();
         PreviewSnapshot {
@@ -258,6 +232,25 @@ impl PreviewRegistry {
             active_target: state.entries.last().map(|e| e.target.id.clone()),
             targets: state.entries.iter().map(|e| e.target.clone()).collect(),
         }
+    }
+    pub fn current_mode(&self) -> Option<StageMode> {
+        self.state.lock().unwrap().mode
+    }
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
+    pub(crate) fn mode(&self, mode: StageMode) {
+        let mut state = self.state.lock().unwrap();
+        if state.mode != Some(mode) {
+            state.mode = Some(mode);
+            self.publish(&mut state)
+        }
+    }
+    pub fn target(&self, key: &str) -> Option<PreviewTarget> {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| e.target.clone())
     }
     pub fn targets(&self) -> Vec<PreviewTarget> {
         self.snapshot().targets
@@ -269,7 +262,7 @@ impl PreviewRegistry {
         state.revision += 1;
         self.changed.send_replace(state.revision);
     }
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     pub(crate) fn register(
         &self,
         epoch: NativeEpochId,
@@ -279,10 +272,15 @@ impl PreviewRegistry {
         capture: Arc<dyn Capture>,
     ) {
         let mut state = self.state.lock().unwrap();
-        if state.closed || !state.epochs.contains_key(&epoch) {
+        if state.closed {
             return;
         }
+        let mode = Some(match kind {
+            PreviewKind::App => StageMode::Background,
+            PreviewKind::Tab(_) => StageMode::Browser,
+        });
         if let Some(last) = state.entries.last()
+            && state.mode == mode
             && last.epoch == epoch
             && last.key == key
             && last.target.kind == kind
@@ -291,6 +289,7 @@ impl PreviewRegistry {
         {
             return;
         }
+        state.mode = mode;
         let previous = state
             .entries
             .iter()
@@ -313,7 +312,7 @@ impl PreviewRegistry {
                     epoch: epoch.to_string(),
                     binding_id: uuid::Uuid::new_v4().to_string(),
                     revision: 1,
-                    kind,
+                    kind: kind.clone(),
                     label: label.clone(),
                 },
                 CancellationToken::new(),
@@ -321,8 +320,9 @@ impl PreviewRegistry {
                 Arc::new(()),
             ),
         };
+        target.kind = kind;
         target.label = label;
-        if state.entries.len() == MAX_RECENT_PREVIEW_TARGETS {
+        if state.entries.len() == MAX_PREVIEW_TARGETS {
             state.entries.remove(0).stop.cancel();
         }
         state.entries.push(Entry {
@@ -336,65 +336,7 @@ impl PreviewRegistry {
         });
         self.publish(&mut state);
     }
-    pub(crate) fn replace_remote(
-        &self,
-        epoch: NativeEpochId,
-        stream: &CancellationToken,
-        targets: Vec<(PreviewTarget, Arc<dyn Capture>)>,
-    ) {
-        let mut state = self.state.lock().unwrap();
-        if state.closed || stream.is_cancelled() || !state.epochs.contains_key(&epoch) {
-            return;
-        }
-        let mut previous = Vec::new();
-        let mut i = 0;
-        while i < state.entries.len() {
-            if state.entries[i].epoch == epoch && state.entries[i].key.starts_with("remote:") {
-                previous.push(state.entries.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        for (mut target, capture) in targets {
-            // The capture retains the worker identity; consumers see the Host epoch.
-            target.epoch = epoch.to_string();
-            let old = previous
-                .iter()
-                .position(|entry| entry.target.id == target.id)
-                .map(|i| previous.remove(i));
-            let (stop, busy, source) = match old {
-                Some(old) if capture.same_source(old.capture.as_ref()) => {
-                    (old.stop, old.busy, old.source)
-                }
-                Some(old) => {
-                    old.stop.cancel();
-                    (stream.child_token(), old.busy, Arc::new(()))
-                }
-                None => (
-                    stream.child_token(),
-                    Arc::new(tokio::sync::Mutex::new(())),
-                    Arc::new(()),
-                ),
-            };
-            if state.entries.len() == MAX_RECENT_PREVIEW_TARGETS {
-                state.entries.remove(0).stop.cancel();
-            }
-            state.entries.push(Entry {
-                key: format!("remote:{}", target.id),
-                target,
-                epoch,
-                capture,
-                stop,
-                busy,
-                source,
-            });
-        }
-        for old in previous {
-            old.stop.cancel();
-        }
-        self.publish(&mut state);
-    }
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     pub(crate) fn remove(&self, epoch: NativeEpochId, key: &str) {
         let mut state = self.state.lock().unwrap();
         if let Some(index) = state
@@ -406,22 +348,6 @@ impl PreviewRegistry {
             self.publish(&mut state);
         }
     }
-    /// Seal the old epoch synchronously, before waiting for native retirement.
-    pub fn retire_epoch(&self, epoch: NativeEpochId) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(stop) = state.epochs.remove(&epoch) {
-            stop.cancel();
-        }
-        state.entries.retain(|e| {
-            if e.epoch == epoch {
-                e.stop.cancel();
-                false
-            } else {
-                true
-            }
-        });
-        self.publish(&mut state);
-    }
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
         for entry in state.entries.drain(..) {
@@ -429,38 +355,10 @@ impl PreviewRegistry {
         }
         self.publish(&mut state);
     }
-    pub(crate) fn epoch_stop(&self, epoch: NativeEpochId) -> Result<CancellationToken, ToolError> {
-        self.state
-            .lock()
-            .unwrap()
-            .epochs
-            .get(&epoch)
-            .cloned()
-            .ok_or_else(|| failed("preview epoch retired"))
-    }
-    #[cfg(feature = "native-desktop")]
-    pub(crate) fn snapshot_epoch(&self, epoch: NativeEpochId) -> PreviewSnapshot {
-        let state = self.state.lock().unwrap();
-        let targets: Vec<_> = state
-            .entries
-            .iter()
-            .filter(|entry| entry.epoch == epoch)
-            .map(|entry| entry.target.clone())
-            .collect();
-        PreviewSnapshot {
-            revision: state.revision,
-            active_target: targets.last().map(|target| target.id.clone()),
-            targets,
-        }
-    }
     pub(crate) fn close(&self) {
         {
             let mut state = self.state.lock().unwrap();
             state.closed = true;
-            for stop in state.epochs.values() {
-                stop.cancel();
-            }
-            state.epochs.clear();
         }
         self.clear();
     }
@@ -568,6 +466,18 @@ impl PreviewRegistry {
         }
         result
     }
+    pub fn updates(&self, id: &str) -> Option<Updates> {
+        let capture = self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.target.id == id)?
+            .capture
+            .clone();
+        capture.updates()
+    }
     pub async fn capture(
         &self,
         id: &str,
@@ -612,18 +522,9 @@ impl PreviewRegistry {
             let _capacity = capacity;
             let future = capture.capture(capture_authority, work_stop.clone());
             tokio::pin!(future);
-            let image = tokio::select! {
+            tokio::select! {
                 result = &mut future => result,
                 () = work_cancel.cancelled() => { work_stop.cancel(); future.await }
-            }?;
-            match image {
-                #[cfg(feature = "native-desktop")]
-                CapturedImage::Encoded(bytes) => {
-                    tokio::task::spawn_blocking(move || normalize(bytes))
-                        .await
-                        .map_err(failed)?
-                }
-                CapturedImage::Frame(frame) => Ok((frame.bytes, frame.width, frame.height)),
             }
         })
         .await
@@ -671,7 +572,14 @@ pub(crate) fn failed(message: impl std::fmt::Display) -> ToolError {
 }
 
 #[cfg(feature = "native-desktop")]
-fn normalize(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), ToolError> {
+pub(crate) async fn normalize(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), ToolError> {
+    tokio::task::spawn_blocking(move || normalize_image(bytes))
+        .await
+        .map_err(failed)?
+}
+
+#[cfg(feature = "native-desktop")]
+fn normalize_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), ToolError> {
     if bytes.len() > 32 * 1024 * 1024 {
         return Err(failed("preview source image exceeds byte limit"));
     }

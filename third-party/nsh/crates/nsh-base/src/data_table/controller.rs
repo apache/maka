@@ -473,18 +473,17 @@ impl Dt {
         }
         // Measuring uses the visible rows and cell contents, independent
         // of the other columns' widths. Lay out once after the last fit.
-        let fits: Vec<_> = {
-            let st = self.st.borrow();
-            st.defs
-                .iter()
-                .enumerate()
-                .filter(|(def, column)| column.auto_fit && !st.columns.fitted(*def))
-                .filter_map(|(def, _)| {
-                    let (width, any) = self.measure(def)?;
-                    any.then_some((def, width))
-                })
-                .collect()
-        };
+        let count = self.st.borrow().defs.len();
+        let fits: Vec<_> = (0..count)
+            .filter(|&def| {
+                let st = self.st.borrow();
+                st.defs[def].auto_fit && !st.columns.fitted(def)
+            })
+            .filter_map(|def| {
+                let (width, any) = self.measure(def)?;
+                any.then_some((def, width))
+            })
+            .collect();
         if self.st.borrow_mut().columns.apply_fits(&fits) {
             self.bump_layout();
         }

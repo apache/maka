@@ -41,12 +41,6 @@ enum CursorTransport {
     },
 }
 
-#[derive(Clone, Copy)]
-enum CursorOperation {
-    Configure,
-    Finalize,
-}
-
 impl CursorEndpoint {
     pub(super) fn fixed(
         cleanup_control: cua_driver_core::browser::ExtensionBrowserProvider,
@@ -131,12 +125,11 @@ impl CursorEndpoint {
         }
         Ok(())
     }
-    async fn execute(
+    async fn finalize_cdp(
         &mut self,
         identity: &TabIdentity,
         cursor: &Spec,
-        operation: CursorOperation,
-    ) -> Result<Option<crate::cursor::RenderState>, ToolError> {
+    ) -> Result<(), ToolError> {
         let CursorTransport::Cdp {
             socket,
             frame: expected,
@@ -158,13 +151,9 @@ impl CursorEndpoint {
                 frame["loaderId"].as_str().unwrap_or_default()
             );
             if current != *expected {
-                return Ok(None);
+                return Ok(());
             }
-            let method = match operation {
-                CursorOperation::Configure => "update",
-                CursorOperation::Finalize => "finalize",
-            };
-            let input = json!({"cursor":cursor,"ownerEpoch":self.epoch.to_string(),"point":null,"action":"idle","operation":method});
+            let input = json!({"cursor":cursor,"ownerEpoch":self.epoch.to_string(),"point":null,"action":"idle","operation":"finalize"});
             let value = socket
                 .request(
                     "Runtime.evaluate",
@@ -179,10 +168,10 @@ impl CursorEndpoint {
             }
             let state: crate::cursor::RenderState =
                 serde_json::from_value(value["result"]["value"].clone()).map_err(failed)?;
-            if (matches!(operation, CursorOperation::Finalize) && state.visible) || state.error.is_some() {
+            if state.visible || state.error.is_some() {
                 return Err(failed("browser cursor finalization was not confirmed"));
             }
-            Ok(Some(state))
+            Ok(())
         }
         .await;
         let error = match observed {
@@ -197,7 +186,7 @@ impl CursorEndpoint {
                 if BrowserIdentity::of(&self.provider, &generation)? != identity.browser
                     || !tabs.iter().any(|tab| tab.id == identity.target) =>
             {
-                Ok(None)
+                Ok(())
             }
             Ok(_) => Err(ToolError::CleanupUnconfirmed(error.to_string())),
             Err(inventory) => Err(ToolError::CleanupUnconfirmed(format!(
@@ -268,18 +257,14 @@ impl Host {
                 CursorTransport::Fixed {
                     cleanup_control,
                     receipt,
-                } => self
-                    .finalize_fixed_session_ui(owner, &key.1, receipt, cleanup_control, purpose)
-                    .await
-                    .map(|()| None),
-                CursorTransport::Cdp { .. } => {
-                    endpoint
-                        .execute(&key.1, cursor, CursorOperation::Finalize)
+                } => {
+                    self.finalize_fixed_session_ui(owner, &key.1, receipt, cleanup_control, purpose)
                         .await
                 }
+                CursorTransport::Cdp { .. } => endpoint.finalize_cdp(&key.1, cursor).await,
             };
             match result {
-                Ok(_) => {
+                Ok(()) => {
                     self.cursor_scopes.remove(&key);
                 }
                 Err(error) => failures.push(error.to_string()),
@@ -291,106 +276,9 @@ impl Host {
             Err(ToolError::CleanupUnconfirmed(failures.join("; ")))
         }
     }
-
-    fn stage_cursor_configuration(
-        &mut self,
-        owner: uuid::Uuid,
-        epoch: crate::desktop::NativeEpochId,
-    ) -> Vec<(TabIdentity, CursorEndpoint)> {
-        let keys: Vec<_> = self
-            .cursor_scopes
-            .keys()
-            .filter(|(current, _)| *current == owner)
-            .cloned()
-            .collect();
-        let mut staged = Vec::new();
-        for key in keys {
-            let mut endpoint = self.cursor_scopes[&key].clone();
-            if endpoint.epoch > epoch {
-                continue;
-            }
-            // Extension fixed configuration still needs actual Global admission.
-            // Its same-record pending/ACK custody, rather than this intent,
-            // determines whether an old epoch may retire the resource.
-            if matches!(&endpoint.transport, CursorTransport::Cdp { .. }) {
-                endpoint.epoch = epoch;
-                self.cursor_scopes.insert(key.clone(), endpoint.clone());
-            }
-            staged.push((key.1, endpoint));
-        }
-        staged
-    }
 }
 
 impl Browsers {
-    pub(crate) async fn configure_cursor(
-        &mut self,
-        cursor: &Spec,
-        invocation: &crate::InvocationContext<'_>,
-    ) -> Vec<Value> {
-        let host = self.host().await;
-        let staged = host
-            .lock()
-            .await
-            .stage_cursor_configuration(self.owner, self.epoch);
-        let mut states = Vec::new();
-        for (identity, mut endpoint) in staged {
-            let result = match &endpoint.transport {
-                CursorTransport::Fixed { receipt, .. } => {
-                    super::extension::configure_fixed_session_ui(
-                        &host, self.owner, &identity, receipt, self.epoch, cursor, invocation,
-                    )
-                    .await
-                }
-                CursorTransport::Cdp { .. } => {
-                    endpoint
-                        .execute(&identity, cursor, CursorOperation::Configure)
-                        .await
-                }
-            };
-            match result {
-                Ok(Some(state)) => states.push(json!({"tab":identity.target,"state":state})),
-                Ok(None) => {
-                    let mut ledger = host.lock().await;
-                    let key = (self.owner, identity.clone());
-                    if ledger.cursor_scopes.get(&key).is_some_and(|current| {
-                        current.epoch == endpoint.epoch
-                            && current.fixed_scope_id() == endpoint.fixed_scope_id()
-                    }) {
-                        ledger.cursor_scopes.remove(&key);
-                    }
-                }
-                Err(error) => states.push(json!({"tab":identity.target,"error":error.to_string()})),
-            }
-        }
-        states
-    }
-    pub(crate) async fn cursor_state(
-        &mut self,
-        cursor: &Spec,
-        call: super::BrowserCall<'_>,
-    ) -> Result<Vec<Value>, ToolError> {
-        let mut states = Vec::new();
-        for tab in self.targets.values_mut() {
-            let result = match tab.verify(call).await {
-                Ok(()) => {
-                    tab.draw_cursor(cursor, None, "idle", "state", call.language)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(state) => states.push(json!({"tab":tab.info.id,"state":state})),
-                Err(error @ (ToolError::Persistence(_)
-                    | ToolError::CleanupUnconfirmed(_)
-                    | ToolError::OperationCleanupUnconfirmed { .. }
-                    | ToolError::OperationUnknown { .. }
-                    | ToolError::OutcomeUnknown(_))) => return Err(error),
-                Err(error) => states.push(json!({"tab":tab.info.id,"error":with_unknown_guidance(error, call.language).to_string()})),
-            }
-        }
-        Ok(states)
-    }
     pub(crate) async fn remove_cursors(&mut self, cursor: &Spec) -> Result<(), ToolError> {
         // Teardown uses only issued cleanup endpoints. It must not reconnect or
         // activate a metadata session, and an old epoch cannot retire a newer one.
@@ -407,18 +295,12 @@ impl Tab {
         &mut self,
         cursor: &Spec,
         point: Option<[f64; 2]>,
-        action: &str,
-        operation: &str,
         language: Language,
-    ) -> Result<Value, ToolError> {
-        if let Some(state) = self
-            .extension_fixed_ui_presentation(cursor, point, action, operation)
-            .await?
+    ) -> Result<(), ToolError> {
+        if self.extension_fixed_ui_presentation(cursor, point).await?
+            || self.extension_cursor_presentation(point).await?
         {
-            return Ok(state);
-        }
-        if let Some(state) = self.extension_cursor_presentation(point, operation).await? {
-            return Ok(state);
+            return Ok(());
         }
         let tree = self.request("Page.getFrameTree", json!({})).await?;
         let frame = &tree["frameTree"]["frame"];
@@ -426,7 +308,7 @@ impl Tab {
             .as_str()
             .ok_or_else(|| failed("cursor frame unavailable"))?;
         let identity = format!("{}:{}", id, frame["loaderId"].as_str().unwrap_or_default());
-        if matches!(operation, "update" | "control") && self.frame.as_ref() != Some(&identity) {
+        if self.frame.as_ref() != Some(&identity) {
             return Err(failed(
                 crate::language::i18n_catalog::browser::stale_document_cursor(language),
             ));
@@ -447,40 +329,33 @@ impl Tab {
                 context
             }
         };
-        if matches!(operation, "update" | "control") {
-            // Retain cleanup before delivery can become uncertain or caches retire.
-            let endpoint = CursorEndpoint {
-                transport: CursorTransport::Cdp {
-                    socket: self
-                        .connection
-                        .as_ref()
-                        .map(TabConnection::socket)
-                        .ok_or_else(|| failed("cursor connection unavailable"))?
-                        .clone(),
-                    frame: identity,
-                    context,
-                },
-                provider: self.provider.clone(),
-                epoch: self.cursor_epoch,
-                cursor: cursor.clone(),
-            };
-            self.cursor_host.lock().await.record_cursor(
-                self.cursor_owner,
-                self.identity()?,
-                endpoint,
-            );
-        }
-        let current_cursor = self
-            .cursor_spec
-            .as_ref()
-            .map(|cursor| cursor.lock().unwrap().clone());
-        let cursor = current_cursor.as_ref().unwrap_or(cursor);
-        let extension_control = if operation == "control" {
+        // Retain cleanup before delivery can become uncertain or caches retire.
+        let endpoint = CursorEndpoint {
+            transport: CursorTransport::Cdp {
+                socket: self
+                    .connection
+                    .as_ref()
+                    .map(TabConnection::socket)
+                    .ok_or_else(|| failed("cursor connection unavailable"))?
+                    .clone(),
+                frame: identity,
+                context,
+            },
+            provider: self.provider.clone(),
+            epoch: self.cursor_epoch,
+            cursor: cursor.clone(),
+        };
+        self.cursor_host
+            .lock()
+            .await
+            .record_cursor(self.cursor_owner, self.identity()?, endpoint);
+        let operation = if point.is_some() { "update" } else { "control" };
+        let extension_control = if point.is_none() {
             self.info.extension.as_ref().map(|tab|json!({"running":true,"observed":tab.active.unwrap_or(false),"sessionId":self.cursor_owner.to_string(),"turnId":self.last_turn}))
         } else {
             None
         };
-        let input = json!({"cursor":cursor,"ownerEpoch":self.cursor_epoch.to_string(),"point":point,"action":action,"operation":operation,"nativeControl":extension_control});
+        let input = json!({"cursor":cursor,"ownerEpoch":self.cursor_epoch.to_string(),"point":point,"action":"idle","operation":operation,"nativeControl":extension_control});
         let value = self
             .request(
                 "Runtime.evaluate",
@@ -494,32 +369,11 @@ impl Tab {
             self.cursor_world = None;
             return Err(failed("browser cursor could not be rendered"));
         }
-        let state: crate::cursor::RenderState =
+        let _: crate::cursor::RenderState =
             serde_json::from_value(value["result"]["value"].clone()).map_err(failed)?;
-        let mut value = json!(state);
-        if operation == "state"
-            && let Some(diagnostic) = self.extension_control_diagnostic().await
-        {
-            value["nativeControlDiagnostic"] = json!(diagnostic);
-        }
-        Ok(value)
-    }
-    pub(super) async fn cursor_point(
-        &mut self,
-        target: &Position,
-        cancellation: &tokio_util::sync::CancellationToken,
-        language: Language,
-    ) -> Result<[f64; 2], ToolError> {
-        match target {
-            Position::Point(point) => self.point(*point, language).await,
-            Position::Element(index) => {
-                self.element_point(*index, false, cancellation, language)
-                    .await
-            }
-        }
+        Ok(())
     }
 }
-
 impl Host {
     pub(super) async fn finalize_extension_cursor(
         &mut self,
@@ -548,9 +402,7 @@ impl Host {
                     .await?
             }
             CursorTransport::Cdp { .. } => {
-                endpoint
-                    .execute(identity, &cursor, CursorOperation::Finalize)
-                    .await?;
+                endpoint.finalize_cdp(identity, &cursor).await?;
             }
         }
         self.cursor_scopes.remove(&key);

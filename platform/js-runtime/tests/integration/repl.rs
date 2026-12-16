@@ -854,7 +854,6 @@ fn persistent_repl_does_not_starve_host_blocking_work() {
             .await
             .unwrap();
         assert!(matches!(first, CellResult::Success { .. }), "{first:?}");
-        // Computer Use creates the next cell store on this same Host pool.
         let store = tokio::task::spawn_blocking(CellStore::temporary);
         let next = tokio::time::timeout(Duration::from_secs(5), async {
             let output = CellContext::new(store.await.unwrap().unwrap(), vec![]).unwrap();

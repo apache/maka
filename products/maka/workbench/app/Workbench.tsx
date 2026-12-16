@@ -109,6 +109,12 @@ export const sidePaneRoom = (browser: boolean, preview: boolean, cardWidth = 0) 
     ) - 1,
   );
 
+export function sidePaneVisible(index: number, slots: number, preferred: number) {
+  if (index < 0) return false;
+  if (preferred < slots) return index < slots;
+  return index === preferred || index < slots - 1;
+}
+
 export function createPreviewDialog(props: {
   shown(): boolean;
   suppressed(): boolean;
@@ -291,6 +297,7 @@ export function Workbench(props: {
   closePreview(): void;
   navigation(peek?: boolean): JSX.Element;
   preview(docked: boolean): JSX.Element;
+  preferredSide?(): number;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
   sides?(): readonly { render(): JSX.Element }[];
   /** A side question's card, in the selected conversation's panel at its right.
@@ -300,8 +307,8 @@ export function Workbench(props: {
 }) {
   const preferredPreviewWidth = signal(platform.idiom === 'terminal' ? 48 * CELL : 62 * CELL);
   const fullscreen = () => props.previewFullscreen?.() ?? false;
-  const card = () => (fullscreen() ? null : (props.card?.() ?? null));
-  const cardWidth = () => (card() ? sideCardWidth() : 0);
+  const card = () => props.card?.() ?? null;
+  const cardWidth = () => (!fullscreen() && card() ? sideCardWidth() : 0);
   const preview = () => props.previewShown() && canDockPreview(cardWidth());
   const browser = () =>
     isBrowserDocked({
@@ -311,6 +318,7 @@ export function Workbench(props: {
       cardWidth: cardWidth(),
     });
   const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
+  const preferredSide = () => (preview() ? (props.preferredSide?.() ?? -1) : -1);
   const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
   const cardAtRight = () => !preview() && visibleSideCount() === 0;
   const focused = signal(false);
@@ -328,7 +336,7 @@ export function Workbench(props: {
   const panes = () => (
     <>
       <ResizablePanel
-        visible={!fullscreen()}
+        visible={!fullscreen() && (room() > 0 || preferredSide() < 0)}
         minSize={centerMin() + dockedCardWidth()}
         style={{ minHeight: 0 }}
       >
@@ -371,7 +379,7 @@ export function Workbench(props: {
       <Each of={props.sides?.() ?? []} key={(pane) => pane}>
         {(pane, index) => (
           <ResizablePanel
-            visible={!fullscreen() && index() < room()}
+            visible={!fullscreen() && sidePaneVisible(index(), room(), preferredSide())}
             minSize={CENTER_MIN}
             style={{ minHeight: 0 }}
           >
@@ -544,7 +552,10 @@ export function Workbench(props: {
       <If when={props.previewDialog()}>
         <WindowDialog
           animation="none"
-          onOpenChange={inputAction(props.closePreview, null)}
+          closeOnEscape={false}
+          closeOnBackdropPress={false}
+          closeOnSwipe={false}
+          onCancel={inputAction(props.closePreview, null)}
           style={{
             flex: 1,
             paddingTop: dialogTop(8) + insets().top,

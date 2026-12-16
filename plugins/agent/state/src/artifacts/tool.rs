@@ -24,7 +24,6 @@ use maka_agent_facts::{
 };
 use maka_event_log::content;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum ArtifactBatch {
@@ -140,30 +139,16 @@ fn declarations(
             }
         }
         let (origin, result, artifacts, images) = match &recorded.fact {
-            Fact::LocalToolReturned { tool, result, .. } => {
+            Fact::LocalToolReturned { tool, result, .. }
+            | Fact::HostToolResultRecorded { tool, result, .. } => {
                 let returned: ToolReturn<super::cell::ToolReturnBody> =
                     owned_decode(c, run, result)?;
                 returned.validate().map_err(invalid)?;
-                let images = returned
-                    .body
-                    .projection
-                    .map(super::cell::ProjectionView::into_images)
-                    .unwrap_or_default();
                 (
                     BindingOrigin::Tool { tool: tool.clone() },
                     result,
                     returned.artifacts,
-                    images,
-                )
-            }
-            Fact::HostToolResultRecorded { tool, result, .. } => {
-                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
-                returned.validate().map_err(invalid)?;
-                (
-                    BindingOrigin::Tool { tool: tool.clone() },
-                    result,
-                    returned.artifacts,
-                    Vec::new(),
+                    returned.body.into_images(),
                 )
             }
             Fact::Cell {
@@ -181,7 +166,8 @@ fn declarations(
                         ..
                     },
             } => {
-                let returned: ToolReturn<IgnoredAny> = owned_decode(c, run, result)?;
+                let returned: ToolReturn<super::cell::ToolReturnBody> =
+                    owned_decode(c, run, result)?;
                 returned.validate().map_err(invalid)?;
                 (
                     BindingOrigin::CellChild {
@@ -190,7 +176,7 @@ fn declarations(
                     },
                     result,
                     returned.artifacts,
-                    Vec::new(),
+                    returned.body.into_images(),
                 )
             }
             Fact::ExternalEffect {

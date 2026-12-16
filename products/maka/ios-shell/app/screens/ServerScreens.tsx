@@ -18,7 +18,8 @@
  */
 
 import { List, openUrl, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
-import { NavPage, TextView } from 'nsh/base';
+import { NavPage } from 'nsh/base';
+import { Markdown } from '../CodeBlockModal';
 import {
   MirrorBrowser,
   type MirrorTranscriptContext,
@@ -254,9 +255,8 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
                 {role() === 'assistant' ? tr('Assistant') : role()}
                 {time() != null ? ` · ${formatCompactTime(time()!)}` : ''}
               </Text>
-              <TextView
+              <Markdown
                 markdown={props.message().bodyText}
-                classes={{ codeBlockHeader: 'px-3 text-foreground' }}
                 selectable
                 styles={{
                   root: { color: token('foreground') },

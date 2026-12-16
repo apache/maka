@@ -265,7 +265,7 @@ fn sent_by(requester: &StopRequester, source: &RootSourceMessage) -> bool {
 fn held(request: &PreparedRequest, source: &RootSourceMessage) -> bool {
     is_interactive(request, source) && !sent_by(&StopRequester::User, source)
 }
-fn derived_id(tag: &[u8], parts: &[&[u8]]) -> FactId {
+pub(super) fn derived_id(tag: &[u8], parts: &[&[u8]]) -> FactId {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(tag);
@@ -1444,7 +1444,7 @@ pub(crate) fn rebuild_queue_projections(c: &Connection) -> Result<(), StoreError
     Ok(())
 }
 
-pub(super) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
+pub(crate) fn rebuild(c: &Connection, session: &str) -> Result<QueueCommit, StoreError> {
     replay_queue_events(
         c,
         session,

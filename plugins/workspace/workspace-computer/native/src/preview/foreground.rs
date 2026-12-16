@@ -145,18 +145,16 @@ pub(super) async fn present_target(
         &input.feed_id,
         context,
     )?;
-    if !feed
-        .slots
-        .lock()
-        .unwrap()
-        .get(&input.target_id)
-        .is_some_and(
-            |slot| matches!(&slot.value, Some(Ok(frame)) if frame.revision == input.revision),
-        )
+    if !feed.targets.contains(&input.target_id)
+        || !feed
+            .epoch
+            .frames
+            .lock()
+            .unwrap()
+            .get(&input.target_id)
+            .is_some_and(|f| f.revision == input.revision)
     {
-        return Err(failed(
-            "Computer presentation requires a current frame in this viewer",
-        ));
+        return Err(failed("Presentation requires this viewer’s current frame"));
     }
     let epoch = feed.epoch.clone();
     let viewer = Arc::downgrade(&feed);
@@ -178,49 +176,32 @@ pub(super) async fn present_target(
         .await
         .map_err(failed)?;
     let result = async {
-        let custody = work.work_custody().map_err(failed)?;
-        let effect = work
-            .fork_effect()
-            .map_err(failed)?
-            .for_parent(Some(custody.as_ref()))
-            .map_err(failed)?;
-        let stop = effect.cancellation();
-        let result = async {
-            let authority = Arc::new(Foreground {
-                owner: Arc::downgrade(owner),
-                feed: viewer,
-                target: input.target_id.clone(),
-                revision: input.revision,
-                observation,
-                work: work.clone(),
-                stop: stop.clone(),
-            });
-            authority.current(&stop)?;
-            epoch
-                .preview
-                .present(
-                    &input.target_id,
-                    input.revision,
-                    authority,
-                    PresentationArea {
-                        x: area.x,
-                        y: area.y,
-                        width: area.width,
-                        height: area.height,
-                    },
-                    stop,
-                )
-                .await
-        }
-        .await;
-        effect.finish(match &result {
-            Err(
-                ToolError::CleanupUnconfirmed(message)
-                | ToolError::OperationCleanupUnconfirmed { message, .. },
-            ) => Err(message.clone()),
-            _ => Ok(()),
+        let stop = context.scope().cancellation.child_token();
+        let authority = Arc::new(Foreground {
+            owner: Arc::downgrade(owner),
+            feed: viewer,
+            target: input.target_id.clone(),
+            revision: input.revision,
+            observation,
+            work: work.clone(),
+            stop: stop.clone(),
         });
-        result
+        authority.current(&stop)?;
+        epoch
+            .preview
+            .present(
+                &input.target_id,
+                input.revision,
+                authority,
+                PresentationArea {
+                    x: area.x,
+                    y: area.y,
+                    width: area.width,
+                    height: area.height,
+                },
+                stop,
+            )
+            .await
     }
     .await;
     let cleanup = match effects.seal() {

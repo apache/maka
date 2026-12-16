@@ -41,16 +41,6 @@ pub(crate) mod history;
 mod preview;
 
 pub(crate) struct Agent(pub Arc<Owner>);
-fn complete_control(
-    context: &Context,
-    value: Value,
-    change: Option<maka_event_log::root_store::DataChange>,
-) -> Result<HandlerValue, String> {
-    match change {
-        Some(change) => context.complete_change(value, change),
-        None => Ok(HandlerValue::Json(value)),
-    }
-}
 struct CallArgs {
     method: String,
     owner: Arc<Owner>,
@@ -332,13 +322,6 @@ impl Handler for Agent {
                     .prepare_stop_run(&input.session_id, input.run_id, operation, context.scope())
                     .await?
                     .complete(&context)
-            }),
-            "stopComputerApp" => handler_rpc(&mut args, |owner, input, context| async move {
-                let operation = context.operation().ok_or("agent_mutation_required")?;
-                let (value, change) = owner
-                    .prepare_stop_computer_app(decode(input)?, context.scope(), operation)
-                    .await?;
-                complete_control(&context, encode(value)?, change)
             }),
             // state mutations
             "executorSetup" => handler_rpc(&mut args, |owner, input, context| async move {
@@ -724,10 +707,6 @@ impl Handler for Agent {
             }),
             "systemPrompt" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.system_prompt(decode(input)?).await?)
-            }),
-            "computerApps" => json_rpc(&mut args, |owner, input, _context| async move {
-                let input: SessionRead = decode(input)?;
-                encode(owner.computer_apps(&input.session_id).await?)
             }),
             "queue" => json_rpc(&mut args, |owner, input, _context| async move {
                 let input: SessionRead = decode(input)?;
@@ -1601,7 +1580,6 @@ async fn execution_admission(args: &CallArgs) -> Result<(), String> {
             | "compact"
             | "continueRun"
             | "stop"
-            | "stopComputerApp"
             | "respond"
             | "publishCheckpoint"
             | "prepareCheckpoint"

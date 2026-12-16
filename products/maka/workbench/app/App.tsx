@@ -107,6 +107,7 @@ import {
   isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
+  sidePaneVisible,
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
@@ -703,10 +704,10 @@ function App(
   };
   let wslActivationGen = 0;
   let wslLeaveCheckGen = 0;
-  const leaveRoomWorkspace = async (): Promise<boolean> => {
+  const leaveRoomWorkspace = async (current: () => boolean): Promise<boolean> => {
     const room = roomWorkspace();
     if (!room) return true;
-    if (room.leave) return await room.leave();
+    if (room.leave) return await room.leave(current);
     await room.flush();
     return true;
   };
@@ -750,6 +751,11 @@ function App(
     const startGen = wslActivationGen;
     const startNavGen = navigationGeneration;
     const leaveGen = ++wslLeaveCheckGen;
+    const current = () =>
+      alive &&
+      wslLeaveCheckGen === leaveGen &&
+      wslActivationGen === startGen &&
+      navigationGeneration === startNavGen;
     const buildSelection = (nextRootId: string): Selection =>
       options?.restoreSelection && options.restoreSelection.rootId === nextRootId
         ? options.restoreSelection
@@ -764,34 +770,10 @@ function App(
     ];
     try {
       if (selection().kind === 'room') {
-        if (!(await leaveRoomWorkspace())) return;
-        if (
-          !alive ||
-          wslLeaveCheckGen !== leaveGen ||
-          wslActivationGen !== startGen ||
-          navigationGeneration !== startNavGen
-        ) {
-          return;
-        }
+        if (!(await leaveRoomWorkspace(current)) || !current()) return;
       }
-      if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return;
-      if (
-        !alive ||
-        wslLeaveCheckGen !== leaveGen ||
-        wslActivationGen !== startGen ||
-        navigationGeneration !== startNavGen ||
-        !(await closeLauncher())
-      ) {
-        return;
-      }
-      if (
-        !alive ||
-        wslLeaveCheckGen !== leaveGen ||
-        wslActivationGen !== startGen ||
-        navigationGeneration !== startNavGen
-      ) {
-        return;
-      }
+      if ((await Promise.all(panes.map((pane) => pane?.leave(current)))).includes(false)) return;
+      if (!current() || !(await closeLauncher(undefined, current)) || !current()) return;
     } catch {
       return;
     }
@@ -1171,31 +1153,41 @@ function App(
       previewShown() && canDockPreview(sideCardBudget()),
       sideCardBudget(),
     );
+  const preferredSide = () => {
+    if (!previewShown() || !canDockPreview(sideCardBudget())) return -1;
+    const id = preview()?.selectionConversation?.()?.sessionId;
+    return id ? sides().findIndex((pane) => pane.id() === id) : -1;
+  };
+  const sideVisible = (index: number) => sidePaneVisible(index, sideRoom(), preferredSide());
   const launcherClosed = () =>
     batch(() => {
       assistant.set(null);
       launcherOpened.set(false);
     });
-  const closeLauncher = async (expectedSessionId?: string): Promise<boolean> => {
+  const closeLauncher = async (
+    expectedSessionId?: string,
+    current = () => true,
+  ): Promise<boolean> => {
     const pane = assistant();
     if (expectedSessionId !== undefined && pane?.id() !== expectedSessionId) return true;
     if (pane) {
       if (blocked()) return false;
       try {
         const owner = pane.handle();
-        if (owner && !(await owner.leave())) return false;
+        if (owner && !(await owner.leave(current))) return false;
       } catch (reason) {
         console.warn('Could not close the quick launcher conversation:', reason);
         return false;
       }
       if (expectedSessionId !== undefined && assistant()?.id() !== expectedSessionId) return true;
     }
+    if (!current() || assistant() !== pane) return false;
     launcherClosed();
     return true;
   };
   // A conversation is open in one pane at a time, and the popup is one of them.
-  const releaseAssistant = (id: string | null) =>
-    id !== null && assistant()?.id() === id ? closeLauncher() : Promise.resolve(true);
+  const releaseAssistant = (id: string | null, current?: () => boolean) =>
+    id !== null && assistant()?.id() === id ? closeLauncher(id, current) : Promise.resolve(true);
   const openElsewhere = (id: string) =>
     sideFor(id) !== undefined || assistant()?.id() === id || sideCard()?.pane()?.id() === id;
   const clearMainSession = async (expected: string): Promise<boolean> => {
@@ -1244,19 +1236,23 @@ function App(
       : []),
     ...(roomWorkspace()?.agentPane ? [roomWorkspace()!.agentPane!()] : []),
   ]);
-  const closeSideCard = async (expectedSessionId?: string): Promise<boolean> => {
+  const closeSideCard = async (
+    expectedSessionId?: string,
+    current = () => true,
+  ): Promise<boolean> => {
     const card = sideCard();
     if (card === null) return true;
     if (expectedSessionId !== undefined && card.pane()?.id() !== expectedSessionId) return true;
     try {
       const owner = card.pane()?.handle();
-      if (owner && !(await owner.leave())) return false;
+      if (owner && !(await owner.leave(current))) return false;
     } catch (reason) {
       console.warn('Could not close the side question:', reason);
       return false;
     }
     if (expectedSessionId !== undefined && sideCard()?.pane()?.id() !== expectedSessionId)
       return true;
+    if (!current()) return false;
     if (sideCard() === card) sideCard.set(null);
     return true;
   };
@@ -1363,10 +1359,15 @@ function App(
       }
       if (!current()) return false;
     }
-    if (!(await closeSideCard()) || !current() || !(await releaseAssistant(id)) || !current())
+    if (
+      !(await closeSideCard(undefined, current)) ||
+      !current() ||
+      !(await releaseAssistant(id, current)) ||
+      !current()
+    )
       return false;
     const from = sideFor(id);
-    if (from && (!(await openSide(from, null)) || !current())) return false;
+    if (from && (!(await openSide(from, null, id, current)) || !current())) return false;
     if (
       needsRoute &&
       (!(await openSessionOn(rootId(), parent, { generation, kind: parentKind })) || !current())
@@ -1397,29 +1398,42 @@ function App(
     pane: SidePane,
     id: string | null,
     expectedCurrent?: string,
+    current = () => true,
   ): Promise<boolean> => {
     if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
-    if (!alive || blocked() || !(await releaseAssistant(id))) return false;
+    if (!alive || blocked() || !(await releaseAssistant(id, current)) || !current()) return false;
     const original = pane.id();
     if (expectedCurrent !== undefined && original !== expectedCurrent) return true;
     const owner = pane.handle();
     try {
-      if (id !== original && owner && !(await owner.leave())) return false;
+      if (id !== original && owner && !(await owner.leave(current))) return false;
       if (expectedCurrent !== undefined && pane.id() !== expectedCurrent) return true;
       const index = sides().indexOf(pane);
       if (
         !alive ||
+        !current() ||
         blocked() ||
         index < 0 ||
         pane.id() !== original ||
         (id !== null &&
           id !== original &&
-          (index >= sideRoom() || id === selected() || openElsewhere(id)))
+          (!sideVisible(index) || id === selected() || openElsewhere(id)))
       )
         return false;
       batch(() => {
-        if (id === null) sides.set(sides().filter((side) => side !== pane));
-        else pane.id.set(id);
+        if (id === null) {
+          sides.set(sides().filter((side) => side !== pane));
+        } else {
+          const room = sideRoom();
+          if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false, sideCardBudget()) === 0)
+            sidebarExpanded.set(false);
+          if (index >= room && index > 0) {
+            const reordered = sides().filter((side) => side !== pane);
+            reordered.splice(Math.max(0, room - 1), 0, pane);
+            sides.set(reordered);
+          }
+          pane.id.set(id);
+        }
       });
       return true;
     } catch (reason) {
@@ -1480,7 +1494,7 @@ function App(
 
   const switchSelection = async (
     next: Selection,
-    current: () => boolean,
+    isLatest: () => boolean,
     options?: {
       preserveStageOpen?: boolean;
       automations?: { rootId: string; sessionId: string | null } | null;
@@ -1489,10 +1503,11 @@ function App(
     cancelRoomOpen();
     if (!options?.preserveStageOpen) cancelStageOpen();
     const original = selection();
+    const current = () => isLatest() && selection() === original;
     const changesRoot = original.rootId !== next.rootId;
     try {
       if (original.kind === 'room') {
-        if (!(await leaveRoomWorkspace())) return false;
+        if (!(await leaveRoomWorkspace(current))) return false;
         if (!current()) return false;
         // Rooms stays mounted while Conversations shows; its side conversation must not, or the
         // session would be open in two panes.
@@ -1507,15 +1522,17 @@ function App(
           ...sides().map((pane) => pane.handle()),
           sideCard()?.pane()?.handle(),
         ];
-        if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return false;
-        if (!current() || !(await closeLauncher())) return false;
+        if ((await Promise.all(panes.map((pane) => pane?.leave(current)))).includes(false))
+          return false;
+        if (!current() || !(await closeLauncher(undefined, current))) return false;
       } else {
         const id = next.sessionId;
-        if (!current() || !(await releaseAssistant(id))) return false;
-        const from = id === null ? undefined : sideFor(id);
-        if (from && !(await openSide(from, null))) return false;
-        if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard()))
-          return false;
+        if (!current() || !(await releaseAssistant(id, current))) return false;
+        if (id !== null) {
+          const from = sideFor(id);
+          if (from && !(await openSide(from, null, id, current))) return false;
+          if (sideCard()?.pane()?.id() === id && !(await closeSideCard(id, current))) return false;
+        }
         if (!current()) return false;
         const leavingAutomations =
           !options?.automations &&
@@ -1523,14 +1540,14 @@ function App(
         if (
           (id !== original.sessionId || leavingAutomations) &&
           session() &&
-          !(await session()!.leave())
+          !(await session()!.leave(current))
         )
           return false;
         if (leavingAutomations && id === original.sessionId) {
           session()?.closeAutomations?.();
         }
       }
-      if (!current() || selection() !== original) return false;
+      if (!current()) return false;
       if (changesRoot) {
         closePreview();
         batch(() => {
@@ -1549,7 +1566,7 @@ function App(
       ) {
         // selectRoom only accepts a route that is already a room; from Conversations the
         // selection below opens it.
-        if (!(await roomWorkspace()!.open(next.sessionId)) || !current()) return false;
+        if (!(await roomWorkspace()!.open(next.sessionId)) || !isLatest()) return false;
       }
       if (next.kind === 'agent' && next.sessionId !== original.sessionId) lastAgent.set(next);
       else if (changesRoot) lastAgent.set(null);
@@ -1561,6 +1578,8 @@ function App(
         pendingAutomations.set(options?.automations ?? null);
         activatingAutomationsWsl.set(null);
         activatingBotWsl.set(null);
+        if (next.kind === 'agent' && preferredSide() >= 0)
+          preview()?.selectionConversation?.()?.dismiss();
         setSelection(next);
         if (changesRoot) {
           if (nextRoot?.kind === 'wsl') {
@@ -2277,7 +2296,7 @@ function App(
     },
     sessionId: selected,
     visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
-    paneVisible: conversationPaneVisible,
+    paneVisible: () => conversationPaneVisible() && (sideRoom() > 0 || preferredSide() < 0),
     blocked,
     connectionLost: () =>
       !appUpdater.isInstalling() &&
@@ -2500,14 +2519,14 @@ function App(
     if (room === 0) return;
     const open = sides();
     if (open.length < room) sides.set([...open, createSide(id)]);
-    else void openSide(open[room - 1]!, id);
+    else void openSide(open[Math.max(room - 1, preferredSide())]!, id);
   }
   function sideShell(pane: SidePane): ConversationShell {
     return {
       sessionId: pane.id,
       roomDirectory,
-      visible: () => shell.visible() && sides().indexOf(pane) < sideRoom(),
-      paneVisible: () => conversationPaneVisible() && sides().indexOf(pane) < sideRoom(),
+      visible: () => shell.visible() && sideVisible(sides().indexOf(pane)),
+      paneVisible: () => conversationPaneVisible() && sideVisible(sides().indexOf(pane)),
       blocked,
       connectionLost: () => runtime.updateError() !== null && !appUpdater.isInstalling(),
       openSession: (id) => openSide(pane, id),
@@ -2701,6 +2720,26 @@ function App(
       );
     },
     searchAcrossComputers: () => serverSearch.set(true),
+    async confirmRemoteSessionRemoval(ref, current) {
+      if (ref.rootId !== rootId()) return true;
+      const stage = preview();
+      const generation = navigationGeneration;
+      const valid = () =>
+        alive &&
+        current() &&
+        !blocked() &&
+        navigationGeneration === generation &&
+        rootId() === ref.rootId &&
+        preview() === stage;
+      if (!(await flushSessionDraft(ref.sessionId)))
+        throw new UiError(
+          'The draft is not ready to save. Return to the conversation before deleting it.',
+        );
+      if (!valid()) return false;
+      if (stage?.confirmLeaveSession && !(await stage.confirmLeaveSession(ref.sessionId, valid)))
+        return false;
+      return valid();
+    },
     onRemoteSessionRemoved: (ref) => {
       if (selection().rootId === ref.rootId && selection().sessionId === ref.sessionId) {
         const generation = ++navigationGeneration;
@@ -2708,6 +2747,8 @@ function App(
           { rootId: ref.rootId, sessionId: null, kind: 'agent' },
           () => alive && !blocked() && navigationGeneration === generation,
         );
+      } else if (ref.rootId === rootId()) {
+        void sessionRemoved(ref.sessionId).catch(reportRoots);
       }
     },
     markingRead: () => fleetMarkingRead(),
@@ -3036,6 +3077,7 @@ function App(
           previewDialog={previewDialog}
           closePreview={closePreview}
           sides={sides}
+          preferredSide={preferredSide}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
           navigation={(peek) => (
             <View style={{ flex: 1, minHeight: 0 }}>
@@ -3528,6 +3570,9 @@ function App(
         </View>
       </If>
 
+      <Each of={roomWorkspace() ? [roomWorkspace()!] : []} key={(room) => room}>
+        {(room) => room().overlays?.() as JSX.Element | null}
+      </Each>
       <Each of={activeViewOwner() ? [activeViewOwner()!] : []} key={(owner) => owner.key}>
         {(owner) => {
           const isLocalOwner = owner().key === 'local' && platform.os !== 'web';

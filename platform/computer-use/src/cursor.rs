@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Cursor configuration shared with the desktop worker protocol.
+//! Cursor colors shared by browser and native renderers.
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "native-desktop")]
@@ -81,11 +81,22 @@ impl Color {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Options {
-    pub label: Option<String>,
-    pub color: Option<Color>,
-    pub enabled: Option<bool>,
-    pub reduced_motion: Option<bool>,
+#[derive(Clone)]
+pub struct Confirmation {
+    #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+    pub(crate) host: std::sync::Arc<Host>,
+}
+
+impl Confirmation {
+    pub async fn show(&self, prompt: crate::ConfirmPrompt) -> crate::ConfirmOutcome {
+        #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+        {
+            self.host.confirm(prompt).await
+        }
+        #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
+        {
+            let _ = prompt;
+            crate::ConfirmOutcome::Dismissed
+        }
+    }
 }

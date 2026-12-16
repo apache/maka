@@ -28,13 +28,51 @@ pub struct WatchStage {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "ComputerStageSnapshot")]
+#[schemars(with = "StageSnapshot")]
+pub struct ComputerStageSnapshot {
+    #[serde(flatten)]
+    pub stage: StageSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<StagePhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<StageMode>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum StagePhase {
+    Idle,
+    Live,
+    Finished,
+    Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum StageMode {
+    Background,
+    Browser,
+    Drive,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "ComputerStageSnapshot", transform = stage_lifecycle)]
 pub struct StageSnapshot {
     pub session_id: String,
     pub binding_id: Option<String>,
     pub revision: u64,
     pub targets: Vec<StageTarget>,
     pub active_target_id: Option<String>,
+}
+
+fn stage_lifecycle(schema: &mut schemars::Schema) {
+    let mut generator = schemars::SchemaGenerator::default();
+    let properties = schema.get_mut("properties").unwrap();
+    properties["phase"] = Option::<StagePhase>::json_schema(&mut generator).into();
+    properties["mode"] = Option::<StageMode>::json_schema(&mut generator).into();
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -159,4 +197,31 @@ pub(super) fn method<I: JsonSchema, O: JsonSchema>(
             resources: BTreeMap::new(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_wire_accepts_existing_snapshots_and_optional_lifecycle() {
+        let mut value = serde_json::json!({
+            "sessionId":"s", "bindingId":"r", "revision":1, "targets":[], "activeTargetId":null
+        });
+        let snapshot: ComputerStageSnapshot = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), value);
+        value["mode"] = "drive".into();
+        let Interface::Service { methods } = contract().interface else {
+            unreachable!()
+        };
+        let schema = &methods["watchStage"].output;
+        assert_eq!(schema["title"], "ComputerStageSnapshot");
+        assert!(schema["properties"]["phase"].is_object());
+        assert!(schema["properties"]["mode"].is_object());
+        for phase in ["idle", "live", "finished", "stopped"] {
+            value["phase"] = phase.into();
+            let snapshot: ComputerStageSnapshot = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(snapshot).unwrap(), value);
+        }
+    }
 }

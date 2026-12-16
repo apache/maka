@@ -103,47 +103,11 @@ pub(super) enum TabMark {
     Deliverable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MarkAttempt {
-    turn: String,
-    operation: String,
-    execution: crate::ExecutionCorrelation,
-    epoch: crate::desktop::NativeEpochId,
-    requested: TabMark,
-    previous: Option<TabMark>,
-}
-
-pub(super) enum MarkFailure {
-    NotDispatched,
-    Unknown(String),
-}
-
-impl MarkAttempt {
-    pub(super) fn status(&self) -> TabMark {
-        self.requested
-    }
-    pub(super) fn matches(
-        &self,
-        operation: &super::extension::BoundHostOperation,
-        epoch: crate::desktop::NativeEpochId,
-    ) -> bool {
-        self.operation == operation.operation_id
-            && self.turn == operation.turn_id
-            && self.execution == operation.execution
-            && self.epoch == epoch
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum Retention {
     #[default]
     Unmarked,
     Marked(TabMark),
-    Pending(MarkAttempt),
-    Unknown {
-        attempt: MarkAttempt,
-        reason: String,
-    },
     Handoff,
 }
 
@@ -153,12 +117,6 @@ impl Retention {
             Self::Unmarked => Ok(None),
             Self::Marked(mark) => Ok(Some(*mark)),
             Self::Handoff => Err(failed("handoff must resume under an actual new turn first")),
-            Self::Pending(_) => Err(ToolError::CleanupUnconfirmed(
-                "tab mark is still pending; the effect was not replayed".into(),
-            )),
-            Self::Unknown { reason, .. } => Err(ToolError::CleanupUnconfirmed(format!(
-                "tab mark remains unknown; the effect was not replayed: {reason}"
-            ))),
         }
     }
 }
@@ -183,7 +141,6 @@ pub(super) struct UncertainCreation {
 }
 
 pub(super) struct Lease {
-    pub(super) viewport: Option<Option<crate::protocol::BrowserViewport>>,
     pub(super) input: Option<std::sync::Arc<super::owned_input::Resource>>,
     pub(super) extension_sequence: Option<u64>,
     pub(super) origin: Origin,
@@ -261,15 +218,13 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn use_tab(
-        &mut self,
+    pub(super) fn check_tab_owner(
+        &self,
         tab: &TabIdentity,
         owner: uuid::Uuid,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
     ) -> Result<(), ToolError> {
         self.known(&tab.browser)?;
-        if let Some(lease) = self.tabs.get_mut(tab) {
+        if let Some(lease) = self.tabs.get(tab) {
             if lease.handoff_transfer.is_some() {
                 return Err(ToolError::CleanupUnconfirmed(
                     "explicit handoff claim remains unsettled; it was not replayed".into(),
@@ -283,6 +238,18 @@ impl Host {
                     "the tab's previous close has not settled".into(),
                 ));
             }
+        }
+        Ok(())
+    }
+    pub(super) fn use_tab(
+        &mut self,
+        tab: &TabIdentity,
+        owner: uuid::Uuid,
+        turn: &str,
+        execution: &crate::ExecutionCorrelation,
+    ) -> Result<(), ToolError> {
+        self.check_tab_owner(tab, owner)?;
+        if let Some(lease) = self.tabs.get_mut(tab) {
             if let Some(input) = &lease.input {
                 input.check_settled()?;
             }
@@ -334,7 +301,6 @@ impl Host {
                 // input. Record this admitted physical resource on the SAME
                 // canonical map; Stop must preserve the user's physical tab.
                 entry.insert(Lease {
-                    viewport: None,
                     input: Some(input),
                     extension_sequence: None,
                     origin: Origin::UserClaimed,
@@ -391,7 +357,6 @@ impl Host {
         match self.tabs.entry(identity) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(Lease {
-                    viewport: None,
                     input: None,
                     extension_sequence: None,
                     origin: Origin::AgentCreated,
@@ -415,115 +380,6 @@ impl Host {
                 "the browser returned an already-owned target ID for a new tab".into(),
             )),
         }
-    }
-
-    fn mark_lease(
-        &mut self,
-        identity: &TabIdentity,
-        owner: uuid::Uuid,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-    ) -> Result<&mut Lease, ToolError> {
-        self.known(&identity.browser)?;
-        let lease = self
-            .tabs
-            .get_mut(identity)
-            .ok_or_else(|| failed("tab mark requires an acquired session tab"))?;
-        if lease.creator.owner != owner {
-            return Err(failed("tab_owned_by_another_session"));
-        }
-        if lease.creator.turn != turn || &lease.creator.execution != execution {
-            return Err(failed("tab mark belongs to a different active turn"));
-        }
-        if !matches!(lease.disposition, Disposition::Live) {
-            return Err(ToolError::CleanupUnconfirmed(
-                "tab cleanup has begun; its keep policy cannot be changed".into(),
-            ));
-        }
-        Ok(lease)
-    }
-
-    pub(super) fn begin_mark(
-        &mut self,
-        identity: &TabIdentity,
-        owner: uuid::Uuid,
-        operation: &super::extension::BoundHostOperation,
-        epoch: crate::desktop::NativeEpochId,
-        requested: TabMark,
-    ) -> Result<MarkAttempt, ToolError> {
-        if operation.operation_id.is_empty() || operation.turn_id.is_empty() {
-            return Err(failed("tab mark requires the exact current Host operation"));
-        }
-        let lease = self.mark_lease(identity, owner, &operation.turn_id, &operation.execution)?;
-        let previous = lease.retention.mark()?;
-        let attempt = MarkAttempt {
-            turn: operation.turn_id.clone(),
-            operation: operation.operation_id.clone(),
-            execution: operation.execution.clone(),
-            epoch,
-            requested,
-            previous,
-        };
-        lease.retention = Retention::Pending(attempt.clone());
-        Ok(attempt)
-    }
-
-    pub(super) fn mark_attempt_pending(
-        &self,
-        identity: &TabIdentity,
-        owner: uuid::Uuid,
-        issued: &MarkAttempt,
-    ) -> bool {
-        self.tabs.get(identity).is_some_and(|lease| {
-            lease.creator.owner == owner
-                && matches!(&lease.retention, Retention::Pending(current) if current == issued)
-        })
-    }
-
-    pub(super) fn mark_result(
-        &mut self,
-        identity: &TabIdentity,
-        owner: uuid::Uuid,
-        attempt: &MarkAttempt,
-        outcome: Result<(), MarkFailure>,
-    ) -> Result<(), ToolError> {
-        let lease = self.mark_lease(identity, owner, &attempt.turn, &attempt.execution)?;
-        let current = match &lease.retention {
-            Retention::Pending(current)
-            | Retention::Unknown {
-                attempt: current, ..
-            } => current,
-            _ => return Err(failed("tab mark reply has no retained issued attempt")),
-        };
-        if current != attempt {
-            return Err(failed("tab mark reply changed its exact issued attempt"));
-        }
-        lease.retention = match outcome {
-            Ok(()) => Retention::Marked(attempt.requested),
-            Err(MarkFailure::NotDispatched) => attempt
-                .previous
-                .map(Retention::Marked)
-                .unwrap_or(Retention::Unmarked),
-            Err(MarkFailure::Unknown(reason)) => Retention::Unknown {
-                attempt: attempt.clone(),
-                reason,
-            },
-        };
-        Ok(())
-    }
-
-    pub(super) fn begin_close(
-        &mut self,
-        identity: &TabIdentity,
-        owner: uuid::Uuid,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-    ) -> Result<(), ToolError> {
-        self.use_tab(identity, owner, turn, execution)?;
-        if let Some(lease) = self.tabs.get_mut(identity) {
-            lease.disposition = Disposition::Closing;
-        }
-        Ok(())
     }
 
     pub(super) fn creation_unknown(
@@ -551,24 +407,6 @@ impl Host {
         );
     }
 
-    pub(super) fn check_mark_settlement(
-        &self,
-        owner: uuid::Uuid,
-        turn: Option<&str>,
-        execution: Option<&crate::ExecutionCorrelation>,
-    ) -> Result<(), ToolError> {
-        for lease in self.tabs.values().filter(|lease| {
-            lease.creator.owner == owner
-                && turn.is_none_or(|turn| lease.creator.turn == turn)
-                && execution.is_none_or(|execution| &lease.creator.execution == execution)
-        }) {
-            if !matches!(lease.retention, Retention::Handoff) {
-                lease.retention.mark()?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) async fn finish(
         &mut self,
         owner: uuid::Uuid,
@@ -576,9 +414,6 @@ impl Host {
         execution: Option<&crate::ExecutionCorrelation>,
     ) -> Result<Vec<TabIdentity>, ToolError> {
         self.check_owned_inputs(owner, turn, execution, None)?;
-        if turn.is_some() {
-            self.check_mark_settlement(owner, turn, execution)?;
-        }
         let extension_finished = self.finish_extension(owner, turn, execution, None).await?;
         let belongs = |creator: &Creator| {
             creator.owner == owner

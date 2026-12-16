@@ -381,6 +381,14 @@ impl Bindings {
         *self.owner.initial_wsl_distro.lock().unwrap() = initial_distro;
     }
 
+    pub fn snapshot_wsl_targets(&self) -> Vec<maka_app_client::WslTargetSnapshot> {
+        self.owner.fleet.snapshot_wsl_targets()
+    }
+
+    pub fn restore_wsl_targets(&self, targets: Vec<maka_app_client::WslTargetSnapshot>) {
+        self.owner.fleet.restore_wsl_targets(targets);
+    }
+
     pub fn spawn_wsl_discovery(&self) {
         let owner = Arc::clone(&self.owner);
         self.owner.runtime.spawn(async move {

@@ -86,28 +86,6 @@ pub(super) async fn selected_handoff_hosts() -> Result<HandoffDiscovery, ToolErr
 }
 
 impl Browsers {
-    pub(super) async fn append_handoff_candidate(
-        &self,
-        browsers: &mut Vec<Value>,
-    ) -> Result<(), ToolError> {
-        let Some(config) = configured().await? else {
-            return Ok(());
-        };
-        if browsers.iter().any(|browser| {
-            browser["id"] == "chatgpt"
-                || browser["metadata"]["extensionId"] == config.extension_id()
-        }) {
-            return Ok(());
-        }
-        browsers.push(json!({
-            "id": "chatgpt", "name": "ChatGPT", "type": "extension", "availability": "on_demand",
-            "apiProfile": {"mode":"ax", "user":true}, "tabs": [],
-            "capabilities": {"browser": capability::browser_info(), "tab": capability::tab_info()},
-            "metadata": {"extensionId": config.extension_id()}
-        }));
-        Ok(())
-    }
-
     pub(super) async fn acquire_handoff(
         &self,
         options: &BrowserOptions,
@@ -237,107 +215,6 @@ impl Browsers {
                 ));
             }
         }
-        Ok(())
-    }
-
-    pub(super) async fn release_browser(
-        &mut self,
-        browser_id: &str,
-        turn: &str,
-        execution: &crate::ExecutionCorrelation,
-    ) -> Result<Value, ToolError> {
-        if self
-            .connections
-            .iter()
-            .any(|connection| connection.id == browser_id)
-            || !(browser_id == "chatgpt"
-                || browser_id.starts_with("extension:com.openai.codexextension:"))
-        {
-            return Err(failed(
-                "browser.release is available for the on-demand ChatGPT connector",
-            ));
-        }
-        self.retire_handoff_resources(Some(turn), Some(execution))
-            .await?;
-        self.release_handoff_user().await?;
-        Ok(Value::Null)
-    }
-
-    pub(super) async fn retire_handoff_resources(
-        &mut self,
-        turn: Option<&str>,
-        execution: Option<&crate::ExecutionCorrelation>,
-    ) -> Result<(), ToolError> {
-        let host = self.host().await;
-        let cell = host.lock().await.handoffs.get(&self.owner).cloned();
-        let Some(cell) = cell else {
-            return Ok(());
-        };
-        if cell.lock().await.is_none() {
-            return Ok(());
-        }
-        {
-            let ledger = host.lock().await;
-            for lease in ledger.tabs.values().filter(|lease| {
-                lease.creator.owner == self.owner
-                    && lease.creator.provider.extension_adapter()
-                        == Some(ExtensionAdapterMode::Chatgpt)
-            }) {
-                if let Some(input) = &lease.input {
-                    input.check_settled()?;
-                }
-                if turn.is_some_and(|turn| lease.creator.turn == turn)
-                    && !matches!(lease.retention, ownership::Retention::Handoff)
-                {
-                    lease.retention.mark()?;
-                }
-            }
-        }
-        self.drain_handoff_controls().await?;
-        for tab in self
-            .targets
-            .values_mut()
-            .filter(|tab| tab.provider.extension_adapter() == Some(ExtensionAdapterMode::Chatgpt))
-        {
-            tab.begin_disconnect();
-            tab.disconnect().await?;
-            tab.refs.clear();
-            tab.frames = frames::Frames::default();
-            tab.frame = None;
-            tab.previous = None;
-        }
-        super::extension::drain_extension_cleanup(
-            &host,
-            self.owner,
-            None,
-            None,
-            Some(ExtensionAdapterMode::Chatgpt),
-            None,
-        )
-        .await?;
-        if let Some(turn) = turn {
-            let finished = host
-                .lock()
-                .await
-                .finish_extension(
-                    self.owner,
-                    Some(turn),
-                    execution,
-                    Some(ExtensionAdapterMode::Chatgpt),
-                )
-                .await?;
-            let finished: std::collections::HashSet<_> = finished.into_iter().collect();
-            self.targets.retain(|_, tab| {
-                tab.identity()
-                    .is_ok_and(|identity| !finished.contains(&identity))
-            });
-        }
-        host.lock()
-            .await
-            .park_extension_owner(self.owner, Some(ExtensionAdapterMode::Chatgpt))
-            .await?;
-        self.extension_providers
-            .retain(|provider| provider.extension_adapter() != Some(ExtensionAdapterMode::Chatgpt));
         Ok(())
     }
 
