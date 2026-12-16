@@ -49,7 +49,7 @@ pub(super) struct Authority {
     // Only the admitted preview worker can install its actual request lifetime.
     effect: Option<CancellationToken>,
     network: maka_sandbox::Network,
-    floor: maka_sandbox::Sandbox,
+    pub(super) floor: maka_sandbox::Sandbox,
 }
 impl Authority {
     pub(super) async fn new(
