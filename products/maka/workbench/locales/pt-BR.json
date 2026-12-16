@@ -4738,5 +4738,17 @@
   "Task text is too long (max {max} characters)": "O texto da tarefa é muito longo (máx. {max} caracteres)",
   "Unable to add task to today's note.": "Não foi possível adicionar a tarefa à nota de hoje.",
   "Mark as incomplete": "Marcar como pendente",
-  "Reopened note as To Do": "Nota reaberta como A fazer"
+  "Reopened note as To Do": "Nota reaberta como A fazer",
+  "Assets": "Recursos",
+  "Media": "Mídia",
+  "Filter assets…": "Filtrar recursos…",
+  "Jump to message": "Ir para a mensagem",
+  "No assets in this session yet.": "Ainda não há recursos nesta sessão.",
+  "Links, files, and attachments shared in messages appear here.": "Links, arquivos e anexos compartilhados nas mensagens aparecem aqui.",
+  "No matching assets.": "Nenhum recurso correspondente.",
+  "No workspace connected to this session.": "Nenhum espaço de trabalho conectado a esta sessão.",
+  "Inspector sections": "Seções do inspetor",
+  "Filter assets by type": "Filtrar recursos por tipo",
+  "Attachment {number}": "Anexo {number}",
+  "Original message is not yet loaded.": "A mensagem original ainda não foi carregada."
 }

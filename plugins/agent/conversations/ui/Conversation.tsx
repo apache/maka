@@ -97,10 +97,35 @@ import {
 } from 'nsh';
 import type { JSX, ListRef, ReadonlyListSource, ViewRef } from 'nsh';
 import { MenuItem, TextView } from 'nsh/base';
+import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
+  buildTurnWindowBounds,
+  createScanPublishScheduler,
   documentTargets,
-  recentLinks,
+  extractArtifactAttachmentMentions,
+  extractDocumentAssetMentions,
+  extractHistoryAttachmentMentions,
+  extractWorkerReportSummary,
+  isActiveStreamingRow,
+  isBotTurnReportsReady,
+  isMoreCompleteCoverage,
+  isPreviewableHistoryImageMime,
+  isScanEligibleHistoryRow,
+  preferBotTurnFallback,
+  preferMoreCompleteRow,
+  preferNewerStreamingRow,
+  reportedImageSessionFromSummaries,
+  resolveBotTurnJumpTarget,
+  rowTextCoverage,
+  SessionAssetIndex,
+  toRowCoverageSummary,
+  type BotTurnFallbackPosition,
+  type RowCoverageSummary,
+  type RowTextCoverage,
+  type SessionAssetAnchor,
   type SessionLink,
+  type TurnWindowBounds,
+  type WorkerReportSummary,
 } from '../../../../products/maka/workbench/app/sessionLinks';
 import { keymap, platform, reduceMotion, Storage } from 'nsh';
 import { AnimatedValue } from 'nsh';
@@ -893,6 +918,9 @@ export function Conversation(props: ConversationProps) {
     const identity = bot.identity();
     return formerBot() && ready() && !archived() ? 'ordinary' : identity;
   };
+  // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
+  const stableBotView = computed(() => botView());
+  const stableBotTurns = computed(() => bot.turns());
   const readingSize = signal({ width: 640, height: 192 });
   let historyOffset = 0;
   let historyMaxOffset = 0;
@@ -2638,12 +2666,14 @@ export function Conversation(props: ConversationProps) {
   ) => {
     if (alive) error.set(errorText(reason, fallback));
   };
+  let mergeInspectorRows: (changed: readonly Row[]) => void = () => {};
   const mergePage = (chunks: AgentHistoryChunk[], through: number, older = false) => {
     const current = historyRows();
     const changed = mergeHistoryPage(chunks, (key) => current.byKey.get(key), older, through);
     if (changed.length) {
       current.put(changed);
       historyRows.set(current);
+      mergeInspectorRows(changed);
     }
     return current;
   };
@@ -2689,8 +2719,10 @@ export function Conversation(props: ConversationProps) {
       if (next !== row) changed.set(key, next);
     }
     if (changed.size) {
-      current.put([...changed.values()].sort(compareRows));
+      const updated = [...changed.values()].sort(compareRows);
+      current.put(updated);
       historyRows.set(current);
+      mergeInspectorRows(updated);
     }
     if (!current.missingAttachments.size) attachmentMetadataFailed.set(false);
   };
@@ -4041,8 +4073,10 @@ export function Conversation(props: ConversationProps) {
     loadPage: loadNewer,
   });
   const prefetchNewer = () => void newerHistory().catch(report);
+  let cancelAssetJump = () => {};
   const cancelNavigation = (turnId = navigatingTurn()) => {
     if (!alive || turnId !== navigatingTurn()) return;
+    cancelAssetJump();
     navigation.set(null);
     if (windowTask !== null && historyWindow() !== null) {
       // A user scroll/focus change also revokes a pending replacement page.
@@ -4220,6 +4254,7 @@ export function Conversation(props: ConversationProps) {
     item: TurnNavigationItem,
     mode: 'select' | 'scrub' = 'select',
     chapter?: string,
+    preferredAnchorKey?: string,
   ) => {
     if (!alive) return;
     const key = loadedAnchorKey(item);
@@ -4257,7 +4292,10 @@ export function Conversation(props: ConversationProps) {
       if (chapter) turnToc.jumpTo(chapter, item.turnKey);
       else if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else {
-        const key = loadedAnchorKey(item);
+        const key =
+          preferredAnchorKey !== undefined && displayKeys().includes(preferredAnchorKey)
+            ? preferredAnchorKey
+            : loadedAnchorKey(item);
         if (key !== null) showAnchor(key, true);
         else scrollToTurn(item.turnKey);
       }
@@ -5756,90 +5794,827 @@ export function Conversation(props: ConversationProps) {
       return tr('Waiting for access to be restored');
     return '';
   });
+  const STREAMING_EXTRACT_DEBOUNCE_MS = 1200;
+  const SCAN_PUBLISH_THROTTLE_MS = 250;
   const inspectorOpen = signal(false);
-  const linkHistory = signal<HistoryRows | null>(null);
-  effect(() => {
-    if (!inspectorOpen()) return;
-    let current = true;
-    cleanup(() => {
-      current = false;
-      linkHistory.set(null);
-    });
-    void (async () => {
-      const historyRows = new HistoryRows();
-      let position: HistoryPosition = { kind: 'tail' };
-      let fence: number | null = null;
-      for (;;) {
-        const page = await history(fence, position, 'chat');
-        if (!current) return;
-        fence = page.through;
-        historyRows.put(
-          mergeHistoryPage(
-            page.chunks.filter((chunk) => chunk.role === 'user' && chunk.field === 'body'),
-            (key) => historyRows.byKey.get(key),
-            true,
-            fence,
-          ),
-        );
-        if (page.before === null) break;
-        position = { kind: 'before', cursor: page.before };
-      }
-      linkHistory.set(historyRows);
-    })().catch((reason) => {
-      if (current) report(reason);
-    });
-  });
+  const assetsFocusTick = signal(0);
+  const olderScanComplete = signal(false);
+  const assetsScanError = createText();
+  const inspectorLinks = signal<readonly SessionLink[]>([]);
+  const assetIndex = new SessionAssetIndex();
   const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
-  const inspectorLinks = computed(() => {
-    const mentions: SessionLink[] = [];
-    if (!inspectorOpen()) return mentions;
-    const collect = (message: { text: string }, at: number, source: (target: string) => string) => {
-      let targets = parsedTargets.get(message);
-      if (!targets) {
-        targets = documentTargets(TextView.parse(message.text));
-        parsedTargets.set(message, targets);
-      }
-      for (const mention of targets) {
-        const { target } = mention;
-        if (!target || target.startsWith('#')) continue;
-        const web = /^https?:\/\//i.test(target);
-        if (
-          !web &&
-          /^[a-z][a-z0-9+.-]*:/i.test(target) &&
-          !/^(?:attachment:|file:\/\/|maka:\/\/runtime\/attachments\/|[a-z]:[\\/])/i.test(target)
-        )
-          continue;
-        const owner = source(target);
-        mentions.push({
-          ...mention,
-          at,
-          sessionId: owner,
-          key: web ? target : JSON.stringify([owner, target]),
-        });
-      }
-    };
-    const older = linkHistory();
-    const known = historyRows();
-    const user = (row: Row) => {
-      if (row.role !== 'user' || row.field !== 'body' || botChatHidesRow(row)) return;
-      collect(row, row.timestamp ?? 0, () => senderSession(row.origin) ?? sessionId);
-    };
-    for (const row of older?.ordered ?? []) if (!known.byKey.has(row.key)) user(row);
-    for (const row of known.ordered) user(row);
-    if (botView() === 'bot' && older) {
-      for (const [turn, messages] of bot.turns()) {
-        const reports = [...(older.byTurn.get(turn) ?? []), ...(known.byTurn.get(turn) ?? [])];
-        for (const message of messages) {
-          collect(
-            message,
-            message.at,
-            (target) => reportedImageSession(reports, target) ?? sessionId,
-          );
-        }
+  const botMessageRefTokens = new WeakMap<object, object>();
+  const assetSourceOrder = new Map<string, number>();
+  const deferredStreamingRows = new Map<string, Row>();
+  const indexedRowCoverage = new Map<string, RowCoverageSummary>();
+  const workerReportsByTurn = new Map<string, Map<string, WorkerReportSummary>>();
+  const turnFallbackPositions = new Map<string, BotTurnFallbackPosition>();
+  const botTurnReportState = new Map<string, string>();
+  let streamingFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  let nextAssetSourceOrder = 0;
+  let assetJumpSeq = 0;
+  let indexedHistoryRef: HistoryRows | null = null;
+  let indexedBotView: 'unknown' | 'bot' | 'ordinary' | null = null;
+  let indexedWorkspace: string | undefined;
+
+  const commitAssetIndexBatch = (fn: () => void, forcePublish = false) => {
+    const prevList = assetIndex.list();
+    try {
+      assetIndex.batch(fn);
+    } finally {
+      const nextList = assetIndex.list();
+      if (forcePublish || nextList !== prevList) {
+        inspectorLinks.set(nextList);
       }
     }
-    return recentLinks(mentions);
+  };
+
+  const clearStreamingFlushTimer = () => {
+    if (streamingFlushTimer !== undefined) {
+      clearTimeout(streamingFlushTimer);
+      streamingFlushTimer = undefined;
+    }
+  };
+
+  cancelAssetJump = () => {
+    assetJumpSeq += 1;
+  };
+
+  cleanup(() => {
+    cancelAssetJump();
+    clearStreamingFlushTimer();
+    deferredStreamingRows.clear();
+    indexedRowCoverage.clear();
+    workerReportsByTurn.clear();
+    turnFallbackPositions.clear();
+    botTurnReportState.clear();
+    assetIndex.clear();
   });
+
+  const orderForAssetSource = (sourceKey: string): number => {
+    let order = assetSourceOrder.get(sourceKey);
+    if (order === undefined) {
+      order = nextAssetSourceOrder++;
+      assetSourceOrder.set(sourceKey, order);
+    }
+    return order;
+  };
+
+  const targetsForText = (owner: object, text: string) => {
+    let targets = parsedTargets.get(owner);
+    if (!targets) {
+      targets = documentTargets(TextView.parse(text));
+      parsedTargets.set(owner, targets);
+    }
+    return targets;
+  };
+
+  const formatFallbackAttachmentLabel = (number: number) => tr('Attachment {number}', { number });
+
+  const extractRowAssets = (
+    row: Row,
+    botChat: boolean,
+    workspacePath: string | undefined,
+    coverage: RowTextCoverage,
+  ) => {
+    if (!isScanEligibleHistoryRow(row, { botChat })) return [];
+    const rowId = stableRowId(row);
+    const sourceKey = `row:${row.key}`;
+    const anchor: SessionAssetAnchor = {
+      anchorSessionId: sessionId,
+      entryKey: rowId,
+      rowId,
+      sourceKey: row.key,
+      position: row.position,
+      messageId: row.messageId,
+      through: row.metadataThrough ?? latestKnown,
+      turnId: historyTurnKey(row),
+      sourceKind: 'row',
+      at: row.timestamp ?? 0,
+      order: orderForAssetSource(sourceKey),
+      ...(row.order ? { historyOrder: row.order } : {}),
+    };
+    const defaultTargetSessionId =
+      row.role === 'user' ? (senderSession(row.origin) ?? sessionId) : sessionId;
+    const docMentions = coverage.hasPrefix
+      ? extractDocumentAssetMentions(targetsForText(row, coverage.prefixText), {
+          actor: row.role === 'assistant' ? 'assistant' : 'user',
+          anchor,
+          resolveTargetSessionId: () => defaultTargetSessionId,
+          workspacePath,
+        })
+      : [];
+    const attachmentMentions = extractHistoryAttachmentMentions(row.attachments, {
+      targetSessionId: sessionId,
+      position: row.position,
+      through: row.metadataThrough ?? latestKnown,
+      anchor,
+      formatFallbackLabel: formatFallbackAttachmentLabel,
+    });
+    return attachmentMentions.length > 0 ? [...docMentions, ...attachmentMentions] : docMentions;
+  };
+
+  const recordTurnFallback = (
+    turnKey: string | undefined,
+    position: HistoryRowAddress | undefined,
+    through: number,
+    field: string,
+  ) => {
+    if (turnKey === undefined || !position) return;
+    const normalizedField: HistoryField = field === 'thinking' ? 'thinking' : 'body';
+    turnFallbackPositions.set(
+      turnKey,
+      preferBotTurnFallback(turnFallbackPositions.get(turnKey), {
+        position,
+        through,
+        field: normalizedField,
+      }),
+    );
+  };
+
+  const recordWorkerReportRow = (row: Row, coverage?: RowTextCoverage): string | undefined => {
+    const turnKey = historyTurnKey(row);
+    recordTurnFallback(turnKey, row.position, row.metadataThrough ?? latestKnown, row.field);
+    if (turnKey === undefined) return undefined;
+    const summary = extractWorkerReportSummary(row, coverage);
+    if (!summary) return undefined;
+    let bucket = workerReportsByTurn.get(turnKey);
+    if (!bucket) {
+      bucket = new Map();
+      workerReportsByTurn.set(turnKey, bucket);
+    }
+    const existing = bucket.get(row.key);
+    if (!existing || isMoreCompleteCoverage(existing.coverage, summary.coverage)) {
+      bucket.set(row.key, summary);
+      return turnKey;
+    }
+    return undefined;
+  };
+
+  type BotWindowCoverage = {
+    scanDone: boolean;
+    windowBefore: unknown | null | undefined;
+    windowAfter: unknown | null | undefined;
+    turnBounds: TurnWindowBounds | null;
+  };
+
+  const buildBotWindowCoverage = (known: HistoryRows): BotWindowCoverage => {
+    const scanDone = olderScanComplete();
+    const win = historyWindow();
+    const wholeWindow = win?.before === null && win?.after === null;
+    return {
+      scanDone,
+      windowBefore: win?.before,
+      windowAfter: win?.after,
+      turnBounds:
+        scanDone || wholeWindow
+          ? null
+          : buildTurnWindowBounds(known.ordered.map((r) => historyTurnKey(r))),
+    };
+  };
+
+  const botTurnReportSignature = (
+    reports: readonly WorkerReportSummary[],
+    ready: boolean,
+  ): string => {
+    let sig = ready ? '1|' : '0|';
+    for (const reportRow of reports) {
+      sig += `${reportRow.key}:${reportRow.originKind}:${reportRow.senderSessionId}:${reportRow.metadataThrough}:${reportRow.attachmentCount}:${reportRow.textLength}:${reportRow.attachmentIds.join(',')};`;
+    }
+    return sig;
+  };
+
+  const syncBotTurn = (
+    turn: string,
+    messages: readonly BotTranscriptMessage[],
+    known: HistoryRows,
+    workspacePath: string | undefined,
+    coverage: BotWindowCoverage,
+    forceAll = false,
+  ): boolean => {
+    const reports = [...(workerReportsByTurn.get(turn)?.values() ?? [])];
+    const reportsReady = isBotTurnReportsReady({
+      turn,
+      olderScanComplete: coverage.scanDone,
+      windowBefore: coverage.windowBefore,
+      windowAfter: coverage.windowAfter,
+      knownHasTurn: known.byTurn.has(turn),
+      turnBounds: coverage.turnBounds,
+    });
+    const sig = botTurnReportSignature(reports, reportsReady);
+    const forceTurn = forceAll || botTurnReportState.get(turn) !== sig;
+    botTurnReportState.set(turn, sig);
+    const fallbackPos = turnFallbackPositions.get(turn);
+    let changed = false;
+    for (const message of messages) {
+      const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
+      let messageToken = botMessageRefTokens.get(message);
+      if (!messageToken) {
+        messageToken = {};
+        botMessageRefTokens.set(message, messageToken);
+      }
+      const updated = assetIndex.upsertSource(
+        sourceKey,
+        messageToken,
+        () => {
+          const anchor: SessionAssetAnchor = {
+            anchorSessionId: sessionId,
+            entryKey: `bot/${turn}`,
+            sourceKey,
+            turnId: turn,
+            sourceKind: 'bot',
+            at: message.at,
+            order: orderForAssetSource(sourceKey),
+            botSequence: message.sequence,
+            botIndex: message.index,
+            ...(fallbackPos
+              ? {
+                  position: fallbackPos.position,
+                  positionField: fallbackPos.field,
+                  through: fallbackPos.through,
+                }
+              : {}),
+          };
+          const docMentions = extractDocumentAssetMentions(targetsForText(message, message.text), {
+            actor: 'assistant',
+            anchor,
+            resolveTargetSessionId: (target) =>
+              reportedImageSessionFromSummaries(reports, target) ?? sessionId,
+            workspacePath,
+            skipAmbiguousAttachments: !reportsReady,
+          });
+          const attMentions = extractArtifactAttachmentMentions(message.attachments, {
+            targetSessionId: sessionId,
+            anchor,
+          });
+          return attMentions.length > 0 ? [...docMentions, ...attMentions] : docMentions;
+        },
+        { force: forceTurn },
+      );
+      if (updated) changed = true;
+    }
+    return changed;
+  };
+
+  const syncBotAssets = (
+    known: HistoryRows,
+    workspacePath: string | undefined,
+    forceAll = false,
+  ): boolean => {
+    if (stableBotView() !== 'bot') {
+      botTurnReportState.clear();
+      return assetIndex.pruneSources(new Set(), 'bot:');
+    }
+    const coverage = buildBotWindowCoverage(known);
+    const activeBotKeys = new Set<string>();
+    const activeTurns = new Set<string>();
+    return assetIndex.batch(() => {
+      for (const [turn, messages] of bot.turns()) {
+        activeTurns.add(turn);
+        for (const message of messages) {
+          activeBotKeys.add(`bot:${turn}:${message.sequence}:${message.index}`);
+        }
+        syncBotTurn(turn, messages, known, workspacePath, coverage, forceAll);
+      }
+      for (const turn of [...botTurnReportState.keys()]) {
+        if (!activeTurns.has(turn)) botTurnReportState.delete(turn);
+      }
+      assetIndex.pruneSources(activeBotKeys, 'bot:');
+    });
+  };
+
+  const stageDeferredStreamingRow = (row: Row) => {
+    deferredStreamingRows.set(
+      row.key,
+      preferNewerStreamingRow(deferredStreamingRows.get(row.key), row),
+    );
+  };
+
+  const scheduleStreamingFlush = () => {
+    clearStreamingFlushTimer();
+    streamingFlushTimer = setTimeout(() => {
+      streamingFlushTimer = undefined;
+      if (alive && inspectorOpen()) flushDeferredStreamingRows();
+    }, STREAMING_EXTRACT_DEBOUNCE_MS);
+  };
+
+  const upsertRowsIntoAssetIndex = (
+    rowsToMerge: readonly Row[],
+    botChat: boolean,
+    workspacePath: string | undefined,
+    options?: { flushStreaming?: boolean; affectedBotTurns?: Set<string> },
+  ): boolean => {
+    const activeTurn = runTurn();
+    let deferredAny = false;
+    const changed = assetIndex.batch(() => {
+      for (const row of rowsToMerge) {
+        const sourceKey = `row:${row.key}`;
+        if (!options?.flushStreaming && isActiveStreamingRow(row, activeTurn)) {
+          if (isScanEligibleHistoryRow(row, { botChat })) {
+            stageDeferredStreamingRow(row);
+            deferredAny = true;
+          }
+          continue;
+        }
+        if (!options?.flushStreaming) deferredStreamingRows.delete(row.key);
+        const cov = rowTextCoverage(row);
+        const updatedTurn = recordWorkerReportRow(row, cov);
+        if (updatedTurn !== undefined) options?.affectedBotTurns?.add(updatedTurn);
+        if (!isScanEligibleHistoryRow(row, { botChat })) {
+          indexedRowCoverage.delete(row.key);
+          assetIndex.removeSource(sourceKey);
+          continue;
+        }
+        const summary = toRowCoverageSummary(row, cov);
+        const existingCov = indexedRowCoverage.get(row.key);
+        if (existingCov && !isMoreCompleteCoverage(existingCov, summary)) {
+          continue;
+        }
+        assetIndex.upsertSource(
+          sourceKey,
+          summary,
+          () => extractRowAssets(row, botChat, workspacePath, cov),
+          { force: existingCov !== undefined },
+        );
+        indexedRowCoverage.set(row.key, summary);
+      }
+    });
+    if (deferredAny) scheduleStreamingFlush();
+    return changed;
+  };
+
+  const flushDeferredStreamingRows = (onlyTurnNotEqual?: string | null) => {
+    if (!inspectorOpen() || deferredStreamingRows.size === 0) return;
+    const known = historyRows();
+    const botChat = stableBotView() !== 'ordinary';
+    const ws = workspace() || undefined;
+    const ready: Row[] = [];
+    for (const [key, pending] of [...deferredStreamingRows.entries()]) {
+      if (onlyTurnNotEqual !== undefined && pending.turnId === onlyTurnNotEqual) continue;
+      const fromKnown = known.byKey.get(key);
+      const candidate = fromKnown ? preferMoreCompleteRow(pending, fromKnown) : pending;
+      deferredStreamingRows.delete(key);
+      ready.push(candidate);
+    }
+    if (deferredStreamingRows.size === 0) clearStreamingFlushTimer();
+    if (ready.length > 0) {
+      commitAssetIndexBatch(() => {
+        upsertRowsIntoAssetIndex(ready, botChat, ws, { flushStreaming: true });
+      });
+    }
+  };
+
+  mergeInspectorRows = (changedRows: readonly Row[]) => {
+    if (!inspectorOpen() || changedRows.length === 0) return;
+    const view = stableBotView();
+    const botChat = view !== 'ordinary';
+    const ws = workspace() || undefined;
+    const activeTurn = runTurn();
+    const known = historyRows();
+    const readyRows: Row[] = [];
+    let deferredAny = false;
+    for (const row of changedRows) {
+      if (isActiveStreamingRow(row, activeTurn)) {
+        if (isScanEligibleHistoryRow(row, { botChat })) {
+          stageDeferredStreamingRow(row);
+          deferredAny = true;
+        }
+        continue;
+      }
+      const fromKnown = known.byKey.get(row.key);
+      readyRows.push(fromKnown && fromKnown !== row ? preferMoreCompleteRow(fromKnown, row) : row);
+    }
+    if (deferredAny) scheduleStreamingFlush();
+    const affectedBotTurns = new Set<string>();
+    commitAssetIndexBatch(() => {
+      if (readyRows.length > 0) {
+        upsertRowsIntoAssetIndex(readyRows, botChat, ws, { affectedBotTurns });
+      }
+      if (view === 'bot' && affectedBotTurns.size > 0) {
+        const coverage = buildBotWindowCoverage(known);
+        for (const turn of affectedBotTurns) {
+          const messages = bot.forTurn(turn);
+          if (messages.length > 0) {
+            syncBotTurn(turn, messages, known, ws, coverage);
+          }
+        }
+      }
+    });
+  };
+
+  const syncWindowIntoAssetIndex = (fullReset: boolean) => {
+    const known = historyRows();
+    const view = stableBotView();
+    const botChat = view !== 'ordinary';
+    const ws = workspace() || undefined;
+    const activeTurn = runTurn();
+    indexedHistoryRef = known;
+    indexedBotView = view;
+    indexedWorkspace = ws;
+    if (fullReset) {
+      botTurnReportState.clear();
+      indexedRowCoverage.clear();
+      workerReportsByTurn.clear();
+      assetIndex.clear();
+      assetSourceOrder.clear();
+      nextAssetSourceOrder = 0;
+    }
+    const readyFromDeferred: Row[] = [];
+    let hasPendingStreaming = false;
+    for (const [key, row] of [...deferredStreamingRows.entries()]) {
+      const fromKnown = known.byKey.get(key);
+      const candidate = !fromKnown
+        ? row
+        : isActiveStreamingRow(fromKnown, activeTurn)
+          ? preferNewerStreamingRow(row, fromKnown)
+          : preferMoreCompleteRow(row, fromKnown);
+      if (!isActiveStreamingRow(candidate, activeTurn)) {
+        deferredStreamingRows.delete(key);
+        readyFromDeferred.push(candidate);
+      } else {
+        deferredStreamingRows.set(key, candidate);
+        hasPendingStreaming = true;
+      }
+    }
+    if (hasPendingStreaming && streamingFlushTimer === undefined) {
+      scheduleStreamingFlush();
+    }
+    commitAssetIndexBatch(() => {
+      upsertRowsIntoAssetIndex(known.ordered, botChat, ws);
+      if (readyFromDeferred.length > 0) {
+        upsertRowsIntoAssetIndex(readyFromDeferred, botChat, ws, { flushStreaming: true });
+      }
+      if (fullReset || view === 'bot') {
+        syncBotAssets(known, ws, fullReset);
+      }
+    }, fullReset);
+  };
+
+  effect(() => {
+    if (!inspectorOpen()) {
+      clearStreamingFlushTimer();
+      deferredStreamingRows.clear();
+      indexedRowCoverage.clear();
+      workerReportsByTurn.clear();
+      turnFallbackPositions.clear();
+      botTurnReportState.clear();
+      assetIndex.clear();
+      assetSourceOrder.clear();
+      nextAssetSourceOrder = 0;
+      indexedHistoryRef = null;
+      indexedBotView = null;
+      indexedWorkspace = undefined;
+      assetsScanError.set('');
+      inspectorLinks.set([]);
+      return;
+    }
+    const known = historyRows();
+    const view = stableBotView();
+    const ws = workspace() || undefined;
+    const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
+    if (modeChanged || indexedHistoryRef !== known) {
+      untracked(() => syncWindowIntoAssetIndex(modeChanged));
+    }
+  });
+
+  effect(() => {
+    if (!inspectorOpen()) return;
+    const activeTurn = runTurn();
+    untracked(() => flushDeferredStreamingRows(activeTurn));
+  });
+
+  effect(() => {
+    if (!inspectorOpen() || stableBotView() !== 'bot') return;
+    void stableBotTurns();
+    void olderScanComplete();
+    untracked(() => {
+      commitAssetIndexBatch(() => {
+        syncBotAssets(historyRows(), workspace() || undefined);
+      });
+    });
+  });
+
+  effect(() => {
+    if (!inspectorOpen()) return;
+    const view = stableBotView();
+    const ws = workspace() || undefined;
+    if (view === 'unknown') return;
+    let current = true;
+    olderScanComplete.set(false);
+    assetsScanError.set('');
+    cleanup(() => {
+      current = false;
+      olderScanComplete.set(false);
+    });
+    void (async () => {
+      const botChat = view !== 'ordinary';
+      const pendingScanRows = new Map<string, Row>();
+      const scanPublisher = createScanPublishScheduler(assetIndex, {
+        throttleMs: SCAN_PUBLISH_THROTTLE_MS,
+        onPublish: (links) => inspectorLinks.set(links),
+        isActive: () => current,
+      });
+      let position: HistoryPosition = { kind: 'tail' };
+      let fence: number | null = null;
+      try {
+        for (;;) {
+          const page = await history(fence, position, 'chat');
+          if (!current) return;
+          fence = page.through;
+          for (const chunk of page.chunks) {
+            recordTurnFallback(historyTurnKey(chunk), chunk.position, fence, chunk.field);
+          }
+          const pageChanged = mergeHistoryPage(
+            page.chunks.filter(
+              (chunk) =>
+                (chunk.role === 'user' || chunk.role === 'assistant') &&
+                chunk.field === 'body' &&
+                !chunk.tool &&
+                !chunk.work &&
+                !chunk.sourceCitation,
+            ),
+            (key) => pendingScanRows.get(key),
+            true,
+            fence,
+          );
+          if (pageChanged.length > 0) {
+            const pageReady: Row[] = [];
+            for (const row of pageChanged) {
+              if (rowTextCoverage(row).complete) {
+                pendingScanRows.delete(row.key);
+                pageReady.push(row);
+              } else {
+                pendingScanRows.set(row.key, row);
+              }
+            }
+            if (pageReady.length > 0) {
+              const affectedBotTurns = new Set<string>();
+              assetIndex.batch(
+                () => {
+                  upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
+                  if (view === 'bot' && affectedBotTurns.size > 0) {
+                    const known = historyRows();
+                    const coverage = buildBotWindowCoverage(known);
+                    for (const turn of affectedBotTurns) {
+                      const messages = bot.forTurn(turn);
+                      if (messages.length > 0) {
+                        syncBotTurn(turn, messages, known, ws, coverage);
+                      }
+                    }
+                  }
+                },
+                { deferPublish: true },
+              );
+              scanPublisher.afterPage();
+            }
+          }
+          if (page.before === null) break;
+          position = { kind: 'before', cursor: page.before };
+        }
+        if (!current) return;
+        const leftovers = [...pendingScanRows.values()];
+        pendingScanRows.clear();
+        const known = historyRows();
+        if (leftovers.length > 0) {
+          assetIndex.batch(
+            () => {
+              upsertRowsIntoAssetIndex(leftovers, botChat, ws);
+            },
+            { deferPublish: true },
+          );
+        }
+        olderScanComplete.set(true);
+        if (view === 'bot') {
+          assetIndex.batch(
+            () => {
+              syncBotAssets(known, ws);
+            },
+            { deferPublish: true },
+          );
+        }
+      } finally {
+        scanPublisher.finish();
+      }
+    })().catch((reason) => {
+      if (!current || isObservationCancelled(reason)) return;
+      assetsScanError.set(errorText(reason, 'Could not load conversation history.'));
+      report(reason);
+    });
+  });
+
+  const openHistoryAttachment = (link: SessionLink, restoreFocus: () => boolean) => {
+    const att = link.historyAttachment;
+    if (!att) return;
+    const source = {
+      kind: 'history' as const,
+      through: att.through,
+      position: { ...att.position },
+      attachmentIndex: att.attachmentIndex,
+    };
+    if (isPreviewableHistoryImageMime(att.mimeType)) {
+      const read = { sessionId: link.targetSessionId, offset: 0, source };
+      props.previewImage({
+        source: { kind: 'attachment-image', read },
+        uri: host.assetUri(immutableAsset('attachment-image', read)),
+        width: 0,
+        height: 0,
+        restoreFocus,
+      });
+      return;
+    }
+    props.openAttachment?.({
+      sessionId: link.targetSessionId,
+      source,
+      name: att.name,
+      restoreFocus,
+    });
+  };
+
+  const jumpToAsset = (link: SessionLink) => {
+    if (!alive) return;
+    const anchor = link.latestAnchor;
+    const isFloating = floatingInspector();
+    const scanDone = olderScanComplete();
+    const notifyUnavailable = () => {
+      toast.show({
+        id: 'session-assets.jump-unavailable',
+        tone: 'info',
+        message: scanDone
+          ? tr('The original message is not available in this conversation.')
+          : tr('Original message is not yet loaded.'),
+      });
+    };
+
+    if (anchor.sourceKind === 'bot') {
+      const turnId = anchor.turnId;
+      const navItem = turnId
+        ? navigationItems().find((item) => item.turnKey === turnId)
+        : undefined;
+      // Read fallback positions before closing a floating inspector, whose cleanup clears them synchronously.
+      const turnFallback = turnId ? turnFallbackPositions.get(turnId) : undefined;
+      const resolved = resolveBotTurnJumpTarget({
+        anchor,
+        loadedEntryKeys: displayKeys(),
+        hasLandmark: navItem !== undefined,
+        turnFallback,
+        defaultThrough: latestKnown,
+      });
+      if (resolved.kind === 'unavailable') {
+        notifyUnavailable();
+        return;
+      }
+      cancelPendingRestore();
+      cancelNavigation();
+      turnToc.cancelPendingJump();
+      const seq = ++assetJumpSeq;
+      const isCurrent = () => alive && seq === assetJumpSeq;
+      if (isFloating) inspectorOpen.set(false);
+      reading.set('chat');
+      if (resolved.kind === 'loaded') {
+        showAnchor(resolved.entryKey, true);
+        return;
+      }
+      if (resolved.kind === 'landmark' && navItem) {
+        const navPromise = navigateTurn(navItem, 'select', undefined, resolved.entryKey);
+        const navSeq = assetJumpSeq;
+        void navPromise.catch((reason) => {
+          if (alive && navSeq === assetJumpSeq) report(reason);
+        });
+        return;
+      }
+      if (resolved.kind === 'fallback') {
+        const { fallback } = resolved;
+        const target: HistoryNavigation = {
+          kind: 'message',
+          anchor: { messageId: '', position: fallback.position, through: fallback.through },
+        };
+        const destination = {
+          position: {
+            kind: 'row' as const,
+            position: fallback.position,
+            field: fallback.field,
+          },
+          explicit: true,
+          failed: false,
+        };
+        historyDestination = destination;
+        navigation.set(target);
+        void resetHistory(
+          { kind: 'row', position: fallback.position, field: fallback.field },
+          fallback.through,
+          (page) => {
+            if (!page.chunks.some((chunk) => historyTurnKey(chunk) === resolved.turnId))
+              throw new UiError('This turn is no longer available.');
+          },
+          () => navigation() === target && isCurrent(),
+          'conversation',
+        )
+          .then((opened) => {
+            if (!opened || !isCurrent() || navigation() !== target) return;
+            if (!showAnchor(resolved.entryKey, true)) scrollToTurn(resolved.turnId);
+          })
+          .catch((reason) => {
+            if (historyDestination === destination) destination.failed = true;
+            if (isCurrent() && navigation() === target) report(reason);
+          })
+          .finally(() => {
+            if (navigation() === target) navigation.set(null);
+          });
+      }
+      return;
+    }
+
+    const loaded =
+      (anchor.rowId ? historyRows().byId.get(anchor.rowId) : undefined) ??
+      historyRows().byKey.get(anchor.sourceKey);
+    if (!loaded && !anchor.position) {
+      notifyUnavailable();
+      return;
+    }
+    cancelPendingRestore();
+    cancelNavigation();
+    turnToc.cancelPendingJump();
+    const seq = ++assetJumpSeq;
+    const isCurrent = () => alive && seq === assetJumpSeq;
+    if (isFloating) inspectorOpen.set(false);
+    if (loaded) {
+      if (reading() === 'chat' && showAnchor(anchor.entryKey, true)) return;
+      try {
+        revealRow(loaded);
+        showAnchor(anchor.entryKey, true);
+      } catch (reason) {
+        report(reason);
+      }
+      return;
+    }
+    if (anchor.position && anchor.messageId) {
+      void reveal(
+        {
+          messageId: anchor.messageId,
+          position: anchor.position,
+          through: anchor.through ?? latestKnown,
+        },
+        isCurrent,
+      )
+        .then(() => {
+          if (isCurrent()) showAnchor(anchor.entryKey, true);
+        })
+        .catch(() => {});
+      return;
+    }
+    if (anchor.position) {
+      const targetPosition = anchor.position;
+      const through = anchor.through ?? latestKnown;
+      const target: HistoryNavigation = {
+        kind: 'message',
+        anchor: { messageId: '', position: targetPosition, through },
+      };
+      const destination = {
+        position: { kind: 'row' as const, position: targetPosition, field: 'body' as const },
+        explicit: true,
+        failed: false,
+      };
+      historyDestination = destination;
+      navigation.set(target);
+      void resetHistory(
+        { kind: 'row', position: targetPosition, field: 'body' },
+        through,
+        (page) => {
+          if (
+            !page.chunks.some(
+              (chunk) =>
+                chunk.field === 'body' &&
+                chunk.offset === 0 &&
+                sameHistoryRow(chunk.position, targetPosition),
+            )
+          )
+            throw new UiError('The original message could not be verified.');
+        },
+        () => navigation() === target && isCurrent(),
+        'conversation',
+      )
+        .then((opened) => {
+          if (!opened || !isCurrent() || navigation() !== target) return;
+          const row = rows().find(
+            (candidate) =>
+              candidate.field === 'body' &&
+              candidate.position &&
+              sameHistoryRow(candidate.position, targetPosition),
+          );
+          if (!row) return;
+          revealRow(row);
+          showAnchor(anchor.entryKey, true);
+        })
+        .catch((reason) => {
+          if (historyDestination === destination) destination.failed = true;
+          if (isCurrent() && navigation() === target) report(reason);
+        })
+        .finally(() => {
+          if (navigation() === target) navigation.set(null);
+        });
+    }
+  };
+
   const selectedSourceKey = signal<string | null>(null);
   const inspectorSources = () => {
     const key = selectedSourceKey();
@@ -5851,6 +6626,7 @@ export function Conversation(props: ConversationProps) {
     const item = displayEntry(key);
     if (item?.kind !== 'row' && item?.kind !== 'sources') return;
     selectedSourceKey.set(item.sources === latestAnswerSources() ? null : key);
+    assetsFocusTick.set(assetsFocusTick() + 1);
     inspectorOpen.set(true);
   };
   const inspectorSideBySide = signal(false);
@@ -7036,6 +7812,7 @@ export function Conversation(props: ConversationProps) {
             };
             return (
               <BotReply
+                highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => title() ?? undefined}
                 multiSelect={batchExport.selection}
                 bindToc={tocRow?.bindTextView}
@@ -8083,12 +8860,16 @@ export function Conversation(props: ConversationProps) {
                 sessionId={sessionId}
                 workspacePath={workspace() || undefined}
                 floating={!inspectorSideBySide()}
+                assetsFocusTick={assetsFocusTick}
                 activeWorktree={props.activeWorktree}
                 selectWorktree={props.selectWorktree}
                 sources={props.sources}
                 answerSources={inspectorSources}
                 links={inspectorLinks}
+                scanError={assetsScanError}
                 openSessionLink={props.openLink}
+                openHistoryAttachment={openHistoryAttachment}
+                jumpToAsset={jumpToAsset}
                 openLink={openLink}
                 openChanges={
                   props.openChangesWithWorktree ??

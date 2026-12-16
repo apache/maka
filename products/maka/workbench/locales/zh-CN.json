@@ -4738,5 +4738,17 @@
   "Task text is too long (max {max} characters)": "任务内容过长（最多 {max} 个字符）",
   "Unable to add task to today's note.": "无法向今日笔记添加任务。",
   "Mark as incomplete": "标记为未完成",
-  "Reopened note as To Do": "已将笔记重新标记为待办"
+  "Reopened note as To Do": "已将笔记重新标记为待办",
+  "Assets": "资产",
+  "Media": "媒体",
+  "Filter assets…": "筛选资产…",
+  "Jump to message": "跳回原消息",
+  "No assets in this session yet.": "当前会话暂无资产。",
+  "Links, files, and attachments shared in messages appear here.": "消息中出现的链接、文件和附件将汇总在这里。",
+  "No matching assets.": "没有匹配的资产。",
+  "No workspace connected to this session.": "当前会话未关联工作区。",
+  "Inspector sections": "详情分栏",
+  "Filter assets by type": "按类型筛选资产",
+  "Attachment {number}": "附件 {number}",
+  "Original message is not yet loaded.": "原消息尚未加载完成。"
 }
