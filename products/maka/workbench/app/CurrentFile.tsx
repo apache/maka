@@ -59,6 +59,8 @@ import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { hasOpenModalSurface } from './ModalDialog';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './ImageViewer';
+import { diskFileActions, type FileActions } from './fileActions';
+import { revealLabel, runFileAction } from './FileActionMenu';
 import { toast } from './toastStore';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';
@@ -140,7 +142,6 @@ import {
   isAttachmentFilePath,
   isExternalFilePath,
   isWorkspacePath,
-  type DiskFileReadPath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
 } from './workspaceFileState';
@@ -172,7 +173,7 @@ type FileState =
   | { kind: 'loading'; previous: CurrentFileView | null }
   | { kind: 'error'; message: UiText; previous: CurrentFileView | null };
 
-export type CurrentFileModel = {
+export type CurrentFileModel = FileActions & {
   target: WorkspaceFileTarget;
   readOnly: boolean;
   externalPath?: string;
@@ -191,8 +192,6 @@ export type CurrentFileModel = {
   stale(): boolean;
   activate(): void;
   suspend(): void;
-  reveal?: () => Promise<void>;
-  openInDefaultApp?: () => Promise<void>;
   loadSpreadsheetPage?: (request: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>;
   verifySpreadsheet(version: string): Promise<boolean>;
   readRange?: PdfRangeReader;
@@ -649,7 +648,6 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     if (state().kind === 'loading') state.set(previous ?? { kind: 'idle' });
     if (previous && !isAttachment) stale.set(true);
   };
-  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop' && !isAttachment;
   const model: CurrentFileModel = {
     target,
     readOnly,
@@ -657,13 +655,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     workbookQuestion: isSpreadsheet ? createWorkbookQuestion() : undefined,
     verifySpreadsheet,
     anchor,
-    reveal: localDesktop
-      ? () => host.revealWorkspaceFile(target.sessionId, target.path as DiskFileReadPath)
-      : undefined,
-    openInDefaultApp:
-      localDesktop && host.openWorkspaceFile
-        ? () => host.openWorkspaceFile!(target.sessionId, target.path as DiskFileReadPath)
-        : undefined,
+    ...diskFileActions(host, platform.idiom, target.sessionId, target.path),
     loadSpreadsheetPage: isSpreadsheet
       ? (request) =>
           host.query('agent', 'previewSpreadsheet', {
@@ -1305,27 +1297,11 @@ function ExternalPathLabel(props: { path?: string }) {
 function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
   const reveal = props.model.reveal;
   if (!reveal) return null;
-  const label = () =>
-    platform.os === 'macos'
-      ? tr('Reveal in Finder')
-      : platform.os === 'windows'
-        ? tr('Show in File Explorer')
-        : tr('Reveal in file manager');
   return (
     <FileAction
-      label={label()}
+      label={revealLabel()}
       icon={props.primary ? undefined : 'folder'}
-      onPress={inputAction(async () => {
-        try {
-          await reveal();
-        } catch (reason) {
-          toast.show({
-            id: 'current-file.reveal',
-            tone: 'danger',
-            message: renderText(errorText(reason, 'Could not reveal this item.')),
-          });
-        }
-      }, null)}
+      onPress={inputAction(() => runFileAction('reveal', reveal), null)}
     />
   );
 }
@@ -1363,17 +1339,7 @@ function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean })
     <FileAction
       label={tr('Open in default app')}
       icon={props.primary ? undefined : 'arrow'}
-      onPress={inputAction(async () => {
-        try {
-          await open();
-        } catch (reason) {
-          toast.show({
-            id: 'current-file.open',
-            tone: 'danger',
-            message: renderText(errorText(reason, 'Could not open this item.')),
-          });
-        }
-      }, null)}
+      onPress={inputAction(() => runFileAction('openInDefaultApp', open), null)}
     />
   );
 }
@@ -2385,7 +2351,15 @@ function FileImage(props: {
               </Text>
               <ImageViewerButton
                 open={props.openImageViewer}
-                image={{ uri: props.view.uri, ...dimensions()!, title: props.model.target.title }}
+                image={{
+                  uri: props.view.uri,
+                  ...dimensions()!,
+                  title: props.model.target.title,
+                  actions: {
+                    reveal: props.model.reveal,
+                    openInDefaultApp: props.model.openInDefaultApp,
+                  },
+                }}
               />
             </View>
           </If>

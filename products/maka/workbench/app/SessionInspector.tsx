@@ -302,6 +302,7 @@ export function SessionInspector(props: {
                       <LinkContextMenu
                         style={{ flex: 1, minWidth: 0 }}
                         url={() => link().target}
+                        sessionId={link().sessionId}
                         onOpen={() =>
                           void props.openSessionLink(
                             link().target,

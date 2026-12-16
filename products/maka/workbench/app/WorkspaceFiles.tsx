@@ -97,6 +97,7 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel }) {
               expanded={model.expanded()}
               setExpanded={model.setExpanded}
               open={model.open}
+              actions={model.actions}
               demand={model.demand}
               detail={(id) => (
                 <If when={!!model.note(id)}>

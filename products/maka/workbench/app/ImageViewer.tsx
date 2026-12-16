@@ -28,6 +28,8 @@ import {
   Text,
   View,
 } from 'nsh';
+import type { FileActions } from './fileActions';
+import { fileActionItems } from './FileActionMenu';
 import { useHost } from './host';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
@@ -49,9 +51,15 @@ import {
   PILL,
 } from './ui';
 
-export type ViewerImage = { uri: string; width: number; height: number; title: string };
+export type ViewerImage = GalleryImage & { width: number; height: number };
 /** An image the viewer can page to; one without a size is measured when shown. */
-export type GalleryImage = { uri: string; title: string; width?: number; height?: number };
+export type GalleryImage = {
+  uri: string;
+  title: string;
+  width?: number;
+  height?: number;
+  actions?: FileActions;
+};
 export type OpenImageViewer = (image: ViewerImage, restoreFocus: () => boolean) => void;
 type ImageControl = 'fit' | 'actual' | 'in' | 'out';
 
@@ -76,7 +84,7 @@ const darkFocusStyle = { backgroundColor: DARK.line, borderColor: DARK.accent };
 // The mounted resource owns this URI and its original selector. This viewer
 // changes presentation only; it never reads a path or retains another byte store.
 export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageViewer }) {
-  const image = props.image;
+  const { actions, ...image } = props.image;
   let alive = true;
   let button: ViewRef | undefined;
   cleanup(() => {
@@ -85,7 +93,7 @@ export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageVi
   const show = (selected: ViewerImage) => {
     if (!alive || selected.uri !== image.uri) return;
     const original = button;
-    props.open(selected, () => {
+    props.open({ ...selected, actions }, () => {
       if (!alive || !original || button !== original) return false;
       original.focus();
       return true;
@@ -477,6 +485,26 @@ export function ImageViewer(props: {
               <Text style={{ ...captionTextStyle, color: DARK.danger }}>{error()}</Text>
             </If>
           </View>
+          <Each of={fileActionItems(image().actions).reverse()} key={(item) => item.id}>
+            {(item) => (
+              <Button
+                accessibilityLabel={item().label}
+                tooltip={textTooltip(() => item().label)}
+                onPress={() => item().onSelect()}
+                style={{
+                  ...darkControlStyle(),
+                  width: 36,
+                  paddingHorizontal: 10,
+                  backgroundColor: DARK.raised,
+                }}
+                hoverStyle={darkHoverStyle}
+                activeStyle={darkActiveStyle}
+                focusStyle={darkFocusStyle}
+              >
+                <Icon name={item().icon} color={DARK.text} />
+              </Button>
+            )}
+          </Each>
           <Button
             ref={(node) => {
               closeButton = node;

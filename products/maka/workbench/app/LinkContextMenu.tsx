@@ -17,12 +17,27 @@
  * under the License.
  */
 
-import { Text, type JSX, type Point, type StyleProp, type ViewStyle } from 'nsh';
-import { MenuItem } from 'nsh/base';
+import {
+  computed,
+  platform,
+  split,
+  Text,
+  type JSX,
+  type Point,
+  type StyleProp,
+  type ViewStyle,
+} from 'nsh';
+import { MenuItem, TextView } from 'nsh/base';
+import { FileMenuItems, revealLabel, runFileAction } from './FileActionMenu';
+import { localDesktop } from './fileActions';
+import { useOptionalHost } from './host';
 import { Menu, type MenuItem as NativeMenuItem } from 'nsh/desktop';
 import {
   buildTextViewLinkMenuItems,
   COPY_LINK_URL_MENU_ID,
+  DISK_LINK_NODE,
+  linkFileActions,
+  partitionLinkMenus,
   isCopyableLinkUrl,
   performCopyLink,
   type LinkMenuItemSpec,
@@ -60,11 +75,13 @@ export function copyLinkToClipboard(
 
 export function textViewLinkContextMenu(options?: {
   canOpen?: boolean;
+  fileItems?: LinkMenuItemSpec[];
   selection?: MessageSelection;
 }): LinkMenuItemSpec[] {
   const hasSelection = options?.selection ? options.selection.current() !== null : false;
   return buildTextViewLinkMenuItems({
     canOpen: options?.canOpen,
+    fileItems: options?.fileItems,
     openLabel: tr('Open link'),
     copyLabel: tr('Copy link'),
     hasSelection,
@@ -90,6 +107,81 @@ export function handleTextViewLinkContextMenuSelect(
       options?.onError ? options.onError(reason) : reportClipboardError(reason),
     );
   }
+}
+
+export function MessageTextView(
+  props: Parameters<typeof TextView>[0] & {
+    sessionId?: string;
+    selection?: MessageSelection;
+    streaming?: boolean;
+    canOpen?: boolean;
+  },
+) {
+  const host = useOptionalHost();
+  const [own, rest] = split(props, [
+    'sessionId',
+    'selection',
+    'streaming',
+    'canOpen',
+    'markdown',
+    'renderCustom',
+  ]);
+  const links = computed(() => {
+    if (
+      !host ||
+      !own.sessionId ||
+      own.canOpen === false ||
+      !localDesktop(host, platform.idiom) ||
+      own.streaming
+    )
+      return;
+    const text = own.markdown;
+    if (!text || (!text.includes(']') && !text.includes('<'))) return;
+    const document = TextView.parse(text, rest.options, rest.extensions);
+    const kind = partitionLinkMenus(document, host);
+    return kind === 'mixed' ? { kind, document } : { kind };
+  });
+  const menu = (disk: boolean) => {
+    const fileItems = [];
+    if (disk) {
+      if (host?.openWorkspaceFile)
+        fileItems.push({ id: 'openInDefaultApp', label: tr('Open in default app') });
+      fileItems.push({ id: 'reveal', label: revealLabel() });
+    }
+    return textViewLinkContextMenu({ canOpen: own.canOpen, selection: own.selection, fileItems });
+  };
+  const select = (event: { id: string; url?: string | null }) => {
+    if (event.id === 'reveal' || event.id === 'openInDefaultApp') {
+      if (own.canOpen === false) return;
+      const action = linkFileActions(host, platform.idiom, own.sessionId, event.url)[event.id];
+      if (action) void runFileAction(event.id, action);
+      return;
+    }
+    handleTextViewLinkContextMenuSelect(event, { selection: own.selection });
+  };
+  return (
+    <TextView
+      {...rest}
+      markdown={links()?.document ? undefined : own.markdown}
+      document={links()?.document}
+      contextMenu={menu(links()?.kind === 'disk')}
+      onContextMenuSelect={select}
+      renderCustom={(node) =>
+        node.name === DISK_LINK_NODE && node.content ? (
+          <TextView
+            document={{ blocks: [{ type: 'paragraph', content: node.content }] }}
+            contextMenu={menu(true)}
+            onContextMenuSelect={select}
+            onLinkPress={rest.onLinkPress}
+            renderImage={rest.renderImage}
+            styles={rest.styles}
+          />
+        ) : (
+          own.renderCustom?.(node)
+        )
+      }
+    />
+  );
 }
 
 export function openInlineLinkContextMenu(
@@ -135,11 +227,13 @@ export function openInlineLinkContextMenu(
  */
 export function LinkContextMenu(props: {
   url(): string | null | undefined;
+  sessionId?: string;
   onOpen?(): void;
   onError?(reason: unknown): void;
   style?: StyleProp<ViewStyle>;
   trigger: JSX.Element;
 }) {
+  const host = useOptionalHost();
   return (
     <ContextMenu
       offset={4}
@@ -161,6 +255,11 @@ export function LinkContextMenu(props: {
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Open link')}</Text>
         </MenuItem>
+      </If>
+      <If when={props.onOpen && props.sessionId}>
+        <FileMenuItems
+          actions={linkFileActions(host, platform.idiom, props.sessionId, props.url())}
+        />
       </If>
       <MenuItem
         accessibilityLabel={tr('Copy link')}
