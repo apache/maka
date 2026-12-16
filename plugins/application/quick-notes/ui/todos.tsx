@@ -48,6 +48,7 @@ import {
   buildDualTaskGroups,
   createNoteTaskIndex,
   DEFAULT_TASK_SCAN_CONCURRENCY,
+  resolveFullTaskText,
   toggleNoteTaskStatusWithCas,
   toggleTaskWithCas,
   type AggregatedCheckboxTask,
@@ -371,6 +372,46 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     void input.stageBotDraft({ kind: 'text', text: draftText }).catch(input.report);
   };
 
+  const resolveTaskTextOrReport = async (task: AggregatedCheckboxTask): Promise<string | null> => {
+    try {
+      const resolved = await resolveFullTaskText(dailyClient, task);
+      if (!alive) return null;
+      if (!resolved.ok) {
+        getToastStore().show({
+          tone: 'warning',
+          message:
+            resolved.reason === 'conflict'
+              ? tr('Note changed externally — refresh and try again.')
+              : tr('Task line changed in the note — list refreshed.'),
+        });
+        if (untracked(scanActive)) startActiveScan();
+        return null;
+      }
+      return resolved.text;
+    } catch (reason) {
+      if (alive) input.report(reason);
+      return null;
+    }
+  };
+
+  const copyCheckboxTask = async (task: AggregatedCheckboxTask) => {
+    const fullText = await resolveTaskTextOrReport(task);
+    if (fullText === null || !alive) return;
+    await Clipboard.writeText(fullText).then(input.close, input.report);
+  };
+
+  const sendCheckboxTaskToBot = async (task: AggregatedCheckboxTask) => {
+    if (!input.stageBotDraft) return;
+    const fullText = await resolveTaskTextOrReport(task);
+    if (fullText === null || !alive) return;
+    sendDraftToBot(
+      tr(
+        'Work on task "{task}" from note "{title}" ({uri}). Please review the note and help move it forward.',
+        { task: fullText, title: task.noteTitle, uri: task.noteUri },
+      ),
+    );
+  };
+
   cleanup(() => {
     alive = false;
     activeScanController?.abort();
@@ -466,30 +507,36 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
     const sourceNotes = summaries().map(toTaskSourceNote);
     const snapshot = taskIndex.snapshot();
     const today = todayDate();
+    const includeTaskNotes = shouldIncludeTaskNotesInQuickTodos(plan);
     const groups = buildDualTaskGroups(
       sourceNotes,
       snapshot,
-      { completion: 'open', query: plan.searchTerm },
+      {
+        completion: 'open',
+        taskNoteCompletion: includeTaskNotes ? 'all' : 'none',
+        query: plan.searchTerm,
+      },
       today,
     );
-    const doneTaskNotes = shouldIncludeTaskNotesInQuickTodos(plan)
-      ? buildDualTaskGroups(
-          sourceNotes,
-          snapshot,
-          { completion: 'done', query: plan.searchTerm },
-          today,
-        ).taskNotes
-      : [];
+    const openTaskNotes: AggregatedNoteTask[] = [];
+    const doneTaskNotes: AggregatedNoteTask[] = [];
+    if (includeTaskNotes) {
+      for (const note of groups.taskNotes) {
+        if (note.status === 'done') doneTaskNotes.push(note);
+        else openTaskNotes.push(note);
+      }
+    }
     return {
       command,
       plan,
       groups,
+      openTaskNotes,
       doneTaskNotes: plan.searchTerm ? doneTaskNotes : doneTaskNotes.slice(0, 10),
     };
   });
 
   const items = computed((): QuickItem[] => {
-    const { command, plan, groups, doneTaskNotes } = activeGroups();
+    const { command, plan, groups, openTaskNotes, doneTaskNotes } = activeGroups();
     if (!plan.isScoped && !plan.searchTerm) {
       return [];
     }
@@ -587,20 +634,14 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
                 startsGroup: true,
                 title: tr('Send to Maka Bot'),
                 shortcut: 'mod+shift+enter',
-                run: () =>
-                  sendDraftToBot(
-                    tr(
-                      'Work on task "{task}" from note "{title}" ({uri}). Please review the note and help move it forward.',
-                      { task: task.text, title: task.noteTitle, uri: task.noteUri },
-                    ),
-                  ),
+                run: () => void sendCheckboxTaskToBot(task),
               },
             ]
           : []),
         {
           icon: 'copy',
           title: tr('Copy task'),
-          run: () => void Clipboard.writeText(task.text).then(input.close, input.report),
+          run: () => void copyCheckboxTask(task),
         },
       ];
       return {
@@ -684,7 +725,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
         };
       };
 
-      groups.taskNotes.forEach((note, idx) => {
+      openTaskNotes.forEach((note, idx) => {
         rows.push(buildTaskNoteItem(note, tr('Task Notes'), 2000 + idx));
       });
 
@@ -697,7 +738,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       const hasTasks =
         groups.todayTasks.length > 0 ||
         groups.otherTasks.length > 0 ||
-        groups.taskNotes.length > 0 ||
+        openTaskNotes.length > 0 ||
         doneTaskNotes.length > 0;
       rows.push({
         id: TODO_OPEN_TODAY_ID,
@@ -728,7 +769,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       return tr('No open tasks yet. Type to add one to today.');
     },
     preview: (id: string): QuickPreview | undefined => {
-      const { groups, doneTaskNotes } = activeGroups();
+      const { groups } = activeGroups();
       if (id === TODO_STATUS_WARNING_ID || id === TODO_TOO_LONG_ID) return undefined;
       if (id.startsWith(TODO_ADD_ID_PREFIX)) {
         const taskText = id.slice(TODO_ADD_ID_PREFIX.length);
@@ -772,9 +813,7 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
       }
       if (id.startsWith(TODO_NOTE_ID_PREFIX)) {
         const noteId = id.slice(TODO_NOTE_ID_PREFIX.length);
-        const note =
-          groups.taskNotes.find((n) => n.noteId === noteId) ??
-          doneTaskNotes.find((n) => n.noteId === noteId);
+        const note = groups.taskNotes.find((n) => n.noteId === noteId);
         if (!note) return undefined;
         const fields: { label: string; value: string }[] = [
           { label: tr('Status'), value: formatTaskStatusLabel(note.status) },

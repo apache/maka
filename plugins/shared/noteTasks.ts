@@ -56,6 +56,7 @@ export interface ParsedMarkdownTask {
   readonly lineIndex: number;
   readonly checked: boolean;
   readonly text: string;
+  readonly textTruncated: boolean;
   readonly depth: number;
   readonly rawLine: string;
   readonly lineLength: number;
@@ -89,7 +90,12 @@ export type TaskMutationResult =
     };
 
 export type TaskCompletionFilter = 'open' | 'all' | 'done';
+export type TaskNoteCompletionFilter = TaskCompletionFilter | 'none';
 export type TaskNoteStatus = 'todo' | 'in-progress' | 'done';
+
+export type ResolvedTaskTextResult =
+  | { readonly ok: true; readonly text: string; readonly rawLine: string }
+  | { readonly ok: false; readonly reason: 'not_found' | 'conflict' };
 
 export interface TaskSourceNote {
   readonly id: string;
@@ -122,6 +128,7 @@ export interface AggregatedCheckboxTask {
   readonly depth: number;
   readonly checked: boolean;
   readonly text: string;
+  readonly textTruncated: boolean;
 }
 
 export interface AggregatedNoteTask {
@@ -140,6 +147,7 @@ export interface AggregatedNoteTask {
 
 export interface DualTaskFilter {
   readonly completion?: TaskCompletionFilter;
+  readonly taskNoteCompletion?: TaskNoteCompletionFilter;
   readonly query?: string;
   readonly priority?: string | null;
   readonly tag?: string | null;
@@ -155,14 +163,6 @@ export interface DualTaskGroups {
   readonly openTaskNotesCount: number;
   readonly completedTaskNotesCount: number;
   readonly totalOpenCount: number;
-}
-
-function countLineFeeds(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 10) count += 1;
-  }
-  return count;
 }
 
 // Re-materialize bounded substrings so QuickJS/V8 sliced strings never pin full note buffers.
@@ -207,32 +207,52 @@ function collectNodeText(node: MdastNodeLike): string {
   return out;
 }
 
-export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
+function scanMarkdownTasks(markdown: string, boundStrings: boolean): ParsedMarkdownTask[] {
   if (!markdown) return [];
 
   const bomLen = markdown.startsWith('\uFEFF') ? 1 : 0;
   const withoutBom = bomLen ? markdown.slice(1) : markdown;
   const { frontmatter, body } = splitFrontmatter(withoutBom);
   const bodyOffset = bomLen + frontmatter.length;
-  const frontmatterLineCount = frontmatter ? countLineFeeds(frontmatter) : 0;
   if (!body) return [];
 
   const tree = markdownParser.parse(body) as unknown as MdastNodeLike;
   const tasks: ParsedMarkdownTask[] = [];
+  let lineCursorOffset = 0;
+  let lineCursorIndex = 0;
+
+  const lineIndexAt = (offset: number): number => {
+    if (offset < lineCursorOffset) {
+      lineCursorOffset = 0;
+      lineCursorIndex = 0;
+    }
+    while (lineCursorOffset < offset) {
+      const code = markdown.charCodeAt(lineCursorOffset);
+      if (code === 10 || (code === 13 && markdown.charCodeAt(lineCursorOffset + 1) !== 10)) {
+        lineCursorIndex += 1;
+      }
+      lineCursorOffset += 1;
+    }
+    return lineCursorIndex;
+  };
 
   const walk = (node: MdastNodeLike, listDepth: number) => {
     if (node.type === 'listItem' && typeof node.checked === 'boolean') {
       const relStart = node.position?.start?.offset;
       const relEnd = node.position?.end?.offset;
-      const relLine = node.position?.start?.line;
       if (typeof relStart === 'number' && typeof relEnd === 'number') {
         const absStart = bodyOffset + relStart;
         const absEnd = bodyOffset + relEnd;
         const firstChild = Array.isArray(node.children) ? node.children[0] : undefined;
-        const firstChildStart = firstChild?.position?.start?.offset;
+        // remark-gfm only advances paragraph.start past [ ] when the first phrasing child is text;
+        // strong/link/inlineCode/emphasis/delete start right after [ ] while paragraph.start stays before [.
+        const firstContentStart =
+          firstChild?.type === 'paragraph'
+            ? firstChild.children?.[0]?.position?.start?.offset
+            : firstChild?.position?.start?.offset;
         const prefixEnd =
-          typeof firstChildStart === 'number' && bodyOffset + firstChildStart > absStart
-            ? Math.min(absEnd, bodyOffset + firstChildStart)
+          typeof firstContentStart === 'number' && bodyOffset + firstContentStart > absStart
+            ? Math.min(absEnd, bodyOffset + firstContentStart)
             : absEnd;
 
         const tokenMatch = CHECKBOX_TOKEN_RE.exec(markdown.slice(absStart, prefixEnd));
@@ -261,6 +281,7 @@ export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
             }
           }
           if (rawText) {
+            const fullLine = markdown.slice(lineStart, lineEnd);
             const lineLength = lineEnd - lineStart;
             const canonicalHash = hashCanonicalCheckboxLine(
               markdown,
@@ -268,16 +289,18 @@ export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
               lineEnd,
               checkboxOffset,
             );
+            const textTruncated =
+              rawText.length > MAX_CACHED_TEXT_CHARS || fullLine.length > MAX_CACHED_LINE_CHARS;
             tasks.push({
               checkboxOffset,
-              lineIndex: frontmatterLineCount + Math.max(0, (relLine ?? 1) - 1),
+              lineIndex: lineIndexAt(checkboxOffset),
               checked: node.checked,
-              text: detachBoundedString(rawText, MAX_CACHED_TEXT_CHARS),
+              text: boundStrings ? detachBoundedString(rawText, MAX_CACHED_TEXT_CHARS) : rawText,
+              textTruncated,
               depth: Math.max(0, listDepth - 1),
-              rawLine: detachBoundedString(
-                markdown.slice(lineStart, lineEnd),
-                MAX_CACHED_LINE_CHARS,
-              ),
+              rawLine: boundStrings
+                ? detachBoundedString(fullLine, MAX_CACHED_LINE_CHARS)
+                : fullLine,
               lineLength,
               canonicalHash,
             });
@@ -295,6 +318,53 @@ export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
 
   walk(tree, 0);
   return tasks;
+}
+
+export function parseMarkdownTasks(markdown: string): ParsedMarkdownTask[] {
+  return scanMarkdownTasks(markdown, true);
+}
+
+export function extractTaskTextFromMarkdown(
+  markdown: string,
+  target: TaskToggleTarget,
+):
+  | { readonly ok: true; readonly text: string; readonly rawLine: string }
+  | { readonly ok: false; readonly reason: 'not_found' } {
+  const tasks = scanMarkdownTasks(markdown, false);
+  const chosen = tasks.find((task) => task.checkboxOffset === target.checkboxOffset);
+  if (
+    !chosen ||
+    chosen.lineLength !== target.lineLength ||
+    chosen.canonicalHash !== target.canonicalHash
+  ) {
+    return { ok: false, reason: 'not_found' };
+  }
+  return { ok: true, text: chosen.text, rawLine: chosen.rawLine };
+}
+
+export async function resolveFullTaskText(
+  client: Pick<DailyNoteClient, 'read'>,
+  task: Pick<
+    AggregatedCheckboxTask,
+    | 'noteId'
+    | 'noteRevision'
+    | 'checkboxOffset'
+    | 'lineLength'
+    | 'canonicalHash'
+    | 'text'
+    | 'rawLine'
+    | 'textTruncated'
+  >,
+): Promise<ResolvedTaskTextResult> {
+  if (!task.textTruncated) {
+    return { ok: true, text: task.text, rawLine: task.rawLine };
+  }
+  const doc = await client.read(task.noteId);
+  if (!doc) return { ok: false, reason: 'not_found' };
+  if (doc.revision !== task.noteRevision) {
+    return { ok: false, reason: 'conflict' };
+  }
+  return extractTaskTextFromMarkdown(doc.content, task);
 }
 
 export function toggleTaskInMarkdown(
@@ -461,6 +531,7 @@ export function buildDualTaskGroups(
 ): DualTaskGroups {
   const todayNoteId = dailyNoteIdForDate(now);
   const completion: TaskCompletionFilter = filter.completion ?? 'open';
+  const taskNoteCompletion: TaskNoteCompletionFilter = filter.taskNoteCompletion ?? completion;
   const query = filter.query?.trim() ?? '';
 
   let openCheckboxCount = 0;
@@ -509,6 +580,7 @@ export function buildDualTaskGroups(
         depth: task.depth,
         checked: task.checked,
         text: task.text,
+        textTruncated: task.textTruncated,
       };
       if (isToday) todayTasks.push(item);
       else otherTasks.push(item);
@@ -521,9 +593,9 @@ export function buildDualTaskGroups(
 
     if (isOpenTaskNote || isDoneTaskNote) {
       const includeNote =
-        completion === 'all' ||
-        (completion === 'open' && isOpenTaskNote) ||
-        (completion === 'done' && isDoneTaskNote);
+        taskNoteCompletion === 'all' ||
+        (taskNoteCompletion === 'open' && isOpenTaskNote) ||
+        (taskNoteCompletion === 'done' && isDoneTaskNote);
       if (
         includeNote &&
         metaMatches &&
@@ -785,4 +857,72 @@ export function createNoteTaskIndex(): NoteTaskIndex {
     clear,
     syncNotes,
   };
+}
+
+export interface TasksSyncCoordinator<TNotes> {
+  start(refreshList: boolean): void;
+  onNotesChanged(currentNotes: TNotes): void;
+  abort(): void;
+}
+
+export function createTasksSyncController<TNotes>(deps: {
+  readonly isActive: () => boolean;
+  readonly getNotes: () => TNotes;
+  readonly refreshList: () => Promise<unknown>;
+  readonly syncTasks: (signal: AbortSignal) => Promise<unknown>;
+}): TasksSyncCoordinator<TNotes> {
+  let activeController: AbortController | null = null;
+  let refreshingController: AbortController | null = null;
+  let lastSyncedNotes: TNotes | null = null;
+  let hasSyncedNotes = false;
+
+  const abort = () => {
+    activeController?.abort();
+    activeController = null;
+    refreshingController = null;
+    lastSyncedNotes = null;
+    hasSyncedNotes = false;
+  };
+
+  const start = (refreshList: boolean) => {
+    if (!deps.isActive()) return;
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
+    refreshingController = null;
+    void (async () => {
+      try {
+        if (refreshList) {
+          refreshingController = controller;
+          try {
+            await deps.refreshList();
+          } finally {
+            if (refreshingController === controller) {
+              refreshingController = null;
+            }
+          }
+          if (!deps.isActive() || controller.signal.aborted || activeController !== controller) {
+            return;
+          }
+          lastSyncedNotes = deps.getNotes();
+          hasSyncedNotes = true;
+        } else {
+          lastSyncedNotes = deps.getNotes();
+          hasSyncedNotes = true;
+        }
+        await deps.syncTasks(controller.signal);
+      } catch {
+        // Callers surface list/sync errors through store state.
+      }
+    })();
+  };
+
+  const onNotesChanged = (currentNotes: TNotes) => {
+    if (!deps.isActive()) return;
+    if (refreshingController !== null && refreshingController === activeController) return;
+    if (hasSyncedNotes && Object.is(currentNotes, lastSyncedNotes)) return;
+    start(false);
+  };
+
+  return { start, onNotesChanged, abort };
 }

@@ -189,9 +189,13 @@ export function createPersonalNotesStore(host: Host) {
 
   bindRootBucket(host.rootId);
 
+  let refreshSeq = 0;
+
   const refresh = async (): Promise<readonly PersonalNote[]> => {
+    const seq = ++refreshSeq;
     try {
       const res = await host.query('notes', 'list', {});
+      if (seq !== refreshSeq) return notes();
       bindRootBucket(res?.rootId);
       const list = (res?.notes ?? []).map((s) => {
         const cached = contentCache.get(s.id);
@@ -206,7 +210,9 @@ export function createPersonalNotesStore(host: Host) {
       loaded.set(true);
       return list;
     } catch (reason) {
+      if (seq !== refreshSeq) return notes();
       listError.set(reason instanceof Error ? reason.message : String(reason ?? 'list_failed'));
+      taskIndexReady.set(false);
       loaded.set(true);
       return notes();
     }
@@ -239,6 +245,9 @@ export function createPersonalNotesStore(host: Host) {
               contentCache.delete(event.toId);
             }
             tasksChanged = taskIndex.move(event.fromId, event.toId, event.revision);
+            if (!taskIndex.get(event.toId)) {
+              taskIndexReady.set(false);
+            }
           } else if (event.kind === 'folder_moved') {
             for (const moved of event.movedNotes) {
               bumpContentEpoch(moved.fromId);
@@ -254,6 +263,9 @@ export function createPersonalNotesStore(host: Host) {
               if (taskIndex.move(moved.fromId, moved.toId, moved.revision)) {
                 tasksChanged = true;
               }
+              if (!taskIndex.get(moved.toId)) {
+                taskIndexReady.set(false);
+              }
             }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
@@ -264,6 +276,7 @@ export function createPersonalNotesStore(host: Host) {
             const indexed = taskIndex.get(event.id);
             if (!indexed || indexed.revision !== event.revision) {
               tasksChanged = taskIndex.invalidate([event.id]);
+              taskIndexReady.set(false);
             }
           }
           if (tasksChanged) {
@@ -520,11 +533,14 @@ export function createPersonalNotesStore(host: Host) {
             : String(result.error ?? 'read_failed')
           : null,
       );
-      if (result.failedCount === 0 && !result.aborted) {
+      if (result.failedCount === 0 && !result.aborted && listError() === null) {
         taskIndexReady.set(true);
+      } else if (result.failedCount > 0 || listError() !== null) {
+        taskIndexReady.set(false);
       }
     } catch (reason) {
       if (abortSignal?.aborted || seq !== taskSyncSeq) return;
+      taskIndexReady.set(false);
       taskIndexFailedCount.set(1);
       taskIndexError.set(
         reason instanceof Error ? reason.message : String(reason ?? 'sync_failed'),

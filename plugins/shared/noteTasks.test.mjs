@@ -25,7 +25,9 @@ import {
   buildDualTaskGroups,
   countOpenTasks,
   createNoteTaskIndex,
+  createTasksSyncController,
   parseMarkdownTasks,
+  resolveFullTaskText,
   toggleNoteTaskStatusWithCas,
   toggleTaskInMarkdown,
   toggleTaskWithCas,
@@ -98,12 +100,49 @@ test('parseMarkdownTasks handles YAML ... closing delimiter and unclosed leading
   assert.equal(tasksHr[0].text, 'Task below horizontal rule');
 });
 
-test('parseMarkdownTasks and toggleTaskInMarkdown support multiline, quoted multiline, tab, and oversized lines', () => {
+test('parseMarkdownTasks and toggleTaskInMarkdown support inline formatting, multiline, quoted multiline, tab, and oversized lines', async () => {
+  const inlineCases = [
+    ['- [ ] **bold**\n', '- [x] **bold**\n', '**bold**', false, 0],
+    [
+      '- [ ] [link](https://example.com)\n',
+      '- [x] [link](https://example.com)\n',
+      '[link](https://example.com)',
+      false,
+      0,
+    ],
+    ['- [ ] `code`\n', '- [x] `code`\n', '`code`', false, 0],
+    ['- [ ] *italic*\n', '- [x] *italic*\n', '*italic*', false, 0],
+    ['- [ ] ~~strike~~\n', '- [x] ~~strike~~\n', '~~strike~~', false, 0],
+    [
+      '- [ ] <https://example.com>\n',
+      '- [x] <https://example.com>\n',
+      '<https://example.com>',
+      false,
+      0,
+    ],
+    ['- [ ] ![alt](img.png)\n', '- [x] ![alt](img.png)\n', '![alt](img.png)', false, 0],
+    ['-\n  [ ] **bold**\n', '-\n  [x] **bold**\n', '**bold**', false, 1],
+    ['> -\r\n>   [x] **quoted**\r\n', '> -\r\n>   [ ] **quoted**\r\n', '**quoted**', true, 1],
+    ['- [x] **a** [ ] not a box\n', '- [ ] **a** [ ] not a box\n', '**a** [ ] not a box', true, 0],
+  ];
+  for (const [src, toggledExpected, textExpected, checkedExpected, lineExpected] of inlineCases) {
+    const parsed = parseMarkdownTasks(src);
+    assert.equal(parsed.length, 1, `expected 1 task for ${JSON.stringify(src)}`);
+    assert.equal(parsed[0].checked, checkedExpected);
+    assert.equal(parsed[0].text, textExpected);
+    assert.equal(parsed[0].lineIndex, lineExpected);
+    assert.equal(parsed[0].textTruncated, false);
+    const toggled = toggleTaskInMarkdown(src, parsed[0], !checkedExpected);
+    assert.equal(toggled.ok, true);
+    assert.equal(toggled.content, toggledExpected);
+  }
+
   const multiline = '-\n  [ ] task\n';
   const [mTask] = parseMarkdownTasks(multiline);
   assert.ok(mTask);
   assert.equal(mTask.checked, false);
   assert.equal(mTask.text, 'task');
+  assert.equal(mTask.lineIndex, 1);
   const mToggled = toggleTaskInMarkdown(multiline, mTask, true);
   assert.equal(mToggled.ok, true);
   assert.equal(mToggled.content, '-\n  [x] task\n');
@@ -113,6 +152,7 @@ test('parseMarkdownTasks and toggleTaskInMarkdown support multiline, quoted mult
   assert.ok(qTask);
   assert.equal(qTask.checked, true);
   assert.equal(qTask.text, 'quoted');
+  assert.equal(qTask.lineIndex, 1);
   const qToggled = toggleTaskInMarkdown(quotedMulti, qTask, false);
   assert.equal(qToggled.ok, true);
   assert.equal(qToggled.content, '> -\r\n>   [ ] quoted\r\n');
@@ -122,15 +162,17 @@ test('parseMarkdownTasks and toggleTaskInMarkdown support multiline, quoted mult
   assert.ok(tTask);
   assert.equal(tTask.checked, false);
   assert.equal(tTask.text, 'Tab');
+  assert.equal(tTask.lineIndex, 0);
   const tToggled = toggleTaskInMarkdown(tabTask, tTask, true);
   assert.equal(tToggled.ok, true);
   assert.equal(tToggled.content, '- [x] Tab\n');
 
-  // Oversized task line stays bounded in cache while full-line CAS verification still toggles accurately.
-  const hugeBody = 'A'.repeat(2400);
+  // Oversized task line stays bounded in cache while on-demand resolveFullTaskText recovers exact untruncated text.
+  const hugeBody = `${'A'.repeat(2390)}END_MARKER`;
   const hugeMd = `- [ ] ${hugeBody}\n`;
   const [hugeTask] = parseMarkdownTasks(hugeMd);
   assert.ok(hugeTask);
+  assert.equal(hugeTask.textTruncated, true);
   assert.ok(hugeTask.text.length <= 512);
   assert.ok(hugeTask.rawLine.length <= 512);
   assert.equal(hugeTask.lineLength, `- [ ] ${hugeBody}`.length);
@@ -138,11 +180,62 @@ test('parseMarkdownTasks and toggleTaskInMarkdown support multiline, quoted mult
   assert.equal(hugeToggled.ok, true);
   assert.equal(hugeToggled.content, `- [x] ${hugeBody}\n`);
   // Mutating the tail beyond 512 chars must still fail CAS verification.
-  const mutatedTail = `- [ ] ${'A'.repeat(2399)}B\n`;
+  const mutatedTail = `- [ ] ${'A'.repeat(2390)}END_MARKEZ\n`;
   assert.deepEqual(toggleTaskInMarkdown(mutatedTail, hugeTask, true), {
     ok: false,
     reason: 'not_found',
   });
+
+  // Short task resolves without issuing notes.read.
+  let shortReads = 0;
+  const shortResolved = await resolveFullTaskText(
+    {
+      async read() {
+        shortReads += 1;
+        return null;
+      },
+    },
+    { ...tTask, noteId: 'daily/2026-12-15', noteRevision: 'r1' },
+  );
+  assert.equal(shortReads, 0);
+  assert.deepEqual(shortResolved, { ok: true, text: 'Tab', rawLine: '- [\t] Tab' });
+
+  // Truncated task fetches full text on demand and enforces CAS revision + full-line hash.
+  const hugeResolved = await resolveFullTaskText(
+    {
+      async read() {
+        return {
+          id: 'daily/2026-12-15',
+          title: '2026-12-15',
+          uri: 'note://daily/2026-12-15',
+          content: hugeMd,
+          revision: 'r1',
+          updatedAt: 1,
+        };
+      },
+    },
+    { ...hugeTask, noteId: 'daily/2026-12-15', noteRevision: 'r1' },
+  );
+  assert.equal(hugeResolved.ok, true);
+  assert.equal(hugeResolved.text, hugeBody);
+  assert.equal(hugeResolved.rawLine, `- [ ] ${hugeBody}`);
+
+  const staleResolved = await resolveFullTaskText(
+    {
+      async read() {
+        return {
+          id: 'daily/2026-12-15',
+          title: '2026-12-15',
+          uri: 'note://daily/2026-12-15',
+          content: hugeMd,
+          revision: 'r2',
+          updatedAt: 2,
+        };
+      },
+    },
+    { ...hugeTask, noteId: 'daily/2026-12-15', noteRevision: 'r1' },
+  );
+  assert.deepEqual(staleResolved, { ok: false, reason: 'conflict' });
 });
 
 test('toggleTaskInMarkdown preserves isolated CR, CRLF, BOM, blockquote prefix, indentation, and marker verbatim', () => {
@@ -506,6 +599,38 @@ test('buildDualTaskGroups and countOpenTasks group dual sources and recognize to
       ['projects/shipped', 'done'],
     ],
   );
+
+  // Single-pass Quick Todos modes: open checkboxes + all task notes (scoped) vs no task notes (home search).
+  const quickScoped = buildDualTaskGroups(
+    notes,
+    taskMap,
+    { completion: 'open', taskNoteCompletion: 'all' },
+    '2026-12-15',
+  );
+  assert.deepEqual(
+    quickScoped.todayTasks.map((t) => t.text),
+    ['Morning standup'],
+  );
+  assert.deepEqual(
+    quickScoped.taskNotes.map((n) => [n.noteId, n.status]),
+    [
+      ['projects/alpha', 'in-progress'],
+      ['projects/snake', 'todo'],
+      ['projects/shipped', 'done'],
+    ],
+  );
+
+  const quickHome = buildDualTaskGroups(
+    notes,
+    taskMap,
+    { completion: 'open', taskNoteCompletion: 'none' },
+    '2026-12-15',
+  );
+  assert.deepEqual(
+    quickHome.todayTasks.map((t) => t.text),
+    ['Morning standup'],
+  );
+  assert.deepEqual(quickHome.taskNotes, []);
 });
 
 test('createNoteTaskIndex respects bounded concurrency, AbortSignal, error reporting, and per-note epochs', async () => {
@@ -615,4 +740,57 @@ test('createNoteTaskIndex respects bounded concurrency, AbortSignal, error repor
   assert.equal(iso.get('slow')?.revision, 'r2');
   assert.equal(iso.get('slow')?.tasks[0]?.checked, true);
   assert.equal(iso.get('fast')?.tasks[0]?.text, 'Fast');
+});
+
+test('createTasksSyncController handles Retry -> Exit -> Re-enter without dropping scans or double-scanning', async () => {
+  let active = true;
+  let notes = ['v1'];
+  let syncCalls = 0;
+  const syncSignals = [];
+  let resolveRefresh1;
+  let refreshCount = 0;
+
+  const coord = createTasksSyncController({
+    isActive: () => active,
+    getNotes: () => notes,
+    refreshList: () => {
+      refreshCount += 1;
+      if (refreshCount === 1) {
+        return new Promise((resolve) => {
+          resolveRefresh1 = () => {
+            notes = ['v2'];
+            coord.onNotesChanged(notes);
+            resolve();
+          };
+        });
+      }
+      notes = ['v3'];
+      coord.onNotesChanged(notes);
+      return Promise.resolve();
+    },
+    syncTasks: async (signal) => {
+      syncCalls += 1;
+      syncSignals.push(signal);
+    },
+  });
+
+  // 1. Retry starts refresh #1, then user exits Tasks and re-enters BEFORE refresh #1 resolves.
+  coord.start(true);
+  active = false;
+  coord.abort();
+  active = true;
+  coord.onNotesChanged(notes);
+  await Promise.resolve();
+  assert.equal(syncCalls, 1);
+  assert.equal(syncSignals[0].aborted, false);
+
+  // 2. Refresh #1 resolves late: must NOT poison lastSyncedNotes; new list ['v2'] triggers fresh sync.
+  resolveRefresh1();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(syncCalls, 2);
+
+  // 3. Normal Retry while active triggers exactly ONE sync even though refreshList emits onNotesChanged.
+  coord.start(true);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(syncCalls, 3);
 });

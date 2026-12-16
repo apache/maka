@@ -118,6 +118,8 @@ import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidV
 import { dailyNoteIdForDate, ensureDailyNote, formatLocalDate } from '../../../shared/dailyNote.ts';
 import {
   countOpenTasks,
+  createTasksSyncController,
+  resolveFullTaskText,
   type AggregatedCheckboxTask,
   type AggregatedNoteTask,
 } from '../../../shared/noteTasks.ts';
@@ -1663,17 +1665,46 @@ export function NotesStageView(props: {
     }
   };
 
-  const sendCheckboxTaskToSession = (task: AggregatedCheckboxTask) => {
+  const sendCheckboxTaskToSession = async (task: AggregatedCheckboxTask) => {
+    let taskText = task.text;
+    let taskRawLine = task.rawLine;
+    if (task.textTruncated) {
+      try {
+        const resolved = await resolveFullTaskText(store.dailyNoteClient, task);
+        if (!alive) return;
+        if (!resolved.ok) {
+          toast.show({
+            tone: 'warning',
+            message:
+              resolved.reason === 'conflict'
+                ? tr('Note changed externally — refresh and try again.')
+                : tr('Task line changed in the note — list refreshed.'),
+          });
+          tasksSync.start(true);
+          return;
+        }
+        taskText = resolved.text;
+        taskRawLine = resolved.rawLine;
+      } catch (reason) {
+        if (alive) {
+          toast.show({
+            tone: 'danger',
+            message: reason instanceof Error ? reason.message : tr('Unable to open note.'),
+          });
+        }
+        return;
+      }
+    }
     const payload = buildNoteSessionPrompt({
       title: task.noteTitle,
       uri: task.noteUri,
       revision: task.noteRevision,
-      excerpt: truncateCodePoints(task.rawLine, 400),
+      excerpt: truncateCodePoints(taskRawLine, 400),
       mode: 'send',
       quoteTitle: tr('Note: {title}', { title: task.noteTitle }),
       promptText: tr(
         'Work on task "{task}" from note "{title}" ({uri}). Please review the note and help move it forward.',
-        { task: task.text, title: task.noteTitle, uri: task.noteUri },
+        { task: taskText, title: task.noteTitle, uri: task.noteUri },
       ),
     });
     const delivered = stageProps.stage.prompt(payload);
@@ -1965,55 +1996,27 @@ export function NotesStageView(props: {
     });
   });
 
-  let tasksSyncController: AbortController | null = null;
-  let lastSyncedNotes: ReturnType<typeof store.notes> | null = null;
-  let refreshingTasksList = false;
-
-  const abortTasksSync = () => {
-    tasksSyncController?.abort();
-    tasksSyncController = null;
-  };
-
-  const startTasksSync = (refreshList: boolean) => {
-    if (!alive || !stageProps.active() || stageMode() !== 'tasks') return;
-    abortTasksSync();
-    const controller = new AbortController();
-    tasksSyncController = controller;
-    void (async () => {
-      if (refreshList) {
-        refreshingTasksList = true;
-        try {
-          await store.refresh();
-          lastSyncedNotes = store.notes();
-        } finally {
-          refreshingTasksList = false;
-        }
-        if (!alive || controller.signal.aborted) return;
-      } else {
-        lastSyncedNotes = store.notes();
-      }
-      await store.syncTasks({ signal: controller.signal });
-    })();
-  };
+  const tasksSync = createTasksSyncController({
+    isActive: () => alive && stageProps.active() && stageMode() === 'tasks',
+    getNotes: () => store.notes(),
+    refreshList: () => store.refresh(),
+    syncTasks: (signal) => store.syncTasks({ signal }),
+  });
 
   // Separate lifecycle abort from notes-change trigger so store.refresh() cannot abort Retry.
   effect(() => {
     if (!stageProps.active() || stageMode() !== 'tasks') {
-      lastSyncedNotes = null;
-      abortTasksSync();
+      tasksSync.abort();
       return;
     }
     return () => {
-      lastSyncedNotes = null;
-      abortTasksSync();
+      tasksSync.abort();
     };
   });
 
   effect(() => {
     if (!stageProps.active() || stageMode() !== 'tasks') return;
-    const currentNotes = store.notes();
-    if (refreshingTasksList || currentNotes === lastSyncedNotes) return;
-    startTasksSync(false);
+    tasksSync.onNotesChanged(store.notes());
   });
 
   effect(() => {
@@ -2057,7 +2060,7 @@ export function NotesStageView(props: {
   cleanup(() => {
     docSession.dispose(stageProps.tabKey, untracked(stageProps.params));
     alive = false;
-    abortTasksSync();
+    tasksSync.abort();
     stopHostWatch();
     stopTx();
     stopUpdate();
@@ -2966,10 +2969,10 @@ export function NotesStageView(props: {
             store={store}
             todayDate={todayDate}
             canSendToSession={() => stageProps.sessionId !== null}
-            onRequestRefresh={() => startTasksSync(true)}
+            onRequestRefresh={() => tasksSync.start(true)}
             onOpenNote={(id) => void openPersonalNote(id)}
             onOpenToday={() => void openTodayNote()}
-            onSendCheckboxTaskToSession={sendCheckboxTaskToSession}
+            onSendCheckboxTaskToSession={(task) => void sendCheckboxTaskToSession(task)}
             onSendTaskNoteToSession={sendTaskNoteToSession}
           />
         </If>
