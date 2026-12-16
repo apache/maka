@@ -1300,7 +1300,7 @@ export function recentLinks(
 
 type AssetRecord = {
   bySource: Map<string, SessionAssetMention[]>;
-  asset: SessionLink;
+  asset: SessionLink | null;
 };
 
 type SourceRecord = {
@@ -1317,7 +1317,7 @@ export class SessionAssetIndex {
   #visibleKeys = new Set<string>();
   #visibleCutoff: SessionLink | null = null;
   #batchDepth = 0;
-  #batchDirty = false;
+  readonly #batchDirtyAssets = new Set<string>();
 
   constructor(options?: { maxAssets?: number }) {
     this.#maxAssets =
@@ -1339,21 +1339,23 @@ export class SessionAssetIndex {
     this.#publishedList = [];
     this.#visibleKeys.clear();
     this.#visibleCutoff = null;
-    this.#batchDirty = false;
+    this.#batchDirtyAssets.clear();
   }
 
   batch(fn: () => void): boolean {
     this.#batchDepth += 1;
+    let flushed = false;
     try {
       fn();
     } finally {
       this.#batchDepth -= 1;
+      if (this.#batchDepth === 0 && this.#batchDirtyAssets.size > 0) {
+        const dirty = [...this.#batchDirtyAssets];
+        this.#batchDirtyAssets.clear();
+        flushed = this.#flushDirtyAssets(dirty);
+      }
     }
-    if (this.#batchDepth === 0 && this.#batchDirty) {
-      this.#batchDirty = false;
-      return this.#syncPublishedList();
-    }
-    return false;
+    return flushed;
   }
 
   upsertSource(
@@ -1373,7 +1375,6 @@ export class SessionAssetIndex {
     }
 
     const touched = new Set<string>();
-    const newlyCreated = new Set<string>();
     if (existing) {
       for (const assetKey of existing.assetKeys) {
         const record = this.#assets.get(assetKey);
@@ -1404,10 +1405,9 @@ export class SessionAssetIndex {
         if (!record) {
           record = {
             bySource: new Map<string, SessionAssetMention[]>([[sourceKey, list]]),
-            asset: materializeAsset(list),
+            asset: null,
           };
           this.#assets.set(assetKey, record);
-          newlyCreated.add(assetKey);
         } else {
           record.bySource.set(sourceKey, list);
         }
@@ -1418,79 +1418,25 @@ export class SessionAssetIndex {
     }
 
     if (touched.size === 0) return false;
-
-    let mayAffectVisible = false;
-    for (const assetKey of touched) {
-      const record = this.#assets.get(assetKey);
-      if (!record) continue;
-      if (record.bySource.size === 0) {
-        this.#assets.delete(assetKey);
-        if (this.#batchDepth > 0 || this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
-        continue;
-      }
-      let recordChanged = newlyCreated.has(assetKey);
-      if (!recordChanged) {
-        const nextAsset =
-          record.bySource.size === 1
-            ? materializeAsset(record.bySource.values().next().value!)
-            : (() => {
-                const all: SessionAssetMention[] = [];
-                for (const list of record.bySource.values()) {
-                  for (const item of list) all.push(item);
-                }
-                return materializeAsset(all);
-              })();
-        if (!sameSessionLink(record.asset, nextAsset)) {
-          record.asset = nextAsset;
-          recordChanged = true;
-        }
-      }
-      if (!recordChanged) continue;
-      if (
-        this.#batchDepth > 0 ||
-        this.#publishedList.length < this.#maxAssets ||
-        this.#visibleKeys.has(assetKey) ||
-        this.#visibleCutoff === null ||
-        compareAssetsDesc(record.asset, this.#visibleCutoff) < 0
-      ) {
-        mayAffectVisible = true;
-      }
-    }
-
-    if (!mayAffectVisible) return false;
     if (this.#batchDepth > 0) {
-      this.#batchDirty = true;
+      for (const assetKey of touched) this.#batchDirtyAssets.add(assetKey);
       return true;
     }
-    return this.#syncPublishedList();
+    return this.#flushDirtyAssets(touched);
   }
 
   removeSource(sourceKey: string): boolean {
     const existing = this.#sources.get(sourceKey);
     if (!existing) return false;
     this.#sources.delete(sourceKey);
-    let mayAffectVisible = false;
     for (const assetKey of existing.assetKeys) {
-      if (this.#batchDepth > 0 || this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
-      const record = this.#assets.get(assetKey);
-      if (!record) continue;
-      record.bySource.delete(sourceKey);
-      if (record.bySource.size === 0) {
-        this.#assets.delete(assetKey);
-      } else {
-        const all: SessionAssetMention[] = [];
-        for (const list of record.bySource.values()) {
-          for (const item of list) all.push(item);
-        }
-        record.asset = materializeAsset(all);
-      }
+      this.#assets.get(assetKey)?.bySource.delete(sourceKey);
     }
-    if (!mayAffectVisible) return false;
     if (this.#batchDepth > 0) {
-      this.#batchDirty = true;
+      for (const assetKey of existing.assetKeys) this.#batchDirtyAssets.add(assetKey);
       return true;
     }
-    return this.#syncPublishedList();
+    return this.#flushDirtyAssets(existing.assetKeys);
   }
 
   pruneSources(activeSourceKeys: ReadonlySet<string>, prefix?: string): boolean {
@@ -1508,9 +1454,56 @@ export class SessionAssetIndex {
     return this.#publishedList;
   }
 
+  #materializeRecord(record: AssetRecord): boolean {
+    const nextAsset =
+      record.bySource.size === 1
+        ? materializeAsset(record.bySource.values().next().value!)
+        : (() => {
+            const all: SessionAssetMention[] = [];
+            for (const list of record.bySource.values()) {
+              for (const item of list) all.push(item);
+            }
+            return materializeAsset(all);
+          })();
+    if (record.asset !== null && sameSessionLink(record.asset, nextAsset)) {
+      return false;
+    }
+    record.asset = nextAsset;
+    return true;
+  }
+
+  #flushDirtyAssets(dirtyKeys: Iterable<string>): boolean {
+    let mayAffectVisible = false;
+    for (const assetKey of dirtyKeys) {
+      const record = this.#assets.get(assetKey);
+      if (!record) {
+        if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
+        continue;
+      }
+      if (record.bySource.size === 0) {
+        this.#assets.delete(assetKey);
+        if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
+        continue;
+      }
+      const recordChanged = this.#materializeRecord(record);
+      if (!recordChanged) continue;
+      if (
+        this.#publishedList.length < this.#maxAssets ||
+        this.#visibleKeys.has(assetKey) ||
+        this.#visibleCutoff === null ||
+        compareAssetsDesc(record.asset!, this.#visibleCutoff) < 0
+      ) {
+        mayAffectVisible = true;
+      }
+    }
+    return mayAffectVisible ? this.#syncPublishedList() : false;
+  }
+
   #syncPublishedList(): boolean {
     const ranked: SessionLink[] = [];
-    for (const record of this.#assets.values()) ranked.push(record.asset);
+    for (const record of this.#assets.values()) {
+      if (record.asset) ranked.push(record.asset);
+    }
     ranked.sort(compareAssetsDesc);
     const bounded = Number.isFinite(this.#maxAssets);
     const nextTop =

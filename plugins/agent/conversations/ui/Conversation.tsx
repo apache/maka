@@ -5798,6 +5798,7 @@ export function Conversation(props: ConversationProps) {
   const inspectorLinks = signal<readonly SessionLink[]>([]);
   const assetIndex = new SessionAssetIndex();
   const parsedTargets = new WeakMap<object, ReturnType<typeof documentTargets>>();
+  const botMessageRefTokens = new WeakMap<object, object>();
   const assetSourceOrder = new Map<string, number>();
   const deferredStreamingRows = new Map<string, Row>();
   const indexedRowCoverage = new Map<string, RowCoverageSummary>();
@@ -5988,9 +5989,14 @@ export function Conversation(props: ConversationProps) {
     let changed = false;
     for (const message of messages) {
       const sourceKey = `bot:${turn}:${message.sequence}:${message.index}`;
+      let messageToken = botMessageRefTokens.get(message);
+      if (!messageToken) {
+        messageToken = {};
+        botMessageRefTokens.set(message, messageToken);
+      }
       const updated = assetIndex.upsertSource(
         sourceKey,
-        message,
+        messageToken,
         () => {
           const anchor: SessionAssetAnchor = {
             anchorSessionId: sessionId,
@@ -6108,7 +6114,7 @@ export function Conversation(props: ConversationProps) {
         indexedRowCoverage.set(row.key, summary);
         assetIndex.upsertSource(
           sourceKey,
-          row,
+          summary,
           () => extractRowAssets(row, botChat, workspacePath, cov),
           { force: existingCov !== undefined },
         );

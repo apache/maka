@@ -1728,3 +1728,125 @@ test('extractHistoryAttachmentMentions uses localized fallback formatter when at
   assert.equal(mentions.length, 1);
   assert.equal(mentions[0].label, '附件 1');
 });
+
+test('SessionAssetIndex.batch defers materialization for 2000 mentions of the same asset and matches full rebuild', () => {
+  const index = new SessionAssetIndex();
+  const allMentions = [];
+  const t0 = performance.now();
+  const changed = index.batch(() => {
+    for (let i = 1; i <= 2000; i++) {
+      const mentions = extractDocumentAssetMentions(
+        [{ target: 'docs/shared.pdf', label: 'shared.pdf', kind: 'File' }],
+        {
+          actor: i % 2 === 0 ? 'assistant' : 'user',
+          anchor: makeAnchor({
+            entryKey: `row-${i}`,
+            sourceKey: `row:${i}`,
+            at: i * 10,
+            order: i,
+          }),
+          resolveTargetSessionId: () => 's1',
+        },
+      );
+      allMentions.push(...mentions);
+      index.upsertSource(`row:${i}`, { id: i }, () => mentions);
+    }
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(changed, true);
+  assert.equal(index.size(), 1);
+  assert.ok(elapsedMs < 2000, `expected O(N) batched materialization, took ${elapsedMs}ms`);
+
+  const rebuilt = aggregateSessionAssetMentions(allMentions);
+  assert.deepEqual(index.list(), rebuilt);
+  assert.equal(index.list()[0].occurrenceCount, 2000);
+  assert.equal(index.list()[0].firstAnchor.entryKey, 'row-1');
+  assert.equal(index.list()[0].latestAnchor.entryKey, 'row-2000');
+
+  const afterRemove = index.batch(() => {
+    for (let i = 1001; i <= 2000; i++) {
+      index.removeSource(`row:${i}`);
+    }
+  });
+  assert.equal(afterRemove, true);
+  assert.equal(index.list()[0].occurrenceCount, 1000);
+  assert.equal(index.list()[0].latestAnchor.entryKey, 'row-1000');
+});
+
+test('SessionAssetIndex with lightweight RowCoverageSummary ref caches by summary and does not retain row text', () => {
+  const index = new SessionAssetIndex();
+  const makeLargeRow = (key, payload) => ({
+    key,
+    role: 'assistant',
+    field: 'body',
+    text: `See [Spec](docs/spec.md) ${payload}`,
+    fragments: [{ offset: 0, text: `See [Spec](docs/spec.md) ${payload}` }],
+    totalBytes: Buffer.byteLength(`See [Spec](docs/spec.md) ${payload}`, 'utf8'),
+    metadataThrough: 10,
+  });
+
+  let extractCalls = 0;
+  const row = makeLargeRow('r-large', 'x'.repeat(32_768));
+  const summary = toRowCoverageSummary(row);
+  index.upsertSource('row:r-large', summary, () => {
+    extractCalls += 1;
+    return extractDocumentAssetMentions([{ target: 'docs/spec.md', label: 'Spec', kind: 'File' }], {
+      actor: 'assistant',
+      anchor: makeAnchor({ entryKey: 'r-large', sourceKey: 'r-large', at: 100, order: 1 }),
+      resolveTargetSessionId: () => 's1',
+    });
+  });
+  assert.equal(extractCalls, 1);
+
+  const secondChanged = index.upsertSource('row:r-large', summary, () => {
+    extractCalls += 1;
+    return [];
+  });
+  assert.equal(secondChanged, false);
+  assert.equal(extractCalls, 1);
+
+  const published = index.list()[0];
+  assert.equal(published.label, 'Spec');
+  assert.equal('text' in published, false);
+  assert.equal('fragments' in published, false);
+});
+
+test('floating jump resolution succeeds when fallback is captured before synchronous inspector cleanup', () => {
+  const turnFallbackPositions = new Map([
+    [
+      'turn-88',
+      {
+        position: { kind: 'committed', sequence: 880, index: 0 },
+        through: 1200,
+        field: 'body',
+      },
+    ],
+  ]);
+  const anchor = makeAnchor({
+    entryKey: 'bot/turn-88',
+    sourceKey: 'bot:turn-88:1:0',
+    sourceKind: 'bot',
+    turnId: 'turn-88',
+  });
+
+  const capturedFallback = turnFallbackPositions.get('turn-88');
+  const resolvedBeforeClose = resolveBotTurnJumpTarget({
+    anchor,
+    loadedEntryKeys: ['bot/turn-120'],
+    hasLandmark: false,
+    turnFallback: capturedFallback,
+    defaultThrough: 1500,
+  });
+  turnFallbackPositions.clear();
+  assert.equal(resolvedBeforeClose.kind, 'fallback');
+  assert.equal(resolvedBeforeClose.fallback.through, 1200);
+
+  const resolvedAfterClose = resolveBotTurnJumpTarget({
+    anchor,
+    loadedEntryKeys: ['bot/turn-120'],
+    hasLandmark: false,
+    turnFallback: turnFallbackPositions.get('turn-88'),
+    defaultThrough: 1500,
+  });
+  assert.deepEqual(resolvedAfterClose, { kind: 'unavailable' });
+});
