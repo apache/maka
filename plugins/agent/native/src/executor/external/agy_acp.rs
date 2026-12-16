@@ -301,8 +301,13 @@ impl Protocol<'_> {
             ));
         }
         let model = select_model(io, &session, opened, self.request, &mut setup_title).await?;
-        let blocks =
-            prompt_blocks(self.request, supports_image, supports_audio, supports_embedded).await?;
+        let blocks = prompt_blocks(
+            self.request,
+            supports_image,
+            supports_audio,
+            supports_embedded,
+        )
+        .await?;
         self.bridge.admit()?;
         let setup_title = setup_title.and_then(|(id, title)| (id == session).then_some(title));
         Ok((session, blocks, model, system_prompt_append, setup_title))

@@ -67,7 +67,9 @@ impl StagedFile {
         // PHPicker lends the URL only until its callback returns. Keep the actual
         // container extension for AVFoundation, not the eventual export's suffix.
         let name = Path::new("input").with_extension(path.extension().unwrap_or_default());
-        let name = name.to_str().ok_or_else(|| error("Invalid media extension"))?;
+        let name = name
+            .to_str()
+            .ok_or_else(|| error("Invalid media extension"))?;
         let file = Self::new(name)?;
         std::fs::copy(path, &file.path).map_err(error)?;
         Ok(file)
