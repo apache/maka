@@ -37,6 +37,7 @@ import {
   stageApp,
   stageLocalizations,
   options,
+  plist,
   validateIpa,
   validateProfileCertificate,
   validateProfileExpiry,
@@ -477,6 +478,94 @@ test('optional package refuses to overwrite an existing IPA', {
     await writeFile(ipa, 'existing');
     await assert.rejects(packageLiveActivity(app, out), /Refusing to overwrite/);
     assert.equal(await readFile(ipa, 'utf8'), 'existing');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('optional Live Activity package builds a separate iOS IPA with its extension', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-live-package-'));
+  try {
+    const app = join(dir, 'input.app');
+    const output = join(dir, 'output');
+    const unpacked = join(dir, 'unpacked');
+    await mkdir(app);
+    const info = plist({
+      CFBundleSupportedPlatforms: ['iPhoneOS'],
+      CFBundleIdentifier: 'org.example.maka',
+      CFBundleExecutable: 'maka-ios-shell',
+      CFBundleName: 'Maka',
+      CFBundlePackageType: 'APPL',
+      CFBundleShortVersionString: '1.2.3',
+      CFBundleVersion: '4',
+    });
+    await writeFile(join(app, 'Info.plist'), info);
+    for (const name of ['LICENSE', 'NOTICE', 'katex.LICENSE.txt']) {
+      await writeFile(join(app, name), 'fixture');
+    }
+    const source = join(dir, 'main.c');
+    await writeFile(source, 'int main(void) { return 0; }\n');
+    const sdk = execFileSync('xcrun', ['--sdk', 'iphoneos', '--show-sdk-path'], {
+      encoding: 'utf8',
+    }).trim();
+    execFileSync('xcrun', [
+      '--sdk',
+      'iphoneos',
+      'clang',
+      '-isysroot',
+      sdk,
+      '-target',
+      'arm64-apple-ios15.0',
+      source,
+      '-o',
+      join(app, 'maka-ios-shell'),
+    ]);
+    const executable = await readFile(join(app, 'maka-ios-shell'));
+    const ipa = await packageLiveActivity(app, output);
+    assert.equal(ipa, join(output, 'Maka-live-activities-ios-arm64.ipa'));
+    assert.equal(await readFile(join(app, 'Info.plist'), 'utf8'), info);
+    assert.deepEqual(await readFile(join(app, 'maka-ios-shell')), executable);
+    const digest = createHash('sha256')
+      .update(await readFile(ipa))
+      .digest('hex');
+    assert.equal(
+      await readFile(ipa + '.sha256', 'utf8'),
+      `${digest}  Maka-live-activities-ios-arm64.ipa\n`,
+    );
+
+    execFileSync('ditto', ['-x', '-k', ipa, unpacked]);
+    const result = join(unpacked, 'Payload', 'Maka.app');
+    const widget = join(result, 'PlugIns', 'MakaLiveWidget.appex');
+    const framework = join(result, 'Frameworks', 'MakaLiveActivity.framework');
+    const extract = (file, key) =>
+      execFileSync('plutil', ['-extract', key, 'raw', '-o', '-', file], {
+        encoding: 'utf8',
+      }).trim();
+    assert.equal(extract(join(result, 'Info.plist'), 'NSSupportsLiveActivities'), 'true');
+    assert.equal(
+      extract(join(widget, 'Info.plist'), 'CFBundleIdentifier'),
+      'org.example.maka.live-activity',
+    );
+    assert.equal(
+      extract(join(widget, 'Info.plist'), 'NSExtension.NSExtensionPointIdentifier'),
+      'com.apple.widgetkit-extension',
+    );
+    for (const locale of ['en', 'zh-Hans', 'zh-Hant']) {
+      const strings = join(widget, `${locale}.lproj`, 'Localizable.strings');
+      execFileSync('plutil', ['-lint', strings]);
+    }
+    for (const binary of [join(widget, 'MakaLiveWidget'), join(framework, 'MakaLiveActivity')]) {
+      assert.equal(
+        execFileSync('xcrun', ['lipo', '-archs', binary], { encoding: 'utf8' }).trim(),
+        'arm64',
+      );
+      assert.match(
+        execFileSync('xcrun', ['vtool', '-show-build', binary], { encoding: 'utf8' }),
+        /platform\s+IOS\b/,
+      );
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

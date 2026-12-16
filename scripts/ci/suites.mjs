@@ -151,7 +151,6 @@ export const suites = {
         inputs: [
           'packages/plugin-sdk',
           'scripts/rust/package-ios.mjs',
-          'scripts/rust/package-ios-live-activity.mjs',
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'plugins/shared/userMessagePreview.ts',
