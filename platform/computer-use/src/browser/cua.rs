@@ -25,12 +25,14 @@ impl Tab {
         &self,
         node: &DomCuaElement,
         resources: &Resources,
-    ) -> Result<[f64; 2], ToolError> {
+        scroll_if_needed: bool,
+    ) -> Result<([f64; 2], bool), ToolError> {
         if !self.frame_scopes_current(&node.used).await? {
             return Err(failed("Element frame detached"));
         }
         let mut child: Option<&frames::Frame> = None;
         let mut point = None;
+        let mut scrolled = false;
         for frame in node.used.iter().rev() {
             let session = frame.session.as_deref();
             let backend = if let Some(child) = child {
@@ -50,7 +52,8 @@ impl Tab {
             let mut reply=cdp_value(self.frame_observation(session,"Runtime.callFunctionOn",json!({
                 "objectId":object,"functionDeclaration":include_str!("steps/target.js"),"arguments":[{"value":point}],"returnByValue":true
             })).await?)?;
-            if reply["value"].is_null() {
+            if reply["value"].is_null() && scroll_if_needed {
+                scrolled = true;
                 let _ = self
                     .frame_observation(
                         session,
@@ -68,7 +71,9 @@ impl Tab {
             );
             child = Some(frame);
         }
-        point.ok_or_else(|| failed("Element frame detached"))
+        point
+            .map(|p| (p, scrolled))
+            .ok_or_else(|| failed("Element frame detached"))
     }
 }
 
@@ -288,7 +293,7 @@ impl Input {
             crate::Decision::Confirm => {
                 let held = !self.held.is_empty();
                 for (_, (h, _)) in self.held.drain() {
-                    self.sequence.release(h).await?
+                    self.sequence.release_aborted(h).await?
                 }
                 self.pointer = None;
                 if held {
@@ -312,16 +317,31 @@ impl Input {
     }
 
     async fn point(&mut self, target: &Target) -> Result<[f64; 2], ToolError> {
+        self.point_with_scroll(target, true).await.map(|(p, _)| p)
+    }
+
+    async fn point_with_scroll(
+        &mut self,
+        target: &Target,
+        scroll_if_needed: bool,
+    ) -> Result<([f64; 2], bool), ToolError> {
         if let Target::Point(point) = target {
             self.watch.check_point(&self.page, *point).await?;
-            return self.page.point(*point, self.language).await;
+            return self
+                .page
+                .point(*point, self.language)
+                .await
+                .map(|p| (p, false));
         }
         let Some(ElementRef::DomCua(node)) = target.id().and_then(|id| self.page.refs.get(&id))
         else {
             self.watch.stop = Some("element_unavailable");
             return Err(failed("Unknown or stale browser element"));
         };
-        let result = self.page.target_center(node, &self.resources).await;
+        let result = self
+            .page
+            .target_center(node, &self.resources, scroll_if_needed)
+            .await;
         if result.is_err() {
             self.watch.stop = Some("element_unavailable");
         }
@@ -567,22 +587,36 @@ impl Input {
                 })).await?;
             }
             Step::Drag { from, to, path } => {
-                let mut points = Vec::new();
+                let mut targets = Vec::new();
                 if let Some(t) = from {
-                    points.push(self.point(&t).await?);
+                    targets.push(t);
                 }
                 if let Some(waypoints) = path {
-                    for t in waypoints {
-                        points.push(self.point(&t).await?);
-                    }
+                    targets.extend(waypoints);
                 }
                 if let Some(t) = to {
-                    points.push(self.point(&t).await?);
+                    targets.push(t);
                 }
-                if points.len() < 2 {
+                if targets.len() < 2 {
                     return Err(failed(
                         "Drag requires from+to or a path with at least two points",
                     ));
+                }
+                let mut points = Vec::with_capacity(targets.len());
+                let mut any_later_scroll = false;
+                for (idx, t) in targets.iter().enumerate() {
+                    let (pt, scrolled) = self.point_with_scroll(t, true).await?;
+                    if scrolled && idx > 0 {
+                        any_later_scroll = true;
+                    }
+                    points.push(pt);
+                }
+                if any_later_scroll {
+                    points.clear();
+                    for t in &targets {
+                        let (pt, _) = self.point_with_scroll(t, false).await?;
+                        points.push(pt);
+                    }
                 }
                 let start = points[0];
                 self.move_to(start).await?;
@@ -612,7 +646,11 @@ impl Input {
                 }
                 if let Some(held) = owned {
                     self.pointer = None;
-                    let rel = self.sequence.release(held).await;
+                    let rel = if move_err.is_err() {
+                        self.sequence.release_aborted(held).await
+                    } else {
+                        self.sequence.release(held).await
+                    };
                     move_err?;
                     rel?;
                 } else {

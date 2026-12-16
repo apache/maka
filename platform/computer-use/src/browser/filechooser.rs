@@ -80,7 +80,6 @@ struct Selection {
     scope: Scope,
     backend_node: u64,
     multiple: bool,
-    #[allow(dead_code)]
     frame: Option<FrameFence>,
 }
 
@@ -720,31 +719,48 @@ impl Browsers {
             ));
         }
 
-        let staging = tempfile::Builder::new()
-            .prefix("maka-upload-")
-            .tempdir()
-            .map_err(failed)?;
-        let mut staged_paths = Vec::with_capacity(snapshots.len());
-        for (idx, file) in snapshots.into_iter().enumerate() {
-            let safe_name = std::path::Path::new(&file.name)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-                .unwrap_or("upload.bin");
-            let slot = staging.path().join(idx.to_string());
-            std::fs::create_dir_all(&slot).map_err(failed)?;
-            let dest = slot.join(safe_name);
-            let len = file.resource.bytes();
-            let resource = file.resource.clone();
-            let dest_write = dest.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
-                let bytes = resource.read(0..len).map_err(failed)?;
-                std::fs::write(&dest_write, &bytes).map_err(failed)?;
-                Ok(())
-            })
-            .await
-            .map_err(failed)??;
-            staged_paths.push(dest.to_string_lossy().into_owned());
+        let cancel_stage = cancellation.clone();
+        let (staging, staged_paths) =
+            tokio::task::spawn_blocking(move || stage_upload_snapshots(snapshots, &cancel_stage))
+                .await
+                .map_err(failed)??;
+
+        let recheck: Result<(), ToolError> = async {
+            check_input(cancellation)?;
+            let current = tab.document_identity().await?;
+            held.scope.check(&Scope::capture(
+                self.owner,
+                tab,
+                &current,
+                invocation.turn(),
+            )?)?;
+            let socket = tab
+                .connection
+                .as_ref()
+                .map(TabConnection::socket)
+                .expect("verified upload socket")
+                .clone();
+            if let Some(expected_frame) = &held.frame {
+                let tree = socket
+                    .request_in(None, "Page.getFrameTree", json!({}))
+                    .await?;
+                let live_frame = FrameFence::find(&tree["frameTree"], &expected_frame.id)
+                    .ok_or_else(|| failed("File chooser frame document is no longer current"))?;
+                if &live_frame != expected_frame {
+                    return Err(failed("File chooser frame document is no longer current"));
+                }
+            }
+            proof.check_current(tab).await?;
+            authorization
+                .check_upload(request, cancellation.clone())
+                .await?;
+            check_input(cancellation)?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = recheck {
+            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+            return Err(err);
         }
 
         let socket = tab
@@ -754,7 +770,7 @@ impl Browsers {
             .expect("verified upload socket")
             .clone();
         let is_extension = matches!(tab.provider, super::provider::Provider::Extension { .. });
-        socket
+        let set_res = socket
             .request_in(
                 None,
                 "DOM.setFileInputFiles",
@@ -772,9 +788,112 @@ impl Browsers {
                 } else {
                     err
                 }
-            })?;
+            });
+        if let Err(err) = set_res {
+            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+            return Err(err);
+        }
         tab.upload_staging.push(staging);
         store.consume(&chooser);
         Ok(json!({"uploaded": staged_paths.len()}))
+    }
+}
+
+const UPLOAD_STAGE_CHUNK_BYTES: usize = 64 * 1024;
+
+fn stage_upload_snapshots(
+    snapshots: Vec<crate::BrowserUploadFile>,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<(tempfile::TempDir, Vec<String>), ToolError> {
+    use std::io::Write;
+    let staging = tempfile::Builder::new()
+        .prefix("maka-upload-")
+        .tempdir()
+        .map_err(failed)?;
+    let mut staged_paths = Vec::with_capacity(snapshots.len());
+    for (idx, file) in snapshots.into_iter().enumerate() {
+        check_input(cancellation)?;
+        let safe_name = std::path::Path::new(&file.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+            .unwrap_or("upload.bin");
+        let slot = staging.path().join(idx.to_string());
+        std::fs::create_dir_all(&slot).map_err(failed)?;
+        let dest = slot.join(safe_name);
+        let mut out = std::fs::File::create(&dest).map_err(failed)?;
+        let total = file.resource.bytes();
+        let mut offset = 0usize;
+        while offset < total {
+            check_input(cancellation)?;
+            let end = offset.saturating_add(UPLOAD_STAGE_CHUNK_BYTES).min(total);
+            let chunk = file.resource.read(offset..end).map_err(failed)?;
+            if chunk.is_empty() {
+                return Err(failed(
+                    "Host upload snapshot ended before its declared length",
+                ));
+            }
+            out.write_all(&chunk).map_err(failed)?;
+            offset = offset.saturating_add(chunk.len());
+        }
+        out.flush().map_err(failed)?;
+        staged_paths.push(dest.to_string_lossy().into_owned());
+    }
+    Ok((staging, staged_paths))
+}
+
+#[cfg(test)]
+mod upload_staging_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct ChunkedResource {
+        data: Vec<u8>,
+        max_chunk: usize,
+    }
+
+    impl maka_capabilities::call::ReadResource for ChunkedResource {
+        fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
+            maka_plugin_core::contract::ResourceType {
+                name: "upload".into(),
+                version: 1,
+            }
+        }
+
+        fn bytes(&self) -> usize {
+            self.data.len()
+        }
+
+        fn metadata(&self) -> Value {
+            json!({})
+        }
+
+        fn read(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>, String> {
+            if range.end.saturating_sub(range.start) > self.max_chunk {
+                return Err(format!("read exceeds {} byte limit", self.max_chunk));
+            }
+            Ok(self.data[range].to_vec())
+        }
+    }
+
+    #[test]
+    fn stages_files_larger_than_64kib_across_multiple_chunks() {
+        let payload: Vec<u8> = (0..(150 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let file = crate::BrowserUploadFile {
+            name: "nested/report.bin".into(),
+            resource: Arc::new(ChunkedResource {
+                data: payload.clone(),
+                max_chunk: 64 * 1024,
+            }),
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (_dir, paths) = stage_upload_snapshots(vec![file], &cancel).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(
+            paths[0].ends_with("/0/report.bin"),
+            "unexpected path {}",
+            paths[0]
+        );
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), payload);
     }
 }

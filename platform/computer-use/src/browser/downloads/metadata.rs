@@ -23,7 +23,7 @@ use super::*;
 use cua_driver_core::browser::{
     ExtensionBrowserProvider, ExtensionDownloadInfo, ExtensionProviderEvent,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 struct State {
     downloads: HashMap<u64, ExtensionDownloadInfo>,
+    needs_sync: bool,
     disconnected: Option<String>,
 }
 
@@ -47,18 +48,57 @@ pub(super) struct MetadataOwner {
     worker: JoinHandle<()>,
 }
 
+enum MatchOutcome {
+    Pending,
+    Resolved(ExtensionDownloadInfo),
+    Failed(String),
+}
+
+fn match_new_download(
+    downloads: &HashMap<u64, ExtensionDownloadInfo>,
+    baseline_ids: &HashSet<u64>,
+    url: &str,
+) -> MatchOutcome {
+    let matches: Vec<&ExtensionDownloadInfo> = downloads
+        .values()
+        .filter(|d| !baseline_ids.contains(&d.id))
+        .filter(|d| d.url.as_deref() == Some(url) || d.final_url.as_deref() == Some(url))
+        .collect();
+    if matches.len() > 1 {
+        return MatchOutcome::Failed(
+            "Multiple concurrent extension downloads matched this URL; cannot determine which completed"
+                .into(),
+        );
+    }
+    let Some(found) = matches.into_iter().next() else {
+        return MatchOutcome::Pending;
+    };
+    match found.state.as_deref() {
+        Some("complete") => MatchOutcome::Resolved(found.clone()),
+        Some("interrupted") => MatchOutcome::Failed(format!(
+            "Download interrupted: {}",
+            found.error.as_deref().unwrap_or("unknown")
+        )),
+        _ => MatchOutcome::Pending,
+    }
+}
+
 impl Metadata {
     pub(super) fn scope(&self) -> String {
         self.scope.to_string()
     }
 
     pub(super) async fn synchronize(&self) -> Result<(), ToolError> {
-        if let Ok(list) = self.provider.list_downloads().await {
-            let mut state = self.state.lock().unwrap();
-            for item in list {
-                state.downloads.insert(item.id, item);
-            }
+        let list = self
+            .provider
+            .list_downloads()
+            .await
+            .map_err(super::super::provider::extension_error)?;
+        let mut state = self.state.lock().unwrap();
+        for item in list {
+            state.downloads.insert(item.id, item);
         }
+        state.needs_sync = false;
         Ok(())
     }
 
@@ -75,29 +115,35 @@ impl Metadata {
     pub(super) async fn wait_for_url(
         &self,
         url: &str,
+        baseline_ids: &HashSet<u64>,
         timeout: Duration,
         stop: &CancellationToken,
     ) -> Result<ExtensionDownloadInfo, ToolError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut first_check = true;
         loop {
-            let _ = self.synchronize().await;
+            let should_sync = {
+                let state = self.state.lock().unwrap();
+                state.needs_sync
+                    || first_check
+                    || state
+                        .downloads
+                        .values()
+                        .any(|d| !baseline_ids.contains(&d.id) && d.url.is_none())
+            };
+            first_check = false;
+            if should_sync {
+                let _ = self.synchronize().await;
+            }
             {
                 let state = self.state.lock().unwrap();
                 if let Some(reason) = &state.disconnected {
                     return Err(failed(reason));
                 }
-                if let Some(found) = state.downloads.values().find(|d| {
-                    let matches =
-                        d.url.as_deref() == Some(url) || d.final_url.as_deref() == Some(url);
-                    matches && matches!(d.state.as_deref(), Some("complete" | "interrupted"))
-                }) {
-                    if found.state.as_deref() == Some("interrupted") {
-                        return Err(failed(format!(
-                            "Download interrupted: {}",
-                            found.error.as_deref().unwrap_or("unknown")
-                        )));
-                    }
-                    return Ok(found.clone());
+                match match_new_download(&state.downloads, baseline_ids, url) {
+                    MatchOutcome::Resolved(info) => return Ok(info),
+                    MatchOutcome::Failed(msg) => return Err(failed(msg)),
+                    MatchOutcome::Pending => {}
                 }
             }
             if stop.is_cancelled() {
@@ -109,11 +155,16 @@ impl Metadata {
                     "Timed out waiting for extension download to complete",
                 ));
             }
-            let wait = (deadline - now).min(Duration::from_millis(250));
+            // Wait primarily on extension downloads.changed events; fallback poll is slow (1s)
+            // only to catch Chrome downloads that finish without emitting a delta with URL.
+            let wait = (deadline - now).min(Duration::from_secs(1));
+            let notified = self.changed.notified();
             tokio::select! {
                 _ = stop.cancelled() => return Err(failed("Download cancelled")),
-                _ = self.changed.notified() => {}
-                _ = tokio::time::sleep(wait) => {}
+                _ = notified => {}
+                _ = tokio::time::sleep(wait) => {
+                    self.state.lock().unwrap().needs_sync = true;
+                }
             }
         }
     }
@@ -130,14 +181,14 @@ impl MetadataOwner {
             loop {
                 match rx.recv().await {
                     Ok(ExtensionProviderEvent::DownloadChanged(payload)) => {
+                        let mut guard = st.lock().unwrap();
                         if let Some(dl) = payload.get("download").and_then(|v| {
                             serde_json::from_value::<ExtensionDownloadInfo>(v.clone()).ok()
                         }) {
-                            st.lock().unwrap().downloads.insert(dl.id, dl);
+                            guard.downloads.insert(dl.id, dl);
                         } else if let Some(delta) = payload.get("delta")
                             && let Some(id) = delta.get("id").and_then(Value::as_u64)
                         {
-                            let mut guard = st.lock().unwrap();
                             let entry =
                                 guard.downloads.entry(id).or_insert(ExtensionDownloadInfo {
                                     id,
@@ -165,7 +216,13 @@ impl MetadataOwner {
                             {
                                 entry.error = Some(e.to_owned());
                             }
+                            if entry.url.is_none() {
+                                guard.needs_sync = true;
+                            }
+                        } else {
+                            guard.needs_sync = true;
                         }
+                        drop(guard);
                         ch.notify_waiters();
                     }
                     Ok(ExtensionProviderEvent::Disconnected { reason }) => {
@@ -206,14 +263,24 @@ impl MetadataOwner {
 pub(super) struct Completion {
     metadata: Metadata,
     url: String,
+    baseline_ids: HashSet<u64>,
     timeout: Duration,
 }
 
 impl Metadata {
     pub(super) fn completion(&self, url: String, timeout: Duration) -> Completion {
+        let baseline_ids = self
+            .state
+            .lock()
+            .unwrap()
+            .downloads
+            .keys()
+            .copied()
+            .collect();
         Completion {
             metadata: self.clone(),
             url,
+            baseline_ids,
             timeout,
         }
     }
@@ -225,7 +292,59 @@ impl Completion {
         stop: &CancellationToken,
     ) -> Result<ExtensionDownloadInfo, ToolError> {
         self.metadata
-            .wait_for_url(&self.url, self.timeout, stop)
+            .wait_for_url(&self.url, &self.baseline_ids, self.timeout, stop)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dl(id: u64, url: &str, state: &str) -> ExtensionDownloadInfo {
+        ExtensionDownloadInfo {
+            id,
+            url: Some(url.into()),
+            final_url: None,
+            filename: Some(format!("/tmp/file-{id}.txt")),
+            mime: None,
+            state: Some(state.into()),
+            error: None,
+            total_bytes: None,
+            bytes_received: None,
+            start_time: None,
+            end_time: None,
+        }
+    }
+
+    #[test]
+    fn ignores_prior_baseline_downloads_and_resolves_only_new_match() {
+        let mut downloads = HashMap::new();
+        downloads.insert(10, dl(10, "https://example.test/a.txt", "complete"));
+        let baseline: HashSet<u64> = [10].into_iter().collect();
+
+        assert!(matches!(
+            match_new_download(&downloads, &baseline, "https://example.test/a.txt"),
+            MatchOutcome::Pending
+        ));
+
+        downloads.insert(11, dl(11, "https://example.test/a.txt", "complete"));
+        match match_new_download(&downloads, &baseline, "https://example.test/a.txt") {
+            MatchOutcome::Resolved(info) => assert_eq!(info.id, 11),
+            _ => panic!("expected new download 11 to resolve"),
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_concurrent_downloads_for_same_url() {
+        let mut downloads = HashMap::new();
+        downloads.insert(21, dl(21, "https://example.test/a.txt", "complete"));
+        downloads.insert(22, dl(22, "https://example.test/a.txt", "in_progress"));
+        let baseline = HashSet::new();
+
+        match match_new_download(&downloads, &baseline, "https://example.test/a.txt") {
+            MatchOutcome::Failed(msg) => assert!(msg.contains("Multiple concurrent")),
+            _ => panic!("expected ambiguity failure"),
+        }
     }
 }

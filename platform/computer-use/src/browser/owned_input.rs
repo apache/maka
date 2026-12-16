@@ -479,6 +479,9 @@ impl Sequence {
     pub(super) async fn release(&self, held: Held) -> Result<(), ToolError> {
         self.release_inner(held, false).await
     }
+    pub(super) async fn release_aborted(&self, held: Held) -> Result<(), ToolError> {
+        self.release_inner(held, true).await
+    }
     async fn release_inner(&self, held: Held, aborted: bool) -> Result<(), ToolError> {
         let Some(command) = self.resource.take_release(held, aborted) else {
             return Ok(());

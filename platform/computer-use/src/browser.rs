@@ -677,9 +677,10 @@ impl Browsers {
         cancellation: &tokio_util::sync::CancellationToken,
         language: Language,
     ) -> Result<Value, ToolError> {
-        if let Provider::Extension { connection, .. } = &provider {
+        let bound = if let Provider::Extension { connection, .. } = &provider {
+            check_input(cancellation)?;
             let created = connection
-                .create_tab(url.as_deref(), invocation.browser_group_title())
+                .create_tab(Some("about:blank"), invocation.browser_group_title())
                 .await
                 .map_err(provider::extension_error)?;
             let generation = connection.identity().generation.clone();
@@ -691,52 +692,7 @@ impl Browsers {
                 provider.clone(),
                 generation.clone(),
             );
-            return self
-                .bind(
-                    TabSource {
-                        provider,
-                        generation,
-                        info,
-                    },
-                    invocation,
-                    cancellation,
-                    language,
-                )
-                .await;
-        }
-        let (generation, _) = provider.inventory().await?;
-        let identity = BrowserIdentity::of(&provider, &generation)?;
-        check_input(cancellation)?;
-        let browser = Cdp::connect(&generation, provider.cdp()?).await?;
-        let host = self.host().await;
-        let mut host = host.lock().await;
-        check_input(cancellation)?;
-        let created = browser
-            .request(
-                "Target.createTarget",
-                json!({"url":"about:blank","background":true}),
-            )
-            .await?;
-        let id = created["targetId"]
-            .as_str()
-            .ok_or_else(|| unknown("browser did not return a target ID"))?
-            .to_owned();
-        host.created(
-            identity.tab(&id),
-            self.owner,
-            provider.clone(),
-            generation.clone(),
-        );
-        drop(host);
-        let (current, tabs) = provider.inventory().await?;
-        if current != generation {
-            return Err(unknown("browser restarted after tab creation"));
-        }
-        let info = tabs.into_iter().find(|tab| tab.id == id).ok_or_else(|| {
-            unknown(crate::language::i18n_catalog::browser::created_tab_not_observable(language))
-        })?;
-        let bound = self
-            .bind(
+            self.bind(
                 TabSource {
                     provider,
                     generation,
@@ -746,7 +702,53 @@ impl Browsers {
                 cancellation,
                 language,
             )
-            .await?;
+            .await?
+        } else {
+            let (generation, _) = provider.inventory().await?;
+            let identity = BrowserIdentity::of(&provider, &generation)?;
+            check_input(cancellation)?;
+            let browser = Cdp::connect(&generation, provider.cdp()?).await?;
+            let host = self.host().await;
+            let mut host = host.lock().await;
+            check_input(cancellation)?;
+            let created = browser
+                .request(
+                    "Target.createTarget",
+                    json!({"url":"about:blank","background":true}),
+                )
+                .await?;
+            let id = created["targetId"]
+                .as_str()
+                .ok_or_else(|| unknown("browser did not return a target ID"))?
+                .to_owned();
+            host.created(
+                identity.tab(&id),
+                self.owner,
+                provider.clone(),
+                generation.clone(),
+            );
+            drop(host);
+            let (current, tabs) = provider.inventory().await?;
+            if current != generation {
+                return Err(unknown("browser restarted after tab creation"));
+            }
+            let info = tabs.into_iter().find(|tab| tab.id == id).ok_or_else(|| {
+                unknown(
+                    crate::language::i18n_catalog::browser::created_tab_not_observable(language),
+                )
+            })?;
+            self.bind(
+                TabSource {
+                    provider,
+                    generation,
+                    info,
+                },
+                invocation,
+                cancellation,
+                language,
+            )
+            .await?
+        };
         let Handle::Tab(handle) =
             serde_json::from_value(bound["handle"].clone()).map_err(failed)?
         else {
@@ -952,7 +954,10 @@ impl Tab {
 
         self.cleanup_downloads().await?;
         self.cleanup_filechoosers().await?;
-        self.upload_staging.clear();
+        let staging = std::mem::take(&mut self.upload_staging);
+        if !staging.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+        }
         if let Some(dialogs) = self.dialogs.as_mut() {
             dialogs.close().await?;
         }

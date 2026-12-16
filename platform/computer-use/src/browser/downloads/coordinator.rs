@@ -769,7 +769,7 @@ impl Armed {
                 &self.cancellation,
             )
             .await?;
-        Ok(json!({"downloadId":result.id,"downloadScope":self.metadata.scope()}))
+        Ok(json!({"downloadId":result.id.to_string(),"downloadScope":self.metadata.scope()}))
     }
 
     pub(super) async fn wait(mut self) -> Result<Value, ToolError> {
