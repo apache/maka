@@ -1,0 +1,203 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import ActivityKit
+import SwiftUI
+import WidgetKit
+
+@main
+struct MakaLiveWidget: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: MakaActivity.self) { context in
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    MakaSignature()
+                    if context.state.finished {
+                        Text("No active sessions").font(.headline).privacySensitive()
+                    } else if historicalWaiting(context) {
+                        Text("Attention was needed at last sync").font(.headline).privacySensitive()
+                    } else if isStale(context) {
+                        Text("Activity expired").font(.headline).privacySensitive()
+                    } else {
+                        Text(counts(context.state)).font(.headline).privacySensitive()
+                    }
+                    HStack {
+                        Text("Connected computers")
+                        Text("·")
+                        Text(freshness(context))
+                        Text(context.state.observedAt, style: .time)
+                    }.font(.caption).foregroundStyle(.secondary).privacySensitive()
+                }
+                Spacer(minLength: 0)
+                ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                    .frame(width: 42, height: 42).privacySensitive()
+            }
+            .padding()
+            .widgetURL(URL(string: "maka://activity"))
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { MakaSignature() }
+                DynamicIslandExpandedRegion(.trailing) {
+                    ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                        .frame(width: 32, height: 32).privacySensitive()
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if context.state.finished {
+                            Text("No active sessions").privacySensitive()
+                        } else if historicalWaiting(context) {
+                            Text("Attention was needed at last sync").privacySensitive()
+                        } else if isStale(context) {
+                            Text("Activity expired").privacySensitive()
+                        } else {
+                            Text(counts(context.state)).privacySensitive()
+                        }
+                        HStack {
+                            Text("Connected computers")
+                        Text("·")
+                        Text(freshness(context))
+                            Text(context.state.observedAt, style: .time)
+                        }.font(.caption).privacySensitive()
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } compactLeading: {
+                ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                    .frame(width: 17, height: 17).privacySensitive()
+            } compactTrailing: {
+                if isStale(context) {
+                    Text(context.state.waiting > 0 ? "!" : "–").privacySensitive()
+                } else if #available(iOS 16.2, *) {
+                    Text("\(context.state.running + context.state.waiting)").privacySensitive()
+                } else {
+                    Text(context.state.waiting > 0 ? "!" : "·").privacySensitive()
+                }
+            } minimal: {
+                ThinkingMark(waiting: context.state.waiting > 0, finished: context.state.finished)
+                    .frame(width: 18, height: 18).privacySensitive()
+            }
+            .widgetURL(URL(string: "maka://activity"))
+        }
+    }
+}
+
+private func freshness(_ context: ActivityViewContext<MakaActivity>) -> String {
+    if isStale(context) { return NSLocalizedString("Last observed", comment: "") }
+    return NSLocalizedString("Observed at", comment: "")
+}
+
+private func historicalWaiting(_ context: ActivityViewContext<MakaActivity>) -> Bool {
+    guard context.state.waiting > 0 else { return false }
+    if #available(iOS 16.2, *) { return context.isStale }
+    return true
+}
+
+private func isStale(_ context: ActivityViewContext<MakaActivity>) -> Bool {
+    if #available(iOS 16.2, *) { return context.isStale }
+    return false
+}
+
+private func counts(_ state: MakaActivity.ContentState) -> String {
+    String(format: NSLocalizedString("Running: %lld · Waiting: %lld", comment: ""), Int64(state.running), Int64(state.waiting))
+}
+
+private struct MakaSignature: View {
+    var body: some View {
+        HStack(spacing: 5) {
+            MakaMark().stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                .frame(width: 16, height: 16)
+            Text("Maka").font(.headline)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct MakaMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        let strokes: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+            (6.1, 1.3, 9.9, 1.3), (1.35, 14.35, 8, 3.55), (8, 3.55, 14.65, 14.35),
+            (4.95, 8.5, 8, 13.6), (8, 13.6, 11.05, 8.5),
+        ]
+        var path = Path()
+        for (x1, y1, x2, y2) in strokes {
+            path.move(to: CGPoint(x: rect.minX + rect.width * x1 / 16, y: rect.minY + rect.height * y1 / 16))
+            path.addLine(to: CGPoint(x: rect.minX + rect.width * x2 / 16, y: rect.minY + rect.height * y2 / 16))
+        }
+        return path
+    }
+}
+
+private struct ThinkingMark: View {
+    let waiting: Bool
+    let finished: Bool
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = min(geometry.size.width, geometry.size.height)
+            ZStack {
+                ThinkingOutline()
+                    .stroke(
+                        LinearGradient(
+                            colors: waiting || finished ? [.white, .white] : [.white.opacity(0.45), .white],
+                            startPoint: .bottomTrailing,
+                            endPoint: .topLeading
+                        ),
+                        style: StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round)
+                    )
+                if waiting {
+                    Path { path in
+                        path.move(to: CGPoint(x: size * 0.27, y: size * 0.62))
+                        path.addLine(to: CGPoint(x: size * 0.23, y: size * 0.83))
+                        path.addLine(to: CGPoint(x: size * 0.43, y: size * 0.77))
+                    }
+                    .stroke(.white, style: StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round))
+                    HStack(spacing: size * 0.07) {
+                        ForEach(0..<3) { _ in Circle().fill(.white).frame(width: size * 0.08, height: size * 0.08) }
+                    }
+                } else if finished {
+                    HStack(spacing: size * 0.08) {
+                        ForEach(0..<2) { _ in
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: 0))
+                                path.addQuadCurve(to: CGPoint(x: size * 0.17, y: 0), control: CGPoint(x: size * 0.085, y: size * 0.14))
+                            }
+                            .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
+                            .frame(width: size * 0.17, height: size * 0.1)
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityLabel(Text(finished ? NSLocalizedString("No active sessions", comment: "") : waiting ? NSLocalizedString("Attention was needed at last sync", comment: "") : NSLocalizedString("Activity at last sync", comment: "")))
+    }
+}
+
+private struct ThinkingOutline: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let radius = min(rect.width, rect.height) * 0.38
+        for i in 0...80 {
+            let angle = -Double.pi / 2 + Double(i) * Double.pi * 2 / 80
+            let r = (20.6 + 4.8 * cos(4 * (angle + Double.pi / 2)) - 0.9 * cos(8 * (angle + Double.pi / 2))) / 24.5
+            let point = CGPoint(x: rect.midX + radius * r * cos(angle), y: rect.midY + radius * r * sin(angle))
+            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}

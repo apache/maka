@@ -1270,6 +1270,17 @@ test('shared history and Room changes select iOS without selecting it for unrela
   assert.equal(selectsIos('Conversation.tsx'), false);
 });
 
+test('optional Live Activity packaging changes select the iOS shell', () => {
+  const plan = createPlan({
+    root,
+    changes: ['scripts/rust/package-ios-live-activity.mjs'],
+    metadata: {},
+    revision: 'test',
+    baseline: 'base',
+  });
+  assert.ok(plan.suites.root?.filter.includes('package(=maka-ios-shell)'));
+});
+
 test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

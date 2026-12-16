@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { startLiveActivityStore } from './state/liveActivity';
 import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
@@ -1272,6 +1273,7 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  startLiveActivityStore();
 
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>

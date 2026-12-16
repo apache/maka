@@ -18,6 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { packageLiveActivity, widgetInfo } from './package-ios-live-activity.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -401,6 +402,81 @@ test('stages localized privacy prompts for every Apple bundle localization', {
       }
       assert.notEqual(localizedDescription('zh-HK', field), localizedDescription('zh-Hant', field));
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('extension uses parent-derived identifier and declares a WidgetKit extension', () => {
+  assert.deepEqual(
+    widgetInfo({
+      bundleId: 'org.example.other',
+      appVersion: '1.2.3',
+      buildNumber: '4',
+      platform: 'iPhoneOS',
+    }),
+    {
+      CFBundleIdentifier: 'org.example.other.live-activity',
+      CFBundleDevelopmentRegion: 'en',
+      CFBundleLocalizations: ['en', 'zh-Hans', 'zh-Hant'],
+      CFBundleName: 'Maka Live Activity',
+      CFBundleExecutable: 'MakaLiveWidget',
+      CFBundlePackageType: 'XPC!',
+      CFBundleVersion: '4',
+      CFBundleShortVersionString: '1.2.3',
+      CFBundleSupportedPlatforms: ['iPhoneOS'],
+      MinimumOSVersion: '16.1',
+      NSExtension: { NSExtensionPointIdentifier: 'com.apple.widgetkit-extension' },
+    },
+  );
+});
+
+test('activity archive rejects a missing embedded extension', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-live-ipa-'));
+  try {
+    const payload = join(dir, 'Payload');
+    const app = join(payload, 'Maka.app');
+    await mkdir(app, { recursive: true });
+    for (const name of ['Info.plist', 'maka-ios-shell', 'LICENSE', 'NOTICE', 'katex.LICENSE.txt']) {
+      await writeFile(join(app, name), name);
+    }
+    await assert.rejects(
+      archiveIpa(payload, join(dir, 'alternate.ipa'), [
+        'Payload/Maka.app/PlugIns/MakaLiveWidget.appex/Info.plist',
+      ]),
+      /IPA missing Payload\/Maka.app\/PlugIns\/MakaLiveWidget.appex\/Info.plist/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('optional package refuses to overwrite an existing IPA', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-live-no-overwrite-'));
+  try {
+    const app = join(dir, 'Maka.app');
+    const out = join(dir, 'output');
+    await mkdir(app);
+    await mkdir(out);
+    await writeFile(
+      join(app, 'Info.plist'),
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+<key>CFBundleIdentifier</key><string>org.example.maka</string>
+<key>CFBundleShortVersionString</key><string>1.2.3</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>`,
+    );
+    const ipa = join(out, 'Maka-live-activities-ios-arm64.ipa');
+    await writeFile(ipa, 'existing');
+    await assert.rejects(packageLiveActivity(app, out), /Refusing to overwrite/);
+    assert.equal(await readFile(ipa, 'utf8'), 'existing');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

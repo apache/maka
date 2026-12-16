@@ -102,7 +102,9 @@ export interface InvalidName {
 
 type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidName;
 
-export interface BootstrapSnapshot extends HostStateSnapshot {}
+export interface BootstrapSnapshot extends HostStateSnapshot {
+  liveActivityAvailable?: boolean;
+}
 
 export interface ParsedTicketInfo {
   pairingId: number;
@@ -208,8 +210,21 @@ export function takeSessionHead() {
   >;
 }
 
-export function bootstrap(): Promise<BootstrapSnapshot> {
-  return host.call('ios.bootstrap', {}) as Promise<BootstrapSnapshot>;
+export type LiveActivityInput =
+  | { kind: 'update'; running: number; waiting: number; observedAt: number; partial: boolean }
+  | { kind: 'reconcile' | 'clear' };
+
+export function liveActivity(input: LiveActivityInput): Promise<void> {
+  return host.call('ios.liveActivity', input) as Promise<void>;
+}
+
+const liveActivityCapability = signal(false);
+export const liveActivityAvailable = () => liveActivityCapability();
+
+export async function bootstrap(): Promise<BootstrapSnapshot> {
+  const snapshot = (await host.call('ios.bootstrap', {})) as BootstrapSnapshot;
+  liveActivityCapability.set(snapshot.liveActivityAvailable === true);
+  return snapshot;
 }
 
 export function beginPairing(
