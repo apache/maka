@@ -302,6 +302,11 @@ fn parses_multisheet_xlsx_with_types_dates_utf8_errors_and_switching() {
     };
 
     assert_eq!(first.sheets, vec!["Sales", "财务汇总", "Empty"]);
+    assert!(matches!(
+        dir.read_permitted_file_range(&wp, 0, 1, Some(&first.version), None, &cancel)
+            .unwrap(),
+        FileRangeCapture::Ready(_)
+    ));
     assert_eq!(first.total_sheets, 3);
     assert!(!first.sheets_truncated);
     assert_eq!(first.active_sheet, "Sales");
@@ -716,6 +721,11 @@ fn external_spreadsheet_preview_and_version_mismatch() {
     };
     assert_eq!(preview.active_sheet, "Ext");
     assert_eq!(preview.rows, vec![vec!["7"]]);
+    assert!(matches!(
+        Directory::read_external_file_range(&ext_path, 0, 1, Some(&preview.version), &cancel)
+            .unwrap(),
+        FileRangeCapture::Ready(_)
+    ));
 
     // Version mismatch returns current_version without parsing.
     let stale_opts = SpreadsheetReadOptions {
@@ -733,6 +743,12 @@ fn external_spreadsheet_preview_and_version_mismatch() {
     };
     assert_eq!(current_version, preview.version);
     assert_eq!(total_bytes, xlsx.len() as u64);
+    std::fs::write(&ext_path, b"changed").unwrap();
+    assert!(matches!(
+        Directory::read_external_file_range(&ext_path, 0, 1, Some(&preview.version), &cancel)
+            .unwrap(),
+        FileRangeCapture::VersionMismatch { .. }
+    ));
 }
 
 /// Build a minimal valid OLE2 Compound File (CFB v3, 512-byte sectors) containing one named stream.

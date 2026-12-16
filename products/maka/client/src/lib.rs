@@ -2046,6 +2046,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {
@@ -2146,6 +2147,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {
@@ -2311,6 +2313,7 @@ mod tests {
         .unwrap();
         let root_connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session: root_session,
             source: source.clone(),
@@ -2334,6 +2337,7 @@ mod tests {
         .unwrap();
         let ui_connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session: ui_session,
             source: source.clone(),

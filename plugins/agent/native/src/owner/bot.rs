@@ -365,7 +365,7 @@ struct LandmarkLabelCache {
 }
 
 pub(super) struct Bot {
-    storage: Arc<maka_host_runtime::storage::Storage>,
+    pub(super) storage: Arc<maka_host_runtime::storage::Storage>,
     owner: OnceLock<Weak<Owner>>,
     current: RwLock<Registration>,
     /// Disposable in-memory derived `turn_id -> <=96B label` cache for the active Bot.

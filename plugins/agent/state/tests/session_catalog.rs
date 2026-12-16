@@ -968,6 +968,119 @@ async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
     );
 }
 
+#[tokio::test]
+async fn revision_by_id_and_room_revision_track_room_amendments() {
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let rooms = maka_agent_state::room::RoomStore::new(data.clone(), owner.clone());
+
+    create_session(&root, "s_agent", "Agent", 1_000, None).await;
+    create_session(&root, "s_room", "Room", 1_100, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+
+    let rev0 = catalog.revision_by_id(Some("s_".into())).await.unwrap();
+    let page0 = catalog
+        .page_by_id(Some("s_".into()), None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rev0, page0.revision);
+    let agent0 = page0
+        .sessions
+        .iter()
+        .find(|r| r.metadata.id == "s_agent")
+        .unwrap();
+    let room0 = page0
+        .sessions
+        .iter()
+        .find(|r| r.metadata.id == "s_room")
+        .unwrap();
+    assert!(!agent0.is_room);
+    assert_eq!(agent0.room_revision, None);
+    assert!(room0.is_room);
+    assert_eq!(room0.room_revision, Some(0));
+
+    // Posting a Room message advances tail and catalog revision.
+    let content: maka_agent_facts::input::MessageInput =
+        serde_json::from_value(json!({"text": "hello", "displayText": null})).unwrap();
+    data.write(rooms.post_statement(maka_agent_state::room::Post {
+        session: "s_room".into(),
+        id: "rm_1".into(),
+        at: UnixMillis(1_200),
+        author: maka_agent_facts::room::RoomAuthor::Human,
+        content,
+        reply_to: None,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        published_evidence: Vec::new(),
+    }))
+    .await
+    .unwrap();
+    let rev1 = catalog.revision_by_id(Some("s_".into())).await.unwrap();
+    assert_ne!(rev1, rev0);
+    let room1 = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(room1.room_revision, Some(0));
+    assert_eq!(
+        room1
+            .last_message
+            .as_ref()
+            .map(|m| m.tail_message_id.as_str()),
+        Some("rm_1")
+    );
+
+    // Editing and deleting Room messages both bump room_revision and revision_by_id.
+    data.write(rooms.edit_message_statement(
+        "s_room".into(),
+        "rm_1".into(),
+        maka_agent_facts::room::RoomActor::Human,
+        "edited".into(),
+        UnixMillis(1_300),
+    ))
+    .await
+    .unwrap();
+    let rev2 = catalog.revision_by_id(Some("s_".into())).await.unwrap();
+    assert_ne!(rev2, rev1);
+    let room2 = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(room2.room_revision, Some(1));
+
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "rm_1".into(),
+        maka_agent_facts::room::RoomActor::Human,
+        UnixMillis(1_400),
+    ))
+    .await
+    .unwrap();
+    let rev3 = catalog.revision_by_id(Some("s_".into())).await.unwrap();
+    assert_ne!(rev3, rev2);
+    let room3 = catalog.record("s_room").await.unwrap().unwrap();
+    assert_eq!(room3.room_revision, Some(2));
+
+    // Unrelated plugin_data writes leave revision_by_id unchanged.
+    let ns = maka_plugin_core::storage::Namespace::new(
+        "maka.test.noncatalog",
+        maka_plugin_core::scope::Scope::Profile,
+    )
+    .unwrap();
+    root.plugin_data_batch(
+        &ns,
+        vec![maka_plugin_core::storage::Mutation {
+            key: "k".into(),
+            expected_revision: None,
+            data: maka_plugin_core::storage::Data::Present(json!({"v": 1})),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        catalog.revision_by_id(Some("s_".into())).await.unwrap(),
+        rev3
+    );
+}
+
 fn run_spec(session: &str, owner: &RunOwner, input: ContentRef, empty: &ContentRef) -> RunSpec {
     RunSpec {
         schema_version: SCHEMA_VERSION,

@@ -577,6 +577,29 @@ pub(super) fn pending(
         next,
     })
 }
+pub(super) fn pending_all(
+    c: &Connection,
+    owner: &RunOwner,
+) -> Result<Vec<InteractionRecord>, StoreError> {
+    let owner = encode(owner)?;
+    let mut query = c.prepare_cached(
+        "SELECT p.session, p.request FROM agent_interaction_pending p
+        JOIN agent_interaction_requests q ON q.request=p.request JOIN agent_runs r ON r.run=q.run
+        WHERE r.owner=?1 AND r.terminal IS NULL
+        ORDER BY p.created_at, p.session, p.request",
+    )?;
+    let rows: Vec<(String, String)> = query
+        .query_map([owner], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut records = Vec::with_capacity(rows.len());
+    for (session, request) in rows {
+        records.push(
+            read(c, &session, &request)?
+                .ok_or_else(|| invalid("pending interaction disappeared"))?,
+        );
+    }
+    Ok(records)
+}
 fn unconsumed(
     c: &Connection,
     run: RunId,

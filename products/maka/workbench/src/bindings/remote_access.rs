@@ -470,3 +470,47 @@ fn decode_sha256_pin(pin: &str) -> Result<[u8; 32], String> {
     }
     Ok(out)
 }
+
+pub(super) fn project_host_build(entry: &mut JsonValue, capabilities: &[String]) {
+    let fact = |prefix: &str| {
+        capabilities
+            .iter()
+            .find_map(|cap| cap.strip_prefix(prefix).filter(|value| !value.is_empty()))
+    };
+    entry["version"] = json!(fact("maka-version:"));
+    entry["contractMismatch"] = fact("agent-contract:")
+        .is_some_and(|digest| digest != maka_agent_api::CONTRACT_DIGEST.as_str())
+        .into();
+}
+
+#[test]
+fn directory_distinguishes_missing_build_facts_from_different_contracts() {
+    for (facts, version, mismatch) in [
+        (vec!["native-peer".to_owned()], None, false),
+        (
+            vec!["maka-version:".into(), "agent-contract:".into()],
+            None,
+            false,
+        ),
+        (
+            vec![
+                "maka-version:1.0".into(),
+                format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+            ],
+            Some("1.0"),
+            false,
+        ),
+        (
+            vec!["maka-version:2.0".into(), "agent-contract:other".into()],
+            Some("2.0"),
+            true,
+        ),
+    ] {
+        let mut entry = json!({});
+        project_host_build(&mut entry, &facts);
+        assert_eq!(
+            entry,
+            json!({"version":version, "contractMismatch":mismatch})
+        );
+    }
+}

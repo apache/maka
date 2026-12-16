@@ -70,7 +70,6 @@ pub const MAX_SPREADSHEET_SINGLE_ROW_JSON_BYTES: usize = 512 * 1024;
 const MAX_SPREADSHEET_ACCUMULATED_BYTES: usize = MAX_SPREADSHEET_PAGE_BYTES * 2;
 /// Chunk quantum for CancellableCursor reads so blocking parsers observe cancellation promptly.
 const CANCELLABLE_READ_QUANTUM: usize = 16 * 1024;
-const SPREADSHEET_VERSION_TAG: &str = "spreadsheet-v1";
 
 const ZIP_LOCAL_HEADER_MAGIC: &[u8; 4] = b"PK\x03\x04";
 const ZIP_EMPTY_ARCHIVE_MAGIC: &[u8; 4] = b"PK\x05\x06";
@@ -272,7 +271,6 @@ impl Directory {
     ) -> io::Result<SpreadsheetCapture> {
         let captured = self.capture_workspace_file(
             path,
-            SPREADSHEET_VERSION_TAG,
             options.expected_version.as_deref(),
             Some(MAX_SPREADSHEET_FILE_BYTES),
             cancel,
@@ -297,7 +295,6 @@ fn capture_external_spreadsheet(
 ) -> io::Result<SpreadsheetCapture> {
     let captured = capture_external_file(
         path,
-        SPREADSHEET_VERSION_TAG,
         options.expected_version.as_deref(),
         Some(MAX_SPREADSHEET_FILE_BYTES),
         cancel,

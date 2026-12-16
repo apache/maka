@@ -30,7 +30,7 @@ use maka_agent_api::contract::{
 use maka_agent_facts::{
     configuration::ModelSelection,
     executor::BackendPreference,
-    interaction::{InteractionAnswer, InteractionRecord, InteractionRequest},
+    interaction::{InteractionAnswer, InteractionRequest},
     language::Language,
 };
 use maka_agent_state::{artifacts::SessionScope, queue::MessageResolution};
@@ -49,7 +49,10 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::task::JoinHandle;
@@ -127,7 +130,72 @@ struct ChannelPrompts {
 struct RunningWorker {
     generation: u64,
     stop: CancellationToken,
+    exited: Arc<AtomicBool>,
     task: JoinHandle<()>,
+}
+
+impl RunningWorker {
+    fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire) || self.task.is_finished()
+    }
+}
+
+struct WorkerExitGuard {
+    exited: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        // Store before notify so supervisor sees exited even before Tokio marks JoinHandle finished.
+        self.exited.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+#[derive(Default)]
+struct SupervisorBackoff {
+    entries: BTreeMap<Uuid, (u64, Instant)>,
+}
+
+impl SupervisorBackoff {
+    fn record_panic(&mut self, id: Uuid, generation: u64, now: Instant) {
+        self.entries
+            .insert(id, (generation, now + BRIDGE_FALLBACK_POLL));
+    }
+
+    fn prune(&mut self, accounts: &[WorkerAccount], now: Instant) {
+        self.entries.retain(|id, (generation, retry_at)| {
+            *retry_at > now
+                && accounts
+                    .iter()
+                    .any(|account| account.id == *id && account.generation == *generation)
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn is_cooling_down(&self, id: &Uuid) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn next_delay(&self, now: Instant) -> Option<Duration> {
+        self.entries
+            .values()
+            .map(|(_, retry_at)| retry_at.saturating_duration_since(now))
+            .min()
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelWorkerSessionMeta {
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
+    title: String,
 }
 
 fn log_feedback(
@@ -258,6 +326,8 @@ impl Owner {
     async fn channel_supervisor(self: Arc<Self>) {
         let mut config_changes = self.configuration.subscribe_changes();
         let mut running: BTreeMap<Uuid, RunningWorker> = BTreeMap::new();
+        let mut panic_backoff = SupervisorBackoff::default();
+        let worker_exited = Arc::new(tokio::sync::Notify::new());
         let mut configuration_unavailable = false;
         loop {
             if let Some(rx) = config_changes.as_mut() {
@@ -278,10 +348,12 @@ impl Owner {
             {
                 Ok(accounts) => {
                     configuration_unavailable = false;
+                    let now = Instant::now();
+                    panic_backoff.prune(&accounts, now);
                     let obsolete: Vec<_> = running
                         .iter()
                         .filter(|(id, worker)| {
-                            worker.task.is_finished()
+                            worker.is_exited()
                                 || !accounts.iter().any(|account| {
                                     account.id == **id && account.generation == worker.generation
                                 })
@@ -290,13 +362,22 @@ impl Owner {
                         .collect();
                     for id in obsolete {
                         if let Some(worker) = running.remove(&id) {
+                            let generation = worker.generation;
                             worker.stop.cancel();
                             if worker.task.await.is_err() {
                                 tracing::error!("Channel bridge worker cleanup failed");
+                                if accounts.iter().any(|account| {
+                                    account.id == id && account.generation == generation
+                                }) {
+                                    panic_backoff.record_panic(id, generation, Instant::now());
+                                }
                             }
                         }
                     }
                     for account in accounts {
+                        if panic_backoff.is_cooling_down(&account.id) {
+                            continue;
+                        }
                         let std::collections::btree_map::Entry::Vacant(entry) =
                             running.entry(account.id)
                         else {
@@ -305,16 +386,24 @@ impl Owner {
                         let stop = self.stop.child_token();
                         let owner = self.clone();
                         let worker_stop = stop.clone();
+                        let exited = Arc::new(AtomicBool::new(false));
+                        let worker_guard = WorkerExitGuard {
+                            exited: exited.clone(),
+                            notify: worker_exited.clone(),
+                        };
                         entry.insert(RunningWorker {
                             generation: account.generation,
                             stop,
+                            exited,
                             task: tokio::spawn(async move {
+                                let _guard = worker_guard;
                                 owner.run_channel_bridge(account, worker_stop).await;
                             }),
                         });
                     }
                 }
                 Err(_) => {
+                    panic_backoff.clear();
                     for (_, worker) in std::mem::take(&mut running) {
                         worker.stop.cancel();
                         if worker.task.await.is_err() {
@@ -329,6 +418,11 @@ impl Owner {
                     }
                 }
             }
+            let retry_delay = if configuration_unavailable || config_changes.is_none() {
+                Some(BRIDGE_FALLBACK_POLL)
+            } else {
+                panic_backoff.next_delay(Instant::now())
+            };
             tokio::select! {
                 _ = self.stop.cancelled() => break,
                 alive = wait_watch(config_changes.as_mut()) => {
@@ -336,7 +430,8 @@ impl Owner {
                         config_changes = None;
                     }
                 }
-                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL) => {},
+                _ = worker_exited.notified(), if !running.is_empty() => {},
+                _ = tokio::time::sleep(retry_delay.unwrap_or(BRIDGE_FALLBACK_POLL)), if retry_delay.is_some() => {},
             }
         }
         for (_, worker) in running {
@@ -407,6 +502,7 @@ impl Owner {
             let proactive = self.dispatch_proactive_once(&account).await;
             drop(producer);
             let mut progressed = false;
+            let mut needs_retry = false;
             for (phase, result) in [
                 ("interactive_push", interactive_push),
                 ("interactive_reply", interactive_reply_outcome),
@@ -415,8 +511,10 @@ impl Owner {
             ] {
                 match result {
                     Ok(DispatchOutcome::Progressed) => progressed = true,
-                    Ok(DispatchOutcome::Waiting | DispatchOutcome::Idle) => {}
+                    Ok(DispatchOutcome::Waiting) => needs_retry = true,
+                    Ok(DispatchOutcome::Idle) => {}
                     Err(error) => {
+                        needs_retry = true;
                         if !stop.is_cancelled() {
                             tracing::warn!(
                                 account_id = %account.id,
@@ -432,6 +530,13 @@ impl Owner {
             if progressed {
                 continue;
             }
+            let needs_fallback_poll = needs_retry
+                || config_changes.is_none()
+                || queue_changes.is_none()
+                || run_changes.is_none()
+                || bot_watch_changes.is_none()
+                || bot_changes.is_none()
+                || interaction_changes.is_none();
             tokio::select! {
                 _ = stop.cancelled() => break,
                 alive = wait_watch(config_changes.as_mut()) => {
@@ -464,7 +569,7 @@ impl Owner {
                         interaction_changes = None;
                     }
                 }
-                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL) => {},
+                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL), if needs_fallback_poll => {},
             }
         }
     }
@@ -1111,8 +1216,7 @@ impl Owner {
             }
             match self.dispatch_submitted_inbox(account, &mut item).await? {
                 DispatchOutcome::Progressed => return Ok(DispatchOutcome::Progressed),
-                DispatchOutcome::Idle => return Ok(DispatchOutcome::Idle),
-                DispatchOutcome::Waiting => {}
+                DispatchOutcome::Idle | DispatchOutcome::Waiting => {}
             }
         }
         Ok(DispatchOutcome::Waiting)
@@ -1417,38 +1521,13 @@ impl Owner {
         }
     }
 
-    async fn load_pending_interaction_records(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<InteractionRecord>, String> {
-        let mut observed = self
-            .durable
-            .interactions()
-            .pending(session_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut cursor = observed.next.take();
-        while let Some(after) = cursor {
-            let page = self
-                .durable
-                .interactions()
-                .pending_page(session_id, Some(after), 256)
-                .await
-                .map_err(|error| error.to_string())?;
-            if page.revision != observed.revision {
-                return Err("agent_interactions_changed".into());
-            }
-            cursor = page.next;
-            observed.records.extend(page.records);
-        }
-        Ok(observed.records)
-    }
-
     async fn collect_channel_prompts(
         &self,
         account: &WorkerAccount,
     ) -> Result<ChannelPrompts, String> {
-        self.bot.load().await.map_err(|error| error.to_string())?;
+        // Resolve active_turn before snapshotting pending_all so an interactive turn that
+        // settles concurrently can never be observed in pending_records with active_turn = None
+        // and misrouted to other proactive recipients on the same channel account.
         let deployment = self.data_source.deployment;
         let active_turn = match self
             .configuration
@@ -1475,79 +1554,126 @@ impl Owner {
             },
             None => None,
         };
+        let pending_records = self
+            .durable
+            .interactions()
+            .pending_all(self.run_owner())
+            .await
+            .map_err(|error| error.to_string())?;
+        if pending_records.is_empty() {
+            return Ok(ChannelPrompts {
+                assigned: Vec::new(),
+                targets_by_dedup_key: BTreeMap::new(),
+                active_turn_keys: HashSet::new(),
+            });
+        }
+        self.bot.load().await.map_err(|error| error.to_string())?;
 
         let bot_session = self.bot.session();
-        let mut sessions: Vec<(String, Option<String>, bool)> = Vec::new();
-        let mut seen_sessions = HashSet::new();
+        let active_session = active_turn
+            .as_ref()
+            .map(|active| active.session_id.as_str());
+        let mut candidate_workers = BTreeSet::new();
+        if bot_session.is_some() {
+            for record in &pending_records {
+                let session_id = record.execution.session_id.as_str();
+                if bot_session.as_deref() != Some(session_id) && active_session != Some(session_id)
+                {
+                    candidate_workers.insert(record.execution.session_id.clone());
+                }
+            }
+        }
+        let mut worker_titles: HashMap<String, Option<String>> = HashMap::new();
         if let Some(bot) = &bot_session
-            && seen_sessions.insert(bot.clone())
+            && !candidate_workers.is_empty()
         {
-            sessions.push((bot.clone(), None, false));
-        }
-        if let Some(active) = &active_turn
-            && seen_sessions.insert(active.session_id.clone())
-        {
-            sessions.push((active.session_id.clone(), None, false));
-        }
-        if let Some(bot) = &bot_session {
-            for (worker, title) in self.active_watched_workers(bot).await? {
-                if seen_sessions.insert(worker.clone()) {
-                    sessions.push((worker, title, true));
+            let mut watched_candidates = Vec::new();
+            for worker in candidate_workers {
+                if self
+                    .bot
+                    .has_watch(&worker)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    watched_candidates.push(worker);
+                }
+            }
+            if !watched_candidates.is_empty() {
+                let stored_sessions = self
+                    .store
+                    .get_sessions::<ChannelWorkerSessionMeta>(watched_candidates)
+                    .await
+                    .map_err(|_| "agent_store_unavailable")?;
+                for (worker, stored) in stored_sessions {
+                    if !stored.archived
+                        && stored.configuration.parent_session_id.as_deref() == Some(bot.as_str())
+                    {
+                        let title = (!stored.configuration.title.trim().is_empty())
+                            .then(|| stored.configuration.title);
+                        worker_titles.insert(worker, title);
+                    }
                 }
             }
         }
 
         let mut raw_prompts = Vec::new();
         let mut covered_child_requests: HashSet<(String, String)> = HashSet::new();
-        for (session_id, worker_title, is_worker) in &sessions {
-            let records = self.load_pending_interaction_records(session_id).await?;
-            for record in records {
-                if record.outcome.is_some()
-                    || interactive::is_desktop_only_settings_approval(&record.request)
-                {
+        for record in pending_records {
+            if record.outcome.is_some()
+                || interactive::is_desktop_only_settings_approval(&record.request)
+            {
+                continue;
+            }
+            let session_id = record.execution.session_id.as_str();
+            let (is_worker, worker_title) = if bot_session.as_deref() == Some(session_id)
+                || active_session == Some(session_id)
+            {
+                (false, None)
+            } else if let Some(title) = worker_titles.get(session_id) {
+                (true, title.clone())
+            } else {
+                continue;
+            };
+            let mut child_summary = None;
+            if !is_worker
+                && let InteractionRequest::SessionApproval {
+                    session_id: child_session,
+                    request_id: child_request,
+                    answer,
+                    ..
+                } = &record.request
+            {
+                covered_child_requests.insert((child_session.clone(), child_request.clone()));
+                let child_record = self
+                    .durable
+                    .interactions()
+                    .read(child_session, child_request)
+                    .await
+                    .ok()
+                    .flatten();
+                if child_record.as_ref().is_some_and(|child| {
+                    interactive::is_desktop_only_settings_approval(&child.request)
+                }) {
                     continue;
                 }
-                let mut child_summary = None;
-                if !*is_worker
-                    && let InteractionRequest::SessionApproval {
-                        session_id: child_session,
-                        request_id: child_request,
-                        answer,
-                        ..
-                    } = &record.request
-                {
-                    covered_child_requests.insert((child_session.clone(), child_request.clone()));
-                    let child_record = self
-                        .durable
-                        .interactions()
-                        .read(child_session, child_request)
-                        .await
-                        .ok()
-                        .flatten();
-                    if child_record.as_ref().is_some_and(|child| {
-                        interactive::is_desktop_only_settings_approval(&child.request)
-                    }) {
-                        continue;
-                    }
-                    child_summary = Some(interactive::summarize_child_approval(
-                        child_record.as_ref(),
-                        answer,
-                    ));
-                }
-                let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
-                    active.session_id == record.execution.session_id
-                        && active.turn_id == record.execution.turn_id
-                });
-                raw_prompts.push((
-                    *is_worker,
-                    interactive::build_pending_prompt(
-                        record,
-                        worker_title.clone(),
-                        child_summary,
-                        matches_active_turn,
-                    ),
+                child_summary = Some(interactive::summarize_child_approval(
+                    child_record.as_ref(),
+                    answer,
                 ));
             }
+            let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
+                active.session_id == record.execution.session_id
+                    && active.turn_id == record.execution.turn_id
+            });
+            raw_prompts.push((
+                is_worker,
+                interactive::build_pending_prompt(
+                    record,
+                    worker_title,
+                    child_summary,
+                    matches_active_turn,
+                ),
+            ));
         }
 
         let mut filtered: Vec<interactive::PendingPrompt> = raw_prompts
@@ -1561,6 +1687,13 @@ impl Owner {
             })
             .map(|(_, prompt)| prompt)
             .collect();
+        if filtered.is_empty() {
+            return Ok(ChannelPrompts {
+                assigned: Vec::new(),
+                targets_by_dedup_key: BTreeMap::new(),
+                active_turn_keys: HashSet::new(),
+            });
+        }
         filtered.sort_by(|a, b| {
             (
                 a.record.created_at,
@@ -2281,11 +2414,14 @@ impl Owner {
 
 #[cfg(test)]
 mod tests {
+    use super::super::StoredSessionConfiguration;
     use super::*;
     use futures_util::future::BoxFuture;
     use maka_agent_authority::computer::NativeCallContext;
     use maka_agent_facts::configuration::CatalogMutationResult;
-    use maka_agent_facts::interaction::{InteractionOutcome, InteractionQuestion};
+    use maka_agent_facts::interaction::{
+        InteractionOutcome, InteractionQuestion, InteractionRecord,
+    };
     use maka_agent_facts::provider::Credential;
     use maka_config::{
         ConfigurationStore,
@@ -3426,6 +3562,101 @@ mod tests {
             .await
             .expect("open real host");
             (host, rx.await.expect("gateway services"))
+        }
+
+        async fn open_host_with_owner(&self) -> (Arc<Host>, NativeServices, Arc<Owner>) {
+            let data = self.store.data_writer().expect("data writer");
+            let state = maka_agent_state::Store::new(
+                data.clone(),
+                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+            let (owner_tx, owner_rx) = tokio::sync::oneshot::channel();
+            let owner_tx = Arc::new(std::sync::Mutex::new(Some(owner_tx)));
+            let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            ));
+            let helper = std::env::current_exe().expect("current exe");
+            let mut native = NativeRegistry::default();
+            native
+                .insert(
+                    crate::IMPLEMENTATION.into(),
+                    Arc::new(move |context, configuration| {
+                        let catalog = catalog.clone();
+                        let state = state.clone();
+                        let helper = helper.clone();
+                        let owner_tx = owner_tx.clone();
+                        Box::pin(async move {
+                            match Owner::open(
+                                context,
+                                configuration,
+                                catalog,
+                                state,
+                                helper,
+                                crate::Resources::default(),
+                            )
+                            .await
+                            {
+                                Ok(owner) => {
+                                    if let Some(sender) = owner_tx.lock().expect("owner tx").take()
+                                    {
+                                        let _ = sender.send(owner.clone());
+                                    }
+                                    let service = Arc::new(crate::service::Agent(owner));
+                                    NativeActivation {
+                                        exports: Ok(BTreeMap::from([(
+                                            crate::EXPORT.into(),
+                                            maka_plugin_core::runtime::Published {
+                                                contract: crate::contract(),
+                                                value: service.clone() as Arc<dyn Handler>,
+                                            },
+                                        )])),
+                                        owner: service,
+                                    }
+                                }
+                                Err(error) => error.activation(),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert agent");
+            native
+                .insert(
+                    "test.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            if let Some(sender) = tx.lock().await.take() {
+                                let _ = sender.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+            let host = Host::open_with_options(
+                self.store.clone(),
+                self.deployment,
+                native,
+                None,
+                self.host_config.clone(),
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open real host with owner");
+            (
+                host,
+                rx.await.expect("gateway services"),
+                owner_rx.await.expect("agent owner"),
+            )
         }
 
         async fn send(&self, services: &NativeServices, bot: &str, message: &str) {
@@ -6689,5 +6920,917 @@ mod tests {
 
         retire(&host).await;
         h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn collect_channel_prompts_direct_pending_query_filters_workers_archives_and_cross_channel_targets()
+     {
+        use maka_agent_facts::{
+            durable::{
+                BackendSpec, Budget, ExecutionIdentity, RunOrigin, RunSpec, SCHEMA_VERSION,
+                Trigger, UnixMillis,
+            },
+            execution::{CollaborationMode, ModelBinding},
+            input::RunInput,
+            interaction::QuestionOption,
+        };
+        use maka_agent_state::{Admission, ContentBlob};
+        use maka_plugin_core::storage::{Data, Mutation, Store as _};
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+
+        let (ch_a, gen_a) = h.add_account().await;
+        let (ch_b, gen_b) = h.add_account().await;
+        h.pair(ch_a, "alice", PairingDecision::Approved, Some(true))
+            .await;
+        h.pair(ch_b, "bob", PairingDecision::Approved, Some(true))
+            .await;
+        let seq_a = h.accepted(ch_a, gen_a, "alice", "hello", "tok-a").await;
+        let seq_b = h.accepted(ch_b, gen_b, "bob", "hello", "tok-b").await;
+        h.wait_completed(ch_a, gen_a, &[seq_a]).await;
+        h.wait_completed(ch_b, gen_b, &[seq_b]).await;
+
+        let accounts = h
+            .config
+            .channel_worker_accounts(
+                h.deployment,
+                None,
+                None,
+                Some(owner.data_source.namespace.clone()),
+            )
+            .await
+            .expect("worker accounts");
+        let account_a = accounts
+            .iter()
+            .find(|a| a.id == ch_a && a.generation == gen_a)
+            .expect("account A")
+            .clone();
+        let account_b = accounts
+            .iter()
+            .find(|a| a.id == ch_b && a.generation == gen_b)
+            .expect("account B")
+            .clone();
+
+        let bot_stored = h
+            .store
+            .get_session::<StoredSessionConfiguration>(&bot)
+            .await
+            .expect("get bot")
+            .expect("bot exists")
+            .configuration;
+
+        let make_session = |title: &str, parent: Option<&str>, watch: bool| {
+            let h_store = h.store.clone();
+            let owner = owner.clone();
+            let base = bot_stored.clone();
+            let title = title.to_owned();
+            let parent = parent.map(ToOwned::to_owned);
+            async move {
+                let id = format!("{}{}", owner.prefix, Uuid::new_v4().simple());
+                let mut cfg = base;
+                cfg.title = title;
+                cfg.parent_session_id = parent;
+                h_store
+                    .create_session(&id, &id, &cfg, 1_000)
+                    .await
+                    .expect("create session");
+                if watch {
+                    owner
+                        .bot
+                        .storage
+                        .batch(vec![Mutation {
+                            key: format!("watch/{id}"),
+                            expected_revision: None,
+                            data: Data::Present(json!({})),
+                        }])
+                        .await
+                        .expect("seed watch");
+                }
+                id
+            }
+        };
+
+        // Seed 12 watched Bot workers (plus archived and unrelated sessions) with 0 pending interactions.
+        let mut idle_workers = Vec::new();
+        for idx in 0..12 {
+            idle_workers.push(make_session(&format!("Idle Worker {idx}"), Some(&bot), true).await);
+        }
+        let w_child = make_session("Worker Alpha", Some(&bot), true).await;
+        let w_child_2 = make_session("Worker Beta", Some(&bot), true).await;
+        let w_unwatched = make_session("Worker Unwatched", Some(&bot), false).await;
+        let w_archived = make_session("Worker Archived", Some(&bot), true).await;
+        h.store
+            .set_session_archived::<StoredSessionConfiguration>(&w_archived, true, 1_010)
+            .await
+            .expect("archive worker");
+        let s_unrelated = make_session("Desktop Unrelated", None, false).await;
+
+        // 1. With 0 pending interactions, collect_channel_prompts returns empty immediately without fan-out.
+        let empty = owner
+            .collect_channel_prompts(&account_a)
+            .await
+            .expect("collect empty prompts");
+        assert!(empty.assigned.is_empty());
+        assert!(empty.targets_by_dedup_key.is_empty());
+        assert!(empty.active_turn_keys.is_empty());
+
+        // Prevent background scheduler from driving synthetic runs in this test.
+        let admit_and_hold = |session: &str, at: i64| {
+            let owner = owner.clone();
+            let session = session.to_owned();
+            let connection_id = h.backend["connectionId"]
+                .as_str()
+                .expect("connectionId")
+                .to_owned();
+            async move {
+                let completion =
+                    futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
+                        OperationCleanup,
+                    >())
+                        as futures_util::future::BoxFuture<'static, OperationCleanup>);
+                owner.runs.lock().await.preparing.insert(
+                    session.clone(),
+                    crate::owner::PreparingRun {
+                        run: maka_agent_facts::durable::RunId::new(),
+                        cancellation: CancellationToken::new(),
+                        completion,
+                    },
+                );
+                let resolved = owner.session(&session).await.expect("resolve session");
+                let input = ContentBlob::json(&RunInput::Message {
+                    content: "prompt fixture".to_owned().into(),
+                    request_fingerprint: None,
+                    source_messages: vec![],
+                })
+                .expect("blob");
+                let reference = input.reference().clone();
+                let spec = RunSpec {
+                    schema_version: SCHEMA_VERSION,
+                    session_id: session,
+                    owner: owner.run_owner(),
+                    turn_id: Uuid::new_v4().to_string(),
+                    origin: RunOrigin::Local,
+                    trigger: Trigger::Message {
+                        message_id: format!("m_{at}_{}", Uuid::new_v4().simple()),
+                    },
+                    workspace: resolved.configuration.workspace.path.clone(),
+                    permission_basis: maka_sandbox::workspace::PermissionBasis {
+                        boundary_revision: resolved.configuration.boundary_revision,
+                        binding: resolved.configuration.binding,
+                    },
+                    permission_ceiling: maka_sandbox::Permissions {
+                        sandbox: maka_sandbox::Sandbox::Disabled,
+                        approval: maka_sandbox::Approval::Never,
+                    },
+                    network_approval_ceiling: None,
+                    filesystem_approval_ceiling: None,
+                    backend: BackendSpec::Model {
+                        binding: ModelBinding {
+                            connection_id,
+                            connection_slug: "channel-fixture".into(),
+                            model: TEST_MODEL.into(),
+                        },
+                        descriptor: reference.clone(),
+                    },
+                    collaboration: CollaborationMode::Agent,
+                    language: Language::EN,
+                    tool_discovery: false,
+                    allowed_tools: None,
+                    mcp_revision: None,
+                    compaction_prompt: None,
+                    memory_projection: None,
+                    memory_admission: Default::default(),
+                    automatic_memory_epoch: None,
+                    system_prompt: reference.clone(),
+                    tool_selection: reference.clone(),
+                    input: reference,
+                    budget: Budget {
+                        tokens: None,
+                        retries: 0,
+                        deadline: None,
+                    },
+                    budget_basis: None,
+                };
+                let admission = Admission::new(spec, UnixMillis(at), vec![input]);
+                let run = admission.run();
+                owner.durable.admit(admission).await.expect("admit run");
+                run
+            }
+        };
+
+        let establish =
+            |run, session: &str, request_id: &str, created_at: u64, request: InteractionRequest| {
+                let owner = owner.clone();
+                let session = session.to_owned();
+                let request_id = request_id.to_owned();
+                async move {
+                    let claim = owner.durable.claim(run).await.expect("claim run");
+                    let view = owner.durable.frontier(run).await.expect("frontier");
+                    let record = InteractionRecord {
+                        execution: ExecutionIdentity {
+                            session_id: session,
+                            turn_id: view.spec.turn_id.clone(),
+                            run_id: run,
+                        },
+                        request_id,
+                        created_at,
+                        request,
+                        outcome: None,
+                    };
+                    owner
+                        .durable
+                        .interactions()
+                        .establish(&claim, (&view).into(), record, None, vec![])
+                        .await
+                        .expect("establish interaction");
+                }
+            };
+
+        let question = |id: &str, text: &str| InteractionRequest::Question {
+            tool_use_id: format!("tool_{id}"),
+            questions: vec![InteractionQuestion {
+                question: text.into(),
+                options: vec![
+                    QuestionOption {
+                        label: "Yes".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "No".into(),
+                        description: None,
+                    },
+                ],
+            }],
+        };
+
+        let bot_run = admit_and_hold(&bot, 200).await;
+        let child_run = admit_and_hold(&w_child, 201).await;
+        let child_2_run = admit_and_hold(&w_child_2, 202).await;
+        let unwatched_run = admit_and_hold(&w_unwatched, 203).await;
+        let archived_run = admit_and_hold(&w_archived, 204).await;
+        let unrelated_run = admit_and_hold(&s_unrelated, 205).await;
+
+        establish(
+            bot_run,
+            &bot,
+            "req_bot",
+            300,
+            question("bot", "Bot question?"),
+        )
+        .await;
+        establish(
+            child_run,
+            &w_child,
+            "req_child_1",
+            301,
+            question("child1", "Worker Alpha question?"),
+        )
+        .await;
+        establish(
+            child_2_run,
+            &w_child_2,
+            "req_child_2",
+            302,
+            question("child2", "Worker Beta question?"),
+        )
+        .await;
+        establish(
+            unwatched_run,
+            &w_unwatched,
+            "req_unwatched",
+            303,
+            question("unwatched", "Unwatched worker question?"),
+        )
+        .await;
+        establish(
+            archived_run,
+            &w_archived,
+            "req_archived",
+            304,
+            question("arch", "Archived worker question?"),
+        )
+        .await;
+        establish(
+            unrelated_run,
+            &s_unrelated,
+            "req_unrelated",
+            305,
+            question("unrel", "Unrelated desktop question?"),
+        )
+        .await;
+
+        // 2. Multi-pending collection includes Bot + watched child workers with titles,
+        //    and excludes archived, unwatched, and unrelated sessions.
+        let prompts_a = owner
+            .collect_channel_prompts(&account_a)
+            .await
+            .expect("collect prompts A");
+        let ids_a: Vec<(&str, &str, Option<&str>)> = prompts_a
+            .assigned
+            .iter()
+            .map(|item| {
+                (
+                    item.prompt.record.execution.session_id.as_str(),
+                    item.prompt.record.request_id.as_str(),
+                    item.prompt.worker_title.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids_a,
+            vec![
+                (bot.as_str(), "req_bot", None),
+                (w_child.as_str(), "req_child_1", Some("Worker Alpha")),
+                (w_child_2.as_str(), "req_child_2", Some("Worker Beta")),
+            ]
+        );
+
+        // 3. Cross-channel target filtering routes Account A strictly to Alice and Account B strictly to Bob.
+        let prompts_b = owner
+            .collect_channel_prompts(&account_b)
+            .await
+            .expect("collect prompts B");
+        assert_eq!(prompts_b.assigned.len(), 3);
+        for item in &prompts_a.assigned {
+            let targets = &prompts_a.targets_by_dedup_key[&item.prompt.dedup_key];
+            assert_eq!(
+                targets,
+                &BTreeSet::from([("conv-alice".to_owned(), "user-alice".to_owned())])
+            );
+        }
+        for item in &prompts_b.assigned {
+            let targets = &prompts_b.targets_by_dedup_key[&item.prompt.dedup_key];
+            assert_eq!(
+                targets,
+                &BTreeSet::from([("conv-bob".to_owned(), "user-bob".to_owned())])
+            );
+        }
+
+        for session in [
+            &bot,
+            &w_child,
+            &w_child_2,
+            &w_unwatched,
+            &w_archived,
+            &s_unrelated,
+        ] {
+            owner.runs.lock().await.preparing.remove(session);
+        }
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_exit_guard_establishes_happens_before_before_task_is_finished() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let exited = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let guard = WorkerExitGuard {
+            exited: exited.clone(),
+            notify: notify.clone(),
+        };
+        let worker = RunningWorker {
+            generation: 1,
+            stop: CancellationToken::new(),
+            exited,
+            task: tokio::spawn(async move {
+                // Drop guard while the task is still live to mirror the Tokio window between
+                // future drop and JoinHandle::is_finished() transitioning to true.
+                drop(guard);
+                let _ = release_rx.await;
+            }),
+        };
+
+        notify.notified().await;
+        assert!(
+            !worker.task.is_finished(),
+            "task must still be alive while held at the barrier"
+        );
+        assert!(
+            worker.is_exited(),
+            "supervisor must observe is_exited() immediately upon notify_one() even before JoinHandle::is_finished()"
+        );
+        let _ = release_tx.send(());
+        worker.task.await.expect("worker task finishes cleanly");
+
+        // Stress multi-threaded immediate-exit races: every wakeup must observe is_exited() == true.
+        for _ in 0..100 {
+            let exited = Arc::new(AtomicBool::new(false));
+            let guard = WorkerExitGuard {
+                exited: exited.clone(),
+                notify: notify.clone(),
+            };
+            let worker = RunningWorker {
+                generation: 1,
+                stop: CancellationToken::new(),
+                exited,
+                task: tokio::spawn(async move {
+                    let _guard = guard;
+                }),
+            };
+            notify.notified().await;
+            assert!(
+                worker.is_exited(),
+                "multi-threaded wakeup must never lose exited visibility before Harness::complete"
+            );
+            worker.task.await.expect("worker exit join");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_pending_once_preserves_waiting_across_later_dispatched_inboxes() {
+        use maka_plugin_core::storage::{Data, Mutation, Store as _};
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "alice", PairingDecision::Approved, Some(true))
+            .await;
+
+        let accounts = h
+            .config
+            .channel_worker_accounts(
+                h.deployment,
+                None,
+                None,
+                Some(owner.data_source.namespace.clone()),
+            )
+            .await
+            .expect("worker accounts");
+        let account = accounts
+            .into_iter()
+            .find(|a| a.id == ch && a.generation == generation)
+            .expect("account");
+
+        // Start a real live Bot turn (held mid-turn by the mock script) so seq_later resolves to
+        // TurnState::Running { turn_id, terminal: false }, while seq_head is queued behind it
+        // (TurnState::Pending -> head_outcome == DispatchOutcome::Waiting).
+        let later_msg = h.post(&services, &bot, "inflight", "queue").await;
+        script.wait_held(1).await;
+        let head_msg = h.post(&services, &bot, "head queued", "queue").await;
+
+        let TurnState::Running {
+            turn_id: later_turn_id,
+            terminal: false,
+        } = owner
+            .channel_turn_state(&bot, &later_msg)
+            .await
+            .expect("later turn state")
+        else {
+            panic!("expected later_msg to be actively running");
+        };
+
+        // Hold producer_gate so the background bridge cannot touch these inboxes concurrently.
+        let gate = owner.producer_gate.lock().await;
+        let seq_head = h
+            .accepted(ch, generation, "alice", "head msg", "tok-h1")
+            .await;
+        let seq_later = h
+            .accepted(ch, generation, "alice", "later msg", "tok-l1")
+            .await;
+        assert!(
+            h.config
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_head, bot.clone(), 0)
+                .await
+                .expect("prepare head")
+        );
+        assert!(
+            h.config
+                .channel_inbox_submitted(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_head,
+                    bot.clone(),
+                    head_msg,
+                    0,
+                )
+                .await
+                .expect("submit head")
+        );
+        assert!(
+            h.config
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_later, bot.clone(), 0)
+                .await
+                .expect("prepare later")
+        );
+        assert!(
+            h.config
+                .channel_inbox_submitted(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_later,
+                    bot.clone(),
+                    later_msg,
+                    0,
+                )
+                .await
+                .expect("submit later")
+        );
+
+        // Seed 2 Bot outbox entries for bot:
+        // - seq 1 belongs to another turn -> calls channel_inbox_advance(seq_later, 1, None)
+        // - seq 2 belongs to later_turn_id -> calls channel_outbox_enqueue(seq_later, 2, ...)
+        let head_record = owner
+            .bot
+            .storage
+            .read(format!("outbox/{bot}/head"))
+            .await
+            .expect("read outbox head");
+        owner
+            .bot
+            .storage
+            .batch(vec![
+                Mutation {
+                    key: format!("outbox/{bot}/head"),
+                    expected_revision: head_record.map(|r| r.revision),
+                    data: Data::Present(json!({ "through": 2 })),
+                },
+                Mutation {
+                    key: format!("outbox/{bot}/message/{:020}", 1u64),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m-other".into(),
+                            index: 0,
+                            text: "other turn".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 1_000,
+                            turn_id: Some("other-turn".into()),
+                        })
+                        .expect("bot message 1"),
+                    ),
+                },
+                Mutation {
+                    key: format!("outbox/{bot}/message/{:020}", 2u64),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m-later".into(),
+                            index: 0,
+                            text: "later reply".into(),
+                            attachments: Vec::new(),
+                            choices: None,
+                            at: 1_001,
+                            turn_id: Some(later_turn_id),
+                        })
+                        .expect("bot message 2"),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed bot outbox messages");
+
+        // Deterministically simulate concurrent completion of seq_later right after chunk 1
+        // advances outbox_cursor to 1, so chunk 2's channel_outbox_enqueue returns Ok(false)
+        // and dispatch_submitted_inbox(&mut seq_later) genuinely takes the DispatchOutcome::Idle branch!
+        let config_db = rusqlite::Connection::open(
+            h._dir.path().join("root").join("configuration-rust.sqlite"),
+        )
+        .expect("open configuration-rust.sqlite");
+        config_db
+            .execute_batch(&format!(
+                "CREATE TRIGGER test_settle_later_for_idle_branch
+                 AFTER UPDATE OF outbox_cursor ON channel_inbox
+                 WHEN NEW.sequence = {seq_later} AND NEW.outbox_cursor = 1
+                 BEGIN
+                     UPDATE channel_inbox SET status = 'completed' WHERE sequence = NEW.sequence;
+                 END;"
+            ))
+            .expect("install trigger");
+
+        let outcome = owner
+            .dispatch_pending_once(&account, seq_later, &CancellationToken::new())
+            .await
+            .expect("dispatch_pending_once");
+
+        let (later_status, later_cursor): (String, i64) = config_db
+            .query_row(
+                "SELECT status, outbox_cursor FROM channel_inbox WHERE sequence = ?1",
+                rusqlite::params![seq_later],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query seq_later status");
+        config_db
+            .execute("DROP TRIGGER test_settle_later_for_idle_branch", [])
+            .expect("drop trigger");
+        drop(config_db);
+
+        assert_eq!(later_status, "completed");
+        assert_eq!(later_cursor, 1);
+        assert_eq!(
+            outcome,
+            DispatchOutcome::Waiting,
+            "DispatchOutcome::Idle from later_dispatched must not mask head_outcome == DispatchOutcome::Waiting"
+        );
+
+        drop(gate);
+        script.release.notify_one();
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn collect_channel_prompts_does_not_leak_settled_private_turn_to_other_paired_recipient()
+    {
+        use maka_agent_facts::interaction::QuestionOption;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+
+        // Same channel account with two paired recipients: Alice (private active turn) and Bob
+        // (proactive notifications enabled + reply_target populated).
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "alice", PairingDecision::Approved, Some(false))
+            .await;
+        h.pair(ch, "bob", PairingDecision::Approved, Some(true))
+            .await;
+        let seq_bob_seed = h
+            .accepted(ch, generation, "bob", "hello", "tok-bob-1")
+            .await;
+        let bob_seed_items = h.wait_completed(ch, generation, &[seq_bob_seed]).await;
+        for item in &bob_seed_items {
+            h.ack(ch, generation, item.id, None).await;
+        }
+        h.ack_feedback(ch, generation, seq_bob_seed).await;
+
+        let accounts = h
+            .config
+            .channel_worker_accounts(
+                h.deployment,
+                None,
+                None,
+                Some(owner.data_source.namespace.clone()),
+            )
+            .await
+            .expect("worker accounts");
+        let account = accounts
+            .into_iter()
+            .find(|a| a.id == ch && a.generation == generation)
+            .expect("account");
+
+        // Start Alice's private live turn on Bot (held mid-turn by mock script).
+        let alice_msg = h.post(&services, &bot, "inflight", "queue").await;
+        script.wait_held(1).await;
+        let gate = owner.producer_gate.lock().await;
+        let seq_alice = h
+            .accepted(ch, generation, "alice", "private payroll", "tok-alice-1")
+            .await;
+        assert!(
+            h.config
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_alice, bot.clone(), 0)
+                .await
+                .expect("prepare alice")
+        );
+        assert!(
+            h.config
+                .channel_inbox_submitted(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_alice,
+                    bot.clone(),
+                    alice_msg.clone(),
+                    0,
+                )
+                .await
+                .expect("submit alice")
+        );
+
+        let alice_run = owner
+            .durable
+            .latest_run(bot.clone())
+            .await
+            .expect("latest_run")
+            .expect("alice run exists");
+        let claim = owner
+            .durable
+            .claim(alice_run)
+            .await
+            .expect("claim alice run");
+        let private_prompt_text = "Approve Alice's confidential payroll transfer?";
+        let mut established = false;
+        for _ in 0..4 {
+            let view = owner
+                .durable
+                .frontier(alice_run)
+                .await
+                .expect("alice frontier");
+            match owner
+                .durable
+                .interactions()
+                .establish(
+                    &claim,
+                    (&view).into(),
+                    InteractionRecord {
+                        execution: maka_agent_facts::durable::ExecutionIdentity {
+                            session_id: bot.clone(),
+                            turn_id: view.spec.turn_id.clone(),
+                            run_id: alice_run,
+                        },
+                        request_id: "req_alice_private".into(),
+                        created_at: 500,
+                        request: InteractionRequest::Question {
+                            tool_use_id: "tool_alice_private".into(),
+                            questions: vec![InteractionQuestion {
+                                question: private_prompt_text.into(),
+                                options: vec![
+                                    QuestionOption {
+                                        label: "Approve".into(),
+                                        description: None,
+                                    },
+                                    QuestionOption {
+                                        label: "Reject".into(),
+                                        description: None,
+                                    },
+                                ],
+                            }],
+                        },
+                        outcome: None,
+                    },
+                    None,
+                    vec![],
+                )
+                .await
+            {
+                Ok(_) => {
+                    established = true;
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.underlying(),
+                        maka_event_log::StoreError::RevisionConflict { .. }
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("establish Alice private question: {error:?}"),
+            }
+        }
+        assert!(established, "expected Alice private question to establish");
+        drop(claim);
+
+        // While Alice's turn is live, collect_channel_prompts routes strictly to Alice, never Bob.
+        let live_prompts = owner
+            .collect_channel_prompts(&account)
+            .await
+            .expect("collect live prompts");
+        assert_eq!(live_prompts.assigned.len(), 1);
+        let dedup = &live_prompts.assigned[0].prompt.dedup_key;
+        assert_eq!(
+            live_prompts.targets_by_dedup_key[dedup],
+            BTreeSet::from([("conv-alice".to_owned(), "user-alice".to_owned())]),
+            "Alice's live active-turn prompt must route exclusively to Alice"
+        );
+
+        // Desktop answers Alice's question and terminates Alice's run while seq_alice is still
+        // dispatched in channel_inbox.
+        owner
+            .durable
+            .interactions()
+            .commit_outcome(
+                &bot,
+                "req_alice_private",
+                InteractionOutcome::QuestionAnswer {
+                    answers: vec![Some("Approve".into())],
+                    committed_at: 501,
+                },
+            )
+            .await
+            .expect("answer Alice question on desktop");
+        // Release the held model response and wait until Alice's Bot run reaches a terminal
+        // state while producer_gate keeps seq_alice dispatched in channel_inbox.
+        script.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if owner
+                    .durable
+                    .frontier(alice_run)
+                    .await
+                    .expect("alice frontier")
+                    .terminal
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("alice run must reach terminal state");
+
+        let mut tracker = InteractiveTracker::default();
+        let sync_outcome = owner
+            .sync_pending_interactions(&account, &mut tracker)
+            .await
+            .expect("sync after Alice settlement");
+        assert_eq!(sync_outcome, DispatchOutcome::Idle);
+
+        let (items, _) = h.pull(ch, generation).await;
+        assert!(
+            !items.iter().any(|item| item.sender_id == "user-bob"
+                || item.text.contains(private_prompt_text)),
+            "Bob's outbox must never receive Alice's settled private prompt: {items:?}"
+        );
+
+        drop(gate);
+        script.release.notify_one();
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn channel_supervisor_backoff_cools_down_panicking_worker_and_clears_on_config_change() {
+        let account_id = Uuid::new_v4();
+        let make_account = |generation: u64| WorkerAccount {
+            id: account_id,
+            revision: generation,
+            generation,
+            installation_id: serde_json::from_value(json!([Uuid::new_v4()])).expect("instance id"),
+            provider_package: TEST_PROVIDER.into(),
+            channel_kind: "telegram".into(),
+            config: json!({}),
+            credential_configured: true,
+            status: "connected".into(),
+            status_detail: None,
+            updated_at: 1_000,
+        };
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let exited = Arc::new(AtomicBool::new(false));
+        let guard = WorkerExitGuard {
+            exited: exited.clone(),
+            notify: notify.clone(),
+        };
+        let worker = RunningWorker {
+            generation: 1,
+            stop: CancellationToken::new(),
+            exited,
+            task: tokio::spawn(async move {
+                let _guard = guard;
+                panic!("simulated corrupt channel state panic");
+            }),
+        };
+
+        notify.notified().await;
+        assert!(worker.is_exited());
+        assert!(
+            worker.task.await.is_err(),
+            "panicking worker must yield Err"
+        );
+
+        let mut backoff = SupervisorBackoff::default();
+        let t0 = Instant::now();
+        backoff.record_panic(account_id, 1, t0);
+        let active_gen1 = vec![make_account(1)];
+
+        // Immediately and mid-cooldown: must stay cooling down (no tight-loop respawn).
+        backoff.prune(&active_gen1, t0 + Duration::from_secs(1));
+        assert!(backoff.is_cooling_down(&account_id));
+        let remaining = backoff
+            .next_delay(t0 + Duration::from_secs(1))
+            .expect("remaining cooldown delay");
+        assert!(
+            remaining >= Duration::from_secs(3) && remaining <= BRIDGE_FALLBACK_POLL,
+            "expected ~4s remaining backoff, got {remaining:?}"
+        );
+
+        // Once BRIDGE_FALLBACK_POLL has elapsed: cooldown expires and respawn is allowed.
+        backoff.prune(&active_gen1, t0 + BRIDGE_FALLBACK_POLL);
+        assert!(!backoff.is_cooling_down(&account_id));
+        assert_eq!(backoff.next_delay(t0 + BRIDGE_FALLBACK_POLL), None);
+
+        // Generation update or account removal clears backoff immediately without waiting 5s.
+        backoff.record_panic(account_id, 1, t0);
+        backoff.prune(&[make_account(2)], t0 + Duration::from_millis(10));
+        assert!(
+            !backoff.is_cooling_down(&account_id),
+            "generation bump must clear stale panic backoff immediately"
+        );
+
+        backoff.record_panic(account_id, 2, t0);
+        backoff.prune(&[], t0 + Duration::from_millis(10));
+        assert!(
+            !backoff.is_cooling_down(&account_id),
+            "removing account must prune its panic backoff entry"
+        );
     }
 }

@@ -28,7 +28,7 @@ use maka_event_log::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::RwLock;
@@ -1094,6 +1094,15 @@ impl Store {
     }
     pub async fn latest_run(&self, session: String) -> Result<Option<RunId>, StoreError> {
         self.data.query(ReadLatest(session)).await
+    }
+    pub async fn latest_runs(
+        &self,
+        sessions: Vec<String>,
+    ) -> Result<BTreeMap<String, LatestRun>, StoreError> {
+        if sessions.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.data.query(ReadLatestRuns(sessions)).await
     }
     pub async fn latest_run_is_active(&self, session: String) -> Result<bool, StoreError> {
         self.data.query(ReadLatestIsActive(session)).await
@@ -2217,11 +2226,23 @@ impl Query for ReadLatestIsActive {
         sql::latest_is_active(c, self.0)
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestRun {
+    pub run: RunId,
+    pub terminal: Option<Terminal>,
+}
 struct ReadLatest(String);
 impl Query for ReadLatest {
     type Output = Option<RunId>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::latest(c, self.0)
+    }
+}
+struct ReadLatestRuns(Vec<String>);
+impl Query for ReadLatestRuns {
+    type Output = BTreeMap<String, LatestRun>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::latest_runs(c, self.0)
     }
 }
 struct ReadWork {

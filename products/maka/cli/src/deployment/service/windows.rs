@@ -91,7 +91,7 @@ impl Service {
             )
         };
         let lifetime = if role == Role::Updater {
-            "<ExecutionTimeLimit>PT10M</ExecutionTimeLimit>"
+            "<ExecutionTimeLimit>PT16M</ExecutionTimeLimit>"
         } else {
             "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure>"
         };
@@ -165,6 +165,15 @@ impl Service {
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub fn finish_update(&self) -> Result<(), HostError> {
+        if self.task()?.is_some() {
+            // SAFETY: ownership was verified on this COM apartment. DeleteTask
+            // removes future triggers without stopping the running instance.
+            unsafe { self.folder.DeleteTask(&BSTR::from(&self.name), 0)? };
         }
         Ok(())
     }

@@ -141,18 +141,27 @@ impl NativePersistence {
     }
 }
 
-/// Atomic snapshot of active dynamic import bindings together with the set of
-/// declared dynamic imports that still have a non-disabled local target starting.
+/// Structural identity of a local dynamic-import target still starting up.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SettlingTarget {
+    pub instance: InstanceId,
+    pub path: Vec<String>,
+    pub package_id: String,
+    pub export: String,
+}
+
+/// Atomic snapshot of active dynamic import bindings together with the
+/// non-disabled local targets still starting for each declared dynamic import.
 #[derive(Default)]
 pub struct DynamicImportsSnapshot {
     bindings: BTreeMap<String, Vec<Binding>>,
-    settling: std::collections::BTreeSet<String>,
+    settling: BTreeMap<String, Vec<SettlingTarget>>,
 }
 
 impl DynamicImportsSnapshot {
     pub(super) fn new(
         bindings: BTreeMap<String, Vec<Binding>>,
-        settling: std::collections::BTreeSet<String>,
+        settling: BTreeMap<String, Vec<SettlingTarget>>,
     ) -> Self {
         Self { bindings, settling }
     }
@@ -162,14 +171,20 @@ impl DynamicImportsSnapshot {
     }
 
     pub fn is_settling(&self, import: &str) -> bool {
-        self.settling.contains(import)
+        self.settling
+            .get(import)
+            .is_some_and(|targets| !targets.is_empty())
+    }
+
+    pub fn settling_targets(&self, import: &str) -> &[SettlingTarget] {
+        self.settling.get(import).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub(super) fn bindings_map(&self) -> &BTreeMap<String, Vec<Binding>> {
         &self.bindings
     }
 
-    pub(super) fn settling_set(&self) -> &std::collections::BTreeSet<String> {
+    pub(super) fn settling_map(&self) -> &BTreeMap<String, Vec<SettlingTarget>> {
         &self.settling
     }
 }

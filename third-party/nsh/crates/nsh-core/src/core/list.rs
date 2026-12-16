@@ -2156,9 +2156,11 @@ impl ListState {
         }
     }
 
-    /// Padding at the start / end of the main axis and of the cross axis.
     fn main_padding(&self) -> (f32, f32) {
-        let p = &self.content.padding;
+        self.main_edges(&self.content.padding)
+    }
+
+    fn main_edges(&self, p: &crate::EdgeInsets) -> (f32, f32) {
         if self.horizontal && self.mirrored {
             (p.right.0, p.left.0)
         } else if self.horizontal {
@@ -2557,6 +2559,10 @@ impl ListState {
             let p = &self.content.padding;
             if self.horizontal && p.left != p.right {
                 self.rows_changed();
+            }
+            let inset = &self.viewability.viewport_inset;
+            if self.horizontal && inset.left != inset.right {
+                self.dirty = true;
             }
         }
     }
@@ -3535,11 +3541,14 @@ impl ListState {
     /// The viewable items under the list's viewability rules (React
     /// Native's `ViewabilityHelper`): `first..=last`, or `None`.
     pub(super) fn viewable_items(&self) -> Option<(u32, u32)> {
-        if self.viewport <= 0.0 {
+        let (start, end) = self.main_edges(&self.viewability.viewport_inset);
+        let (start, end) = (start.max(0.0), end.max(0.0));
+        let viewport = self.viewport - start - end;
+        if viewport <= 0.0 {
             return None;
         }
-        let top = self.natural_offset();
-        let bottom = top + self.viewport;
+        let top = self.natural_offset() + if self.inverted { end } else { start };
+        let bottom = top + viewport;
         let (first, last) = self.items_in(top, bottom)?;
         let viewable = |row: u32| {
             let start = self.item_at(row * self.columns);
@@ -3553,7 +3562,7 @@ impl ListState {
                 self.viewability.view_area_coverage_threshold,
                 self.viewability.item_visible_threshold,
             ) {
-                (Some(t), _) => (pixels / self.viewport, t.0),
+                (Some(t), _) => (pixels / viewport, t.0),
                 (None, Some(t)) => (pixels / size.max(f32::EPSILON), t.0),
                 (None, None) => return pixels > 0.0,
             };
@@ -4742,6 +4751,52 @@ mod tests {
         assert_eq!(l.viewable_items(), Some((1, 3)));
         l.viewability.item_visible_threshold = Some(Percentage(0.5));
         assert_eq!(l.viewable_items(), Some((0, 4)));
+    }
+
+    #[test]
+    fn viewability_excludes_covered_edges_without_moving_the_list() {
+        let mut l = list(10, 100.0, 400.0);
+        l.offset = 50.0;
+        l.viewability.viewport_inset.top = px(50.0);
+        assert_eq!(l.viewable_items(), Some((1, 4)));
+        l.viewability.viewport_inset.bottom = px(150.0);
+        assert_eq!(l.viewable_items(), Some((1, 2)));
+        l.viewability.viewport_inset.bottom = px(149.5);
+        assert_eq!(l.viewable_items(), Some((1, 3)));
+        l.viewability.viewport_inset.top = px(250.5);
+        assert_eq!(l.viewable_items(), None);
+        l.viewability.viewport_inset.bottom = px(200.0);
+        assert_eq!(l.viewable_items(), None);
+        l.viewability.viewport_inset = EdgeInsets::default();
+        assert_eq!(l.viewable_items(), Some((0, 4)));
+    }
+
+    #[test]
+    fn viewability_uses_the_uncovered_viewport_for_coverage_only() {
+        let mut l = list(10, 100.0, 400.0);
+        l.viewability.viewport_inset.top = px(75.0);
+        l.viewability.viewport_inset.bottom = px(275.0);
+        l.viewability.view_area_coverage_threshold = Some(Percentage(0.5));
+        assert_eq!(l.viewable_items(), Some((0, 1)));
+        l.viewability.view_area_coverage_threshold = None;
+        l.viewability.item_visible_threshold = Some(Percentage(0.5));
+        assert_eq!(l.viewable_items(), None);
+    }
+
+    #[test]
+    fn viewability_insets_follow_physical_edges_when_reversed() {
+        let mut l = list(10, 100.0, 400.0);
+        l.set_inverted(true);
+        l.offset = 600.0;
+        l.viewability.viewport_inset.top = px(100.0);
+        l.viewability.viewport_inset.bottom = px(200.0);
+        assert_eq!(l.viewable_items(), Some((2, 2)));
+        l.set_inverted(false);
+        l.set_horizontal(true);
+        l.set_mirrored(true);
+        l.offset = 0.0;
+        l.viewability.viewport_inset.right = px(200.0);
+        assert_eq!(l.viewable_items(), Some((2, 3)));
     }
 
     #[test]

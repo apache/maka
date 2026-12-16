@@ -35,6 +35,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum ServerReadError {
@@ -329,6 +330,8 @@ struct HealthInfo {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Membership {
+    #[serde(default)]
+    enrollment_id: Uuid,
     server_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     server_urls: Vec<String>,
@@ -361,6 +364,7 @@ struct ActiveServerState {
 
 #[derive(Clone)]
 pub struct ServerConnection {
+    enrollment_id: Uuid,
     state: std::sync::Arc<std::sync::RwLock<ActiveServerState>>,
     /// Serializes disk membership writes against `dispose()` so an in-flight roaming probe
     /// on a retired connection can never resurrect a deleted or replaced `server.json`.
@@ -417,6 +421,11 @@ struct DirectoryEndpoint {
 }
 
 impl ServerConnection {
+    /// Identifies this device enrollment across restarts and server endpoint changes.
+    pub fn enrollment_id(&self) -> Uuid {
+        self.enrollment_id
+    }
+
     pub fn server_url(&self) -> String {
         self.state.read().unwrap().client.origin.to_string()
     }
@@ -433,10 +442,16 @@ impl ServerConnection {
         let persist_path = path.to_owned();
         let read_path = persist_path.clone();
         let membership =
-            tokio::task::spawn_blocking(move || match std::fs::File::open(read_path) {
-                Ok(file) => Ok(Some(serde_json::from_reader::<_, Membership>(
-                    io::BufReader::new(file),
-                )?)),
+            tokio::task::spawn_blocking(move || match std::fs::File::open(&read_path) {
+                Ok(file) => {
+                    let mut membership: Membership =
+                        serde_json::from_reader(io::BufReader::new(file))?;
+                    if membership.enrollment_id.is_nil() {
+                        membership.enrollment_id = Uuid::new_v4();
+                        write_membership_atomic_sync(&read_path, &membership)?;
+                    }
+                    Ok(Some(membership))
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(ServerReadError::Storage(error)),
             })
@@ -463,6 +478,7 @@ impl ServerConnection {
                         persist_path: Some(persist_path),
                     })),
                     persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+                    enrollment_id: membership.enrollment_id,
                     token: membership.device_token.into(),
                     endpoints: Default::default(),
                 })
@@ -543,6 +559,7 @@ impl ServerConnection {
                 persist_path: None,
             })),
             persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+            enrollment_id: Uuid::new_v4(),
             token: token.into(),
             endpoints: Default::default(),
         })
@@ -586,7 +603,9 @@ impl ServerConnection {
         allow_insecure_http: bool,
         replacing: Option<&ServerConnection>,
     ) -> Result<Self, ServerReadError> {
+        let enrollment_id = Uuid::new_v4();
         let membership = Membership {
+            enrollment_id,
             server_url: client.origin.to_string(),
             server_urls: server_urls.clone(),
             device_token: token.clone(),
@@ -618,6 +637,7 @@ impl ServerConnection {
                 persist_path: Some(path.to_owned()),
             })),
             persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+            enrollment_id,
             token: token.into(),
             endpoints: Default::default(),
         })
@@ -634,6 +654,7 @@ impl ServerConnection {
                 (
                     path,
                     Membership {
+                        enrollment_id: self.enrollment_id,
                         server_url: guard.client.origin.to_string(),
                         server_urls: guard.candidate_urls.clone(),
                         device_token: self.token.to_string(),
@@ -770,6 +791,22 @@ impl ServerConnection {
         })
         .await??;
         Ok(())
+    }
+
+    pub async fn server_update(&self, request: Value) -> Result<Value, ServerReadError> {
+        let client = self.active_client();
+        let url = client
+            .origin
+            .join("/api/v1/server/update")
+            .expect("static API path");
+        let request = client
+            .http
+            .post(url)
+            .bearer_auth(&*self.token)
+            .timeout(Duration::from_secs(90))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&request)?);
+        MakaServerReadClient::json(request).await
     }
 
     pub async fn snapshot(&self) -> Result<ServerDirectorySnapshot, ServerReadError> {

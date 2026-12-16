@@ -67,7 +67,7 @@ impl Service {
         let log = xml(log.to_str().ok_or("service log path must be UTF-8")?);
         let definition = if role == Role::Updater {
             format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>\0</array><key>StartInterval</key><integer>600</integer><key>RunAtLoad</key><true/><key>Umask</key><integer>63</integer><key>StandardErrorPath</key><string>{log}</string></dict></plist>\n"
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>\0</array><key>StartInterval</key><integer>600</integer><key>Umask</key><integer>63</integer><key>StandardErrorPath</key><string>{log}</string></dict></plist>\n"
             )
         } else {
             format!(
@@ -174,6 +174,21 @@ impl Service {
             _ => return Err("service definition is not a regular file".into()),
         }
         Ok(())
+    }
+
+    pub fn finish_update(&self) -> Result<(), HostError> {
+        // bootout terminates the launchd job. Only the detached cleanup
+        // process can unload it after the job's observer exits.
+        if let Some(pid) = self.instance()?.and_then(|instance| instance.pid) {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while process_exists(pid) {
+                if Instant::now() >= deadline {
+                    return Err("launchd updater did not finish".into());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        self.remove()
     }
 
     fn instance(&self) -> Result<Option<Instance>, HostError> {

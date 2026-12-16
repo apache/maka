@@ -166,6 +166,14 @@ impl Cli {
         self.command.is_none() || matches!(self.command, Some(Command::TerminalShell(_)))
     }
 
+    #[cfg(unix)]
+    pub(super) fn is_host_service(&self) -> bool {
+        matches!(
+            self.command,
+            Some(Command::Host(HostCommand::ServiceRun(_)))
+        )
+    }
+
     pub(super) fn is_relay(&self) -> bool {
         matches!(self.command, Some(Command::Relay(_)))
     }
@@ -205,13 +213,10 @@ impl Cli {
             | HostCommand::Connect(_) | HostCommand::Ensure(_))
             && !matches!(command, HostCommand::Logs(logs) if logs.follow));
         if finite {
-            let default = if matches!(
-                &self.command,
-                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_)))
-            ) {
-                15_000
-            } else {
-                180_000
+            let default = match &self.command {
+                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_))) => 15_000,
+                Some(Command::Host(HostCommand::AutoUpdate(_))) => 900_000,
+                _ => 180_000,
             };
             let timeout = std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default));
             if !self.operation_worker {

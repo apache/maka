@@ -3108,6 +3108,28 @@ pub(crate) fn latest(c: &Connection, session: String) -> Result<Option<RunId>, S
         .optional()?;
     run.map(identity).transpose()
 }
+pub(crate) fn latest_runs(
+    c: &Connection,
+    sessions: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, crate::store::LatestRun>, StoreError> {
+    let mut query = c.prepare_cached(
+        "SELECT run, terminal FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+    )?;
+    let mut found = std::collections::BTreeMap::new();
+    for session in sessions {
+        let row: Option<(String, Option<String>)> = query
+            .query_row([&session], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((run, terminal)) = row {
+            let run = identity(run)?;
+            let terminal = terminal
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            found.insert(session, crate::store::LatestRun { run, terminal });
+        }
+    }
+    Ok(found)
+}
 pub(crate) fn latest_is_active(c: &Connection, session: String) -> Result<bool, StoreError> {
     let active: Option<bool> = c
         .prepare_cached(

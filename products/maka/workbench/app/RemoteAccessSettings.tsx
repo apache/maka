@@ -18,7 +18,9 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, Text, View, platform, signal } from 'nsh';
+import { Canvas, Text, View, effect, platform, signal } from 'nsh';
+import { ServerUpdates } from './ServerUpdates';
+import { HostUpdates } from './HostUpdates';
 import { SettingsSkeleton } from './Loading';
 import { messageDateTime } from './localDayClock';
 import { tr } from './locale';
@@ -60,6 +62,16 @@ export function RemoteAccessSettings({ owner }: Props) {
       }
     >
       <RemoteAccessForm owner={owner} />
+      <If when={owner.updateSelection()}>
+        {(selection) => (
+          <HostUpdates
+            name={selection().computer.displayName}
+            rootId={selection().computer.rootId}
+            send={(request) => owner.hostUpdate(selection(), request)}
+            close={() => owner.updateSelection.set(null)}
+          />
+        )}
+      </If>
       <If when={owner.confirming() && !owner.discarding.asking()}>
         <SettingsConfirm
           title={tr('Revoke access for {device}?', {
@@ -251,6 +263,7 @@ function RemoteAccessForm({ owner }: Props) {
         <If when={mode() === 'join'}>
           <JoinServerSection owner={owner} />
           <If when={owner.fleetServer()?.serverUrl}>
+            <ExternalServerUpdates owner={owner} />
             <ServerMembersSection owner={owner} scope="external" />
           </If>
         </If>
@@ -1324,6 +1337,32 @@ function JoinServerSection({ owner }: Props) {
   );
 }
 
+function ExternalServerUpdates({ owner }: Props) {
+  const connection = signal<string | null>(null);
+  effect(() => {
+    const directory = owner.directoryFor('external');
+    if (directory) connection.set(directory.instanceId);
+  });
+  return (
+    <Each of={connection() ? [connection()!] : []} key={(id) => id}>
+      {(id) => (
+        <ServerUpdates
+          send={(request) => owner.serverUpdate(id(), request)}
+          classify={(cause) => {
+            const message = cause instanceof Error ? cause.message : cause;
+            if (message === 'This Server version does not support remote updates.')
+              return 'unsupported';
+            return message === 'Maka Server HTTP request failed' ||
+              message === 'Maka Server temporarily unavailable'
+              ? 'disconnected'
+              : 'failed';
+          }}
+        />
+      )}
+    </Each>
+  );
+}
+
 function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) {
   const dir = () => owner.directoryFor(scope);
   const dirError = () => owner.directoryErrorFor(scope);
@@ -1363,30 +1402,63 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
             {(item) => {
               const isSelfHost = () =>
                 Boolean(selfHostPeerId()) && item().peerId === selfHostPeerId();
+              const warning = () => {
+                if (!item().online) return;
+                if (!item().version) return tr('Unknown version. Update this Host manually.');
+                if (item().contractMismatch)
+                  return tr('Agent API differs. Check for updates on both devices.');
+              };
               return (
                 <SettingsRow
                   label={item().displayName}
                   description={[
                     item().online ? tr('Online') : tr('Offline'),
+                    item().online && item().version
+                      ? tr('Version {version}', { version: item().version! })
+                      : null,
                     isSelfHost() ? tr('This computer') : shortPeerId(item().rootId),
-                  ].join(' · ')}
-                  trailing={
-                    <If when={canRevoke()}>
-                      <SettingsButton
-                        label={tr('Revoke')}
-                        tone="danger"
-                        disabled={owner.serverRevokeBusy()}
-                        onPress={() =>
-                          owner.requestServerRevoke({
-                            kind: 'host',
-                            scope,
-                            instanceId: dir()!.instanceId,
-                            rootId: item().rootId,
-                            displayName: item().displayName,
-                          })
-                        }
-                      />
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  detail={
+                    <If when={warning()}>
+                      {(message) => (
+                        <Text style={{ ...captionTextStyle, color: C.warning }}>{message()}</Text>
+                      )}
                     </If>
+                  }
+                  trailing={
+                    <>
+                      <If when={!isSelfHost() && item().online && item().updateSupported}>
+                        <SettingsButton
+                          label={tr('Updates')}
+                          accessibilityLabel={tr('Update {name}', { name: item().displayName })}
+                          onPress={() =>
+                            owner.updateSelection.set({
+                              scope,
+                              instanceId: dir()!.instanceId,
+                              computer: item(),
+                            })
+                          }
+                        />
+                      </If>
+                      <If when={canRevoke()}>
+                        <SettingsButton
+                          label={tr('Revoke')}
+                          tone="danger"
+                          disabled={owner.serverRevokeBusy()}
+                          onPress={() =>
+                            owner.requestServerRevoke({
+                              kind: 'host',
+                              scope,
+                              instanceId: dir()!.instanceId,
+                              rootId: item().rootId,
+                              displayName: item().displayName,
+                            })
+                          }
+                        />
+                      </If>
+                    </>
                   }
                 />
               );
