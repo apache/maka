@@ -45,6 +45,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod bridge;
 mod cells;
 mod cleanup;
 mod compaction;
@@ -994,7 +995,7 @@ impl Engine {
                         recovery_cancelled = true;
                     }
                     if work.is_empty() || live.only_cleanup(&view) {
-                        Action::Terminate(Terminal::Failed)
+                        reconcile::after_recovery_failure(&view, &live, fenced)
                     } else {
                         Action::Idle
                     }
@@ -1688,6 +1689,15 @@ impl Engine {
                         }
                     }
                     Action::Terminate(terminal) => {
+                        if view.external.is_some()
+                            && let Some(activation) = ports.external_activation()
+                            && self
+                                .interrupt_lost_bridge(&claim, &view, activation, now)
+                                .await?
+                                .is_some()
+                        {
+                            return Ok(true);
+                        }
                         let diagnostic = view
                             .external
                             .as_ref()

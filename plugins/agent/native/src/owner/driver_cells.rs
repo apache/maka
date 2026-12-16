@@ -943,14 +943,34 @@ impl RunCells {
             )
             .await
             .map_err(persistence)?;
-        let selected = selection
+        let unbound_external = matches!(canonical.owner, CellOwner::External { .. })
+            && child.reference.is_none()
+            && child.reply.is_none();
+        let Some(selected) = selection
             .selected_service(&self.owner.services, &self.owner.tool_basis, &child.name)
             .map_err(ToolError::OutcomeUnknown)?
-            .ok_or_else(|| {
-                ToolError::OutcomeUnknown(
-                    "Cell child has no original selected native service".into(),
-                )
-            })?;
+        else {
+            if unbound_external
+                && child.local_result.is_none()
+                && child.provider_result.is_none()
+                && !selection.direct_only.contains(&child.name)
+                && !selection.internal_bindings.contains_key(&child.name)
+                && let Some(current) = self
+                    .owner
+                    .tools
+                    .as_catalog()
+                    .nested_prepared_definition(&child.name, child.semantics)
+                && selection.definitions.iter().any(|original| {
+                    original.name == child.name
+                        && super::driver::same_tool_contract(original, current)
+                })
+            {
+                return Ok(None);
+            }
+            return Err(ToolError::OutcomeUnknown(
+                "Cell child has no original selected native service".into(),
+            ));
+        };
         let operation_id = child_operation(cell, operation);
         let request = Arc::new(
             selected
@@ -971,14 +991,19 @@ impl RunCells {
             .push(request.clone());
         let result = async {
             let id = crate::tools::operation_uuid(execution, &operation_id);
-            let intent = request
+            let Some(intent) = request
                 .lookup_intent(id)
                 .map_err(persistence)?
                 .await
                 .map_err(persistence)?
-                .ok_or_else(|| {
-                    ToolError::OutcomeUnknown("Original Cell CallerIntent is unavailable".into())
-                })?;
+            else {
+                if unbound_external {
+                    return Ok(None);
+                }
+                return Err(ToolError::OutcomeUnknown(
+                    "Original Cell CallerIntent is unavailable".into(),
+                ));
+            };
             if intent.reference.operation != id
                 || child
                     .reference

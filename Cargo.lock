@@ -6839,6 +6839,7 @@ dependencies = [
  "maka-agent-ports",
  "maka-agent-state",
  "maka-capabilities",
+ "maka-code-runtime",
  "maka-event-log",
  "maka-model",
  "maka-plugin-core",

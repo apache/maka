@@ -20,7 +20,7 @@ use super::*;
 use maka_agent_authority::permissions::Access;
 use maka_agent_engine::{DriverExit, cleanup::Evidence};
 use maka_agent_facts::durable::*;
-use maka_agent_facts::execution::ToolMode;
+use maka_agent_facts::execution::{CodeLanguage, ToolMode};
 use maka_agent_state::fold::RunView;
 use serde::de::DeserializeOwned;
 
@@ -364,6 +364,7 @@ impl Owner {
                     claim.clone(),
                     stage.clone(),
                     diagnostic.clone(),
+                    &self.revision.activation,
                     UnixMillis(now().try_into().expect("Unix milliseconds")),
                 )
                 .await
@@ -444,7 +445,7 @@ impl Owner {
                 let (preview_sender, preview) = tokio::sync::watch::channel(None);
                 let mut original_external_effects = None;
                 let work_cancellation = cancellation.child_token();
-                let language = basis.model.as_ref().map(|model| model.code_language).unwrap_or_default();
+                let language = basis.model.as_ref().map_or(CodeLanguage::JavaScript, |model| model.code_language);
                 let mode = basis.model.as_ref().map(|model| model.tool_mode).unwrap_or_default();
                 let uses_maka_tools = basis.model.is_some() || basis.executor.as_ref().is_some_and(|executor| executor.selection.executor == "external");
                 let cells_enabled = uses_maka_tools && mode == ToolMode::CodeMode;
@@ -488,7 +489,7 @@ impl Owner {
                     }
                     (None, Some(accepted)) => {
                         preflight_cells = cells.clone();
-                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view, cells.as_deref()).await? {
+                        if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view).await? {
                             return Ok(exit);
                         }
                         let mut backend = match self.executors.restore(accepted) {

@@ -579,7 +579,11 @@ impl Rig {
             .iter()
             .find(|e| e["kind"] == "ready" && e["pid"] == pid)
             .ok_or("missing ACP worker ready")?;
-        let label = format!("\"label\":\"{}\"", ready["job"].as_str().unwrap());
+        let marker = if ready["held"] == true {
+            ready["text"].as_str().unwrap().to_owned()
+        } else {
+            format!(r#""label":"{}""#, ready["job"].as_str().unwrap())
+        };
         let thread = ready["thread"].as_str().unwrap();
         let path = self.sandbox.root.join("runtime-rust.sqlite");
         // The provider can report ready before the Host commits the recovery binding.
@@ -589,7 +593,7 @@ impl Rig {
                 tick.tick().await;
                 let path = path.clone();
                 let thread = thread.to_owned();
-                let label = label.clone();
+                let marker = marker.clone();
                 let resource = tokio::task::spawn_blocking(move || {
                     use rusqlite::OptionalExtension;
                     let db = rusqlite::Connection::open_with_flags(
@@ -604,7 +608,7 @@ impl Rig {
                           WHERE json_extract(maka_content_text(c.payload, c.encoding), '$.payload.recovery.binding.task.session') = ?1
                             AND instr(json_extract(maka_content_text(c.payload, c.encoding), '$.payload.request.content.text'), ?2) > 0
                           ORDER BY r.rowid DESC LIMIT 1",
-                        rusqlite::params![thread, label],
+                        rusqlite::params![thread, marker],
                         |row| row.get::<_, String>(0),
                     ).optional()
                 }).await.map_err(|error| error.to_string())?
@@ -810,6 +814,10 @@ async fn send_native(
     )
     .await?;
     assert_eq!(sent["kind"], "queued", "{sent}");
+    delivered_run(client, id, &sent["messageId"]).await
+}
+
+async fn delivered_run(client: &Client, id: &str, message: &Value) -> Result<Value> {
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
         tick.tick().await;
@@ -817,7 +825,7 @@ async fn send_native(
             client,
             "agent",
             "work",
-            json!({"sessionId":id,"target":{"kind":"message","messageId":sent["messageId"]}}),
+            json!({"sessionId":id,"target":{"kind":"message","messageId":message}}),
         )
         .await?;
         match work["kind"].as_str() {
@@ -4691,4 +4699,822 @@ async fn antigravity_pending_teardown_with_session_mcp_unblocks_host_quit() {
         Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
+}
+
+enum BridgeCut {
+    Bound,
+    Pair,
+    NestedPair,
+    LocalReturned,
+    ChildAdmitted,
+    WaitAdmitted,
+    WaitInterrupted,
+    CleanupConfirmed,
+}
+
+async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
+    let path = rig.sandbox.root.join("runtime-rust.sqlite");
+    let run = run.as_str().unwrap().to_owned();
+    let cleanup = matches!(cut, BridgeCut::CleanupConfirmed);
+    let child = matches!(cut, BridgeCut::ChildAdmitted | BridgeCut::NestedPair);
+    let local = matches!(cut, BridgeCut::LocalReturned);
+    let count = if matches!(cut, BridgeCut::Pair | BridgeCut::NestedPair) {
+        2
+    } else {
+        1
+    };
+    let wait = matches!(cut, BridgeCut::WaitAdmitted | BridgeCut::WaitInterrupted);
+    let status = if matches!(cut, BridgeCut::WaitInterrupted) {
+        "interrupted"
+    } else {
+        "running"
+    };
+    loop {
+        let path = path.clone();
+        let run = run.clone();
+        let reached = tokio::task::spawn_blocking(move || {
+            let db = rusqlite::Connection::open_with_flags(
+                path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            if cleanup {
+                return db.query_row(
+                    "SELECT json_extract(external,'$.cleanup.kind')='confirmed' FROM agent_runs WHERE run=?",
+                    [run],
+                    |r| r.get::<_,bool>(0),
+                );
+            }
+            maka_event_log::content::register_sql_functions(&db)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            db.query_row(
+                "SELECT count(DISTINCT c.cell)=?5 AND count(DISTINCT e.operation)=?5
+                    AND (?3=0 OR max(EXISTS (
+                        SELECT 1 FROM json_each(maka_content_text(c.body,c.body_encoding),'$.children')
+                        WHERE json_extract(value,'$.admitted')=1 AND json_extract(value,'$.reply') IS NULL))=1)
+                    AND (?6=0 OR max(EXISTS (
+                        SELECT 1 FROM json_each(maka_content_text(c.body,c.body_encoding),'$.children')
+                        WHERE json_extract(value,'$.name')='todo_read'
+                        AND json_extract(value,'$.localResult') IS NOT NULL))=1)
+                    FROM agent_cells c JOIN agent_external_effects e ON e.run=c.run
+                    JOIN agent_runs r ON r.run=c.run
+                    WHERE c.run=?1 AND e.pending=1 AND json_extract(e.body,'$.admitted')=1
+                    AND json_extract(e.body,'$.returned') IS NULL
+                    AND json_extract(e.body,'$.missingReturn') IS NULL
+                    AND json_extract(r.external,'$.cleanup.kind')='unconfirmed'
+                    AND json_extract(maka_content_text(c.body,c.body_encoding),'$.vm') IS NOT NULL
+                    AND json_extract(maka_content_text(c.body,c.body_encoding),'$.status.kind')=?2
+                    AND (?4=0 OR (SELECT count(*) FROM agent_external_effects WHERE run=?1)=2)",
+                rusqlite::params![run,status,child,wait,count,local],
+                |r| r.get::<_,bool>(0),
+            )
+        }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+        if reached {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    ChildBeforeIntent,
+    LocalBeforeResult,
+    MissingService,
+    FailedBound,
+    AdmittedOnly,
+    Active,
+    Stopped,
+    Failed,
+    FailedThenCleaned,
+}
+
+fn failed_bridge(cell: maka_agent_facts::cells::CellId, at: UnixMillis) -> Vec<Change> {
+    vec![
+        Change::new(
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::CodeCellRecoveryUnavailable {
+                    cell: cell.to_string(),
+                },
+            },
+            at,
+        ),
+        Change::new(
+            Fact::RunTerminated {
+                terminal: maka_agent_facts::durable::Terminal::Failed,
+                diagnostic: Some(
+                    "Could not recover the result of the original code execution.".into(),
+                ),
+            },
+            at,
+        ),
+    ]
+}
+
+async fn append_bridge_fixture(
+    rig: &Rig,
+    run: &Value,
+    startup: Startup,
+    deployment: DeploymentRef,
+) -> Result<()> {
+    use maka_agent_facts::{
+        cells::{CellEvent, CellOwner},
+        durable::{SCHEMA_VERSION, StopRequester},
+        executor::TaskDescriptor,
+        external_effects::{ExternalEffectEvent, ExternalEffectKey},
+    };
+    use maka_agent_state::ContentBlob;
+    let root = rig.sandbox.root.clone();
+    let owner = tokio::task::spawn_blocking(move || {
+        RootOwner::open(&root, &RootNamespaces::for_current_account()?)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let store =
+        maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
+            .await
+            .map_err(|e| e.to_string())?;
+    let data = store.data_writer().unwrap();
+    let state = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
+    let run: RunId = serde_json::from_value(run.clone()).unwrap();
+    let view = state.frontier(run).await.unwrap();
+    let at = UnixMillis(jiff::Timestamp::now().as_millisecond());
+    if !view.cells.is_empty() {
+        let first = view.cells.values().next().unwrap();
+        let cell = first.id;
+        let operation = Uuid::new_v4();
+        let mut contents = Vec::new();
+        let changes = if startup == Startup::FailedBound {
+            failed_bridge(cell, at)
+        } else {
+            let (name, semantics, input) = if startup == Startup::LocalBeforeResult {
+                let original = first.children.values().next().unwrap();
+                assert_eq!(original.name, "todo_read");
+                assert!(original.known_success());
+                (
+                    original.name.clone(),
+                    original.semantics,
+                    original.input.clone(),
+                )
+            } else {
+                assert!(view.cells.values().all(|c| c.children.is_empty()));
+                let input = ContentBlob::json(
+                    &json!({"command":"sleep 30","title":"Hold child","login":false}),
+                )
+                .unwrap();
+                let reference = input.reference().clone();
+                contents.push(input);
+                (
+                    "Shell".into(),
+                    maka_agent_facts::tools::ToolSemantics::ExclusiveStep,
+                    reference,
+                )
+            };
+            let selection: Value = serde_json::from_slice(
+                &state
+                    .content(run, view.spec.tool_selection.clone())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                selection["definitions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["name"] == name)
+            );
+            assert_eq!(
+                selection["services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["selection"]["name"] == name),
+                startup != Startup::LocalBeforeResult
+            );
+            [
+                CellEvent::ChildPrepared {
+                    cell,
+                    operation,
+                    name,
+                    semantics,
+                    input,
+                    resources: vec![],
+                },
+                CellEvent::ChildDisplayRecorded {
+                    cell,
+                    operation,
+                    display: Default::default(),
+                },
+                CellEvent::ChildAdmitted { cell, operation },
+            ]
+            .into_iter()
+            .map(|event| Change::new(Fact::Cell { event }, at))
+            .collect()
+        };
+        let claim = state.claim(run).await.unwrap();
+        state
+            .append(&claim, (&view).into(), changes, contents)
+            .await
+            .unwrap();
+        drop(claim);
+        drop(state);
+        if startup == Startup::MissingService {
+            let loaded = store
+                .load_application_at(&deployment)
+                .await
+                .unwrap()
+                .unwrap();
+            let (mut source, packages, plan, _) = loaded.into_parts();
+            let agent = plan
+                .instances()
+                .values()
+                .find(|i| i.path == ["agent"])
+                .unwrap();
+            let mut tools = agent.configuration["tools"].as_array().unwrap().clone();
+            let shell = tools.iter().position(|t| t["name"] == "Shell").unwrap();
+            tools.remove(shell);
+            source
+                .input
+                .configure(
+                    &agent.path,
+                    vec![ConfigurationField {
+                        path: vec!["tools".into()],
+                        value: Some(Value::Array(tools)),
+                    }],
+                )
+                .unwrap();
+            store
+                .commit_application(
+                    deployment.deployment,
+                    deployment.revision,
+                    source.input,
+                    source.remote_exports,
+                    packages,
+                )
+                .await
+                .unwrap();
+        }
+        return store.shutdown().await.map_err(|e| e.to_string());
+    }
+    let task = view.external.as_ref().unwrap();
+    let binding: TaskDescriptor<Value> = serde_json::from_slice(
+        &state
+            .content(run, task.binding.clone().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let key = ExternalEffectKey {
+        task: task.task,
+        operation: Uuid::new_v4(),
+    };
+    let owner = CellOwner::External { run, key };
+    let cell = owner.cell_id().unwrap();
+    let source = ContentBlob::new(b"text(1)".to_vec());
+    let definition = ContentBlob::json(
+        &json!({"name":"exec","description":"exec","inputSchema":{"type":"object"}}),
+    )
+    .unwrap();
+    let descriptor = ContentBlob::json(&json!({
+        "schemaVersion":SCHEMA_VERSION, "protocol":"maka.external-host-effect",
+        "execution":{"sessionId":view.spec.session_id,"runId":run,"turnId":view.spec.turn_id},
+        "key":key,
+        "origin":{"kind":"external","task":task.task,"operation":key.operation,
+            "package_id":binding.source.package_id,"entry_id":binding.source.entry_id,"activation":binding.source.activation},
+        "operationId":format!("external:{}:{}",task.task,key.operation),
+        "name":"exec","input":{"code":"text(1)"},"definitionRef":definition.reference(),
+        "catalogDigest":view.spec.tool_selection.digest,"resources":[]
+    })).unwrap();
+    let mut changes = vec![
+        ExternalEffectEvent::Prepared {
+            key,
+            descriptor: descriptor.reference().clone(),
+        },
+        ExternalEffectEvent::DisplayRecorded {
+            key,
+            display: Default::default(),
+        },
+        ExternalEffectEvent::Admitted {
+            key,
+            approval: None,
+        },
+    ]
+    .into_iter()
+    .map(|event| Change::new(Fact::ExternalEffect { event }, at))
+    .collect::<Vec<_>>();
+    if startup != Startup::AdmittedOnly {
+        changes.push(Change {
+            id: cell.started_fact_id(),
+            at,
+            fact: Fact::Cell {
+                event: CellEvent::Started {
+                    cell,
+                    owner,
+                    source: source.reference().clone(),
+                },
+            },
+        });
+    }
+    if startup == Startup::Failed {
+        changes.push(Change::new(
+            Fact::ExternalTaskClosed {
+                task: task.task,
+                outcome: maka_agent_facts::durable::Terminal::Failed,
+                diagnostic: Some("Original bridge closed".into()),
+                final_message: None,
+            },
+            at,
+        ));
+    }
+    if startup == Startup::Stopped {
+        changes.push(Change::new(
+            Fact::StopRequested {
+                diagnostic: "stop during startup".into(),
+                requester: StopRequester::User,
+            },
+            at,
+        ));
+    }
+    if matches!(startup, Startup::Failed | Startup::FailedThenCleaned) {
+        changes.extend(failed_bridge(cell, at));
+    }
+    let claim = state.claim(run).await.unwrap();
+    state
+        .append(
+            &claim,
+            (&view).into(),
+            changes,
+            vec![source, definition, descriptor],
+        )
+        .await
+        .unwrap();
+    drop(claim);
+    if matches!(startup, Startup::AdmittedOnly | Startup::FailedThenCleaned) {
+        state
+            .observe(
+                run,
+                vec![Change::new(
+                    Fact::ExternalTaskCleanupObserved {
+                        task: task.task,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    at,
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    if matches!(startup, Startup::Failed | Startup::FailedThenCleaned) {
+        assert!(state.frontier(run).await.unwrap().blocks_followup());
+    }
+    drop(state);
+    store.shutdown().await.map_err(|e| e.to_string())
+}
+
+fn check_bound_cells(
+    path: &Path,
+    facts: &[Value],
+    lost: usize,
+    end: usize,
+    startup: Startup,
+    pair: bool,
+) {
+    use maka_agent_facts::cells::CellInterruption;
+    use maka_process::lifetime::{self, ProcessIdentity, ProcessObservation};
+
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let read = |reference: &Value| {
+        maka_event_log::content::read(&db, reference["digest"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let events = |kind: &'static str| {
+        facts
+            .iter()
+            .map(|f| &f["event"])
+            .filter(move |e| e["kind"] == kind)
+    };
+    let bound: std::collections::BTreeMap<_, _> = events("vm_bound")
+        .map(|e| (e["cell"].as_str().unwrap(), &e["binding"]["descriptor"]))
+        .collect();
+    assert_eq!(bound.len(), if pair { 2 } else { 1 });
+    let child = events("child_admitted").next_back();
+    if pair && startup == Startup::ChildBeforeIntent {
+        assert_eq!(child.unwrap()["cell"], *bound.keys().next().unwrap());
+    }
+    for (cell, descriptor) in bound {
+        let binding: Value = serde_json::from_slice(&read(descriptor)).unwrap();
+        let process: ProcessIdentity = serde_json::from_value(binding["process"].clone()).unwrap();
+        assert!(matches!(
+            lifetime::observe(&process).unwrap(),
+            ProcessObservation::Gone(_)
+        ));
+        assert_eq!(
+            events("return_unavailable")
+                .filter(|e| e["cell"] == cell)
+                .count(),
+            1
+        );
+        let closed = facts
+            .iter()
+            .position(|f| f["event"]["cell"] == cell && f["event"]["kind"] == "interrupted")
+            .unwrap();
+        assert!(closed < lost);
+        assert_eq!(closed < end, startup != Startup::FailedBound);
+        let report: CellInterruption =
+            serde_json::from_slice(&read(&facts[closed]["event"]["report"])).unwrap();
+        assert_eq!(report.cell.to_string(), cell);
+        assert!(
+            report.diagnostic.contains(&format!("{process:?}")),
+            "{report:?}"
+        );
+        if let Some(admitted) = child.filter(|e| e["cell"] == cell) {
+            let operation: Uuid = serde_json::from_value(admitted["operation"].clone()).unwrap();
+            let original = &report.children[&operation];
+            assert!(original.admitted && !original.known(), "{original:?}");
+        } else {
+            assert!(report.children.is_empty());
+        }
+    }
+}
+
+async fn lost_bridge_case(label: &str, startup: Startup) {
+    let mut rig = Rig::new().await.unwrap();
+    let codex = matches!(label, "lost-wait" | "C");
+    let unbound = matches!(label, "ACP-original" | "C");
+    let automatic = startup == Startup::AdmittedOnly;
+    let pair = matches!(label, "ACP-pair" | "ACP-nested-pair");
+    let historical = matches!(
+        startup,
+        Startup::Failed | Startup::FailedThenCleaned | Startup::FailedBound
+    );
+    let runtime = if codex { "codex" } else { "antigravity" };
+    let work = async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        let deployment = rig.configure(&mut anchor, &bootstrap, runtime).await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let (session, run) = launch(
+            &sdk,
+            &rig.sandbox.workspace,
+            label,
+            "Lost MCP return",
+            label != "C",
+            runtime,
+        )
+        .await?;
+        let original = rig.controller.event(label, "ready").await?;
+        let pid = original["pid"].as_u64().unwrap();
+        let resource = rig.resource(pid).await?;
+        match label {
+            "ACP-original" | "C" => {
+                checkpoint(&sdk, &session, &run, &original["checkpoint"]).await?;
+            }
+            "ACP-nested-pair" => bridge_cut(&rig, &run, BridgeCut::NestedPair).await?,
+            "ACP-pair" => bridge_cut(&rig, &run, BridgeCut::Pair).await?,
+            "ACP-local" => bridge_cut(&rig, &run, BridgeCut::LocalReturned).await?,
+            "ACP-bound" => bridge_cut(&rig, &run, BridgeCut::Bound).await?,
+            "ACP-nested" => bridge_cut(&rig, &run, BridgeCut::ChildAdmitted).await?,
+            "lost-wait" => bridge_cut(&rig, &run, BridgeCut::WaitAdmitted).await?,
+            _ => unreachable!(),
+        }
+        sdk.close().await?;
+        rig.clients.pop();
+        rig.hosts[0].sigkill().await?;
+        if matches!(startup, Startup::AdmittedOnly | Startup::FailedThenCleaned) {
+            rig.transcript(pid).await?;
+        }
+        if automatic {
+            tokio::fs::write(rig.sandbox.workspace.join("hold-acp-prompt"), b"")
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let child_gap = matches!(
+            startup,
+            Startup::ChildBeforeIntent | Startup::LocalBeforeResult | Startup::MissingService
+        );
+        let child = matches!(label, "ACP-nested" | "ACP-nested-pair") || child_gap;
+        if unbound || child_gap || startup == Startup::FailedBound {
+            append_bridge_fixture(&rig, &run, startup, deployment).await?;
+        }
+        let before = rig.inspect(&session, &run).await?;
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "external_task_cleanup_observed"
+                    && f["cleanup"]["kind"] == "confirmed"),
+            automatic || startup == Startup::FailedThenCleaned
+        );
+        assert_eq!(
+            before.iter().any(|f| f["kind"] == "run_terminated"),
+            historical
+        );
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "started"),
+            !automatic
+        );
+        assert_eq!(
+            before.iter().any(|f| f["kind"] == "external_task_closed"),
+            startup == Startup::Failed
+        );
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "vm_bound"),
+            !unbound
+        );
+        assert_eq!(
+            before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "child_admitted"),
+            child
+        );
+        assert!(
+            !before
+                .iter()
+                .any(|f| f["kind"] == "cell" && f["event"]["kind"] == "interrupted")
+        );
+        let (mut reopened, recovery) = rig.start().await?;
+        if codex {
+            if historical {
+                let rejected = mutate(
+                    &recovery,
+                    "agent",
+                    "send",
+                    json!({
+                        "sessionId": session, "message":"too early", "delivery":"queue"
+                    }),
+                )
+                .await?;
+                assert_eq!(
+                    rejected["reason"], "original_operation_unsettled",
+                    "{rejected}"
+                );
+            } else {
+                bridge_cut(&rig, &run, BridgeCut::WaitInterrupted).await?;
+            }
+            assert!(
+                isolated::cleanup_evidence(&resource)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            );
+            rig.controller.send(
+                pid,
+                json!({"action":"root_reaped","pid":rig.root_pid.unwrap()}),
+            )?;
+        }
+        terminal_state(
+            &recovery,
+            &session,
+            &run,
+            if startup == Startup::Stopped {
+                "cancelled"
+            } else {
+                "failed"
+            },
+        )
+        .await?;
+        bridge_cut(&rig, &run, BridgeCut::CleanupConfirmed).await?;
+        if startup == Startup::MissingService {
+            let rejected = mutate(
+                &recovery,
+                "agent",
+                "send",
+                json!({
+                    "sessionId": session, "message":"still blocked", "delivery":"queue"
+                }),
+            )
+            .await?;
+            assert_eq!(
+                rejected["reason"], "original_operation_unsettled",
+                "{rejected}"
+            );
+            recovery.close().await?;
+            rig.clients.pop();
+            rig.hosts[1].quit(&mut reopened).await?;
+            let facts = rig.inspect(&session, &run).await?;
+            assert!(
+                facts
+                    .iter()
+                    .any(|f| f["reason"]["kind"] == "code_cell_recovery_unavailable")
+            );
+            assert!(!facts.iter().any(|f| matches!(
+                f["event"]["kind"].as_str(),
+                Some("interrupted" | "return_unavailable")
+            )));
+            return Ok(());
+        }
+        let label_next = if automatic {
+            "ACP-peer"
+        } else if codex {
+            "B"
+        } else {
+            "ACP-wake"
+        };
+        let (followup, next) = if automatic {
+            let prompt = rig.controller.event(label_next, "ready").await?;
+            let message = json!(format!("m_recover-external-{}", run.as_str().unwrap()));
+            (delivered_run(&recovery, &session, &message).await?, prompt)
+        } else {
+            let sent = send_native(&recovery, &session, label_next, "Follow-up", false).await?;
+            (sent, rig.controller.event(label_next, "ready").await?)
+        };
+        assert_ne!(followup, run);
+        let text = next["text"].as_str().unwrap();
+        assert!(
+            text.contains("outcome_unknown") && text.contains("Do not repeat them"),
+            "{text}"
+        );
+        if label == "lost-wait" {
+            assert!(text.contains(original["cell_id"].as_str().unwrap()));
+        }
+        if child {
+            let name = if startup == Startup::LocalBeforeResult {
+                "todo_read"
+            } else {
+                "Shell"
+            };
+            assert!(text.contains(name), "{text}");
+        }
+        if automatic {
+            assert_eq!(next["thread"], original["thread"]);
+        }
+        if codex || automatic {
+            rig.controller.send(
+                next["pid"].as_u64().unwrap(),
+                json!({"action":"complete","promptId":next["promptId"]}),
+            )?;
+        }
+        terminal_state(&recovery, &session, &followup, "completed").await?;
+        recovery.close().await?;
+        rig.clients.pop();
+        rig.hosts[1].quit(&mut reopened).await?;
+        let facts = rig.inspect(&session, &run).await?;
+        let proof = facts
+            .iter()
+            .position(|f| {
+                f["kind"] == "external_task_cleanup_observed" && f["cleanup"]["kind"] == "confirmed"
+            })
+            .unwrap();
+        let lost = facts
+            .iter()
+            .position(|f| {
+                f["kind"] == "external_effect" && f["event"]["kind"] == "return_unavailable"
+            })
+            .unwrap();
+        let end = facts
+            .iter()
+            .position(|f| f["kind"] == "run_terminated")
+            .unwrap();
+        assert_eq!(&facts[..before.len()], before);
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f["kind"] == "run_terminated")
+                .count(),
+            1
+        );
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f["event"]["kind"] == "return_unavailable")
+                .count(),
+            if pair { 2 } else { 1 }
+        );
+        if child_gap {
+            let admission = before
+                .iter()
+                .rfind(|f| f["event"]["kind"] == "child_admitted")
+                .unwrap();
+            let operation = &admission["event"]["operation"];
+            assert!(text.contains(operation.as_str().unwrap()), "{text}");
+            assert!(!facts[before.len()..].iter().any(|f| {
+                let event = &f["event"];
+                event["operation"] == *operation
+                    || matches!(
+                        event["kind"].as_str(),
+                        Some(
+                            "child_prepared"
+                                | "child_admitted"
+                                | "child_bound"
+                                | "child_observed"
+                                | "child_rejected"
+                                | "child_result_recorded"
+                                | "local_child_returned"
+                        )
+                    )
+            }));
+        }
+        assert!(proof < lost);
+        if historical {
+            assert!(end < proof);
+        } else {
+            assert!(
+                lost < end || end < proof,
+                "proof={proof} lost={lost} end={end}"
+            );
+        }
+        assert_eq!(
+            facts.iter().any(|f| f["kind"] == "cell"
+                && f["event"]["kind"] == "interrupted"
+                && f["event"]["cell"] == facts[lost]["event"]["cell"]),
+            !automatic
+        );
+        let events = rig.controller.events();
+        let jobs: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "ready")
+            .map(|e| e["job"].as_str().unwrap())
+            .collect();
+        assert_eq!(jobs, [label, label_next]);
+        assert!(!events.iter().any(|e| e["kind"] == "failure"), "{events:?}");
+        if pair || startup == Startup::LocalBeforeResult || startup == Startup::FailedBound {
+            let path = rig.sandbox.root.join("runtime-rust.sqlite");
+            tokio::task::spawn_blocking(move || {
+                check_bound_cells(&path, &facts, lost, end, startup, pair)
+            })
+            .await
+            .unwrap();
+        }
+        Ok::<_, String>(())
+    };
+    let outcome = AssertUnwindSafe(phase(label, work)).catch_unwind().await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_preserves_eligible_antigravity_notification() {
+    lost_bridge_case("ACP-original", Startup::AdmittedOnly).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_before_vm_binding() {
+    lost_bridge_case("ACP-original", Startup::Active).await;
+    lost_bridge_case("ACP-original", Startup::Stopped).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_with_admitted_child() {
+    lost_bridge_case("ACP-nested", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_after_child_admission_before_caller_intent() {
+    lost_bridge_case("ACP-bound", Startup::ChildBeforeIntent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_with_bound_vm() {
+    lost_bridge_case("ACP-bound", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_codex_wait_requires_original_cleanup() {
+    lost_bridge_case("lost-wait", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_run_after_late_cleanup() {
+    lost_bridge_case("ACP-original", Startup::FailedThenCleaned).await;
+    lost_bridge_case("C", Startup::Failed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_observes_both_bound_cells_before_failure() {
+    lost_bridge_case("ACP-pair", Startup::ChildBeforeIntent).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_with_concurrent_exec_and_nested_shell() {
+    lost_bridge_case("ACP-nested-pair", Startup::Active).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_retains_unknown_local_child() {
+    lost_bridge_case("ACP-local", Startup::LocalBeforeResult).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_rejects_missing_native_service() {
+    lost_bridge_case("ACP-bound", Startup::MissingService).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_repairs_failed_bound_cell() {
+    lost_bridge_case("ACP-bound", Startup::FailedBound).await;
 }

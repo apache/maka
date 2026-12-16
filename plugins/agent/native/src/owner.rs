@@ -518,6 +518,10 @@ impl Owner {
                     .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
+        durable
+            .capture_host_start()
+            .await
+            .map_err(|e| e.to_string())?;
         let root = persistence
             .store()
             .owned_root()

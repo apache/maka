@@ -148,6 +148,9 @@ pub trait DriverPorts: Send + Sync {
         target: maka_agent_facts::configuration::ModelSelection,
         candidate: Option<maka_agent_facts::context::SummaryOrigin>,
     ) -> BoxFuture<'a, Result<(), RunError>>;
+    fn external_activation(&self) -> Option<&str> {
+        None
+    }
     fn external(&self) -> Option<Arc<dyn ExternalPorts>>;
     fn cells(&self) -> Option<Arc<dyn CellPorts>>;
     /// Whether this activation runs Direct Mode model tool execution where

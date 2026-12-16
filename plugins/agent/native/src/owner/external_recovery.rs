@@ -16,19 +16,14 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::{Owner, RunAccess, driver_cells, now};
-use maka_agent_engine::Engine;
-use maka_agent_engine::{DriverExit, RunError};
+use super::{Owner, RunAccess, now};
+use maka_agent_engine::{DriverExit, Engine, RunError};
 use maka_agent_facts::{
-    cells::CellId,
     durable::{BackendSpec, ExecutionIdentity, RunId, UnixMillis},
-    external_effects::ExternalEffectKey,
     message::MessageOrigin,
-    tool_call::ToolOrigin,
 };
 use maka_agent_state::{DriverClaim, Store, external_effects::MissingReturn, fold::RunView};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(super) fn is_recovery_message(
@@ -123,124 +118,64 @@ pub(super) async fn previous_shell(
 }
 
 impl Owner {
+    pub(super) async fn followup_blocked(&self, view: &RunView) -> Result<bool, String> {
+        if view.external.is_none() || view.terminal.is_none() {
+            return Ok(view.blocks_followup());
+        }
+        Engine::new(self.durable.clone())
+            .blocks_followup(view, &self.revision.activation, UnixMillis(now() as i64))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) async fn interrupt_lost_bridge(
         &self,
         state: &Store,
         claim: &DriverClaim,
-        initial: &RunView,
-        cells: Option<&driver_cells::RunCells>,
+        view: &RunView,
     ) -> Result<Option<DriverExit>, RunError> {
-        if !matches!(&initial.spec.backend, BackendSpec::Executor { selection, .. }
+        if !matches!(&view.spec.backend, BackendSpec::Executor { selection, .. }
             if selection.executor == "external" && selection.settings.runtime.as_deref() == Some("antigravity"))
+            || view.cells.values().any(|cell| cell.has_unsettled_effects())
         {
             return Ok(None);
         }
-        let Some(task) = initial.external.as_ref().filter(|task| {
-            task.live_workspace
-                && task.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed
-                && task.binding.is_some()
-                && task.publication.is_none()
-        }) else {
-            return Ok(None);
-        };
-        let mut calls = BTreeMap::new();
-        for (&operation, effect) in &task.effects {
-            if !effect.unsettled() {
-                continue;
-            }
-            if effect.returned.is_some() {
-                return Ok(None);
-            }
-            let key = ExternalEffectKey {
-                task: task.task,
-                operation,
+        let at = UnixMillis(now() as i64);
+        let exit = Engine::new(state.clone())
+            .interrupt_lost_bridge(claim, view, &self.revision.activation, at)
+            .await?;
+        if matches!(exit, Some(DriverExit::Terminal { .. }))
+            && !view.stopped
+            && !view.cancelled_by_risk
+            && !view.finish_requested()
+            && view
+                .spec
+                .budget
+                .deadline
+                .is_none_or(|deadline| at < deadline)
+            && view
+                .external
+                .as_ref()
+                .is_some_and(|task| task.closed.is_none())
+            && matches!(&view.spec.trigger, maka_agent_facts::durable::Trigger::Message { message_id }
+                if !message_id.starts_with("m_recover-external-"))
+        {
+            let source = ExecutionIdentity {
+                session_id: view.spec.session_id.clone(),
+                turn_id: view.spec.turn_id.clone(),
+                run_id: view.run,
             };
-            let descriptor = state.external_effect_descriptor(initial.run, key).await?;
-            if !matches!(&descriptor.origin, ToolOrigin::External { activation, .. } if activation != &self.revision.activation)
-                || effect.reference.is_some()
-            {
-                return Ok(None);
-            }
-            let cell = match descriptor.name.as_str() {
-                "exec" => CellId::for_external(initial.run, key),
-                "wait" => match descriptor
-                    .input
-                    .get("cell_id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| id.parse::<Uuid>().ok())
-                    .and_then(|id| CellId::try_from(id).ok())
-                {
-                    Some(cell) => cell,
-                    None => return Ok(None),
-                },
-                _ => return Ok(None),
-            };
-            if let Some(cells) = cells {
-                match cells.read_current(cell).await {
-                    Ok(_) | Err(maka_agent_facts::tools::ToolError::OutcomeUnknown(_)) => {}
-                    Err(error) => return Err(RunError::Tool(error)),
-                }
-            }
-            calls.insert(operation, cell);
-        }
-        if calls.is_empty() {
-            return Ok(None);
-        }
-        let engine = Engine::new(state.clone());
-        loop {
-            let view = state.frontier(initial.run).await?;
-            if view.terminal.is_some() {
-                return Ok(None);
-            }
-            let task = view.external.as_ref().expect("admitted external task");
-            if !view.can_interrupt_host_calls(&calls)
-                || calls.keys().any(|key| {
-                    task.effects
-                        .get(key)
-                        .is_none_or(|effect| effect.returned.is_some())
-                })
-            {
-                return Ok(None);
-            }
-            if !view.stopped
-                && !view.cancelled_by_risk
-                && !view.finish_requested()
-                && matches!(
-                    view.spec.trigger,
-                    maka_agent_facts::durable::Trigger::Message { .. }
-                )
-            {
-                let source = ExecutionIdentity {
-                    session_id: view.spec.session_id.clone(),
-                    turn_id: view.spec.turn_id.clone(),
-                    run_id: view.run,
-                };
-                let queued = async {
-                    let route = self.return_route(&source).await?;
-                    self.prepare_notification(&source, &route, &recovery_request_id(view.run),
-                        |_| "Continue the interrupted turn. Inspect the original tool results and current state before taking further action.".into(),
-                        MessageOrigin::Session { execution: source.clone(), hop_count: None }
-                    ).await
-                }.await;
-                if let Err(error) = queued {
-                    if state.frontier(initial.run).await?.stopped {
-                        continue;
-                    }
-                    return Err(RunError::InvalidInput(error));
-                }
-            }
-            if let Some(exit) = engine
-                .interrupt_external_returns(
-                    claim,
-                    &view,
-                    task.task,
-                    &calls,
-                    UnixMillis(now() as i64),
-                )
-                .await?
-            {
-                return Ok(Some(exit));
+            let queued = async {
+                let route = self.route_for_run(view).await?;
+                self.prepare_notification(&source, &route, &recovery_request_id(view.run),
+                    |_| "Continue the interrupted turn. Inspect the original tool results and current state before taking further action.".into(),
+                    MessageOrigin::Session { execution: source.clone(), hop_count: None }
+                ).await
+            }.await;
+            if let Err(error) = queued {
+                tracing::warn!(run = %view.run, %error, "Could not enqueue the interrupted Antigravity turn");
             }
         }
+        Ok(exit)
     }
 }

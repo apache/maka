@@ -271,6 +271,7 @@ pub struct DriverDomain {
 }
 struct Domain {
     data: DataWriter,
+    host_start: tokio::sync::OnceCell<u64>,
     /// Maps each RunId with live tickets to its per-Run driver slot.
     /// Held only for map lookup/insert/remove; never held across SQL or I/O.
     slots: Mutex<HashMap<RunId, Weak<RunSlot>>>,
@@ -501,6 +502,7 @@ impl DriverDomain {
         Ok(Self {
             inner: Arc::new(Domain {
                 data,
+                host_start: Default::default(),
                 slots: Mutex::new(HashMap::new()),
             }),
         })
@@ -529,7 +531,55 @@ pub struct DriverToolAdmission {
     pub admission_revision: Option<u64>,
 }
 
+struct LastFactSequence;
+impl Query for LastFactSequence {
+    type Output = u64;
+
+    fn execute(self, c: &Connection) -> Result<u64, StoreError> {
+        Ok(c.query_row(
+            "SELECT coalesce(max(sequence),0) FROM agent_facts",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+struct PriorCellStart(RunId, FactId, u64);
+impl Query for PriorCellStart {
+    type Output = bool;
+
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_facts WHERE id=? AND run=? AND sequence<=?)",
+            rusqlite::params![self.1.to_string(), self.0.to_string(), self.2],
+            |row| row.get(0),
+        )?)
+    }
+}
+
 impl Store {
+    pub async fn capture_host_start(&self) -> Result<(), StoreError> {
+        self.domain
+            .inner
+            .host_start
+            .get_or_try_init(|| self.data.query(LastFactSequence))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn cell_started_before_host(
+        &self,
+        run: RunId,
+        cell: maka_agent_facts::cells::CellId,
+    ) -> Result<bool, StoreError> {
+        let Some(&through) = self.domain.inner.host_start.get() else {
+            return Ok(false);
+        };
+        self.data
+            .query(PriorCellStart(run, cell.started_fact_id(), through))
+            .await
+    }
+
     pub fn prepare_admission(
         &self,
         admission: Admission,
