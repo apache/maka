@@ -920,6 +920,7 @@ export function Conversation(props: ConversationProps) {
   };
   // Memoize by value so watchBotOutbox readThrough ticks do not restart inspector effects.
   const stableBotView = computed(() => botView());
+  const stableBotTurns = computed(() => bot.turns());
   const readingSize = signal({ width: 640, height: 192 });
   let historyOffset = 0;
   let historyMaxOffset = 0;
@@ -5846,6 +5847,8 @@ export function Conversation(props: ConversationProps) {
     indexedRowCoverage.clear();
     workerReportsByTurn.clear();
     turnFallbackPositions.clear();
+    botTurnReportState.clear();
+    assetIndex.clear();
   });
 
   const orderForAssetSource = (sourceKey: string): number => {
@@ -6282,7 +6285,7 @@ export function Conversation(props: ConversationProps) {
 
   effect(() => {
     if (!inspectorOpen() || stableBotView() !== 'bot') return;
-    void bot.turns();
+    void stableBotTurns();
     void olderScanComplete();
     untracked(() => {
       commitAssetIndexBatch(() => {

@@ -2263,3 +2263,163 @@ test('createScanPublishScheduler coalesces 1000x8 paginated scans, flushes on co
   cancelledIndex.clear();
   assert.equal(cancelledIndex.hasPendingPublish(), false);
 });
+
+test('stableBotTurns ignores readThrough ticks and no-op regular batch preserves deferred scan queue', async () => {
+  const events = [];
+  let resolveNext = null;
+  let botSyncRuns = 0;
+  let stableTurns = null;
+  const pushWatchEvent = (event) => {
+    if (resolveNext) {
+      const done = resolveNext;
+      resolveNext = null;
+      done(event);
+    } else {
+      events.push(event);
+    }
+  };
+  let core = null;
+  const host = {
+    async query() {
+      return { sessionId: 'bot-1', isBot: true, through: 1, messages: [] };
+    },
+    async subscribe() {
+      return {
+        next: () =>
+          events.length > 0
+            ? Promise.resolve(events.shift())
+            : new Promise((resolve) => {
+                resolveNext = resolve;
+              }),
+        async close() {
+          pushWatchEvent(null);
+        },
+      };
+    },
+  };
+  const recomputeTurns = () => {
+    const next = core.turns();
+    if (Object.is(stableTurns, next)) return;
+    stableTurns = next;
+    botSyncRuns += 1;
+  };
+  core = createBotTranscriptCore(
+    host,
+    'bot-1',
+    () => recomputeTurns(),
+    async () => {},
+    () => undefined,
+  );
+  await core.whenIdentified;
+  recomputeTurns();
+  assert.equal(botSyncRuns, 1);
+
+  const index = new SessionAssetIndex();
+  const scanMention = extractDocumentAssetMentions(
+    [{ target: 'docs/a.pdf', label: 'a.pdf', kind: 'File' }],
+    {
+      actor: 'assistant',
+      anchor: makeAnchor({ entryKey: 'r1', sourceKey: 'row:1', at: 10, order: 1 }),
+      resolveTargetSessionId: () => 'bot-1',
+    },
+  );
+  index.batch(
+    () => {
+      index.upsertSource('row:1', { id: 1 }, () => scanMention);
+    },
+    { deferPublish: true },
+  );
+  assert.equal(index.hasPendingPublish(), true);
+  assert.equal(index.size(), 0);
+
+  for (let through = 2; through <= 5; through++) {
+    pushWatchEvent({ kind: 'advanced', readThrough: through });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(botSyncRuns, 1);
+
+  const emptyRef = { empty: true };
+  const noopChanged = index.batch(() => {
+    index.upsertSource('row:empty', emptyRef, () => []);
+    index.pruneSources(new Set(), 'bot:');
+  });
+  assert.equal(noopChanged, false);
+  assert.equal(index.hasPendingPublish(), true);
+  assert.equal(index.size(), 0);
+
+  const liveMention = extractDocumentAssetMentions(
+    [{ target: 'docs/live.pdf', label: 'live.pdf', kind: 'File' }],
+    {
+      actor: 'assistant',
+      anchor: makeAnchor({ entryKey: 'r2', sourceKey: 'row:2', at: 20, order: 2 }),
+      resolveTargetSessionId: () => 'bot-1',
+    },
+  );
+  const liveChanged = index.batch(() => {
+    index.upsertSource('row:2', { id: 2 }, () => liveMention);
+  });
+  assert.equal(liveChanged, true);
+  assert.equal(index.hasPendingPublish(), false);
+  assert.equal(index.size(), 2);
+
+  core.close();
+});
+
+test('createScanPublishScheduler bounds slow-RPC 1000x8 scan publishes to O(log N) via geometric watermark', () => {
+  const pages = 1000;
+  const pageSize = 8;
+  const total = pages * pageSize;
+  const index = new SessionAssetIndex();
+  let clock = 0;
+  let publishCount = 0;
+  let cumulativePublishedItems = 0;
+  const scheduler = createScanPublishScheduler(index, {
+    throttleMs: 250,
+    now: () => clock,
+    onPublish: (links) => {
+      publishCount += 1;
+      cumulativePublishedItems += links.length;
+    },
+    isActive: () => true,
+  });
+
+  for (let p = 0; p < pages; p++) {
+    clock += 500;
+    index.batch(
+      () => {
+        for (let j = 0; j < pageSize; j++) {
+          const i = p * pageSize + j + 1;
+          index.upsertSource(`row:${i}`, { id: i }, () =>
+            extractDocumentAssetMentions(
+              [{ target: `docs/slow-${i}.pdf`, label: `slow-${i}.pdf`, kind: 'File' }],
+              {
+                actor: 'assistant',
+                anchor: makeAnchor({
+                  entryKey: `row-${i}`,
+                  sourceKey: `row:${i}`,
+                  at: i * 10,
+                  order: i,
+                }),
+                resolveTargetSessionId: () => 's1',
+              },
+            ),
+          );
+        }
+      },
+      { deferPublish: true },
+    );
+    scheduler.afterPage();
+  }
+  scheduler.finish();
+
+  assert.equal(index.size(), total);
+  assert.equal(index.hasPendingPublish(), false);
+  assert.ok(
+    publishCount <= 20,
+    `expected O(log N) <= 20 publishes on slow RPC, got ${publishCount}`,
+  );
+  assert.ok(
+    cumulativePublishedItems <= total * 5,
+    `expected linear cumulative sort input <= ${total * 5}, got ${cumulativePublishedItems}`,
+  );
+});
