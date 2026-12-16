@@ -2495,8 +2495,8 @@ pub enum ScreenProp {
     /// `preferredTransition = .zoom` does, the swipe back and the pinch
     /// following the finger. No view showing with the key: the page moves
     /// as without it.
-    /// Full-screen dialogs use the same key for UIKit's interactive
-    /// downward dismissal. Change it as the displayed item changes.
+    /// Dialogs request the same transition. Sheets keep UIKit's detent
+    /// gestures; full-screen dialogs support interactive downward dismissal.
     /// A matching shared element inside the dialog aligns the source
     /// with that view (for images, with its fitted picture).
     #[prop(ios = "zoomTransition", on = SCREEN | MODAL)]

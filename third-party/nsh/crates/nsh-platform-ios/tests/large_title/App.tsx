@@ -8,20 +8,21 @@ interface Route {
   late?: boolean;
   /** Keep the scroll view mounted even when `headerLargeTitle` is false. */
   keepRows?: boolean;
+  short?: boolean;
 }
 
 const rows = Array.from({ length: 30 }, (_, i) => i + 1);
 
 /** A scroll view under the page's large title, and where it rests: the
  * top inset of the page (below its header) and the scroll view's offset. */
-function Rows(props: { name: string }) {
+function Rows(props: { name: string; short?: boolean }) {
   const insets = safeAreaInsets();
   const offset = signal<number | undefined>(undefined);
   const height = signal<number | undefined>(undefined);
   return (
     <View style={{ flex: 1 }} onLayout={(e) => height.set(Math.round(e.bounds.size.height))}>
-      <Scroll style={{ flex: 1 }} onScroll={(e) => offset.set(Math.round(e.offset.y))}>
-        <Each of={rows}>
+      <Scroll style={{ flex: 1 }} bounces={!props.short} onScroll={(e) => offset.set(Math.round(e.offset.y))}>
+        <Each of={props.short ? [1] : rows}>
           {(n) => (
             <View style={{ height: 44, justifyContent: "center", paddingHorizontal: 16 }}>
               <Text>{`Row ${n()}`}</Text>
@@ -59,7 +60,7 @@ function App() {
           return (
             <NavPage title={loaded() ? route.name : "Loading"} headerLargeTitle={large()}>
               <If when={(route.keepRows || large()) && loaded()} else={<View style={{ flex: 1 }} />}>
-                <Rows name={route.name} />
+                <Rows name={route.name} short={route.short} />
               </If>
             </NavPage>
           );
@@ -67,6 +68,7 @@ function App() {
       </NavStack>
       <View style={{ flexDirection: "row", flexWrap: "wrap", paddingBottom: 34 }}>
         <Button label="Push" onPress={() => nav.push({ name: "Pushed" })} />
+        <Button label="Short" onPress={() => nav.push({ name: "Short", short: true })} />
         <Button label="Pop" onPress={() => nav.pop()} />
         <Button label="Replace" onPress={() => nav.setRoutes([{ name: "Replaced", late: true }])} />
         <Button

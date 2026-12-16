@@ -103,6 +103,7 @@ mod system;
 mod system_context_menu;
 mod system_menu_button;
 mod system_tab_bar;
+mod tab_view;
 mod target;
 mod text;
 mod text_access;

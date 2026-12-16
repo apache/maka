@@ -210,8 +210,19 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
-- **iOS dialog zoom:** Full-screen dialogs accept the page `ios.zoomTransition`
-  shared key. A matching dialog element aligns the fitted picture with the
+- **Page transition events:** An iOS programmatic pop captures the outgoing
+  controller before UIKit changes the stack. The JS renderer keeps a removed
+  page's transition callbacks through its closing end, including when a
+  running opening transition ends after the route was removed.
+- **iOS tabs and glass:** `nsh/mobile` adds `TabView`, a `UITabBarController`
+  hosting existing navigation stacks. On iOS 26 it follows scroll minimization
+  and `UITabAccessory` placement traits; older systems host the accessory
+  above the bar or safe bottom. `tabBarHidden` hides both without unmounting
+  the accessory. Moving its content out of the hidden layout wrapper keeps
+  dialog zoom sources visible. `hasLiquidGlass` reports native material support.
+- **iOS dialog zoom:** Dialogs accept the page `ios.zoomTransition`
+  shared key. Sheets request zoom with UIKit's own detent and dismissal
+  gestures. A matching full-screen dialog element aligns the fitted picture with the
   source crop. UIKit resolves the current weak source for presentation and
   return, and owns downward interactive dismissal at minimum magnification.
   Escape freezes the return alignment and retains a resizable snapshot until

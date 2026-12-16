@@ -23,7 +23,7 @@ import { hostStatusKind, hostStatusText } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
+import { Button, glassContentPressStyle, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
 
 export type ContextPin = {
   id: 'goal' | 'family' | 'sides';
@@ -138,7 +138,7 @@ export function ChatContext(props: {
                       alignItems: 'stretch',
                       flexDirection: 'column',
                     }}
-                    activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                    activeStyle={glassContentPressStyle()}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                       <Text

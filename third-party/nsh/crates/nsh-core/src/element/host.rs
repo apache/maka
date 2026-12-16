@@ -1657,7 +1657,7 @@ impl Dialog {
         })
     }
 
-    /// Zoom a full-screen dialog from a shared view on iOS 18+.
+    /// Request a dialog zoom from a shared view on iOS 18+.
     pub fn ios_zoom_transition(self, key: impl IntoReactive<Option<Arc<str>>>) -> Self {
         self.bind_prop(key, |k| Prop::Screen(ScreenProp::ZoomTransition(k)))
     }

@@ -71,6 +71,13 @@ impl std::fmt::Debug for ComponentContext {
 }
 
 impl ComponentContext {
+    pub(crate) fn new(id: NodeId, control: &EngineControl) -> Self {
+        Self {
+            id,
+            control: control.clone(),
+        }
+    }
+
     /// Emits event `name` with `data`: the handler `on<Name>` gets it.
     pub fn emit(&self, name: &str, data: JsonValue) {
         self.control.dispatch_event(
@@ -191,10 +198,7 @@ impl Components {
     ) -> Option<Box<dyn NativeComponent>> {
         let factory = self.factories.borrow().get(name).cloned();
         match factory {
-            Some(factory) => Some(factory(ComponentContext {
-                id,
-                control: control.clone(),
-            })),
+            Some(factory) => Some(factory(ComponentContext::new(id, control))),
             None => {
                 if self.missing.borrow_mut().insert(name.clone()) {
                     log::warn!(

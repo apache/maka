@@ -17,132 +17,339 @@
  * under the License.
  */
 
-import { fontScale, safeAreaInsets, Scroll, signal, Text, token, View, windowSize } from 'nsh';
-import { Sheet } from 'nsh/base';
-import { formatCount, tr } from '../../locale';
+import { fontScale, reduceMotion, safeAreaInsets, Scroll, Text, token, View } from 'nsh';
+import { Dialog } from 'nsh/base';
+import { hasLiquidGlass, type TabAccessoryPlacement } from 'nsh/mobile';
+import { formatCount, formatRelativeTime, tr } from '../../locale';
 import { runningChats, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup, StatusDot } from '../../ui';
-import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import {
+  Button,
+  glassContentPressStyle,
+  glassSurfaceStyle,
+  GroupDivider,
+  Icon,
+  IconBadge,
+  InsetGroup,
+  StatusDot,
+} from '../../ui';
 
-export function RunningChats(props: {
-  bottom: number;
-  onHeight: (height: number) => void;
+function RunningMark() {
+  return (
+    <View style={{ flexShrink: 0 }}>
+      <IconBadge
+        name="chat"
+        size={30}
+        iconSize={20}
+        background={token('primary-tint')}
+        color={token('primary')}
+      />
+      <View style={{ position: 'absolute', right: 2, bottom: 2 }}>
+        <StatusDot kind="working" size={7} />
+      </View>
+    </View>
+  );
+}
+
+function RunningCount() {
+  return (
+    <View
+      style={{
+        flexShrink: 0,
+        borderRadius: spacing.pillRadius,
+        backgroundColor: token('primary-tint'),
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+      }}
+    >
+      <Text
+        maxFontSizeMultiplier={1.5}
+        style={{ ...type.caption, color: token('primary'), numberOfLines: 1 }}
+      >
+        {formatCount(runningChats().length)}
+      </Text>
+    </View>
+  );
+}
+
+export function RunningChatsAccessory(props: {
+  placement: TabAccessoryPlacement;
+  expanded: boolean;
+  onExpand: () => void;
   onOpen: (item: ScopedSession) => void;
 }) {
-  const insets = safeAreaInsets();
-  const layout = sheetInsets();
-  const open = signal(false);
-  const title = () => tr('Running');
-  const count = () => formatCount(runningChats().length);
-  const first = () => runningChats()[0]?.session.title;
-  const close = () => open.set(false);
+  const inline = () => props.placement === 'inline';
+  const first = () => runningChats()[0];
+  const multiple = () => runningChats().length > 1;
+  const openFirst = () => {
+    const item = first();
+    if (item) props.onOpen(item);
+  };
 
   return (
     <View
-      onLayout={({ bounds }) => props.onHeight(bounds.size.height)}
+      sharedElement="running-chats-pill"
+      testID="running-chats"
       style={{
-        position: 'absolute',
-        bottom: props.bottom,
-        left: Math.max(spacing.pageX, insets().left),
-        right: Math.max(spacing.pageX, insets().right),
+        ...(hasLiquidGlass ? {} : glassSurfaceStyle(spacing.panelRadius)),
+        width: '100%',
+        height: '100%',
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: inline() ? 12 : 8,
       }}
     >
       <Button
-        testID="running-chats"
-        accessibilityLabel={[first(), title(), count()].join(' · ')}
-        onPress={() => open.set(true)}
-        activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+        accessibilityLabel={
+          multiple()
+            ? [tr('Running'), formatCount(runningChats().length), first()?.session.title].join(
+                ' · ',
+              )
+            : [tr('Open Conversation'), first()?.session.title, first()?.hostName].join(' · ')
+        }
+        expanded={multiple() ? props.expanded : undefined}
+        hasPopup={multiple() ? true : undefined}
+        onPress={() => (multiple() ? props.onExpand() : openFirst())}
+        activeStyle={glassContentPressStyle()}
         style={{
-          ...glassSurfaceStyle(spacing.panelRadius, { interactive: true }),
+          flex: 1,
+          minWidth: 0,
+          minHeight: spacing.rowMinHeight,
+          alignSelf: 'stretch',
+          flexDirection: 'row',
+          alignItems: 'center',
+          borderRadius: spacing.panelRadius,
+          gap: 8,
+        }}
+      >
+        <If when={inline()} else={<RunningMark />}>
+          <StatusDot kind="working" />
+        </If>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text
+            maxFontSizeMultiplier={1.6}
+            style={{
+              ...type.subheadlineMedium,
+              color: token('glass-foreground'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {first()?.session.title}
+          </Text>
+          <If when={!inline() && fontScale() <= 1.2}>
+            <Text
+              maxFontSizeMultiplier={1.2}
+              style={{
+                ...type.caption,
+                color: token('glass-muted'),
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {multiple()
+                ? tr('Running') + ' · ' + formatCount(runningChats().length)
+                : first()?.hostName}
+            </Text>
+          </If>
+        </View>
+        <If when={multiple() && (inline() || fontScale() > 1.2)}>
+          <RunningCount />
+        </If>
+      </Button>
+      <If when={multiple() && !inline()}>
+        <Button
+          testID="running-chat-open"
+          accessibilityLabel={[tr('Open Conversation'), first()?.session.title].join(' · ')}
+          onPress={openFirst}
+          activeStyle={glassContentPressStyle()}
+          style={{
+            width: spacing.rowMinHeight,
+            height: spacing.rowMinHeight,
+            borderRadius: spacing.pillRadius,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="chevronRight" size={22} color={token('glass-accent')} />
+        </Button>
+      </If>
+    </View>
+  );
+}
+
+const rowHeight = 76;
+
+export function RunningChatsSheet(props: {
+  open: boolean;
+  close: () => void;
+  onClose: () => void;
+  choose: (item: ScopedSession) => void;
+}) {
+  // UIKit adds the bottom safe area to a custom detent. Keep a large stop
+  // for wrapped titles, Dynamic Type and lists longer than five chats.
+  const compactHeight = () =>
+    16 +
+    spacing.rowMinHeight +
+    12 +
+    spacing.sectionGap +
+    Math.min(5, Math.max(2, runningChats().length)) * rowHeight;
+  return (
+    <Dialog
+      open={props.open}
+      presentation="pageSheet"
+      detents={[{ height: compactHeight() }, 'large']}
+      grabber
+      ios={{ zoomTransition: 'running-chats-pill' }}
+      animation={reduceMotion() ? 'none' : 'slide'}
+      accessibilityLabel={tr('Running')}
+      onOpenChange={({ open }) => {
+        if (!open) props.close();
+      }}
+      onClose={props.onClose}
+      style={{ flex: 1, backgroundColor: token('surface') }}
+    >
+      <RunningChatList close={props.close} choose={props.choose} />
+    </Dialog>
+  );
+}
+
+function RunningChatList(props: { close: () => void; choose: (item: ScopedSession) => void }) {
+  const insets = safeAreaInsets();
+  return (
+    <View
+      style={{
+        flex: 1,
+        paddingTop: Math.max(16, insets().top),
+        paddingLeft: insets().left,
+        paddingRight: insets().right,
+      }}
+    >
+      <View
+        style={{
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
           paddingHorizontal: spacing.pageX,
-          paddingVertical: 10,
-          minHeight: spacing.rowMinHeight,
+          paddingBottom: 12,
+          flexShrink: 0,
         }}
       >
-        <StatusDot kind="working" />
         <Text
+          role="header"
+          style={{ ...type.title2, color: token('foreground'), flexShrink: 1, minWidth: 0 }}
+        >
+          {tr('Running')}
+        </Text>
+        <RunningCount />
+        <View style={{ flex: 1 }} />
+        <Button
+          bare
+          accessibilityLabel={tr('Close')}
+          onPress={props.close}
+          activeStyle={hasLiquidGlass ? undefined : glassContentPressStyle()}
           style={{
-            ...type.subheadlineMedium,
-            flex: 1,
-            minWidth: 0,
-            color: token('glass-foreground'),
-            numberOfLines: 1,
-            textOverflow: 'ellipsis',
+            ...glassSurfaceStyle(22, { interactive: true }),
+            width: spacing.rowMinHeight,
+            height: spacing.rowMinHeight,
+            alignItems: 'center',
+            justifyContent: 'center',
           }}
         >
-          {first()}
-        </Text>
-        <If when={windowSize().width >= 360 * fontScale()}>
+          <Icon name="close" size={20} color={token('glass-foreground')} />
+        </Button>
+      </View>
+      <Scroll
+        testID="running-chat-list"
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{ paddingBottom: insets().bottom }}
+      >
+        <InsetGroup elevated>
+          <Each of={runningChats()} key={(item) => item.key}>
+            {(item, index) => (
+              <View>
+                <RunningChatRow item={item()} choose={props.choose} />
+                <If when={index() < runningChats().length - 1}>
+                  <GroupDivider inset={58} />
+                </If>
+              </View>
+            )}
+          </Each>
+        </InsetGroup>
+      </Scroll>
+    </View>
+  );
+}
+
+function RunningChatRow(props: { item: ScopedSession; choose: (item: ScopedSession) => void }) {
+  const session = () => props.item.session;
+  const time = () => formatRelativeTime(session().updatedAt);
+  const subagents = () => session().activity === 'idle' && session().hasActiveChildren;
+  return (
+    <Button
+      accessibilityLabel={[
+        session().title,
+        props.item.hostName,
+        subagents() ? tr('Subagents') : undefined,
+        time(),
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+      onPress={() => props.choose(props.item)}
+      style={{
+        minHeight: rowHeight,
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: spacing.pageX,
+        paddingVertical: 12,
+        gap: 12,
+      }}
+    >
+      <RunningMark />
+      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Text
+            style={{
+              ...type.headline,
+              flex: 1,
+              minWidth: 0,
+              color: token('foreground'),
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {session().title}
+          </Text>
+          <Text
+            style={{
+              ...type.caption,
+              fontVariant: ['tabular-nums'],
+              color: token('muted-foreground'),
+            }}
+          >
+            {time()}
+          </Text>
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Icon name="laptop" color={token('muted-foreground')} size={13} />
           <Text
             style={{
               ...type.footnote,
-              maxWidth: '30%',
+              flex: 1,
+              minWidth: 0,
+              color: token('muted-foreground'),
               numberOfLines: 1,
               textOverflow: 'ellipsis',
-              color: token('glass-muted'),
             }}
           >
-            {title()}
+            {props.item.hostName}
           </Text>
-        </If>
-        <Text
-          style={{ ...type.subheadlineMedium, numberOfLines: 1, color: token('glass-foreground') }}
-        >
-          {count()}
-        </Text>
-        <Icon name="more" size={18} color={token('glass-foreground')} />
-      </Button>
-      <Sheet
-        open={open()}
-        accessibilityLabel={title()}
-        detents={['large']}
-        closeOnSwipe
-        onOpenChange={({ open }) => {
-          if (!open) close();
-        }}
-        backdropStyle={{ backgroundColor: token('scrim') }}
-        popupStyle={{
-          ...layout.extraGutters(),
-          backgroundColor: token('grouped-bg'),
-          borderTopLeftRadius: spacing.panelRadius,
-          borderTopRightRadius: spacing.panelRadius,
-          borderCurve: 'continuous',
-          paddingTop: 4,
-        }}
-      >
-        <SheetHeader title={title()} action={tr('Done')} onPress={close} />
-        <Scroll
-          testID="running-chat-list"
-          style={{ flex: 1, minHeight: 0 }}
-          contentStyle={{ paddingBottom: layout.bottomPadding() }}
-        >
-          <InsetGroup elevated>
-            <Each of={runningChats()} key={(item) => item.key}>
-              {(item, index) => (
-                <GroupRow
-                  title={item().session.title}
-                  subtitle={
-                    item().session.activity === 'idle'
-                      ? item().hostName + ' · ' + tr('Subagents')
-                      : item().hostName
-                  }
-                  divider={index() < runningChats().length - 1}
-                  chevron
-                  onPress={() => {
-                    const target = item();
-                    close();
-                    props.onOpen(target);
-                  }}
-                />
-              )}
-            </Each>
-          </InsetGroup>
-        </Scroll>
-      </Sheet>
-    </View>
+          <If when={subagents()}>
+            <Text style={{ ...type.caption, color: token('primary') }}>{tr('Subagents')}</Text>
+          </If>
+        </View>
+      </View>
+      <Icon name="chevronRight" color={token('tertiary-foreground')} size={16} />
+    </Button>
   );
 }

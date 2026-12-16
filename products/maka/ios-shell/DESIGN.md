@@ -43,6 +43,8 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 
 | Change | Motion and Reduce Motion |
 | --- | --- |
+| Tabs and running chats | UIKit owns selection, scroll minimization, push and interactive pop, including cancellation. Keep the accessory mounted while navigating. Let system motion preferences govern these transitions. |
+| Running chat actions | A single chat opens directly. For multiple chats, the body opens a native, expandable sheet from the pill; the trailing button opens the first chat. Use native dismissal or Close, with system reduced motion. Press feedback without a glass overlay; update the status, count and rows in place. |
 | New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |

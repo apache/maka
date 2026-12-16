@@ -34,7 +34,15 @@ import {
   showingArchivedSessions,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup } from '../../ui';
+import {
+  ActionButton,
+  Button,
+  glassContentPressStyle,
+  glassSurfaceStyle,
+  GroupRow,
+  Icon,
+  InsetGroup,
+} from '../../ui';
 import { HostListNotices } from '../../ui/HostListNotices';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
@@ -113,7 +121,7 @@ export function ProjectFilter(props: { projects: Projects }) {
               accessibilityLabel={tr('Projects')}
               accessibilityValue={{ text: name() }}
               onPress={() => projects.open.set(true)}
-              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+              activeStyle={glassContentPressStyle()}
               style={{
                 flex: 1,
                 minHeight: spacing.rowMinHeight,
@@ -140,7 +148,7 @@ export function ProjectFilter(props: { projects: Projects }) {
             <Button
               accessibilityLabel={tr('Clear project filter')}
               onPress={() => projects.choose(null)}
-              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+              activeStyle={glassContentPressStyle()}
               style={{
                 width: spacing.rowMinHeight,
                 height: spacing.rowMinHeight,

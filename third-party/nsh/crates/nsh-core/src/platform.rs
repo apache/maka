@@ -12,6 +12,9 @@ use crate::geometry::{Bounds, Edges, Points, Size};
 /// the same name).
 pub const TAB_BAR_COMPONENT: &str = "nsh/tab-bar";
 
+/// The iOS tab controller hosting navigation stacks and a bottom accessory.
+pub const TAB_VIEW_COMPONENT: &str = "nsh/tab-view";
+
 /// The native component of `nsh/base`'s `MenuButton`, which the iOS backend
 /// registers itself (a `UIButton` showing its `UIMenu` as its primary
 /// action), and the Android backend (a button showing the system's popup
@@ -579,6 +582,8 @@ pub struct Environment {
     /// so the app shows its tabs with `nsh/base`'s `Tabs`. Read only on iOS
     /// and Android.
     pub tab_bar: bool,
+    /// Whether the platform provides native Liquid Glass.
+    pub liquid_glass: bool,
     /// Whether the platform puts images on the system clipboard and reads
     /// them back (`Clipboard.readImage`, `writeImage`, `hasImage`). `None`
     /// (the default): yes, as every NSH backend does. A platform built outside
@@ -707,6 +712,7 @@ impl Default for Environment {
             notifications: false,
             audio: false,
             tab_bar: true,
+            liquid_glass: false,
             clipboard_images: None,
             cell: None,
             web_input: false,
