@@ -40,6 +40,7 @@ export type SessionAssetAnchor = {
   rowId?: string;
   sourceKey: string;
   position?: HistoryRowAddress;
+  positionField?: 'body' | 'thinking';
   messageId?: string;
   through?: number;
   turnId?: string;
@@ -187,7 +188,25 @@ function safePercentDecode(value: string): string {
   }
 }
 
+function decodePercentStrict(value: string): string | null {
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] !== '%') continue;
+    const hex = value.slice(i + 1, i + 3);
+    if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+    const byte = Number.parseInt(hex, 16);
+    if (byte <= 0x1f || byte === 0x7f) return null;
+    i += 2;
+  }
+  try {
+    const decoded = decodeURIComponent(value);
+    return hasControlChar(decoded) ? null : decoded;
+  } catch {
+    return null;
+  }
+}
+
 const COLON_RANGE_SUFFIX_RE = /^(.+?):([1-9]\d*)(?::([1-9]\d*))?-([1-9]\d*)(?::[1-9]\d*)?$/;
+const LOWERCASE_EXTENSIONLESS_LINE_RE = /^([a-z][a-z0-9+.-]*):([1-9]\d*)(?::([1-9]\d*))?$/;
 const NUMERIC_LINE_TAIL_RE = /^\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/;
 
 function stripColonLineSuffix(rawPath: string): string {
@@ -217,10 +236,22 @@ function toHostCompatibleRangeTarget(raw: string): string {
   const beforeQuery = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
   const queryRest = qIdx >= 0 ? raw.slice(qIdx) : '';
   const rangeMatch = COLON_RANGE_SUFFIX_RE.exec(beforeQuery);
-  if (!rangeMatch || /^[A-Za-z]$/.test(rangeMatch[1]!)) return raw;
-  const [, prefix, startLine, startCol, endLine] = rangeMatch;
-  const startFrag = startCol ? `L${startLine}C${startCol}` : `L${startLine}`;
-  return `${prefix}${queryRest}#${startFrag}-L${endLine}`;
+  if (rangeMatch && !/^[A-Za-z]$/.test(rangeMatch[1]!)) {
+    const [, prefix, startLine, startCol, endLine] = rangeMatch;
+    const startFrag = startCol ? `L${startLine}C${startCol}` : `L${startLine}`;
+    return `${prefix}${queryRest}#${startFrag}-L${endLine}`;
+  }
+  const lowerMatch = LOWERCASE_EXTENSIONLESS_LINE_RE.exec(beforeQuery);
+  if (
+    lowerMatch &&
+    !lowerMatch[1]!.includes('.') &&
+    KNOWN_EXTENSIONLESS_FILES.has(lowerMatch[1]!)
+  ) {
+    const [, prefix, line, col] = lowerMatch;
+    const frag = col ? `L${line}C${col}` : `L${line}`;
+    return `${prefix}${queryRest}#${frag}`;
+  }
+  return raw;
 }
 
 function looksLikeUnsupportedScheme(target: string): boolean {
@@ -251,8 +282,8 @@ function normalizeWorkspacePrefix(workspacePath: string | undefined): string | n
 function normalizeDiskCanonicalPath(raw: string, workspacePath?: string): string {
   const beforeQuery = raw.split(/[?#]/, 1)[0];
   const withoutLine = stripColonLineSuffix(beforeQuery);
-  const decoded = safePercentDecode(withoutLine);
-  if (hasControlChar(decoded)) return '';
+  const decoded = decodePercentStrict(withoutLine);
+  if (decoded === null) return '';
   const slashed = decoded.replace(/\\/g, '/');
   const collapsed = normalizeDriveLetter(
     slashed.replace(/\/+/g, '/').replace(/\/+$/, '') || slashed,
@@ -634,11 +665,11 @@ export function isBotTurnReportsReady(options: {
   windowBefore: unknown | null | undefined;
   windowAfter: unknown | null | undefined;
   knownHasTurn: boolean;
-  knownOrderedTurns: readonly (string | undefined)[];
+  knownOrderedTurns?: readonly (string | undefined)[] | null;
 }): boolean {
   if (options.olderScanComplete) return true;
   if (options.windowBefore === null && options.windowAfter === null) return true;
-  if (!options.knownHasTurn) return false;
+  if (!options.knownHasTurn || !options.knownOrderedTurns) return false;
   let firstIdx = -1;
   let lastIdx = -1;
   for (let i = 0; i < options.knownOrderedTurns.length; i++) {
@@ -699,13 +730,19 @@ export function resolveBotTurnJumpTarget(options: {
   if (options.hasLandmark) {
     return { kind: 'landmark', turnId, entryKey: options.anchor.entryKey };
   }
-  const fallback: BotTurnFallbackPosition | undefined = options.anchor.position
+  const anchorFallback: BotTurnFallbackPosition | undefined = options.anchor.position
     ? {
         position: options.anchor.position,
         through: options.anchor.through ?? options.defaultThrough,
-        field: 'body',
+        field: options.anchor.positionField ?? 'body',
       }
-    : options.turnFallback;
+    : undefined;
+  const fallback: BotTurnFallbackPosition | undefined =
+    options.turnFallback &&
+    (anchorFallback === undefined ||
+      (anchorFallback.field !== 'body' && options.turnFallback.field === 'body'))
+      ? options.turnFallback
+      : (anchorFallback ?? options.turnFallback);
   if (fallback) {
     return { kind: 'fallback', turnId, entryKey: options.anchor.entryKey, fallback };
   }
@@ -910,8 +947,81 @@ function materializeAsset(occurrences: readonly SessionAssetMention[]): SessionL
   };
 }
 
+function sameAnchor(a: SessionAssetAnchor, b: SessionAssetAnchor): boolean {
+  if (a === b) return true;
+  if (
+    a.anchorSessionId !== b.anchorSessionId ||
+    a.entryKey !== b.entryKey ||
+    a.rowId !== b.rowId ||
+    a.sourceKey !== b.sourceKey ||
+    a.messageId !== b.messageId ||
+    a.through !== b.through ||
+    a.turnId !== b.turnId ||
+    a.sourceKind !== b.sourceKind ||
+    a.at !== b.at ||
+    a.order !== b.order ||
+    a.positionField !== b.positionField
+  ) {
+    return false;
+  }
+  const aPos = a.position ? historyRowKey(a.position) : null;
+  const bPos = b.position ? historyRowKey(b.position) : null;
+  if (aPos !== bPos) return false;
+  if (a.historyOrder !== b.historyOrder) {
+    if (!a.historyOrder || !b.historyOrder) return false;
+    if (compareHistoryOrder(a.historyOrder, b.historyOrder) !== 0) return false;
+  }
+  return true;
+}
+
+function sameHistoryAttachment(
+  a: SessionAssetHistoryAttachment | undefined,
+  b: SessionAssetHistoryAttachment | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.through === b.through &&
+    a.attachmentIndex === b.attachmentIndex &&
+    a.name === b.name &&
+    a.mimeType === b.mimeType &&
+    a.bytes === b.bytes &&
+    a.attachmentKind === b.attachmentKind &&
+    historyRowKey(a.position) === historyRowKey(b.position)
+  );
+}
+
+function sameSessionLink(a: SessionLink, b: SessionLink): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.kind !== b.kind ||
+    a.label !== b.label ||
+    a.target !== b.target ||
+    a.openTarget !== b.openTarget ||
+    a.copyTarget !== b.copyTarget ||
+    a.targetSessionId !== b.targetSessionId ||
+    a.anchorSessionId !== b.anchorSessionId ||
+    a.at !== b.at ||
+    a.occurrenceCount !== b.occurrenceCount ||
+    a.actors.length !== b.actors.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.actors.length; i++) {
+    if (a.actors[i] !== b.actors[i]) return false;
+  }
+  return (
+    sameAnchor(a.firstAnchor, b.firstAnchor) &&
+    sameAnchor(a.latestAnchor, b.latestAnchor) &&
+    sameHistoryAttachment(a.historyAttachment, b.historyAttachment)
+  );
+}
+
 function compareAssetsDesc(a: SessionLink, b: SessionLink): number {
-  return compareAnchors(b.latestAnchor, a.latestAnchor);
+  const ordered = compareAnchors(b.latestAnchor, a.latestAnchor);
+  if (ordered !== 0) return ordered;
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
 export function aggregateSessionAssetMentions(
@@ -1048,29 +1158,38 @@ export class SessionAssetIndex {
 
     if (touched.size === 0) return false;
 
-    let mayAffectVisible = this.#publishedList.length < this.#maxAssets;
+    let mayAffectVisible = false;
     for (const assetKey of touched) {
-      if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
       const record = this.#assets.get(assetKey);
       if (!record) continue;
       if (record.bySource.size === 0) {
         this.#assets.delete(assetKey);
+        if (this.#visibleKeys.has(assetKey)) mayAffectVisible = true;
         continue;
       }
-      if (!newlyCreated.has(assetKey)) {
-        if (record.bySource.size === 1) {
-          record.asset = materializeAsset(record.bySource.values().next().value!);
-        } else {
-          const all: SessionAssetMention[] = [];
-          for (const list of record.bySource.values()) {
-            for (const item of list) all.push(item);
-          }
-          record.asset = materializeAsset(all);
+      let recordChanged = newlyCreated.has(assetKey);
+      if (!recordChanged) {
+        const nextAsset =
+          record.bySource.size === 1
+            ? materializeAsset(record.bySource.values().next().value!)
+            : (() => {
+                const all: SessionAssetMention[] = [];
+                for (const list of record.bySource.values()) {
+                  for (const item of list) all.push(item);
+                }
+                return materializeAsset(all);
+              })();
+        if (!sameSessionLink(record.asset, nextAsset)) {
+          record.asset = nextAsset;
+          recordChanged = true;
         }
       }
+      if (!recordChanged) continue;
       if (
-        !mayAffectVisible &&
-        (this.#visibleCutoff === null || compareAssetsDesc(record.asset, this.#visibleCutoff) < 0)
+        this.#publishedList.length < this.#maxAssets ||
+        this.#visibleKeys.has(assetKey) ||
+        this.#visibleCutoff === null ||
+        compareAssetsDesc(record.asset, this.#visibleCutoff) < 0
       ) {
         mayAffectVisible = true;
       }

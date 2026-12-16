@@ -1168,6 +1168,136 @@ test('resolveBotTurnJumpTarget resolves >64-turn un-landmarked bot turns via sca
     defaultThrough: 1500,
   });
   assert.deepEqual(loaded, { kind: 'loaded', entryKey: 'bot/turn-100' });
+
+  const thinkingFallback = {
+    position: { kind: 'committed', sequence: 810, index: 1 },
+    through: 1200,
+    field: 'thinking',
+  };
+  const thinkingOnly = resolveBotTurnJumpTarget({
+    anchor: makeAnchor({
+      entryKey: 'bot/turn-81',
+      turnId: 'turn-81',
+      sourceKind: 'bot',
+      position: thinkingFallback.position,
+      positionField: 'thinking',
+      through: 1200,
+    }),
+    loadedEntryKeys: [],
+    hasLandmark: false,
+    turnFallback: thinkingFallback,
+    defaultThrough: 1500,
+  });
+  assert.deepEqual(thinkingOnly, {
+    kind: 'fallback',
+    turnId: 'turn-81',
+    entryKey: 'bot/turn-81',
+    fallback: thinkingFallback,
+  });
+
+  const upgradedToBody = resolveBotTurnJumpTarget({
+    anchor: makeAnchor({
+      entryKey: 'bot/turn-81',
+      turnId: 'turn-81',
+      sourceKind: 'bot',
+      position: thinkingFallback.position,
+      positionField: 'thinking',
+      through: 1200,
+    }),
+    loadedEntryKeys: [],
+    hasLandmark: false,
+    turnFallback: fallbackPos,
+    defaultThrough: 1500,
+  });
+  assert.deepEqual(upgradedToBody, {
+    kind: 'fallback',
+    turnId: 'turn-81',
+    entryKey: 'bot/turn-81',
+    fallback: fallbackPos,
+  });
+});
+
+test('SessionAssetIndex uses deterministic total order on tied anchors and reuses objects when force re-extract produces identical results', () => {
+  const index = new SessionAssetIndex({ maxAssets: 2 });
+  const sharedAnchor = makeAnchor({ at: 500, order: 1, entryKey: 'row-tie', sourceKey: 'row:tie' });
+
+  const mentionsZ = extractDocumentAssetMentions(
+    [{ target: 'https://z.example.com', label: 'Z', kind: 'Web page' }],
+    { actor: 'assistant', anchor: sharedAnchor, resolveTargetSessionId: () => 's1' },
+  );
+  const mentionsA = extractDocumentAssetMentions(
+    [{ target: 'https://a.example.com', label: 'A', kind: 'Web page' }],
+    { actor: 'assistant', anchor: sharedAnchor, resolveTargetSessionId: () => 's1' },
+  );
+  const mentionsM = extractDocumentAssetMentions(
+    [{ target: 'https://m.example.com', label: 'M', kind: 'Web page' }],
+    { actor: 'assistant', anchor: sharedAnchor, resolveTargetSessionId: () => 's1' },
+  );
+
+  index.upsertSource('row:z', { id: 'z' }, () => mentionsZ);
+  index.upsertSource('row:a', { id: 'a' }, () => mentionsA);
+  index.upsertSource('row:m', { id: 'm' }, () => mentionsM);
+
+  const rebuiltAll = aggregateSessionAssetMentions([...mentionsZ, ...mentionsA, ...mentionsM], {
+    maxAssets: 2,
+  });
+  assert.deepEqual(index.list(), rebuiltAll);
+  assert.deepEqual(
+    index.list().map((item) => item.label),
+    ['A', 'M'],
+  );
+
+  const beforeList = index.list();
+  const beforeItem = beforeList[0];
+  const refA = { id: 'a-same' };
+  assert.equal(
+    index.upsertSource('row:a', refA, () => mentionsA, { force: true }),
+    false,
+  );
+  assert.equal(index.list(), beforeList);
+  assert.equal(index.list()[0], beforeItem);
+
+  assert.equal(index.removeSource('row:a'), true);
+  const rebuiltAfterDelete = aggregateSessionAssetMentions([...mentionsZ, ...mentionsM], {
+    maxAssets: 2,
+  });
+  assert.deepEqual(index.list(), rebuiltAfterDelete);
+  assert.deepEqual(
+    index.list().map((item) => item.label),
+    ['M', 'Z'],
+  );
+});
+
+test('normalizeAssetTarget rejects invalid percent encodings and encoded control bytes and converts lowercase makefile:line', () => {
+  const opts = {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: '/Users/dev/repo',
+  };
+
+  for (const invalid of [
+    'file:///tmp/%00%FF',
+    'docs/%00%GG',
+    'docs/%1B%ff',
+    'file:///tmp/%ZZ',
+    'docs/%E0%A4%A',
+  ]) {
+    assert.equal(
+      normalizeAssetTarget(invalid, opts),
+      null,
+      `expected rejected: ${JSON.stringify(invalid)}`,
+    );
+  }
+
+  const mkLine = normalizeAssetTarget('makefile:10', opts);
+  assert.ok(mkLine);
+  assert.equal(mkLine.openTarget, 'makefile#L10');
+  assert.equal(mkLine.copyTarget, 'makefile:10');
+
+  const mkLineCol = normalizeAssetTarget('makefile:10:2', opts);
+  assert.ok(mkLineCol);
+  assert.equal(mkLineCol.openTarget, 'makefile#L10C2');
+  assert.equal(mkLineCol.copyTarget, 'makefile:10:2');
 });
 
 test('skipAmbiguousAttachments defers direct attachments while keeping explicit worker and web links', () => {
