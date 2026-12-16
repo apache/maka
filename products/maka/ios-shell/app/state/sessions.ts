@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal, untracked, type Signal } from 'nsh';
+import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
 import {
   hasAgentEndpoint,
+  takeSessionHead,
   hostMutate,
   hostQuery,
   MutationNotSubmitted,
@@ -38,6 +39,7 @@ import {
   activeHostInfo,
   connectedHosts,
   hostById,
+  isBootstrapped,
   retryDisconnectedHosts,
   savedHosts,
   scopedHosts,
@@ -566,7 +568,12 @@ function holdsCatalog(rootId: string) {
   return browsingScope === 'all' || browsingScope === rootId;
 }
 
+// Catalog revisions are opaque digests. A live delivery wins over a
+// background sample, even when its revision looks older.
+const liveHeads = new Map<string, number>();
+
 function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
+  liveHeads.set(rootId, (liveHeads.get(rootId) ?? 0) + 1);
   const window = sessionsByHost()[rootId];
   if (
     holdsCatalog(rootId) &&
@@ -1154,6 +1161,46 @@ function pruneForgottenHosts<T>(
 export function startSessionsStore() {
   if (initialized) return;
   initialized = true;
+
+  let baseline = new Map(liveHeads);
+  let activation = 0;
+  effect(() => {
+    const current = ++activation;
+    const phase = lifecycle();
+    if (phase === 'background') baseline = new Map(liveHeads);
+    if (phase !== 'active' || !isBootstrapped()) return;
+    void takeSessionHead()
+      .then((heads) => {
+        if (current !== activation || showArchived()) return;
+        for (const { rootId, peerId, generation, page } of heads) {
+          if ((baseline.get(rootId) ?? 0) !== (liveHeads.get(rootId) ?? 0)) continue;
+          const host = hostById(rootId);
+          if (!host || host.peerId !== peerId || host.ephemeral || host.mirrored) continue;
+          if ((activeHostInfo(rootId)?.generation ?? null) !== generation) continue;
+          const window = sessionsByHost()[rootId];
+          if (window?.kind === 'extending') continue;
+          if (window?.kind === 'loadingHead') {
+            if (window.explicit || window.snapshot) continue;
+            try {
+              setWindow(rootId, {
+                ...window,
+                snapshot: sessionSnapshot(
+                  rootId,
+                  host.hostName,
+                  generation ?? 0,
+                  catalogHead(page),
+                ),
+              });
+            } catch (cause) {
+              console.warn('Invalid refreshed session head', cause);
+            }
+          } else {
+            receiveCatalogHead(rootId, host.hostName, { generation: generation ?? 0, page });
+          }
+        }
+      })
+      .catch((cause) => console.warn('Could not read refreshed session heads', cause));
+  });
 
   onWatchAvailability((available) => {
     for (const sub of activeSubscriptions.values()) {

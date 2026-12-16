@@ -51,6 +51,8 @@ test('device and simulator use their own platform and deployment target', () => 
     assert.equal(settings.profile, profile);
     assert.equal(settings.triple, triple);
     assert.deepEqual(info.CFBundleSupportedPlatforms, [platform]);
+    assert.deepEqual(info.UIBackgroundModes, ['fetch']);
+    assert.deepEqual(info.BGTaskSchedulerPermittedIdentifiers, [`${settings.bundleId}.sessions`]);
     assert.equal(info.MinimumOSVersion, '15.0');
     assert.deepEqual(info.UIDeviceFamily, [1, 2]);
     assert.deepEqual(info['CFBundleIcons~ipad'].CFBundlePrimaryIcon.CFBundleIconFiles, [

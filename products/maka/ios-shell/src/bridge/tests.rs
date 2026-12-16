@@ -1655,3 +1655,177 @@ async fn dictation_rejects_a_directory_rejoin_even_if_the_phone_missed_revocatio
     attached.close().await.unwrap();
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn background_refresh_hands_off_one_paired_head_and_respects_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let cancel = CancellationToken::new();
+    assert!(!bridge.refresh_all(&cancel).await);
+    let profile: HostProfile = serde_json::from_value(json!({
+        "rootId":"root", "hostName":"Fixture", "hostPeerId":bridge.peer_id,
+        "relays":[], "directEndpoints":[], "pairingId":Uuid::new_v4()
+    }))
+    .unwrap();
+    bridge.persist_profile(&profile).await.unwrap();
+    let generation = {
+        let mut state = bridge.state.lock().await;
+        state.profiles.insert("root".into(), profile);
+        state.start_admission("root", CancellationToken::new(), Authority::Independent)
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = Uuid::new_v4();
+    let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
+    let (connection, _anchor) = tokio::join!(
+        RemoteHostConnection::connect_websocket(
+            &endpoint,
+            TlsTrust::System,
+            "fixture".into(),
+            "root",
+            "test".into()
+        ),
+        admit_anchor(&listener, "root", session)
+    );
+    bridge
+        .install(generation, connection.unwrap(), "quic", None)
+        .await
+        .unwrap();
+    let page = json!({"revision":"digest","sessions":[{"id":"fresh"}],"after":null});
+    let refresh = |token: CancellationToken| {
+        let listener = &listener;
+        let page = &page;
+        async move {
+            let (result, ()) = tokio::join!(bridge.refresh_all(&token), async {
+                let (method, mut query) = open_rpc(&listener, session).await;
+                assert_eq!(method, "list");
+                send_frame(
+                    &mut query,
+                    json!({"kind":"finished","result":{"Ok":page},"cleanup":{"Ok":null}}),
+                )
+                .await;
+            });
+            assert!(result);
+        }
+    };
+    let take = || bridge.dispatch("ios.takeSessionHead", json!({}));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let expired = CancellationToken::new();
+        refresh(expired.clone()).await;
+        expired.cancel();
+        assert_eq!(take().await.unwrap()[0]["page"], page);
+        refresh(cancel.clone()).await;
+        let head = take().await.unwrap();
+        assert_eq!(head[0]["page"], page);
+        assert_eq!(head[0]["generation"], generation);
+        assert_eq!(take().await.unwrap(), json!([]));
+        refresh(cancel.clone()).await;
+        bridge
+            .dispatch("ios.disconnectHost", json!({"rootId":"root"}))
+            .await
+            .unwrap();
+        assert_eq!(take().await.unwrap(), json!([]));
+        assert!(!bridge.refresh_all(&cancel).await);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn background_refresh_keeps_fast_host_when_another_stalls_and_foreground_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let mut fixtures = Vec::new();
+    for root in ["offline", "online"] {
+        let profile: HostProfile = serde_json::from_value(json!({
+            "rootId":root, "hostName":root, "hostPeerId":bridge.peer_id,
+            "relays":[], "directEndpoints":[], "pairingId":Uuid::new_v4()
+        }))
+        .unwrap();
+        let generation = {
+            let mut state = bridge.state.lock().await;
+            state.profiles.insert(root.into(), profile);
+            state.start_admission(root, CancellationToken::new(), Authority::Independent)
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = Uuid::new_v4();
+        let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
+        let (connection, anchor) = tokio::join!(
+            RemoteHostConnection::connect_websocket(
+                &endpoint,
+                TlsTrust::System,
+                "fixture".into(),
+                root,
+                "test".into()
+            ),
+            admit_anchor(&listener, root, session)
+        );
+        bridge
+            .install(generation, connection.unwrap(), "quic", None)
+            .await
+            .unwrap();
+        fixtures.push((listener, session, anchor));
+    }
+    let cancel = CancellationToken::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (_, slow) = tokio::join!(bridge.refresh_all(&cancel), async {
+            let ((_, slow), (method, mut fast)) = tokio::join!(
+                open_rpc(&fixtures[0].0, fixtures[0].1),
+                open_rpc(&fixtures[1].0, fixtures[1].1)
+            );
+            assert_eq!(method, "list");
+            send_frame(
+                &mut fast,
+                json!({"kind":"finished", "result":{"Ok":{
+                "revision":"live", "sessions":[{"id":"fast", "activity":"working"}], "after":null
+            }}, "cleanup":{"Ok":null}}),
+            )
+            .await;
+            // Observe the fast result before the stalled query is cancelled.
+            loop {
+                if !bridge.state.lock().await.refreshed.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            cancel.cancel();
+            slow
+        });
+        drop(slow);
+        let heads = bridge
+            .dispatch("ios.takeSessionHead", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(heads.as_array().unwrap().len(), 1);
+        assert_eq!(heads[0]["rootId"], "online");
+        assert_eq!(heads[0]["page"]["sessions"][0]["activity"], "working");
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn background_refresh_rotates_through_large_fleets() {
+    let mut state = State::default();
+    for n in 0..17 {
+        let root = format!("host-{n:02}");
+        let profile: HostProfile = serde_json::from_value(json!({
+            "rootId":root, "hostName":"fixture", "hostPeerId":"fixture",
+            "relays":[{"url":"https://relay.example", "quicPort":null, "certSha256":null}],
+            "directEndpoints":[], "pairingId":Uuid::new_v4()
+        }))
+        .unwrap();
+        state.profiles.insert(root, profile);
+    }
+    let first = state.refresh_targets();
+    let second = state.refresh_targets();
+    assert_eq!(first.len(), 12);
+    assert_eq!(second.len(), 12);
+    let visited: BTreeSet<_> = first.into_iter().chain(second).map(|b| b.root).collect();
+    assert_eq!(visited.len(), 17);
+}
