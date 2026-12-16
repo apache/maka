@@ -71,11 +71,13 @@ import {
   floatingStyle,
   fontSizes,
   fontWeights,
+  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  quietFocusStyle,
   radius,
   shortcut,
   singleLineText,
@@ -164,7 +166,7 @@ export function ModelSelect(props: {
       popupStyle={{
         ...floatingStyle(),
         width: platform.idiom === 'terminal' ? 420 : 340,
-        maxHeight: Math.min(380, Math.max(0, windowSize().height - 16)),
+        maxHeight: Math.min(480, Math.max(0, windowSize().height - 16)),
       }}
       trigger={
         <Button
@@ -207,7 +209,9 @@ export function ModelSelect(props: {
                 paddingHorizontal: 5,
                 borderRadius: radius(4),
                 backgroundColor: C.card,
-                flexShrink: 0,
+                maxWidth: 96,
+                flexShrink: 1,
+                minWidth: 0,
               }}
             >
               <Text
@@ -564,6 +568,7 @@ function ModelMenu(props: {
           style={{
             height: choices().length * ROW,
             minHeight: ROW,
+            maxHeight: Math.min(224, Math.max(ROW * 2, windowSize().height - 260)),
             flexShrink: 1,
           }}
         >
@@ -703,8 +708,10 @@ function ModelMenu(props: {
                             borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                             borderColor: checked() ? C.accent : C.lineSoft,
                           }}
-                          hoverStyle={menuRowHoverStyle()}
-                          focusVisibleStyle={menuRowHoverStyle()}
+                          hoverStyle={{
+                            backgroundColor: layered(checked() ? C.cardRaised : C.card, 'hover'),
+                          }}
+                          focusVisibleStyle={quietFocusStyle()}
                           disabledStyle={saving() ? controlDisabledStyle : undefined}
                         >
                           <Text
@@ -803,8 +810,10 @@ function ModelMenu(props: {
                       borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                       borderColor: checked() ? C.accent : C.lineSoft,
                     }}
-                    hoverStyle={menuRowHoverStyle()}
-                    focusVisibleStyle={menuRowHoverStyle()}
+                    hoverStyle={{
+                      backgroundColor: layered(checked() ? C.cardRaised : C.card, 'hover'),
+                    }}
+                    focusVisibleStyle={quietFocusStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
                     <Text

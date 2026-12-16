@@ -17,9 +17,10 @@
  * under the License.
  */
 
-import { Each, If, Text, View } from 'nsh';
+import { Each, If, platform, signal, Text, View } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import { Icon } from '../../products/maka/workbench/app/Icon';
+import { tr } from '../../products/maka/workbench/app/locale';
 import { SettingsAnchor } from '../../products/maka/workbench/app/SettingsAnchor';
 import {
   SettingsButton,
@@ -118,7 +119,6 @@ export function ChannelTestBanner(props: {
 export function ChannelAccountActions(props: {
   confirming: () => boolean;
   busy: () => boolean;
-  enabled: () => boolean;
   primaryLabel: string;
   primaryDisabled?: () => boolean;
   onPrimary: () => void;
@@ -135,6 +135,8 @@ export function ChannelAccountActions(props: {
   onCancelRemove: () => void;
   moreLabel?: string;
 }) {
+  const terminal = platform.idiom === 'terminal';
+  const isTestDisabled = () => (props.testDisabled ? props.testDisabled() : props.busy());
   return (
     <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
       <If when={!props.confirming()}>
@@ -144,16 +146,17 @@ export function ChannelAccountActions(props: {
           onPress={props.onPrimary}
         />
         <Menu
+          align="end"
           offset={6}
           margin={8}
           popupStyle={floatingStyle()}
           trigger={
             <Button
-              accessibilityLabel={props.moreLabel ?? props.removeLabel}
+              accessibilityLabel={props.moreLabel ?? tr('More')}
               disabled={props.busy()}
               style={{
-                width: 28,
-                height: 28,
+                width: terminal ? 32 : 28,
+                height: terminal ? 16 : 28,
                 borderRadius: radius(8),
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -163,20 +166,21 @@ export function ChannelAccountActions(props: {
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Icon name="more" size={14} color={C.secondary} />
+              <Icon name="more" size={terminal ? 16 : 14} color={C.secondary} />
             </Button>
           }
         >
           <If when={Boolean(props.onTest && props.testLabel)}>
             <MenuItem
               accessibilityLabel={props.testLabel?.() ?? ''}
-              disabled={props.testDisabled ? props.testDisabled() : props.busy()}
+              disabled={isTestDisabled()}
               onSelect={() => props.onTest?.()}
               style={menuRowStyle()}
               hoverStyle={menuRowHoverStyle()}
               focusStyle={menuRowHoverStyle()}
+              disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
+              <Text style={{ ...captionTextStyle, color: isTestDisabled() ? C.muted : C.text }}>
                 {props.testLabel?.() ?? ''}
               </Text>
             </MenuItem>
@@ -188,8 +192,11 @@ export function ChannelAccountActions(props: {
             style={menuRowStyle()}
             hoverStyle={menuRowHoverStyle()}
             focusStyle={menuRowHoverStyle()}
+            disabledStyle={controlDisabledStyle}
           >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{props.toggleLabel()}</Text>
+            <Text style={{ ...captionTextStyle, color: props.busy() ? C.muted : C.text }}>
+              {props.toggleLabel()}
+            </Text>
           </MenuItem>
           <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
           <MenuItem
@@ -199,8 +206,11 @@ export function ChannelAccountActions(props: {
             style={menuRowStyle()}
             hoverStyle={menuRowHoverStyle()}
             focusStyle={menuRowHoverStyle()}
+            disabledStyle={controlDisabledStyle}
           >
-            <Text style={{ ...captionTextStyle, color: C.danger }}>{props.removeLabel}</Text>
+            <Text style={{ ...captionTextStyle, color: props.busy() ? C.muted : C.danger }}>
+              {props.removeLabel}
+            </Text>
           </MenuItem>
         </Menu>
       </If>
@@ -244,6 +254,7 @@ export function ChannelPairingsSections<
   pendingTitle: string;
   pendingNote?: string;
   reviewedTitle: string;
+  emptyLabel?: string;
   senderLabel: (entry: ChannelPairingItem<Account, Pairing>) => string;
   accountMeta: (entry: ChannelPairingItem<Account, Pairing>) => string;
   approveLabel: string;
@@ -257,8 +268,21 @@ export function ChannelPairingsSections<
   onDecide: (account: Account, pairing: Pairing, decision: 'approved' | 'denied') => void;
   onToggleProactive: (account: Account, pairing: Pairing, enabled: boolean) => void;
 }) {
+  const revealed = signal(false);
   return (
-    <SettingsAnchor id={props.anchorId}>
+    <SettingsAnchor id={props.anchorId} onReveal={() => revealed.set(true)}>
+      <If
+        when={
+          revealed() &&
+          props.pending().length === 0 &&
+          props.reviewed().length === 0 &&
+          Boolean(props.emptyLabel)
+        }
+      >
+        <SettingsSection title={props.pendingTitle} note={props.pendingNote}>
+          <SettingsRow label={props.emptyLabel!} tone="muted" />
+        </SettingsSection>
+      </If>
       <If when={props.pending().length > 0}>
         <SettingsSection title={props.pendingTitle} note={props.pendingNote}>
           <Each<ChannelPairingItem<Account, Pairing>> of={props.pending()} key={(row) => row.key}>

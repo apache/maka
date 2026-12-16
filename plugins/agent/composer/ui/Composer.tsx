@@ -535,7 +535,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 ...(platform.idiom === 'terminal' ? controlStyle() : composerToolbarControlStyle()),
                 flexDirection: 'row',
                 alignItems: 'center',
-                maxWidth: platform.idiom === 'terminal' ? '100%' : 168,
+                maxWidth: '100%',
                 minWidth: 0,
                 flexShrink: 1,
                 gap: platform.idiom === 'terminal' ? 8 : 4,

@@ -95,7 +95,8 @@ export function DingTalkSettings(props: {
 
   const adding = signal(false);
   const isEditing = () => store.editingAccountId() !== null;
-  const showForm = () => isEditing() || adding() || store.accounts().length === 0;
+  const showForm = () =>
+    isEditing() || adding() || (!store.loading() && store.accounts().length === 0);
   const editingAccount = () => {
     const id = store.editingAccountId();
     if (!id) return null;
@@ -186,12 +187,13 @@ export function DingTalkSettings(props: {
                         <ChannelAccountActions
                           confirming={confirming}
                           busy={store.busy}
-                          enabled={() => acc().enabled}
                           primaryLabel={t('account.editButton')}
-                          onPrimary={() => {
-                            adding.set(false);
-                            store.startEdit(acc());
-                          }}
+                          onPrimary={() =>
+                            nav.discard.leave(() => {
+                              adding.set(false);
+                              store.startEdit(acc());
+                            })
+                          }
                           testLabel={() =>
                             store.testingId() === acc().id
                               ? t('account.testingButton')
@@ -210,7 +212,7 @@ export function DingTalkSettings(props: {
                           onToggle={() => void store.toggleAccountEnabled(acc())}
                           removeLabel={t('account.removeButton')}
                           confirmRemoveLabel={t('account.confirmRemove')}
-                          cancelRemoveLabel={t('account.cancelRemove')}
+                          cancelRemoveLabel={t('account.cancelButton')}
                           onRequestRemove={() => store.confirmRemoveId.set(acc().id)}
                           onConfirmRemove={() => void store.removeAccount(acc())}
                           onCancelRemove={() => store.confirmRemoveId.set(null)}
@@ -224,7 +226,7 @@ export function DingTalkSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="dingtalk-form">
+        <SettingsAnchor id="dingtalk-form" onReveal={() => adding.set(true)}>
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
@@ -309,7 +311,7 @@ export function DingTalkSettings(props: {
                       onPress={() => void store.testFormConnection()}
                     />
                     <SettingsButton
-                      label={isEditing() ? t('account.saveButton') : t('account.addButton')}
+                      label={isEditing() ? t('account.saveChangesButton') : t('account.addButton')}
                       tone="primary"
                       disabled={
                         store.busy() ||
@@ -318,8 +320,8 @@ export function DingTalkSettings(props: {
                         (!isEditing() && store.installations().length === 0)
                       }
                       onPress={() => {
-                        void store.saveForm().then(() => {
-                          if (store.errorKey() === null) adding.set(false);
+                        void store.saveForm().then((saved) => {
+                          if (saved) adding.set(false);
                         });
                       }}
                     />
@@ -336,7 +338,9 @@ export function DingTalkSettings(props: {
           reviewed={store.reviewedPairings}
           busy={store.busy}
           pendingTitle={t('section.pendingPairings')}
+          pendingNote={t('section.pendingPairingsNote')}
           reviewedTitle={t('section.reviewedPairings')}
+          emptyLabel={t('pairing.emptyPending')}
           senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
           accountMeta={(entry) =>
             t('pairing.accountMeta', {
@@ -366,7 +370,10 @@ export function DingTalkSettings(props: {
       <If when={nav.discard.asking()}>
         <SettingsDiscard
           name={store.labelDraft().trim() || store.clientIdDraft().trim() || t('page.title')}
-          onDiscard={nav.discard.discard}
+          onDiscard={() => {
+            adding.set(false);
+            nav.discard.discard();
+          }}
           onKeep={nav.discard.keep}
         />
       </If>

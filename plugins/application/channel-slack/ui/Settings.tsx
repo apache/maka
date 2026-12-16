@@ -73,7 +73,7 @@ export function slackSettingsSearch(t: SlackTranslator): readonly SettingsSearch
     {
       id: 'slack-pairings',
       title: t('search.pairings'),
-      keywords: [...t.keywords('search.pairings'), 'pairing', 'approve', 'deny', '审批'],
+      keywords: [...t.keywords('search.pairings'), 'slack', 'pairing', 'approve', 'deny', '审批'],
     },
   ];
 }
@@ -96,7 +96,8 @@ export function SlackSettings(props: {
 
   const adding = signal(false);
   const isEditing = () => store.editingAccountId() !== null;
-  const showForm = () => isEditing() || adding() || store.accounts().length === 0;
+  const showForm = () =>
+    isEditing() || adding() || (!store.loading() && store.accounts().length === 0);
   const editingAccount = () => {
     const id = store.editingAccountId();
     if (!id) return null;
@@ -126,7 +127,7 @@ export function SlackSettings(props: {
       if (fb.botName) {
         return { ok: true, text: t('test.successWithBot', { botName: fb.botName }) };
       }
-      return { ok: true, text: t('test.success') };
+      return { ok: true, text: t('test.success', { apiBaseUrl: fb.apiBaseUrl ?? '' }) };
     }
     return { ok: false, text: t('test.failed', { detail: fb.detail || t('error.testFailed') }) };
   };
@@ -213,7 +214,6 @@ export function SlackSettings(props: {
                         <ChannelAccountActions
                           confirming={confirming}
                           busy={store.busy}
-                          enabled={() => acc().enabled}
                           primaryLabel={t('account.editButton')}
                           onPrimary={() =>
                             nav.discard.leave(() => {
@@ -253,7 +253,7 @@ export function SlackSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="slack-form">
+        <SettingsAnchor id="slack-form" onReveal={() => adding.set(true)}>
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
@@ -344,8 +344,8 @@ export function SlackSettings(props: {
                         store.busy() || (!isEditing() && store.installations().length === 0)
                       }
                       onPress={() => {
-                        void store.saveForm().then(() => {
-                          if (store.errorKey() === null) adding.set(false);
+                        void store.saveForm().then((saved) => {
+                          if (saved) adding.set(false);
                         });
                       }}
                     />
@@ -362,7 +362,9 @@ export function SlackSettings(props: {
           reviewed={store.reviewedPairings}
           busy={store.busy}
           pendingTitle={t('section.pendingPairings')}
+          pendingNote={t('section.pendingPairingsNote')}
           reviewedTitle={t('section.reviewedPairings')}
+          emptyLabel={t('pairing.emptyPending')}
           senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
           accountMeta={(entry) =>
             t('pairing.accountMeta', {
@@ -396,7 +398,10 @@ export function SlackSettings(props: {
       <If when={nav.discard.asking()}>
         <SettingsDiscard
           name={store.labelDraft().trim() || t('page.title')}
-          onDiscard={nav.discard.discard}
+          onDiscard={() => {
+            adding.set(false);
+            nav.discard.discard();
+          }}
           onKeep={nav.discard.keep}
         />
       </If>

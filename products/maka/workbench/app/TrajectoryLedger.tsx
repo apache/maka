@@ -230,8 +230,8 @@ function KindBadge(props: { kind(): TrajectoryRecordKind | 'request'; dimmed?: (
     >
       <Text
         style={{
-          fontSize: terminal ? 11 : 10.5,
-          lineHeight: terminal ? 16 : 14,
+          fontSize: fontSizes.caption,
+          lineHeight: 16,
           fontWeight: fontWeights.semibold,
           color: fg(),
           ...ellipsis,
@@ -290,7 +290,7 @@ function ToolbarPill(props: {
       <Text
         style={{
           fontSize: fontSizes.small,
-          lineHeight: platform.idiom === 'terminal' ? 16 : 15,
+          lineHeight: 16,
           fontWeight: pressed() || accent() ? fontWeights.medium : fontWeights.regular,
           color: fg(),
           ...ellipsis,
@@ -424,7 +424,7 @@ export function TrajectoryToolbar(props: {
           style={{
             ...inputTextStyle,
             fontSize: fontSizes.small,
-            lineHeight: desktop ? 15 : 16,
+            lineHeight: 16,
             flex: 1,
             minWidth: 0,
             height: desktop ? 22 : 16,
@@ -1961,7 +1961,7 @@ export function TrajectoryRecord(props: {
           <Text
             style={{
               ...(isTool() ? codeTextStyle : {}),
-              fontSize: isTool() ? 12 : 12.5,
+              fontSize: isTool() ? fontSizes.small : fontSizes.secondary,
               lineHeight: 16,
               fontWeight: isTool() ? fontWeights.medium : fontWeights.regular,
               color: dimText()
@@ -1984,7 +1984,7 @@ export function TrajectoryRecord(props: {
               style={{
                 ...codeTextStyle,
                 fontSize: fontSizes.small,
-                lineHeight: desktop ? 15 : 16,
+                lineHeight: 16,
                 color: dimText() ? C.muted : C.secondary,
                 flex: 1,
                 minWidth: 0,
@@ -2009,7 +2009,7 @@ export function TrajectoryRecord(props: {
                 style={{
                   ...codeTextStyle,
                   fontSize: fontSizes.small,
-                  lineHeight: desktop ? 15 : 16,
+                  lineHeight: 16,
                   color: dimText()
                     ? C.muted
                     : inlineResult()!.tone === 'danger'

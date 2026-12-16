@@ -131,9 +131,13 @@ export function TelegramSettings(props: {
   store.mount();
   cleanup(() => store.unmount());
 
+  const adding = signal(false);
   const discard = createSettingsDiscard(
     () => store.hasUnsavedDraft(),
-    () => store.discardDraft(),
+    () => {
+      adding.set(false);
+      store.discardDraft();
+    },
   );
 
   const parent = props.input?.settings;
@@ -142,7 +146,7 @@ export function TelegramSettings(props: {
       parent.attach({
         title: () => t('page.title'),
         nested: () => false,
-        navigation: () => store.editingAccountId() ?? '',
+        navigation: () => store.editingAccountId() ?? (adding() ? 'adding' : ''),
         busy: () => store.busy(),
         leave: (next) => {
           if (store.busy()) return;
@@ -155,19 +159,23 @@ export function TelegramSettings(props: {
             store.cancelEdit();
             return false;
           }
+          if (adding() && store.accounts().length > 0) {
+            adding.set(false);
+            return false;
+          }
           return true;
         },
       }),
     );
   }
 
-  const adding = signal(false);
   const editingAccount = () => {
     const id = store.editingAccountId();
     return id ? (store.accounts().find((a) => a.id === id) ?? null) : null;
   };
   const isEditing = () => editingAccount() !== null;
-  const showForm = () => isEditing() || adding() || store.accounts().length === 0;
+  const showForm = () =>
+    isEditing() || adding() || (!store.loading() && store.accounts().length === 0);
   const formInstallationLabel = () => {
     const current = editingAccount();
     if (current) {
@@ -283,7 +291,6 @@ export function TelegramSettings(props: {
                         <ChannelAccountActions
                           confirming={confirming}
                           busy={store.busy}
-                          enabled={() => acc().enabled}
                           primaryLabel={t('account.editButton')}
                           onPrimary={() =>
                             discard.leave(() => {
@@ -316,7 +323,7 @@ export function TelegramSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="telegram-bot-form">
+        <SettingsAnchor id="telegram-bot-form" onReveal={() => adding.set(true)}>
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
@@ -333,6 +340,7 @@ export function TelegramSettings(props: {
               />
               <SettingsInput
                 label={t('account.tokenInput')}
+                description={t('account.tokenDescription')}
                 placeholder={
                   isEditing() ? t('account.tokenPlaceholderKeep') : t('account.tokenPlaceholder')
                 }
@@ -404,8 +412,8 @@ export function TelegramSettings(props: {
                       tone="primary"
                       disabled={!canSubmit()}
                       onPress={() => {
-                        void store.submitForm().then(() => {
-                          if (store.errorKey() === null) adding.set(false);
+                        void store.submitForm().then((saved) => {
+                          if (saved) adding.set(false);
                         });
                       }}
                     />
@@ -422,7 +430,9 @@ export function TelegramSettings(props: {
           reviewed={store.reviewedPairings}
           busy={store.busy}
           pendingTitle={t('section.pendingPairings')}
+          pendingNote={t('section.pendingPairingsNote')}
           reviewedTitle={t('section.reviewedPairings')}
+          emptyLabel={t('pairing.emptyPending')}
           senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
           accountMeta={(entry) =>
             t('pairing.accountMeta', {

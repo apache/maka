@@ -87,9 +87,13 @@ export function DiscordSettings(props: {
   const { store, t } = props;
   store.mount();
   cleanup(() => store.unmount());
+  const adding = signal(false);
   const discard = createSettingsDiscard(
     () => store.isDirty(),
-    () => store.discardDraft(),
+    () => {
+      adding.set(false);
+      store.discardDraft();
+    },
   );
 
   const parent = props.input?.settings;
@@ -98,9 +102,13 @@ export function DiscordSettings(props: {
       parent.attach({
         title: () => t('page.title'),
         nested: () => false,
-        navigation: () => store.editingAccountId() ?? 'root',
+        navigation: () => store.editingAccountId() ?? (adding() ? 'adding' : 'root'),
         back: () => {
           if (discard.back()) return false;
+          if (adding() && store.accounts().length > 0) {
+            adding.set(false);
+            return false;
+          }
           return true;
         },
         leave: discard.leave,
@@ -109,9 +117,9 @@ export function DiscordSettings(props: {
     );
   }
 
-  const adding = signal(false);
   const isEditing = () => store.editingAccountId() !== null;
-  const showForm = () => isEditing() || adding() || store.accounts().length === 0;
+  const showForm = () =>
+    isEditing() || adding() || (!store.loading() && store.accounts().length === 0);
   const editingAccount = () => {
     const id = store.editingAccountId();
     return id ? (store.accounts().find((a) => a.id === id) ?? null) : null;
@@ -221,7 +229,6 @@ export function DiscordSettings(props: {
                         <ChannelAccountActions
                           confirming={confirming}
                           busy={store.busy}
-                          enabled={() => acc().enabled}
                           primaryLabel={t('account.editButton')}
                           onPrimary={() =>
                             discard.leave(() => {
@@ -233,7 +240,10 @@ export function DiscordSettings(props: {
                             store.testing() ? t('form.testingButton') : t('account.testButton')
                           }
                           testDisabled={() =>
-                            store.busy() || store.testing() || !acc().credentialConfigured
+                            store.busy() ||
+                            store.testing() ||
+                            !acc().enabled ||
+                            !acc().credentialConfigured
                           }
                           onTest={() => void store.testAccount(acc())}
                           toggleLabel={() =>
@@ -256,7 +266,7 @@ export function DiscordSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="discord-config">
+        <SettingsAnchor id="discord-config" onReveal={() => adding.set(true)}>
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
@@ -270,6 +280,7 @@ export function DiscordSettings(props: {
               />
               <SettingsInput
                 label={t('form.botToken')}
+                description={t('form.botTokenDescription')}
                 placeholder={
                   isEditing() && editingAccount()?.credentialConfigured
                     ? t('form.botTokenKeepPlaceholder')
@@ -332,8 +343,8 @@ export function DiscordSettings(props: {
                       tone="primary"
                       disabled={store.busy() || store.installations().length === 0}
                       onPress={() => {
-                        void store.saveForm().then(() => {
-                          if (store.errorKey() === null) adding.set(false);
+                        void store.saveForm().then((saved) => {
+                          if (saved) adding.set(false);
                         });
                       }}
                     />
@@ -350,7 +361,9 @@ export function DiscordSettings(props: {
           reviewed={store.reviewedPairings}
           busy={store.busy}
           pendingTitle={t('section.pendingPairings')}
+          pendingNote={t('section.pendingPairingsNote')}
           reviewedTitle={t('section.reviewedPairings')}
+          emptyLabel={t('pairing.emptyPending')}
           senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
           accountMeta={(entry) =>
             t('pairing.accountMeta', {

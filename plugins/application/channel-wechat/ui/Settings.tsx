@@ -92,7 +92,8 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
     }
     return store.accounts();
   };
-  const showAddSection = () => isQrOpen() || adding() || visibleAccounts().length === 0;
+  const showAddSection = () =>
+    isQrOpen() || adding() || (!store.loading() && visibleAccounts().length === 0);
   const qrStatusText = () => {
     const state = qr();
     switch (state.status) {
@@ -189,7 +190,6 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                       <ChannelAccountActions
                         confirming={confirming}
                         busy={store.busy}
-                        enabled={() => acc().enabled}
                         primaryLabel={t('account.reloginButton')}
                         primaryDisabled={() => store.busy() || isQrOpen()}
                         onPrimary={() => void store.reloginAccount(acc())}
@@ -213,7 +213,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
         </If>
       </SettingsAnchor>
 
-      <SettingsAnchor id="wechat-qr-login">
+      <SettingsAnchor id="wechat-qr-login" onReveal={() => adding.set(true)}>
         <If when={showAddSection()}>
           <SettingsSection title={t('section.addAccount')}>
             <SettingsInput
@@ -236,7 +236,10 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                       label={t('qr.cancelButton')}
                       tone="quiet"
                       disabled={store.busy()}
-                      onPress={() => adding.set(false)}
+                      onPress={() => {
+                        adding.set(false);
+                        store.labelDraft.set('');
+                      }}
                     />
                   </If>
                   <SettingsButton
@@ -244,8 +247,9 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
                     tone="primary"
                     disabled={store.busy() || store.installations().length === 0 || isQrOpen()}
                     onPress={() => {
-                      adding.set(false);
-                      void store.startNewAccountLogin();
+                      void store.startNewAccountLogin().then(() => {
+                        if (isQrOpen()) adding.set(false);
+                      });
                     }}
                   />
                 </View>
@@ -335,7 +339,9 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
         reviewed={store.reviewedPairings}
         busy={store.busy}
         pendingTitle={t('section.pendingPairings')}
+        pendingNote={t('section.pendingPairingsNote')}
         reviewedTitle={t('section.reviewedPairings')}
+        emptyLabel={t('pairing.emptyPending')}
         senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
         accountMeta={(entry) =>
           t('pairing.accountMeta', {

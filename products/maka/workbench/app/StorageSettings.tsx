@@ -513,25 +513,34 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
       </SettingsSection>
 
       {/* Cold session archive & stale execution-trace retention */}
-      <SettingsSection title={tr('Cold archive & retention')}>
-        <SettingsRow
-          label={tr('Cold archive after')}
-          description={
-            daysChoices(
-              COLD_ARCHIVE_DAY_PRESETS,
-              owner.lifecyclePolicy().coldArchiveAfterDays,
-            ).find((c) => c.value === encodeDays(owner.lifecyclePolicy().coldArchiveAfterDays))
-              ?.title ?? ''
-          }
-          trailing={
-            <SettingsButton
-              label={showLifecycle() ? tr('Hide') : tr('Show')}
-              tone="quiet"
-              onPress={() => showLifecycle.set(!showLifecycle())}
+      <SettingsSection
+        title={tr('Cold archive & retention')}
+        trailing={
+          <SettingsButton
+            label={showLifecycle() ? tr('Hide') : tr('Show')}
+            tone="quiet"
+            onPress={() => showLifecycle.set(!showLifecycle())}
+          />
+        }
+      >
+        <If
+          when={showLifecycle()}
+          else={
+            <SettingsRow
+              label={tr('Cold archive after')}
+              description={
+                !owner.lifecycleLoaded() || owner.lifecycleLoading()
+                  ? tr('Checking…')
+                  : (daysChoices(
+                      COLD_ARCHIVE_DAY_PRESETS,
+                      owner.lifecyclePolicy().coldArchiveAfterDays,
+                    ).find(
+                      (c) => c.value === encodeDays(owner.lifecyclePolicy().coldArchiveAfterDays),
+                    )?.title ?? '')
+              }
             />
           }
-        />
-        <If when={showLifecycle()}>
+        >
           <SettingsSelect
             label={tr('Cold archive after')}
             description={tr('Losslessly compress inactive sessions; auto-restores on open')}

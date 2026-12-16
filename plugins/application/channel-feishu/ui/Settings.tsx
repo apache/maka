@@ -109,7 +109,8 @@ export function FeishuSettings(props: {
 
   const adding = signal(false);
   const isEditing = () => store.editingAccountId() !== null;
-  const showForm = () => isEditing() || adding() || store.accounts().length === 0;
+  const showForm = () =>
+    isEditing() || adding() || (!store.loading() && store.accounts().length === 0);
   const editingAccount = () => {
     const id = store.editingAccountId();
     if (!id) return null;
@@ -218,7 +219,6 @@ export function FeishuSettings(props: {
                         <ChannelAccountActions
                           confirming={confirming}
                           busy={store.busy}
-                          enabled={() => acc().enabled}
                           primaryLabel={t('account.editButton')}
                           onPrimary={() =>
                             nav.discard.leave(() => {
@@ -255,7 +255,7 @@ export function FeishuSettings(props: {
           </If>
         </SettingsAnchor>
 
-        <SettingsAnchor id="feishu-form">
+        <SettingsAnchor id="feishu-form" onReveal={() => adding.set(true)}>
           <If when={showForm()}>
             <SettingsSection
               title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
@@ -357,8 +357,8 @@ export function FeishuSettings(props: {
                         store.busy() || (!isEditing() && store.installations().length === 0)
                       }
                       onPress={() => {
-                        void store.saveForm().then(() => {
-                          if (store.errorKey() === null) adding.set(false);
+                        void store.saveForm().then((saved) => {
+                          if (saved) adding.set(false);
                         });
                       }}
                     />
@@ -375,7 +375,9 @@ export function FeishuSettings(props: {
           reviewed={store.reviewedPairings}
           busy={store.busy}
           pendingTitle={t('section.pendingPairings')}
+          pendingNote={t('section.pendingPairingsNote')}
           reviewedTitle={t('section.reviewedPairings')}
+          emptyLabel={t('pairing.emptyPending')}
           senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
           accountMeta={(entry) =>
             t('pairing.accountMeta', {
@@ -409,7 +411,10 @@ export function FeishuSettings(props: {
       <If when={nav.discard.asking()}>
         <SettingsDiscard
           name={store.labelDraft().trim() || store.appIdDraft().trim() || t('page.title')}
-          onDiscard={nav.discard.discard}
+          onDiscard={() => {
+            adding.set(false);
+            nav.discard.discard();
+          }}
           onKeep={nav.discard.keep}
         />
       </If>
