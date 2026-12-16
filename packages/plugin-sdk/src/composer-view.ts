@@ -20,7 +20,6 @@
 import type {
   AgentAttachmentImageRead,
   AgentChecklist,
-  AgentComputerApps,
   AgentFileCandidates,
   AgentQueue,
   AgentExecution,
@@ -34,6 +33,7 @@ import type {
   AgentToolImageRead,
   AgentWorkspacePermissions,
   AgentWorkspaceAccess,
+  HostCapabilities,
   ClientDraftAttachment,
   AgentBackendPreference,
   AgentModelChoice,
@@ -174,7 +174,11 @@ export interface ComposerPermissions {
   snapshot(): AgentSession | null;
   pending(): boolean;
   error(): string;
-  select(input: { session: AgentSession; settings: AgentWorkspacePermissions }): Promise<void>;
+  select(input: {
+    session: AgentSession;
+    settings: AgentWorkspacePermissions;
+    capability?: { name: keyof HostCapabilities; value: boolean };
+  }): Promise<void>;
 }
 
 export interface PendingComposerPermissions {
@@ -182,6 +186,8 @@ export interface PendingComposerPermissions {
   access(): AgentWorkspaceAccess | null;
   requestPermissions(): boolean | null;
   pending(): boolean;
+  host(): Pick<AgentSession, 'hostCapabilities' | 'hostCapabilityCeiling'>;
+  selectHost(name: keyof HostCapabilities, value: boolean): void;
   selectAccess(access: AgentWorkspaceAccess): void;
   selectRequests(request: boolean): void;
 }
@@ -207,11 +213,6 @@ export interface ComposerProjectMcp {
   trust(revision: string): Promise<void>;
   decline(revision: string): Promise<void>;
   dismiss(): void;
-}
-
-export interface ComposerComputerAccess {
-  snapshot(): AgentComputerApps;
-  stop(operationId: string): Promise<void>;
 }
 
 /** A suggested draft is separate from the text the user is editing. */
@@ -293,7 +294,6 @@ export interface ComposerSession<Element = unknown> {
   readonly projectMcp: ComposerProjectMcp;
   readonly checklist: ComposerChecklistSource;
   readonly goal?: ComposerGoal;
-  readonly computerAccess: ComposerComputerAccess;
   readonly completion: ComposerCompletionSource;
   draft(): string;
   previewImage(image: ComposerImagePreview): void;

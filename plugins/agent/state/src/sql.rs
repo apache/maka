@@ -148,7 +148,7 @@ fn column_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
-fn now() -> Result<UnixMillis, StoreError> {
+pub(crate) fn now() -> Result<UnixMillis, StoreError> {
     let value = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| invalid("clock precedes epoch"))?
@@ -3045,7 +3045,6 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
     }
     crate::cells::rebuild_run(c, run)?;
     crate::artifacts::rebuild(c, run)?;
-    crate::computer::pin_run(c, run)?;
     // Session history has its own ordered rebuild; do not append its prefix again here.
     let mut after = 0;
     loop {

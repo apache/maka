@@ -80,7 +80,6 @@ const CONTROL_METHODS: &[&str] = &[
     "respondBotChoice",
     "roomManage",
     "stop",
-    "stopComputerApp",
     "respond",
     "requestSystemPermission",
     "editQueue",
@@ -183,7 +182,6 @@ fn control_correlation(method: &str, input: &Value, owner: &ServiceOwner) -> Res
         "stop" => Some("runId"),
         "continueRun" => Some("sourceRunId"),
         "respond" | "requestSystemPermission" => Some("requestId"),
-        "stopComputerApp" => Some("operationId"),
         _ => None,
     };
     if let Some(key) = key {

@@ -29,7 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
 mod helper;
-use super::{Color, Options, theme};
+use super::{Color, theme};
 
 const ENTRY: &str = "__maka-cua-cursor";
 const MAX_MESSAGE: u64 = 16 * 1024;
@@ -37,7 +37,7 @@ static HOST_EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 static NEXT_COLOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Call at the executable entry point, before starting runtime threads.
-/// The private child hosts display surfaces and read-only AppKit metadata.
+/// The private child hosts display surfaces.
 /// It has no computer input operations.
 pub fn bootstrap() -> Option<ExitCode> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ENTRY)) {
@@ -124,28 +124,6 @@ impl Default for Spec {
     }
 }
 impl Spec {
-    pub(crate) fn configure(&mut self, options: Options) -> Result<(), ToolError> {
-        if let Some(label) = &options.label
-            && (label.chars().count() > 48 || label.chars().any(char::is_control))
-        {
-            return Err(failed(
-                "cursor label must be at most 48 characters without control characters",
-            ));
-        }
-        if let Some(label) = options.label {
-            self.label = label;
-        }
-        if let Some(color) = options.color {
-            self.color = color;
-        }
-        if let Some(enabled) = options.enabled {
-            self.enabled = enabled;
-        }
-        if let Some(reduced) = options.reduced_motion {
-            self.reduced_motion = reduced;
-        }
-        Ok(())
-    }
     pub(crate) fn theme_id(&self) -> String {
         format!("org.apache.maka.cursor.{}", self.color.name())
     }
@@ -161,26 +139,30 @@ enum Request {
         action: cursor_overlay::CursorAction,
         window: Option<u64>,
     },
-    State {
-        id: String,
+    #[cfg(target_os = "macos")]
+    PrepareConfirm,
+    #[cfg(target_os = "macos")]
+    ShowConfirm {
+        prompt: crate::ConfirmPrompt,
     },
+    #[cfg(target_os = "macos")]
+    DismissConfirm,
     Remove {
         id: String,
-    },
-    #[cfg(target_os = "macos")]
-    Geometry {
-        expected_pid: i32,
-        window_id: u32,
-    },
-    #[cfg(target_os = "macos")]
-    MacMetadata {
-        query: crate::macos::page_scroll::metadata::Query,
     },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Response {
+    #[cfg(target_os = "macos")]
+    Prepared {
+        window_id: Result<u32, String>,
+    },
+    #[cfg(target_os = "macos")]
+    Confirm {
+        outcome: crate::ConfirmOutcome,
+    },
     Render {
         state: RenderState,
     },
@@ -189,52 +171,29 @@ enum Response {
     UpdateFailed {
         error: String,
     },
-    #[cfg(target_os = "macos")]
-    Geometry {
-        #[serde(deserialize_with = "crate::protocol::deserialize_numbers")]
-        result: Result<platform_macos::geometry::NativeWindowGeometry, String>,
-    },
-    #[cfg(target_os = "macos")]
-    MacMetadata {
-        result: Result<crate::macos::page_scroll::metadata::Observation, String>,
-    },
 }
 
 pub(crate) struct Host {
     executable: Option<PathBuf>,
-    sender: Option<tokio::sync::mpsc::Sender<Job>>,
+    sender: OnceLock<tokio::sync::mpsc::Sender<Job>>,
 }
 struct Job {
-    command: Control,
-    reply: tokio::sync::oneshot::Sender<Result<Response, ToolError>>,
+    command: Request,
+    reply: Reply,
 }
-enum Control {
-    Call(Request),
-    Configure(Spec),
-    RecoverFailed,
-    Stop,
-}
+type Reply = tokio::sync::oneshot::Sender<Result<Response, ToolError>>;
 impl Default for Host {
     fn default() -> Self {
         Self {
             executable: HOST_EXECUTABLE.get().cloned(),
-            sender: None,
+            sender: OnceLock::new(),
         }
     }
 }
 impl Host {
-    pub(crate) fn with_executable(path: PathBuf) -> Self {
-        Self {
-            executable: Some(path),
-            sender: None,
-        }
-    }
-    pub(crate) fn registered(&self) -> bool {
-        self.executable.is_some()
-    }
-    fn sender(&mut self) -> tokio::sync::mpsc::Sender<Job> {
+    fn sender(&self) -> tokio::sync::mpsc::Sender<Job> {
         self.sender
-            .get_or_insert_with(|| {
+            .get_or_init(|| {
                 let (sender, mut receiver) = tokio::sync::mpsc::channel::<Job>(32);
                 let mut transport = Transport {
                     executable: self.executable.clone(),
@@ -242,38 +201,12 @@ impl Host {
                     last_error: None,
                 };
                 tokio::spawn(async move {
-                    while let Some(job) = receiver.recv().await {
-                        let stopping = matches!(job.command, Control::Stop);
-                        let result = match job.command {
-                            Control::Call(Request::State { id }) => Ok(Response::Render {
-                                state: transport.state(&id).await,
-                            }),
-                            Control::Call(Request::Remove { id }) => {
-                                transport.remove(&id).await.map(|()| Response::Render {
-                                    state: RenderState::default(),
-                                })
-                            }
-                            Control::Call(request) => transport.request(request).await,
-                            Control::Configure(cursor) => Ok(Response::Render {
-                                state: transport.configure(&cursor).await,
-                            }),
-                            Control::RecoverFailed => {
-                                transport.recover_failed().await.map(|()| Response::Render {
-                                    state: RenderState::default(),
-                                })
-                            }
-                            Control::Stop => transport.stop().await.map(|()| Response::Render {
-                                state: RenderState::default(),
-                            }),
-                        };
-                        let stopped = stopping && result.is_ok();
-                        let _ = job.reply.send(result);
-                        if stopped {
-                            return;
+                    while let Some(mut job) = receiver.recv().await {
+                        let result = transport.request(&mut job).await;
+                        if let Err(Err(error)) = job.reply.send(result) {
+                            tracing::warn!(%error, "cancelled cursor request failed");
                         }
                     }
-                    // No caller remains to receive a fallible close result.
-                    // Explicit Stop keeps this actor alive on failure instead.
                     if let Err(error) = transport.stop().await {
                         tracing::error!(%error, "cursor helper final cleanup was not confirmed");
                     }
@@ -282,17 +215,13 @@ impl Host {
             })
             .clone()
     }
-    async fn call(&mut self, command: Control) -> Result<Response, ToolError> {
-        self.schedule(command).await
-    }
-
     fn schedule(
-        &mut self,
-        command: Control,
+        &self,
+        command: Request,
     ) -> impl std::future::Future<Output = Result<Response, ToolError>> + Send + 'static {
         let sender = if self
             .sender
-            .as_ref()
+            .get()
             .is_some_and(tokio::sync::mpsc::Sender::is_closed)
         {
             Err(cleanup_unconfirmed(
@@ -311,159 +240,61 @@ impl Host {
             })?
         }
     }
-    async fn render(&mut self, command: Control) -> Result<RenderState, ToolError> {
-        match self.call(command).await? {
-            Response::Render { state } => Ok(state),
-            Response::UpdateFailed { error } => Err(failed(error)),
-            #[cfg(target_os = "macos")]
-            Response::Geometry { .. } | Response::MacMetadata { .. } => {
-                Err(failed("display host returned an unexpected reply"))
-            }
-        }
-    }
     #[cfg(target_os = "macos")]
-    pub(crate) fn window_geometry(
-        &mut self,
-        expected_pid: i32,
-        window_id: u32,
-    ) -> impl std::future::Future<
-        Output = Result<platform_macos::geometry::NativeWindowGeometry, ToolError>,
-    > + Send
-    + 'static {
-        let response = self.schedule(Control::Call(Request::Geometry {
-            expected_pid,
-            window_id,
-        }));
-        async move {
-            match response.await? {
-                Response::Geometry { result } => result.map_err(failed),
-                Response::Render { .. }
-                | Response::UpdateFailed { .. }
-                | Response::MacMetadata { .. } => {
-                    Err(failed("display host returned an unexpected reply"))
-                }
+    pub(super) async fn confirm(&self, prompt: crate::ConfirmPrompt) -> crate::ConfirmOutcome {
+        use crate::ConfirmOutcome;
+        match self.schedule(Request::ShowConfirm { prompt }).await {
+            Ok(Response::Confirm { outcome }) => outcome,
+            Ok(_) => {
+                tracing::warn!("unexpected cursor confirmation response");
+                ConfirmOutcome::Dismissed
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cursor confirmation unavailable");
+                ConfirmOutcome::Dismissed
             }
         }
     }
-    #[cfg(target_os = "macos")]
-    pub(crate) fn mac_metadata(
-        &mut self,
-        query: crate::macos::page_scroll::metadata::Query,
-    ) -> impl std::future::Future<
-        Output = Result<crate::macos::page_scroll::metadata::Observation, ToolError>,
-    > + Send
-    + 'static {
-        let response = self.schedule(Control::Call(Request::MacMetadata { query }));
-        async move {
-            match response.await? {
-                Response::MacMetadata { result } => result.map_err(failed),
-                Response::Render { .. }
-                | Response::UpdateFailed { .. }
-                | Response::Geometry { .. } => {
-                    Err(failed("display host returned an unexpected reply"))
-                }
-            }
-        }
-    }
+
     pub(crate) fn update(
-        &mut self,
+        &self,
         cursor: &Spec,
         point: Option<[f64; 2]>,
         action: cursor_overlay::CursorAction,
         window: Option<u64>,
     ) -> impl std::future::Future<Output = Result<RenderState, ToolError>> + Send + 'static {
-        let response = self.schedule(Control::Call(Request::Update {
+        let response = self.schedule(Request::Update {
             cursor: cursor.clone(),
             point,
             action,
             window,
-        }));
+        });
         async move {
             match response.await? {
                 Response::Render { state } => Ok(state),
-                Response::UpdateFailed { error } => Err(failed(error)),
                 #[cfg(target_os = "macos")]
-                Response::Geometry { .. } | Response::MacMetadata { .. } => {
-                    Err(failed("display host returned an unexpected reply"))
+                Response::Confirm { .. } | Response::Prepared { .. } => {
+                    Err(failed("unexpected confirmation response"))
                 }
+                Response::UpdateFailed { error } => Err(failed(error)),
             }
-        }
-    }
-    pub(crate) async fn state(&mut self, cursor: &Spec) -> RenderState {
-        self.render(Control::Call(Request::State {
-            id: cursor.id.clone(),
-        }))
-        .await
-        .unwrap_or_else(RenderState::unavailable)
-    }
-    pub(crate) async fn configure(&mut self, cursor: &Spec) -> RenderState {
-        self.render(Control::Configure(cursor.clone()))
-            .await
-            .unwrap_or_else(RenderState::unavailable)
-    }
-    pub(crate) fn recover_failed(
-        &mut self,
-    ) -> impl std::future::Future<Output = Result<(), ToolError>> + Send + 'static {
-        let pending = self
-            .sender
-            .is_some()
-            .then(|| self.schedule(Control::RecoverFailed));
-        async move {
-            if let Some(pending) = pending {
-                pending.await?;
-            }
-            Ok(())
         }
     }
     /// Remove a logical cursor while preserving any helper cleanup uncertainty.
     pub(crate) fn remove(
-        &mut self,
+        &self,
         id: &str,
     ) -> impl std::future::Future<Output = Result<(), ToolError>> + Send + 'static {
         let pending = self
             .sender
+            .get()
             .is_some()
-            .then(|| self.schedule(Control::Call(Request::Remove { id: id.into() })));
+            .then(|| self.schedule(Request::Remove { id: id.into() }));
         async move {
             if let Some(pending) = pending {
                 pending.await?;
             }
             Ok(())
-        }
-    }
-    /// Retire the actor only after its original stop job confirms child exit.
-    ///
-    /// # Errors
-    /// Returns cleanup uncertainty with the original sender still retained.
-    pub(crate) async fn stop(&mut self) -> Result<(), ToolError> {
-        let Some(sender) = self.sender.as_ref() else {
-            return Ok(());
-        };
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        sender
-            .send(Job {
-                command: Control::Stop,
-                reply,
-            })
-            .await
-            .map_err(|_| {
-                cleanup_unconfirmed("cursor renderer owner closed before stop was acknowledged")
-            })?;
-        let response = receive
-            .await
-            .map_err(|_| cleanup_unconfirmed("cursor renderer stop acknowledgement was lost"))??;
-        match response {
-            Response::Render { .. } => {
-                self.sender = None;
-                Ok(())
-            }
-            Response::UpdateFailed { .. } => Err(cleanup_unconfirmed(
-                "cursor renderer returned an unexpected stop acknowledgement",
-            )),
-            #[cfg(target_os = "macos")]
-            Response::Geometry { .. } | Response::MacMetadata { .. } => Err(cleanup_unconfirmed(
-                "cursor renderer returned an unexpected stop acknowledgement",
-            )),
         }
     }
 }
@@ -496,6 +327,98 @@ impl Drop for Process {
             tracing::error!(%error, "cursor helper best-effort termination failed");
         }
     }
+}
+
+impl Process {
+    async fn exchange(
+        &mut self,
+        command: &Request,
+        timeout: Duration,
+        _reply: &mut Reply,
+    ) -> Result<Response, ToolError> {
+        let input = self.input.as_mut().ok_or_else(|| {
+            cleanup_unconfirmed("cursor renderer input is closed before cleanup was confirmed")
+        })?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut bytes = serde_json::to_vec(command).map_err(failed)?;
+        bytes.push(b'\n');
+        tokio::time::timeout_at(deadline, input.write_all(&bytes))
+            .await
+            .map_err(|_| failed("cursor renderer timed out sending request"))?
+            .map_err(failed)?;
+
+        let mut line = String::new();
+        let mut output = (&mut self.output).take(MAX_MESSAGE + 1);
+        let read = output.read_line(&mut line);
+        match command {
+            #[cfg(target_os = "macos")]
+            Request::ShowConfirm { .. } => {
+                // read_line is not cancellation-safe. Finish the same frame even if
+                // dismissal crosses a click already in the pipe.
+                tokio::pin!(read);
+                tokio::select! {
+                    result = &mut read => result.map_err(failed)?,
+                    _ = _reply.closed() => {
+                        let mut dismiss = serde_json::to_vec(&Request::DismissConfirm).map_err(failed)?;
+                        dismiss.push(b'\n');
+                        tokio::time::timeout(timeout, async {
+                            input.write_all(&dismiss).await?;
+                            read.await
+                        })
+                        .await
+                        .map_err(|_| failed("cursor renderer timed out dismissing confirmation"))?
+                        .map_err(failed)?
+                    }
+                }
+            }
+            _ => {
+                let name = match command {
+                    Request::Update { .. } => "cursor update",
+                    Request::Remove { .. } => "cursor removal",
+                    #[cfg(target_os = "macos")]
+                    _ => "confirmation preparation",
+                };
+                tokio::time::timeout_at(deadline, read)
+                    .await
+                    .map_err(|_| {
+                        let pid = self.child.id().map_or_else(|| "unknown".into(), |id| id.to_string());
+                        failed(format!("cursor renderer did not respond to {name} while waiting for response (renderer pid {pid})"))
+                    })?
+                    .map_err(failed)?
+            }
+        };
+        if line.is_empty() || line.len() as u64 > MAX_MESSAGE {
+            return Err(failed("cursor renderer returned an invalid response"));
+        }
+        let response: Response = serde_json::from_str(&line).map_err(failed)?;
+        if let Response::Render { state } = &response
+            && let Some(error) = &state.error
+        {
+            return Err(failed(error));
+        }
+        match (command, &response) {
+            (Request::Update { .. }, Response::Render { .. } | Response::UpdateFailed { .. })
+            | (Request::Remove { .. }, Response::Render { .. }) => Ok(response),
+            #[cfg(target_os = "macos")]
+            (Request::PrepareConfirm, Response::Prepared { .. })
+            | (Request::ShowConfirm { .. }, Response::Confirm { .. }) => Ok(response),
+            _ => Err(failed("display host returned an unexpected reply")),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn exclude_panel(id: Option<u32>) -> Result<(), ToolError> {
+    tokio::task::spawn_blocking(move || {
+        platform_macos::confirm_pill::set_external_excluded_window(id)
+    })
+    .await
+    .map_err(failed)?
+    .map_err(|e| {
+        failed(format!(
+            "updating display exclusion for confirmation panel {id:?}: {e:#}"
+        ))
+    })
 }
 
 impl Transport {
@@ -573,135 +496,67 @@ impl Transport {
         });
         Ok(())
     }
-    async fn request(&mut self, request: Request) -> Result<Response, ToolError> {
+    async fn request(&mut self, job: &mut Job) -> Result<Response, ToolError> {
         #[cfg(target_os = "macos")]
-        let metadata_only = matches!(
-            request,
-            Request::Geometry { .. } | Request::MacMetadata { .. }
-        );
-        #[cfg(not(target_os = "macos"))]
-        let metadata_only = false;
-        // Allow read-only metadata queries and cursor retirement on a fresh
-        // helper past an ordinary visual latch, while always honoring a genuine
-        // CleanupUnconfirmed custody block.
-        let bypass_visual_latch = metadata_only || matches!(request, Request::Remove { .. });
+        if matches!(job.command, Request::ShowConfirm { .. }) {
+            static VISIBLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let dismissed = Response::Confirm {
+                outcome: crate::ConfirmOutcome::Dismissed,
+            };
+            let Ok(_visible) = VISIBLE.try_lock() else {
+                return Ok(dismissed);
+            };
+            if job.reply.is_closed() {
+                return Ok(dismissed);
+            }
+            let Response::Prepared { window_id } =
+                self.send(&Request::PrepareConfirm, &mut job.reply).await?
+            else {
+                unreachable!()
+            };
+            exclude_panel(Some(window_id.map_err(failed)?)).await?;
+            let result = if job.reply.is_closed() {
+                Ok(dismissed)
+            } else {
+                self.send(&job.command, &mut job.reply).await
+            };
+            if let Err(cleanup) = exclude_panel(None).await {
+                return Err(cleanup_unconfirmed(match result {
+                    Err(error) => format!("{error}; {cleanup}"),
+                    Ok(_) => cleanup.to_string(),
+                }));
+            }
+            return result;
+        }
+        self.send(&job.command, &mut job.reply).await
+    }
+    async fn send(&mut self, request: &Request, reply: &mut Reply) -> Result<Response, ToolError> {
+        if matches!(request, Request::Remove { .. }) && self.process.is_none() {
+            return Ok(Response::Render {
+                state: RenderState::default(),
+            });
+        }
         if let Some(error) = &self.last_error
-            && (!bypass_visual_latch || matches!(error, ToolError::CleanupUnconfirmed(_)))
+            && (matches!(request, Request::Update { .. })
+                || matches!(error, ToolError::CleanupUnconfirmed(_)))
         {
             return Err(error.clone());
         }
         let starting = self.process.is_none();
         if let Err(error) = self.start().await {
-            if !metadata_only || matches!(error, ToolError::CleanupUnconfirmed(_)) {
-                self.last_error = Some(error.clone());
-            }
+            self.last_error = Some(error.clone());
             return Err(error);
         }
         let process = self
             .process
             .as_mut()
             .expect("successful renderer start retains its child");
-        #[cfg(target_os = "macos")]
-        let maximum_response = if matches!(request, Request::MacMetadata { .. }) {
-            // Native metadata is bounded by the actual WindowServer snapshot,
-            // not the much smaller cursor-state JSON envelope.
-            u64::MAX
-        } else {
-            MAX_MESSAGE
-        };
-        #[cfg(not(target_os = "macos"))]
-        let maximum_response = MAX_MESSAGE;
-        let request_name = match &request {
-            Request::Update { .. } => "cursor update",
-            Request::State { .. } => "cursor state",
-            Request::Remove { .. } => "cursor removal",
-            #[cfg(target_os = "macos")]
-            Request::Geometry { .. } => "window geometry",
-            #[cfg(target_os = "macos")]
-            Request::MacMetadata { query } => match query {
-                crate::macos::page_scroll::metadata::Query::WindowOrder => "window order",
-                crate::macos::page_scroll::metadata::Query::KeyboardLayout => "keyboard layout",
-                crate::macos::page_scroll::metadata::Query::Process { .. } => "process metadata",
-                crate::macos::page_scroll::metadata::Query::GlobalWindow { .. } => {
-                    "global window metadata"
-                }
-                crate::macos::page_scroll::metadata::Query::FirstBundleProcess { .. } => {
-                    "bundle process metadata"
-                }
-            },
-        };
-        let renderer_pid = process.child.id();
-        let mut phase = "sending request";
-        let result =
-            tokio::time::timeout(Duration::from_secs(if starting { 10 } else { 3 }), async {
-                let mut bytes = serde_json::to_vec(&request).map_err(failed)?;
-                bytes.push(b'\n');
-                process
-                    .input
-                    .as_mut()
-                    .ok_or_else(|| {
-                        cleanup_unconfirmed(
-                            "cursor renderer input is closed before cleanup was confirmed",
-                        )
-                    })?
-                    .write_all(&bytes)
-                    .await
-                    .map_err(failed)?;
-                phase = "waiting for response";
-                let mut line = String::new();
-                (&mut process.output)
-                    .take(maximum_response.saturating_add(1))
-                    .read_line(&mut line)
-                    .await
-                    .map_err(failed)?;
-                if line.is_empty() || line.len() as u64 > maximum_response {
-                    return Err(failed("cursor renderer returned an invalid response"));
-                }
-                let value: Response = serde_json::from_str(&line).map_err(failed)?;
-                match &value {
-                    Response::Render { state } => {
-                        if let Some(error) = &state.error {
-                            return Err(failed(error));
-                        }
-                    }
-                    Response::UpdateFailed { .. } => {
-                        if !matches!(&request, Request::Update { .. }) {
-                            return Err(failed("display host returned an unexpected reply"));
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    Response::Geometry { .. } | Response::MacMetadata { .. } => {}
-                }
-                #[cfg(target_os = "macos")]
-                if !matches!(
-                    (&request, &value),
-                    (Request::Geometry { .. }, Response::Geometry { .. })
-                        | (Request::MacMetadata { .. }, Response::MacMetadata { .. })
-                        | (Request::Update { .. }, Response::UpdateFailed { .. })
-                        | (
-                            Request::Update { .. } | Request::State { .. } | Request::Remove { .. },
-                            Response::Render { .. }
-                        )
-                ) {
-                    return Err(failed("display host returned an unexpected reply"));
-                }
-                Ok(value)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                let renderer_pid = renderer_pid
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| "unknown".into());
-                Err(failed(format!(
-                    "cursor renderer did not respond to {request_name} while {phase} (renderer pid {renderer_pid})"
-                )))
-            });
+        let timeout = Duration::from_secs(if starting { 10 } else { 3 });
+        let result = process.exchange(request, timeout, reply).await;
         match result {
             Ok(value) => Ok(value),
             Err(error) => {
-                if !metadata_only || matches!(error, ToolError::CleanupUnconfirmed(_)) {
-                    self.last_error = Some(error.clone());
-                }
+                self.last_error = Some(error.clone());
                 match self.stop().await {
                     Ok(()) => Err(error),
                     Err(cleanup) => {
@@ -713,77 +568,7 @@ impl Transport {
             }
         }
     }
-    async fn render(&mut self, request: Request) -> Result<RenderState, ToolError> {
-        match self.request(request).await? {
-            Response::Render { state } => Ok(state),
-            Response::UpdateFailed { error } => Err(failed(error)),
-            #[cfg(target_os = "macos")]
-            Response::Geometry { .. } | Response::MacMetadata { .. } => {
-                Err(failed("display host returned an unexpected reply"))
-            }
-        }
-    }
-    pub(crate) async fn update(
-        &mut self,
-        cursor: &Spec,
-        point: Option<[f64; 2]>,
-        action: cursor_overlay::CursorAction,
-        window: Option<u64>,
-    ) -> Result<RenderState, ToolError> {
-        self.render(Request::Update {
-            cursor: cursor.clone(),
-            point,
-            action,
-            window,
-        })
-        .await
-    }
-    async fn state(&mut self, id: &str) -> RenderState {
-        if self.process.is_none() {
-            return match &self.last_error {
-                Some(error) => RenderState::unavailable(error),
-                None if self.executable.is_none() => {
-                    RenderState::unavailable("no cursor display host registered")
-                }
-                None => RenderState::default(),
-            };
-        }
-        match self.render(Request::State { id: id.into() }).await {
-            Ok(value) => value,
-            Err(error) => RenderState::unavailable(error),
-        }
-    }
-    pub(crate) async fn configure(&mut self, cursor: &Spec) -> RenderState {
-        if let Some(error @ ToolError::CleanupUnconfirmed(_)) = self.last_error.as_ref() {
-            return RenderState::unavailable(error);
-        }
-        self.last_error = None;
-        if self.process.is_some() {
-            match self
-                .update(cursor, None, cursor_overlay::CursorAction::Idle, None)
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => RenderState::unavailable(error),
-            }
-        } else {
-            self.state(&cursor.id).await
-        }
-    }
-    async fn recover_failed(&mut self) -> Result<(), ToolError> {
-        if self.last_error.is_some() {
-            self.stop().await?;
-            self.last_error = None;
-        }
-        Ok(())
-    }
-    pub(crate) async fn remove(&mut self, id: &str) -> Result<(), ToolError> {
-        if self.process.is_some() {
-            self.request(Request::Remove { id: id.into() }).await?;
-        }
-        Ok(())
-    }
-    pub(crate) async fn stop(&mut self) -> Result<(), ToolError> {
+    async fn stop(&mut self) -> Result<(), ToolError> {
         let Some(process) = self.process.as_mut() else {
             return Ok(());
         };
@@ -841,44 +626,4 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
 
 fn cleanup_unconfirmed(error: impl std::fmt::Display) -> ToolError {
     ToolError::CleanupUnconfirmed(error.to_string())
-}
-
-impl crate::protocol::Action {
-    pub(crate) fn cursor_target(&self) -> Option<crate::protocol::Position> {
-        use crate::protocol::{Action, Position};
-        match self {
-            Action::MoveCursor { target }
-            | Action::Click { target, .. }
-            | Action::Scroll { target, .. } => Some(target.clone()),
-            Action::Drag { from, .. } => Some(Position::Point(*from)),
-            Action::SetValue { index, .. }
-            | Action::SelectText { index, .. }
-            | Action::Secondary { index, .. } => Some(Position::Element(*index)),
-            Action::TypeText { index, .. }
-            | Action::Paste { index, .. }
-            | Action::PressKey { index, .. } => index.map(Position::Element),
-            _ => None,
-        }
-    }
-    pub(crate) fn cursor_action(&self) -> cursor_overlay::CursorAction {
-        use crate::protocol::Action;
-        use cursor_overlay::CursorAction as Cue;
-        match self {
-            Action::MoveCursor { .. } => Cue::Idle,
-            Action::Click { .. } | Action::LinuxClick { .. } | Action::Secondary { .. } => {
-                Cue::Click
-            }
-            Action::Drag { .. } | Action::LinuxDrag { .. } => Cue::Drag,
-            Action::Scroll { .. } | Action::LinuxScroll { .. } => Cue::Scroll,
-            Action::TypeText { .. }
-            | Action::Paste { .. }
-            | Action::SetValue { .. }
-            | Action::SelectText { .. } => Cue::Text,
-            Action::PressKey { .. } => Cue::Key,
-            Action::Navigate { .. } | Action::Back | Action::Forward | Action::Reload => {
-                Cue::Navigate
-            }
-            Action::BringToFront | Action::Close => Cue::App,
-        }
-    }
 }

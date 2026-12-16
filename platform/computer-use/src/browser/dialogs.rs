@@ -77,52 +77,12 @@ pub(super) struct DialogMetadata {
     pub kind: DialogType,
 }
 
-#[derive(Clone, Debug, serde::Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum DialogControl {
-    Prompt,
-    Accept,
-    Dismiss,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, Serialize)]
-pub(super) struct DialogRef {
-    pub id: String,
-    pub control: DialogControl,
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct ActiveDialog {
     pub metadata: DialogMetadata,
     pub target: DialogTarget,
     pub message: String,
     pub prompt_text: String,
-    pub url: String,
-}
-
-impl ActiveDialog {
-    pub fn ax_nodes(&self, title: &str) -> Vec<serde_json::Value> {
-        use serde_json::json;
-        let key = |name: &str| format!("javascript-dialog:{}:{name}", self.metadata.id);
-        let mut nodes = vec![
-            json!({"nodeId":key("root"),"role":{"value":"RootWebArea"},"name":{"value":title},"childIds":[key("dialog")]}),
-            json!({"nodeId":key("dialog"),"parentId":key("root"),"role":{"value":"alertdialog"},"name":{"value":reqwest::Url::parse(&self.url).ok().and_then(|url|url.host_str().map(|host|format!("{host} says"))).unwrap_or_else(||"This page says".into())},"properties":[{"name":"modal","value":{"value":true}}]}),
-            json!({"nodeId":key("message"),"parentId":key("dialog"),"role":{"value":"StaticText"},"name":{"value":self.message}}),
-        ];
-        let mut children = vec![key("message")];
-        if self.metadata.kind == DialogType::Prompt {
-            children.push(key("prompt"));
-            nodes.push(json!({"nodeId":key("prompt"),"parentId":key("dialog"),"role":{"value":"textbox"},"name":{"value":"Response"},"value":{"value":self.prompt_text},"properties":[{"name":"focused","value":{"value":true}}],"makaDialog":DialogRef{id:self.metadata.id.clone(),control:DialogControl::Prompt}}));
-        }
-        if self.metadata.kind != DialogType::Alert {
-            children.push(key("dismiss"));
-            nodes.push(json!({"nodeId":key("dismiss"),"parentId":key("dialog"),"role":{"value":"button"},"name":{"value":if self.metadata.kind==DialogType::BeforeUnload{"Stay"}else{"Cancel"}},"makaDialog":DialogRef{id:self.metadata.id.clone(),control:DialogControl::Dismiss}}));
-        }
-        children.push(key("accept"));
-        nodes.push(json!({"nodeId":key("accept"),"parentId":key("dialog"),"role":{"value":"button"},"name":{"value":if self.metadata.kind==DialogType::BeforeUnload{"Leave"}else{"OK"}},"makaDialog":DialogRef{id:self.metadata.id.clone(),control:DialogControl::Accept}}));
-        nodes[1]["childIds"] = json!(children);
-        nodes
-    }
 }
 
 /// Only trusted, ordered events from the adapter's admitted source routes.
@@ -132,7 +92,6 @@ pub(super) enum DialogEvent {
         kind: DialogType,
         message: String,
         default_prompt: String,
-        url: String,
     },
     Closed {
         target: DialogTarget,
@@ -221,7 +180,6 @@ impl Dialogs {
                 kind,
                 message,
                 default_prompt,
-                url,
             } => {
                 if state.disconnected {
                     return Err(failed("dialog connection is closed"));
@@ -238,7 +196,6 @@ impl Dialogs {
                     target: target.clone(),
                     message,
                     prompt_text: default_prompt,
-                    url,
                 });
                 (kind == DialogType::BeforeUnload).then_some(DialogRequest {
                     target,
@@ -628,7 +585,6 @@ fn route_event(
                     .as_str()
                     .unwrap_or_default()
                     .into(),
-                url: event.params["url"].as_str().unwrap_or_default().into(),
             })
         }
         "Page.javascriptDialogClosed" => observed.observe(DialogEvent::Closed { target }),
@@ -786,95 +742,14 @@ impl super::Tab {
         controller.link.state.current()
     }
 
-    pub(super) fn observe_dialog(
-        &mut self,
-        dialog: ActiveDialog,
-        kind: crate::protocol::ObservationKind,
-        diff: bool,
-        language: maka_agent_facts::language::Language,
-    ) -> Result<serde_json::Value, ToolError> {
-        use crate::protocol::ObservationKind;
-        use serde_json::json;
-        let message = format!(
-            "Screenshot unavailable while a JavaScript {} dialog is open. Use getAXState() and its dialog controls.",
-            dialog.metadata.kind.name()
-        );
-        if matches!(kind, ObservationKind::Screenshot) {
-            return Ok(json!({"screenshotUnavailable":message}));
-        }
-        self.refs.clear();
-        self.frame = None;
-        let document = format!("javascript-dialog:{}", dialog.metadata.id);
-        let (full, refs) = self
-            .ax
-            .render_dialog(&document, &dialog, &self.info.title, language)?;
-        self.refs = refs;
-        let full = if matches!(kind, ObservationKind::Both) {
-            format!("{full}\n\n{message}")
-        } else {
-            full
-        };
-        let body = if diff {
-            crate::session::display_diff(self.previous.as_deref(), &full, language)
-        } else {
-            full.clone()
-        };
-        self.previous = Some(full);
-        Ok(json!({"state":format!("Tab {}: {}\n{body}",self.info.id,self.info.url)}))
-    }
-
     pub(super) async fn dialog_action(
         &mut self,
         dialog: ActiveDialog,
-        action: crate::protocol::Action,
+        action: maka_workspace_api::computer::BrowserStep,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &CancellationToken,
     ) -> Result<serde_json::Value, ToolError> {
-        use crate::protocol::{Action, MouseButton, Position};
-        let index = match &action {
-            Action::Click {
-                target: Position::Element(index),
-                ..
-            } => Some(*index),
-            Action::SetValue { index, .. }
-            | Action::TypeText {
-                index: Some(index), ..
-            }
-            | Action::Paste {
-                index: Some(index), ..
-            }
-            | Action::PressKey {
-                index: Some(index), ..
-            } => Some(*index),
-            Action::Click {
-                target: Position::Point(_),
-                ..
-            } => {
-                return Err(failed(
-                    "JavaScript dialog controls have no viewport coordinates; use an accessibility element index",
-                ));
-            }
-            _ => None,
-        };
-        let control = if let Some(index) = index {
-            match self.refs.get(&index) {
-                Some(super::ElementRef::Dialog(reference))
-                    if reference.id == dialog.metadata.id =>
-                {
-                    Some(reference.control.clone())
-                }
-                Some(super::ElementRef::Dialog(_)) => {
-                    return Err(failed("JavaScript dialog is no longer active"));
-                }
-                _ => {
-                    return Err(failed(
-                        "A JavaScript dialog is blocking the requested page element",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+        use maka_workspace_api::computer::BrowserStep as Step;
         let state = self
             .dialogs
             .as_ref()
@@ -882,51 +757,22 @@ impl super::Tab {
             .link
             .state
             .clone();
-        let selected = match action {
-            Action::SetValue { value, .. } if matches!(control, Some(DialogControl::Prompt)) => {
-                state.replace_prompt(&dialog.metadata.id, value)?;
-                return Ok(serde_json::Value::Null);
-            }
-            Action::TypeText { text, .. }
-                if dialog.metadata.kind == DialogType::Prompt
-                    && matches!(control, None | Some(DialogControl::Prompt)) =>
-            {
+        let action = match action {
+            Step::Type {
+                text, target: None, ..
+            } if dialog.metadata.kind == DialogType::Prompt => {
                 state.replace_prompt(&dialog.metadata.id, dialog.prompt_text + &text)?;
                 return Ok(serde_json::Value::Null);
             }
-            Action::Click { options, .. } => {
-                if options
-                    .mouse_button
-                    .is_some_and(|button| !matches!(button, MouseButton::Left))
-                {
-                    return Err(failed(
-                        "JavaScript dialog controls only support left clicks",
-                    ));
+            Step::Press { keys, .. } => match keys.to_lowercase().as_str() {
+                "escape" | "esc" => DialogAction::Dismiss,
+                "enter" | "return" if dialog.metadata.kind == DialogType::Alert => {
+                    DialogAction::Dismiss
                 }
-                control
-            }
-            Action::PressKey { key, .. } => match key.to_lowercase().as_str() {
-                "return" | "enter" => Some(if matches!(control, Some(DialogControl::Dismiss)) {
-                    DialogControl::Dismiss
-                } else {
-                    DialogControl::Accept
-                }),
-                "escape" | "esc" => Some(DialogControl::Dismiss),
-                _ => None,
+                "enter" | "return" => DialogAction::Accept,
+                _ => return Err(failed("Use Enter or Escape for JavaScript dialogs")),
             },
-            _ => None,
-        };
-        let action = match selected {
-            Some(DialogControl::Dismiss) => DialogAction::Dismiss,
-            Some(DialogControl::Accept) if dialog.metadata.kind == DialogType::Alert => {
-                DialogAction::Dismiss
-            }
-            Some(DialogControl::Accept) => DialogAction::Accept,
-            _ => {
-                return Err(failed(
-                    "A JavaScript dialog is active; interact with its controls first",
-                ));
-            }
+            _ => return Err(failed("A JavaScript dialog is active")),
         };
         let text = if matches!(action, DialogAction::Accept)
             && dialog.metadata.kind == DialogType::Prompt

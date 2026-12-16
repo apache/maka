@@ -34,7 +34,6 @@ import type {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { ComposerShelf, ComposerShelfRow } from './Feedback';
 import { createChecklist } from './Checklist';
-import { createComputerAppControls } from './ComputerAppControls';
 import { createMessagesDock } from './MessagesDock';
 import { createGoalContent, goalStatusLabel } from './GoalDialog';
 import { delayed } from './delayed';
@@ -52,7 +51,6 @@ export function ComposerDetails(props: {
     ComposerSession,
     | 'sessionId'
     | 'checklist'
-    | 'computerAccess'
     | 'queue'
     | 'connected'
     | 'goal'
@@ -71,7 +69,6 @@ export function ComposerDetails(props: {
   const sendsBusy = delayed(() => session.sends().some((item) => item.busy), LOADING_DELAY_MS);
   const renderGoal = session.goal ? createGoalContent({ goal: session.goal }) : null;
   const todo = createChecklist(session.checklist, height, session.sessionId);
-  const computer = createComputerAppControls(session.computerAccess, height);
   const messages = createMessagesDock(session, height);
 
   let alive = true;
@@ -140,12 +137,6 @@ export function ComposerDetails(props: {
       dismiss: () => (todo.shown() ? hideTodo : null),
       dismissLabel: () => tr('Hide todo'),
     },
-    computer: {
-      ...computer,
-      mark: () => <Icon name="shield" color={computer.problem() ? C.warning : C.secondary} />,
-      dismiss: () => null as (() => void) | null,
-      dismissLabel: () => '',
-    },
     messages: {
       ...messages,
       mark: () => (
@@ -159,19 +150,17 @@ export function ComposerDetails(props: {
     },
   };
   type Panel = keyof typeof panels;
-  const keys: Panel[] = ['goal', 'todo', 'computer', 'messages'];
+  const keys: Panel[] = ['goal', 'todo', 'messages'];
   const available = computed(() => keys.filter((key) => panels[key].shown()));
   const selected = signal<Panel | null>(null);
   const labels: Record<Panel, () => string> = {
     goal: () => tr('Goal'),
     todo: () => tr('Todo'),
-    computer: () => tr('Computer access'),
     messages: () => tr('Messages'),
   };
   const accessibilityLabels: Record<Panel, () => string> = {
     goal: () => `${tr('Goal progress')}: ${panels.goal.summary()}`,
     todo: () => tr('Toggle conversation todo'),
-    computer: () => tr('Toggle computer access'),
     messages: () => tr('Messages'),
   };
 

@@ -235,7 +235,10 @@ pub trait DriverPorts: Send + Sync {
         &self,
         reference: RecoveryRef,
     ) -> BoxFuture<'_, Result<OperationReply, RunError>>;
-    fn classify_recovered_operation(&self, _reply: &OperationReply) -> Option<bool> {
+    fn classify_recovered_operation(
+        &self,
+        _reply: &OperationReply,
+    ) -> Option<(bool, maka_agent_facts::tool_output::OperationProjection)> {
         None
     }
     /// Requests cancellation; actual original receipts/cleanup remain independently observable.

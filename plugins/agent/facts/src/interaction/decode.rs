@@ -102,28 +102,11 @@ fn request(v: &Value) -> Result<InteractionRequest> {
                 basis: field(v, "basis")?,
             }
         }
-        Some("computer_app") => {
-            shape(
-                v,
-                &[
-                    "kind",
-                    "toolUseId",
-                    "nativeOperationId",
-                    "target",
-                    "basis",
-                    "display",
-                    "allowAlways",
-                    "authorityRevision",
-                ],
-            )?;
-            InteractionRequest::ComputerApp {
+        Some("historical") => {
+            shape(v, &["kind", "toolUseId", "summary"])?;
+            InteractionRequest::Historical {
                 tool_use_id: field(v, "toolUseId")?,
-                native_operation_id: field(v, "nativeOperationId")?,
-                target: field(v, "target")?,
-                basis: field(v, "basis")?,
-                display: field(v, "display")?,
-                allow_always: field(v, "allowAlways")?,
-                authority_revision: field(v, "authorityRevision")?,
+                summary: field(v, "summary")?,
             }
         }
         Some("system_permission") => {
@@ -212,16 +195,6 @@ fn answer(v: &Value) -> Result<InteractionAnswer> {
                 decision: field(v, "decision")?,
             }
         }
-        Some("computer_app") => {
-            shape(v, &["kind", "decision"])?;
-            InteractionAnswer::ComputerApp {
-                decision: field(v, "decision")?,
-            }
-        }
-        Some("computer_app_cancel") => {
-            shape(v, &["kind"])?;
-            InteractionAnswer::ComputerAppCancel {}
-        }
         Some("system_permission_cancel") => {
             shape(v, &["kind"])?;
             InteractionAnswer::SystemPermissionCancel {}
@@ -272,9 +245,9 @@ fn outcome(v: &Value) -> Result<InteractionOutcome> {
                 committed_at,
             }
         }
-        Some("computer_app_decision") => {
+        Some("historical_decision") => {
             shape(v, &["kind", "decision", "committedAt"])?;
-            InteractionOutcome::ComputerAppDecision {
+            InteractionOutcome::HistoricalDecision {
                 decision: field(v, "decision")?,
                 committed_at,
             }

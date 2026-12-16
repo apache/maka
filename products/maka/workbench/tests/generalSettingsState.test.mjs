@@ -57,7 +57,7 @@ function makePreferences(overrides = {}) {
     defaultCompactionPrompt: 'Default compaction',
     defaultSandboxMode: 'workspace_write',
     shell: { preference: 'auto', executable: '', titles: true },
-    decisions: { recommendTools: true, recommendSkills: true },
+    decisions: { recommendTools: true, recommendSkills: true, computerRisk: false },
     promptTemplates: [],
     imageGeneration: { mode: 'auto' },
     imageGenerationChoices: [],
@@ -166,7 +166,7 @@ test('watch hot-syncs preferences, ignores stale revisions, and preserves open e
         revision: 3,
         language: 'ja',
         resolvedLanguage: 'ja',
-        decisions: { recommendTools: false, recommendSkills: true },
+        decisions: { recommendTools: false, recommendSkills: true, computerRisk: false },
       }),
     );
     await flush();

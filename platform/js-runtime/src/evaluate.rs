@@ -62,7 +62,6 @@ pub(crate) async fn evaluate(
         const stringify = JSON.stringify;
         const describe = String;
         const ErrorClass = Error;
-        class SkyComputerUseError extends ErrorClass {{}}
         const exitSignal = Object.freeze({{}});
         const check = (diagnostic) => {{
             if (!diagnostic) return;
@@ -163,9 +162,7 @@ pub(crate) async fn evaluate(
             const outcome = await call(name, json);
             if (outcome.ok) return outcome.value;
             const native = outcome.error.native;
-            const error = native?.name === "SkyComputerUseError"
-                ? new SkyComputerUseError(outcome.error.message)
-                : new ErrorClass(outcome.error.message);
+            const error = new ErrorClass(outcome.error.message);
             if (native !== undefined) {{
                 error.name = native.name;
                 error.code = native.code;

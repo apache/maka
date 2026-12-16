@@ -54,7 +54,7 @@ async function fixture(t) {
     archive: { url: 'https://example.test/playwright-1.0.0.tgz', sha256: 'a'.repeat(64) },
     files: {},
   };
-  for (const file of ['injected.js', 'LICENSE', 'NOTICE', 'ThirdPartyNotices.txt']) {
+  for (const file of ['keyboard.json', 'LICENSE', 'NOTICE', 'ThirdPartyNotices.txt']) {
     await put('third-party/playwright/' + file, text);
     playwright.files[file] = createHash('sha256').update(text).digest('hex');
   }
