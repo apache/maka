@@ -29,7 +29,6 @@ pub const MAX_RANGE_BYTES: usize = 256 * 1024;
 pub const MAX_RANGE_BASE64_BYTES: usize = MAX_RANGE_BYTES.div_ceil(3) * 4;
 const MIME_SNIFF_BYTES: usize = 1024;
 const DEFAULT_BINARY_MIME: &str = "application/octet-stream";
-const RANGE_VERSION_TAG: &str = "range-v1";
 
 /// One bounded byte slice captured from a regular file without reading the full file.
 #[derive(Debug, PartialEq, Eq)]
@@ -102,7 +101,6 @@ impl Directory {
         validate_limit(limit)?;
         let captured = self.capture_workspace_file(
             path,
-            RANGE_VERSION_TAG,
             expected_version,
             None,
             cancel,
@@ -124,7 +122,6 @@ fn capture_external_file_range<F: FnOnce()>(
     validate_limit(limit)?;
     let captured = capture_external_file(
         path,
-        RANGE_VERSION_TAG,
         expected_version,
         None,
         cancel,
