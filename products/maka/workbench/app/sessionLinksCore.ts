@@ -659,8 +659,23 @@ export function preferMoreCompleteRow<
   return current;
 }
 
+function startsAtZero(row: {
+  fragments?: readonly { offset: number }[];
+  prefix?: boolean;
+}): boolean {
+  if (row.fragments) return row.fragments.length > 0 && row.fragments[0]!.offset === 0;
+  return row.prefix !== false;
+}
+
 export function preferNewerStreamingRow<
-  T extends { metadataThrough?: number | null; totalBytes?: number },
+  T extends {
+    metadataThrough?: number | null;
+    totalBytes?: number;
+    text: string;
+    fragments?: readonly { offset: number }[];
+    prefix?: boolean;
+    finalOutput?: boolean;
+  },
 >(existing: T | undefined, candidate: T): T {
   if (!existing) return candidate;
   const curThrough = existing.metadataThrough ?? -1;
@@ -669,6 +684,15 @@ export function preferNewerStreamingRow<
   const curBytes = existing.totalBytes ?? -1;
   const nextBytes = candidate.totalBytes ?? -1;
   if (curBytes !== nextBytes) return nextBytes > curBytes ? candidate : existing;
+  const curStartsAtZero = startsAtZero(existing);
+  const nextStartsAtZero = startsAtZero(candidate);
+  if (curStartsAtZero !== nextStartsAtZero) return nextStartsAtZero ? candidate : existing;
+  if (existing.text.length !== candidate.text.length) {
+    return candidate.text.length > existing.text.length ? candidate : existing;
+  }
+  const curFinal = existing.finalOutput === true;
+  const nextFinal = candidate.finalOutput === true;
+  if (curFinal !== nextFinal) return nextFinal ? candidate : existing;
   return candidate;
 }
 

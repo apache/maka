@@ -1422,10 +1422,36 @@ test('buildTurnWindowBounds provides O(1) turn coverage checks, preferNewerStrea
     false,
   );
 
-  const newerPending = { metadataThrough: 200, totalBytes: 512, text: 'newer' };
-  const staleWindow = { metadataThrough: 150, totalBytes: 100, text: 'older' };
+  const newerPending = {
+    metadataThrough: 200,
+    totalBytes: 512,
+    text: 'full prefix streaming body',
+    fragments: [{ offset: 0, text: 'full prefix streaming body' }],
+  };
+  const staleWindow = {
+    metadataThrough: 150,
+    totalBytes: 100,
+    text: 'older',
+    fragments: [{ offset: 0, text: 'older' }],
+  };
+  const sameVersionTailSlice = {
+    metadataThrough: 200,
+    totalBytes: 512,
+    text: 'tail slice only',
+    fragments: [{ offset: 256, text: 'tail slice only' }],
+  };
+  const sameVersionShorterPrefix = {
+    metadataThrough: 200,
+    totalBytes: 512,
+    text: 'short',
+    fragments: [{ offset: 0, text: 'short' }],
+  };
   assert.equal(preferNewerStreamingRow(newerPending, staleWindow), newerPending);
   assert.equal(preferNewerStreamingRow(staleWindow, newerPending), newerPending);
+  assert.equal(preferNewerStreamingRow(newerPending, sameVersionTailSlice), newerPending);
+  assert.equal(preferNewerStreamingRow(sameVersionTailSlice, newerPending), newerPending);
+  assert.equal(preferNewerStreamingRow(newerPending, sameVersionShorterPrefix), newerPending);
+  assert.equal(preferNewerStreamingRow(sameVersionShorterPrefix, newerPending), newerPending);
 
   const thinkingNew = {
     position: { kind: 'committed', sequence: 10, index: 0 },
