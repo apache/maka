@@ -921,7 +921,6 @@ export function ChatScreen(
       matchComposerCommand(composerCommands(), composerText());
     if (command) {
       editComposer('');
-      inputRef?.blur();
       command.found.run();
       return;
     }
@@ -1114,7 +1113,6 @@ export function ChatScreen(
     if (ctrl.isRoom() || !appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]))
       return false;
     hapticSelection();
-    inputRef?.blur();
     return true;
   };
   const sideCatalog =
@@ -1837,6 +1835,7 @@ export function ChatScreen(
   const openFiles = () => {
     if (!props.onOpenProjectFiles) return;
     closeSearch();
+    inputRef?.blur();
     props.onOpenProjectFiles({
       ...props.item,
       session: ctrl.observation()?.session ?? props.item.session,
@@ -4247,10 +4246,7 @@ export function ChatScreen(
                   role="button"
                   accessibilityLabel={ctrl.isRoom() ? tr('Changes') : tr('Quote diff')}
                   hitSlop={{ top: 4, bottom: 4 }}
-                  onPress={() => {
-                    inputRef?.blur();
-                    openFiles();
-                  }}
+                  onPress={openFiles}
                   activeStyle={
                     hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
                   }
