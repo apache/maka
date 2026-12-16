@@ -184,9 +184,9 @@ jobs:
       !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.artifacts.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     environment: release
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: write
       id-token: write
@@ -200,6 +200,7 @@ jobs:
         with:
           node-version: "26"
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
       - id: verify-updater-key
         name: Verify updater signing keypair matches built artifacts
@@ -224,9 +225,93 @@ jobs:
             }
           '
 
-      - name: Upgrade npm for OIDC Trusted Publishing
+      - name: Download release platform artifacts
+        if: inputs.publish_release
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Sign and notarize macOS release artifacts (if configured)
+        if: inputs.publish_release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [[ -z "$CSC_LINK" && -z "$CSC_KEY_PASSWORD" && -z "$APPLE_API_KEY_CONTENT" && -z "$APPLE_API_KEY_ID" && -z "$APPLE_API_ISSUER" ]]; then
+            echo "Apple signing secrets not configured in release environment; keeping ad-hoc signed macOS artifacts."
+            exit 0
+          fi
+          if [[ -z "$CSC_LINK" || -z "$CSC_KEY_PASSWORD" || -z "$APPLE_API_KEY_CONTENT" || -z "$APPLE_API_KEY_ID" || -z "$APPLE_API_ISSUER" ]]; then
+            echo "::error::macOS signing requires all five secrets: CSC_LINK, CSC_KEY_PASSWORD, APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER."
+            exit 1
+          fi
+          umask 077
+          signing=$(mktemp -d "$RUNNER_TEMP/maka-mac-signing.XXXXXX")
+          echo "MAKA_MAC_SIGNING_DIR=$signing" >> "$GITHUB_ENV"
+          keychain="$signing/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          printf '%s' "$CSC_LINK" | base64 --decode > "$signing/cert.p12"
+          security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"$//' > "$signing/keychains"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$signing/cert.p12" -P "$CSC_KEY_PASSWORD" -t cert -f pkcs12 -k "$keychain" -T /usr/bin/codesign
+          rm -f "$signing/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          previous=()
+          while IFS= read -r path; do previous+=("$path"); done < "$signing/keychains"
+          security list-keychains -d user -s "$keychain" "${previous[@]}"
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -nE 's/.*"(Developer ID Application:[^"]*)".*/\1/p' | head -n 1)
+          if [[ -z "$identity" ]]; then
+            echo "::error::No Developer ID Application identity found in CSC_LINK"
+            exit 1
+          fi
+          key_path="$signing/AuthKey_Maka.p8"
+          printf '%s' "$APPLE_API_KEY_CONTENT" > "$key_path"
+          # Restore standard umask before extracting and repacking Maka.app so
+          # bundle directories and executables keep 0755/0644 permissions.
+          umask 022
+          # Avoid HTTP/3 UDP 443 ticket delivery stalls on macOS runners.
+          echo 'block return out quick proto udp from any to any port 443' | sudo pfctl -f - || true
+          sudo pfctl -E || true
+          MAKA_CODESIGN_IDENTITY="$identity" \
+            APPLE_API_KEY="$key_path" \
+            APPLE_API_KEY_ID="$APPLE_API_KEY_ID" \
+            APPLE_API_ISSUER="$APPLE_API_ISSUER" \
+            node scripts/rust/package-nightly.mjs sign-macos \
+              --channel release \
+              --version "$VERSION" \
+              --dir dist \
+              --require-notarization
+
+      - name: Remove Apple signing material
+        if: always()
+        run: |
+          if [[ -n "${MAKA_MAC_SIGNING_DIR:-}" ]]; then
+            signing="$MAKA_MAC_SIGNING_DIR"
+            result=0
+            if [[ -f "$signing/keychains" ]]; then
+              previous=()
+              while IFS= read -r path; do previous+=("$path"); done < "$signing/keychains"
+              security list-keychains -d user -s "${previous[@]}" || result=1
+            fi
+            if [[ -f "$signing/signing.keychain-db" ]]; then
+              security delete-keychain "$signing/signing.keychain-db" || result=1
+            fi
+            rm -rf "$signing"
+            exit "$result"
+          fi
+
+      - name: Install pinned npm for OIDC Trusted Publishing
         if: inputs.publish_npm
-        run: npm install --global --no-audit --no-fund npm@latest
+        run: npm install --global --no-audit --no-fund npm@12.2.1
 
       - name: Download release npm platform packages
         if: inputs.publish_npm
@@ -258,14 +343,6 @@ jobs:
             --version "$VERSION" \
             --tag latest \
             --provenance
-
-      - name: Download release platform artifacts
-        if: inputs.publish_release
-        uses: actions/download-artifact@v8
-        with:
-          pattern: release-pkg-*
-          path: dist
-          merge-multiple: true
 
       - name: Include installer script and ASF DISCLAIMER
         if: inputs.publish_release
