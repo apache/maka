@@ -378,6 +378,16 @@ fn system_button(
         };
         found.or_else(|| view.subviews().iter().find_map(|v| walk(&v, name)))
     }
+    // UIKit hosts the focused editor's accessory outside the app window.
+    // Search that subtree only while attached, not unrelated system windows.
+    if let Some(responder) = synth::first_responder(window)
+        && let Some(editor) = responder.downcast_ref::<objc2_ui_kit::UIResponder>()
+        && let Some(accessory) = editor.inputAccessoryView()
+        && accessory.window().is_some()
+        && let Some(button) = walk(&accessory, name)
+    {
+        return Some(button);
+    }
     walk(window, name)
 }
 
