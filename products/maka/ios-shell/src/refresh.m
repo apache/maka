@@ -28,6 +28,7 @@ extern void maka_refresh_cancel(void);
 static BGAppRefreshTask *running;
 static uint64_t ticket;
 static NSString *identifier;
+static uint64_t submission;
 
 void maka_refresh_finish(uint64_t run, bool success) {
     if (!running || run != ticket) return;
@@ -45,16 +46,24 @@ static void expire(uint64_t run) {
 
 void maka_refresh_submit(bool eligible) {
     BGTaskScheduler *scheduler = BGTaskScheduler.sharedScheduler;
+    uint64_t requestID = ++submission;
     if (!eligible) {
         [scheduler cancelTaskRequestWithIdentifier:identifier];
         return;
     }
-    BGAppRefreshTaskRequest *request =
-        [[BGAppRefreshTaskRequest alloc] initWithIdentifier:identifier];
-    request.earliestBeginDate = [NSDate dateWithTimeIntervalSinceNow:1800];
-    NSError *error = nil;
-    if (![scheduler submitTaskRequest:request error:&error])
-        NSLog(@"Session refresh scheduling failed (%ld)", (long)error.code);
+    // A pending request is already eligible as soon as iOS chooses to run it.
+    [scheduler getPendingTaskRequestsWithCompletionHandler:^(NSArray<BGTaskRequest *> *requests) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (requestID != submission) return;
+            for (BGTaskRequest *request in requests)
+                if ([request.identifier isEqualToString:identifier]) return;
+            BGAppRefreshTaskRequest *request =
+                [[BGAppRefreshTaskRequest alloc] initWithIdentifier:identifier];
+            NSError *error = nil;
+            if (![scheduler submitTaskRequest:request error:&error])
+                NSLog(@"Session refresh scheduling failed (%ld)", (long)error.code);
+        });
+    }];
 }
 
 void maka_refresh_install(int (^attach)(void)) {

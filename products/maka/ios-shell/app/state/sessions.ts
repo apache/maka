@@ -570,10 +570,10 @@ function holdsCatalog(rootId: string) {
 
 // Catalog revisions are opaque digests. A live delivery wins over a
 // background sample, even when its revision looks older.
-let liveHeads = 0;
+const liveHeads = new Map<string, number>();
 
 function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
-  liveHeads++;
+  liveHeads.set(rootId, (liveHeads.get(rootId) ?? 0) + 1);
   const window = sessionsByHost()[rootId];
   if (
     holdsCatalog(rootId) &&
@@ -1162,26 +1162,44 @@ export function startSessionsStore() {
   if (initialized) return;
   initialized = true;
 
-  let baseline = liveHeads;
+  let baseline = new Map(liveHeads);
   let activation = 0;
   effect(() => {
     const current = ++activation;
     const phase = lifecycle();
-    if (phase === 'background') baseline = liveHeads;
-    if (phase !== 'active') return;
-    if (!isBootstrapped()) return;
+    if (phase === 'background') baseline = new Map(liveHeads);
+    if (phase !== 'active' || !isBootstrapped()) return;
     void takeSessionHead()
-      .then((head) => {
-        if (!head || current !== activation || baseline !== liveHeads || showArchived()) return;
-        const { rootId, peerId, generation, page } = head;
-        const host = hostById(rootId);
-        if (!host || host.peerId !== peerId || host.ephemeral || host.mirrored) return;
-        if ((activeHostInfo(rootId)?.generation ?? null) !== generation) return;
-        const window = sessionsByHost()[rootId];
-        if (window?.kind === 'loadingHead' || window?.kind === 'extending') return;
-        return receiveCatalogHead(rootId, host.hostName, { generation: generation ?? 0, page });
+      .then((heads) => {
+        if (current !== activation || showArchived()) return;
+        for (const { rootId, peerId, generation, page } of heads) {
+          if ((baseline.get(rootId) ?? 0) !== (liveHeads.get(rootId) ?? 0)) continue;
+          const host = hostById(rootId);
+          if (!host || host.peerId !== peerId || host.ephemeral || host.mirrored) continue;
+          if ((activeHostInfo(rootId)?.generation ?? null) !== generation) continue;
+          const window = sessionsByHost()[rootId];
+          if (window?.kind === 'extending') continue;
+          if (window?.kind === 'loadingHead') {
+            if (window.explicit) continue;
+            try {
+              setWindow(rootId, {
+                ...window,
+                snapshot: sessionSnapshot(
+                  rootId,
+                  host.hostName,
+                  generation ?? 0,
+                  catalogHead(page),
+                ),
+              });
+            } catch (cause) {
+              console.warn('Invalid refreshed session head', cause);
+            }
+          } else {
+            receiveCatalogHead(rootId, host.hostName, { generation: generation ?? 0, page });
+          }
+        }
       })
-      .catch((cause) => console.warn('Could not read refreshed session head', cause));
+      .catch((cause) => console.warn('Could not read refreshed session heads', cause));
   });
 
   onWatchAvailability((available) => {

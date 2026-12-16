@@ -119,7 +119,7 @@ function sessions(...rootIds) {
   const catalog = new Map();
   const lists = new Map();
   const bridge = {
-    takeSessionHead: async () => null,
+    takeSessionHead: async () => [],
     hasAgentEndpoint: Boolean,
     onWatchAvailability() {},
     watchHost(rootId, _generation, _key, method, _input, receive) {
@@ -155,7 +155,7 @@ function sessions(...rootIds) {
     store,
     resume(sample) {
       nsh.lifecycle.set('background');
-      bridge.takeSessionHead = async () => sample;
+      bridge.takeSessionHead = async () => (Array.isArray(sample) ? sample : [sample]);
       nsh.lifecycle.set('active');
     },
     catalog,
@@ -284,4 +284,38 @@ test('a background catalog seeds a cold scene without replacing a newer live del
   resume({ ...sample, generation: 1 });
   await setImmediate();
   assert.deepEqual(running(), [['B', 'same']]);
+});
+
+test('each background head races only its own Host, retaining waiting activity', async () => {
+  const { connect, catalog, lists, resume, store } = sessions('A', 'B');
+  connect(1);
+  lists.get('A')(head);
+  lists.get('B')(head);
+  await setImmediate();
+  resume([
+    {
+      rootId: 'A',
+      peerId: 'A',
+      generation: 1,
+      page: { revision: 'old', sessions: [{ id: 'old', activity: 'working' }] },
+    },
+    {
+      rootId: 'B',
+      peerId: 'B',
+      generation: 1,
+      page: { revision: 'waiting', sessions: [{ id: 'approval', activity: 'waiting' }] },
+    },
+  ]);
+  catalog.get('A')({ revision: 'new', sessions: [{ id: 'new', activity: 'working' }] });
+  await setImmediate();
+  assert.deepEqual(
+    store
+      .catalogSessions()
+      .map(({ rootId, session }) => [rootId, session.id, session.activity])
+      .sort(),
+    [
+      ['A', 'new', 'working'],
+      ['B', 'approval', 'waiting'],
+    ],
+  );
 });

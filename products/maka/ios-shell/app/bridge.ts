@@ -198,12 +198,14 @@ export type {
 /* ---- Low-level nsh/host transport ---- */
 
 export function takeSessionHead() {
-  return host.call('ios.takeSessionHead', {}) as Promise<{
-    rootId: string;
-    peerId: string;
-    generation: number | null;
-    page: AgentSessionPage;
-  } | null>;
+  return host.call('ios.takeSessionHead', {}) as Promise<
+    {
+      rootId: string;
+      peerId: string;
+      generation: number | null;
+      page: AgentSessionPage;
+    }[]
+  >;
 }
 
 export function bootstrap(): Promise<BootstrapSnapshot> {

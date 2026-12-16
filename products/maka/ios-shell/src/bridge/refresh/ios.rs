@@ -82,7 +82,7 @@ extern "C" fn maka_refresh_schedule() {
         };
         let bridge = host.bridge.clone();
         host.bridge.runtime.spawn(async move {
-            let eligible = bridge.state.lock().await.refresh_target().is_some();
+            let eligible = bridge.state.lock().await.has_refresh_target();
             // SAFETY: the scheduler is registered and only accessed on main.
             DispatchQueue::main().exec_async(move || unsafe { maka_refresh_submit(eligible) });
         });
@@ -101,14 +101,7 @@ extern "C" fn maka_refresh_start(ticket: u64) {
         let cancel = CancellationToken::new();
         JOB.replace(Some(cancel.clone()));
         host.bridge.runtime.spawn(async move {
-            let success = matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(20),
-                    cancel.run_until_cancelled(bridge.refresh_head(&cancel))
-                )
-                .await,
-                Ok(Some(Ok(())))
-            );
+            let success = bridge.refresh_all(&cancel).await;
             // SAFETY: completion checks the ticket on main, including after expiration.
             DispatchQueue::main()
                 .exec_async(move || unsafe { maka_refresh_finish(ticket, success) });

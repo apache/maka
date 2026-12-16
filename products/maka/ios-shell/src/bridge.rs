@@ -428,7 +428,8 @@ impl DirectorySync {
 
 #[derive(Default)]
 struct State {
-    refreshed: Option<refresh::Head>,
+    refreshed: BTreeMap<String, refresh::Head>,
+    refresh_cursor: usize,
     generation: u64,
     pairing: Option<Attempt>,
     pending: Option<Pending>,

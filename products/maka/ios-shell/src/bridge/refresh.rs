@@ -18,15 +18,17 @@
  */
 
 use super::*;
+#[cfg(any(target_os = "ios", test))]
+use std::sync::atomic::AtomicBool;
 
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
 pub(crate) use ios::install;
 
-#[derive(PartialEq)]
-struct Binding {
-    root: String,
+#[derive(Clone, PartialEq)]
+pub(super) struct Binding {
+    pub(super) root: String,
     peer: String,
     pairing: uuid::Uuid,
     generation: Option<u64>,
@@ -35,7 +37,6 @@ struct Binding {
 pub(super) struct Head {
     binding: Binding,
     page: Value,
-    cancel: CancellationToken,
 }
 
 impl State {
@@ -93,35 +94,104 @@ impl State {
     }
 
     pub(super) fn take_session_head(&mut self) -> Value {
-        let Some(Head {
-            binding,
-            page,
-            cancel,
-        }) = self.refreshed.take()
-        else {
-            return Value::Null;
-        };
-        if cancel.is_cancelled() || !self.matches_binding(&binding) {
-            return Value::Null;
-        }
-        json!({"rootId": binding.root, "peerId": binding.peer, "generation": binding.generation, "page": page})
+        let heads = std::mem::take(&mut self.refreshed);
+        Value::Array(
+            heads
+                .into_values()
+                .filter_map(|Head { binding, page }| {
+                    self.matches_binding(&binding).then(|| {
+                        json!({
+                            "rootId": binding.root, "peerId": binding.peer,
+                            "generation": binding.generation, "page": page
+                        })
+                    })
+                })
+                .collect(),
+        )
     }
 
     #[cfg(any(target_os = "ios", test))]
-    fn refresh_target(&self) -> Option<(&HostProfile, Binding)> {
+    pub(super) fn refresh_targets(&mut self) -> Vec<Binding> {
+        let mut targets: Vec<_> = self
+            .profiles
+            .values()
+            .filter_map(|p| self.refresh_binding(p))
+            .collect();
+        // Connected Hosts get the first opportunity; rotating the start makes
+        // progress through larger fleets across system-granted windows.
+        targets.sort_by_key(|b| b.generation.is_none());
+        if !targets.is_empty() {
+            let start = self.refresh_cursor % targets.len();
+            targets.rotate_left(start);
+            self.refresh_cursor = (start + targets.len().min(12)) % targets.len();
+            targets.truncate(12);
+        }
+        targets
+    }
+
+    #[cfg(target_os = "ios")]
+    fn has_refresh_target(&self) -> bool {
         self.profiles
             .values()
-            .filter_map(|p| Some((p, self.refresh_binding(p)?)))
-            .max_by_key(|(_, b)| b.generation)
+            .any(|p| self.refresh_binding(p).is_some())
     }
 }
 
 #[cfg(any(target_os = "ios", test))]
 impl Bridge {
-    pub(super) async fn refresh_head(&self, cancel: &CancellationToken) -> Result<(), String> {
-        let (binding, calls, profile, credential) = {
+    pub(super) async fn refresh_all(self: &Arc<Self>, cancel: &CancellationToken) -> bool {
+        let any = Arc::new(AtomicBool::new(false));
+        let completed = any.clone();
+        let work = async {
+            let targets = self.state.lock().await.refresh_targets();
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut targets = targets.into_iter();
+            loop {
+                while tasks.len() < 4 {
+                    let Some(binding) = targets.next() else { break };
+                    let bridge = self.clone();
+                    let cancel = cancel.clone();
+                    let completed = completed.clone();
+                    tasks.spawn(async move {
+                        if matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                bridge.refresh_head(binding, &cancel)
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            completed.store(true, Ordering::Relaxed);
+                        }
+                    });
+                }
+                if tasks.is_empty() {
+                    break;
+                }
+                if let Some(Err(cause)) = tasks.join_next().await {
+                    log::error!("background refresh worker failed: {cause}");
+                }
+            }
+        };
+        let _ =
+            tokio::time::timeout(Duration::from_secs(20), cancel.run_until_cancelled(work)).await;
+        any.load(Ordering::Relaxed)
+    }
+
+    pub(super) async fn refresh_head(
+        &self,
+        binding: Binding,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let (calls, profile, credential) = {
             let state = self.state.lock().await;
-            let (profile, binding) = state.refresh_target().ok_or("no eligible pairing")?;
+            if !state.matches_binding(&binding) {
+                return Err("pairing changed".into());
+            }
+            let profile = state
+                .profiles
+                .get(&binding.root)
+                .expect("validated pairing");
             let calls = if binding.generation.is_some() {
                 Some(
                     self.fleet
@@ -132,7 +202,6 @@ impl Bridge {
                 None
             };
             (
-                binding,
                 calls,
                 profile.clone(),
                 state.credentials.get(profile.root_id()).cloned(),
@@ -153,7 +222,12 @@ impl Bridge {
                 .await
                 .map_err(error)?;
             let result = connection.query("agent", "list", input).await;
-            connection.close().await.map_err(error)?;
+            // Do not let a stalled close hide an already completed query.
+            if let Ok(Err(_cause)) =
+                tokio::time::timeout(Duration::from_millis(250), connection.close()).await
+            {
+                log::warn!("background Host close failed");
+            }
             result.map_err(error)?
         };
         if page["revision"].as_str().is_none_or(str::is_empty)
@@ -164,14 +238,17 @@ impl Bridge {
             return Err("invalid session head".into());
         }
         let mut state = self.state.lock().await;
-        if !state.matches_binding(&binding) {
-            return Err("pairing changed".into());
+        if cancel.is_cancelled() || !state.matches_binding(&binding) {
+            return Err("pairing changed or refresh cancelled".into());
         }
-        state.refreshed = Some(Head {
-            binding,
-            page,
-            cancel: cancel.clone(),
-        });
+        // At most one page per target, with a fixed process-wide cap.
+        if state.refreshed.len() == 12 && !state.refreshed.contains_key(&binding.root) {
+            let first = state.refreshed.keys().next().unwrap().clone();
+            state.refreshed.remove(&first);
+        }
+        state
+            .refreshed
+            .insert(binding.root.clone(), Head { binding, page });
         Ok(())
     }
 }
