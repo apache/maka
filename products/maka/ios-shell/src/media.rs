@@ -62,6 +62,17 @@ impl StagedFile {
         })
     }
 
+    #[cfg(any(target_os = "ios", test))]
+    fn copy_from_provider(path: &Path) -> Result<Self, JsError> {
+        // PHPicker lends the URL only until its callback returns. Keep the actual
+        // container extension for AVFoundation, not the eventual export's suffix.
+        let name = Path::new("input").with_extension(path.extension().unwrap_or_default());
+        let name = name.to_str().ok_or_else(|| error("Invalid media extension"))?;
+        let file = Self::new(name)?;
+        std::fs::copy(path, &file.path).map_err(error)?;
+        Ok(file)
+    }
+
     async fn write(name: String, blob: ImageData) -> Result<Self, JsError> {
         blocking(move || {
             let file = Self::new(&name)?;
@@ -199,7 +210,7 @@ fn exported_video(path: &Path) -> Result<MediaBlob, JsError> {
     if bytes.get(4..8) != Some(b"ftyp")
         || !matches!(
             bytes.get(8..12),
-            Some(b"mp41" | b"mp42" | b"isom" | b"avc1" | b"iso2")
+            Some(b"mp41" | b"mp42" | b"isom" | b"avc1" | b"iso2" | b"iso5" | b"iso6" | b"M4V ")
         )
     {
         return Err(error("Expected an MPEG-4 movie"));
@@ -368,6 +379,35 @@ mod tests {
             Some("Document.txt")
         );
         assert_eq!(document_name("text/html", "Report.pdf"), None);
+    }
+
+    #[test]
+    fn provider_movie_survives_callback_cleanup_with_its_container_extension() {
+        for name in ["movie.MOV", "movie.mp4", "movie.m4v"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(name);
+            std::fs::write(&path, b"movie").unwrap();
+            let staged = StagedFile::copy_from_provider(&path).unwrap();
+            directory.close().unwrap();
+            assert_eq!(staged.path.extension(), path.extension());
+            assert_eq!(std::fs::read(&staged.path).unwrap(), b"movie");
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn exported_mp4_brands_reach_the_host_as_video() {
+        for brand in [b"mp42", b"iso5", b"iso6", b"M4V "] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut bytes = b"\0\0\0\x14ftypmp42\0\0\0\0isom".to_vec();
+            bytes[8..12].copy_from_slice(brand);
+            std::fs::write(file.path(), &bytes).unwrap();
+            let movie = exported_video(file.path()).unwrap();
+            assert_eq!(
+                maka_agent_facts::attachment::sniff_mime(movie.data.bytes()),
+                Some("video/mp4")
+            );
+        }
     }
 
     #[test]
