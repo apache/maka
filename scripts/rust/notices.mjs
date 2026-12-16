@@ -194,7 +194,7 @@ async function components(
   const directory = join(root, 'third-party/playwright');
   const playwright = JSON.parse(await readFile(join(directory, 'upstream.json'), 'utf8'));
   const playwrightFiles = [];
-  for (const path of ['injected.js', 'LICENSE', 'NOTICE', 'ThirdPartyNotices.txt']) {
+  for (const path of ['keyboard.json', 'LICENSE', 'NOTICE', 'ThirdPartyNotices.txt']) {
     const content = await readFile(join(directory, path));
     if (hash(content) !== playwright.files[path])
       throw new Error(`Vendored Playwright ${path} does not match upstream.json`);
@@ -202,11 +202,11 @@ async function components(
   }
   add({
     id: `asset:${playwright.registry_package}@${playwright.registry_version} ${playwright.archive.url}#${playwright.archive.sha256}`,
-    component: `${playwright.registry_package}@${playwright.registry_version} (${playwright.license}; vendored injected script)`,
+    component: `${playwright.registry_package}@${playwright.registry_version} (${playwright.license}; vendored US keyboard data)`,
     license: playwright.license,
     files: playwrightFiles,
     texts: playwrightFiles
-      .filter(({ path }) => path !== 'injected.js')
+      .filter(({ path }) => path !== 'keyboard.json')
       .map(({ path, content }) => ({
         source: `${playwright.archive.url} (SHA-256 ${playwright.archive.sha256}) :: package/${path}`,
         content: content.toString('utf8'),

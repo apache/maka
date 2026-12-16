@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
   cleanup,
@@ -427,6 +428,7 @@ function MainTabShell() {
         }
       }
       if (!current()) return;
+      if (link) closeCodeBlock();
       chatsNav.setRoutes([
         ...(pending || fromAccessory || (link && !link.inChat)
           ? routes.slice(0, 1)
@@ -542,6 +544,7 @@ function MainTabShell() {
     const link = currentDeepLink();
     if (!link || link.target === 'scan') return;
     if (link.target === 'session') return untracked(() => followSessionLink(link));
+    closeCodeBlock();
     clearDeepLink();
     if (link.target === 'server') {
       untracked(() => {
@@ -1281,6 +1284,9 @@ export function App() {
           >
             <View style={{ flex: 1 }}>
               <MainTabShell />
+              <If when={!isPairingModalOpen()}>
+                <CodeBlockModal />
+              </If>
             </View>
             <Dialog
               open={isPairingModalOpen()}

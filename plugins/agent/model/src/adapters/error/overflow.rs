@@ -1,25 +1,8 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
-
-// Adapted from OpenCode 55276f2108c8853f94cf16dc530e7754a6ce8318,
-// packages/ai/src/{provider-error.ts,utils/provider-codes.ts}; MIT, Copyright (c) 2025 opencode.
-// The upstream license and source record are retained in the root LICENSE and docs/code-origin-audit.md.
+// Portions adapted from OpenCode under the MIT License.
+// Copyright (c) 2025 opencode.
+// Upstream: https://github.com/anomalyco/opencode/tree/55276f2108c8853f94cf16dc530e7754a6ce8318
+// (provider-error.ts and provider-codes.ts).
+// The full MIT license text and source record are retained in the root LICENSE and docs/code-origin-audit.md.
 use maka_provider_protocol::output::ProviderError;
 use regex::{RegexSet, RegexSetBuilder};
 use serde_json::Value;

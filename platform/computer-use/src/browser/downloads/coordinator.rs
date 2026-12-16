@@ -619,13 +619,6 @@ impl Controller {
     }
 
     pub(in crate::browser) async fn close(&mut self) -> Result<(), ToolError> {
-        self.close_with_socket(None).await
-    }
-
-    pub(in crate::browser) async fn close_with_socket(
-        &mut self,
-        admitted_socket: Option<Cdp>,
-    ) -> Result<(), ToolError> {
         if self.closed {
             return Ok(());
         }
@@ -711,7 +704,7 @@ impl Controller {
                 None => break,
                 Some(Ok(id)) => {
                     self.shared
-                        .release(&id, Release::Fail, None, admitted_socket.clone(), None)
+                        .release(&id, Release::Fail, None, None, None)
                         .await?
                 }
                 Some(Err(error)) => return Err(error),

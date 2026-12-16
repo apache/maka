@@ -20,6 +20,7 @@
 import { cleanup, effect, keymap, platform, signal, View, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { ModelSelection } from '../../../../packages/plugin-sdk/src/index.js';
+import type { WorkspaceViewInput } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
@@ -48,10 +49,11 @@ import { createResources } from '../../../../products/maka/workbench/app/stage/r
 import {
   bindStageShortcuts,
   ResourcePane,
+  StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
 
 export type RoomSidePaneHandle = {
-  leave(): Promise<boolean>;
+  leave(current?: () => boolean): Promise<boolean>;
   flushDraft?(): Promise<boolean>;
   refreshSession?(sessionId: string): Promise<void>;
 };
@@ -75,6 +77,7 @@ export function RoomView(props: {
   runtime?: UiRuntime<JSX.Element> | null;
   input: RoomWorkspaceInput<JSX.Element>;
   renderAgentSide?: RoomSidePaneFactory;
+  sideAskMode?: WorkspaceViewInput['selectionAskMode'];
   deliverSidePrompt?: (sessionId: string, action: RoomComposerPromptAction) => boolean;
 }) {
   const input = props.input;
@@ -82,19 +85,23 @@ export function RoomView(props: {
   const sideAgentId = signal<string | null>(null);
   let sideHandle: RoomSidePaneHandle | null = null;
 
+  let sideNavigation = 0;
   const setSideAgent = async (next: string | null, expectedCurrent?: string): Promise<boolean> => {
     const current = sideAgentId();
     if (expectedCurrent !== undefined && current !== expectedCurrent) return true;
     if (next === current) return true;
+    const generation = ++sideNavigation;
+    const valid = () => generation === sideNavigation && sideAgentId() === current;
     if (current !== null && sideHandle) {
       try {
-        if (!(await sideHandle.leave())) return false;
+        if (!(await sideHandle.leave(valid))) return false;
       } catch {
         return false;
       }
     }
     if (expectedCurrent !== undefined && sideAgentId() !== expectedCurrent) return true;
-    if (sideAgentId() !== current) return false;
+    if (current && !(await resources.confirmLeaveSession(current, valid))) return false;
+    if (!valid()) return false;
     if (next === null) sideHandle = null;
     sideAgentId.set(next);
     return true;
@@ -106,15 +113,20 @@ export function RoomView(props: {
       ...(selected() === null ? [] : [selected()!]),
       ...(sideAgentId() === null ? [] : [sideAgentId()!]),
     ],
+    selectionAskMode: (id) =>
+      id === sideAgentId()
+        ? (props.sideAskMode?.(id) ?? 'draft')
+        : id === selected()
+          ? 'roomDraft'
+          : 'unavailable',
     prompt: (sessionId, action) => {
       const side = sideAgentId();
-      if (sessionId && side && sessionId === side) {
-        return props.deliverSidePrompt?.(sessionId, action) ?? false;
-      }
-      if (!sessionId || sessionId === selected()) {
-        return rooms.deliverPrompt(action);
-      }
-      return false;
+      const accepted =
+        sessionId && side && sessionId === side
+          ? (props.deliverSidePrompt?.(sessionId, action) ?? false)
+          : (!sessionId || sessionId === selected()) && rooms.deliverPrompt(action);
+      if (accepted && action.mode === 'insert') resources.setFullscreen(false);
+      return accepted;
     },
     blocked: () => input.blocked() || !input.visible(),
     directory: () => rooms.directory(),
@@ -146,6 +158,12 @@ export function RoomView(props: {
     }
   };
   const previewDocked = () => resources.shown() && canDockPreview();
+  const preferredSide = () =>
+    previewDocked() &&
+    sideAgentId() &&
+    resources.selectionConversation()?.sessionId === sideAgentId()
+      ? 0
+      : -1;
   const canOpenSideAgent = () =>
     Boolean(props.renderAgentSide) &&
     platform.idiom !== 'terminal' &&
@@ -182,10 +200,15 @@ export function RoomView(props: {
     host: props.host,
     directory: input.directory,
     selected,
-    selectRoom: input.selectRoom,
+    selectRoom: (id) => {
+      if (!input.selectRoom(id)) return false;
+      if (preferredSide() >= 0) resources.selectionConversation()?.dismiss();
+      return true;
+    },
+    confirmLeaveSession: resources.confirmLeaveSession,
     agentSession: input.agentSessionId,
     active: input.active,
-    visible: input.visible,
+    visible: () => input.visible() && (preferredSide() < 0 || canOpenSideAgent()),
     foreground,
     activeStageContext: (roomId: string) =>
       resources.shown() ? resources.activeStageContext(roomId) : null,
@@ -206,6 +229,11 @@ export function RoomView(props: {
   });
   input.attach({
     title: rooms.title,
+    overlays: () => (
+      <HostProvider value={props.host}>
+        <StageOverlays resources={resources} visible={input.visible} />
+      </HostProvider>
+    ),
     open: rooms.open,
     sidebar: {
       shown: () => navigationDocked() || floatingNavigation(),
@@ -223,12 +251,16 @@ export function RoomView(props: {
       }
       await whenSessionScrollIdle();
     },
-    async leave() {
-      if (sideAgentId() !== null && sideHandle) {
-        if (!(await sideHandle.leave())) return false;
+    async leave(current = () => true) {
+      const side = sideAgentId();
+      const room = selected();
+      const valid = () => current() && side === sideAgentId() && room === selected();
+      if (side !== null && sideHandle) {
+        if (!(await sideHandle.leave(valid))) return false;
       }
       await rooms.flush();
-      return true;
+      if (side && !(await resources.confirmLeaveSession(side, valid))) return false;
+      return valid() && (room === null || resources.confirmLeaveSession(room, valid));
     },
     agentPane: () => ({
       sessionId: sideAgentId,
@@ -267,10 +299,7 @@ export function RoomView(props: {
     ];
   };
 
-  const closePreview = () => {
-    const sessionId = resources.sessionId();
-    if (sessionId) resources.close({ sessionId, instance: resources.instance() });
-  };
+  const closePreview = resources.closePreview;
   bindStageShortcuts(props.runtime ?? undefined, resources, {
     active: () => input.visible(),
     sessionId: () => selected() ?? null,
@@ -302,6 +331,7 @@ export function RoomView(props: {
         previewDialog={previewDialog}
         closePreview={closePreview}
         sides={sidePanes}
+        preferredSide={preferredSide}
         navigation={(peek) =>
           rooms.navigation(
             input.modeSwitch(),
@@ -355,14 +385,6 @@ export function RoomView(props: {
         key={(viewer) => viewer}
       >
         {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
-      </Each>
-      <Each of={input.visible() ? resources.overlays() : []} key={(entry) => entry.id}>
-        {(entry) => {
-          const current = entry();
-          return current.render(() => {
-            resources.overlays.set(resources.overlays().filter((item) => item.id !== current.id));
-          });
-        }}
       </Each>
     </HostProvider>
   );

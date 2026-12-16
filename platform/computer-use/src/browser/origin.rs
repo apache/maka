@@ -109,10 +109,6 @@ pub(super) struct DocumentOrigin {
     context: String,
 }
 impl DocumentOrigin {
-    pub(super) fn execution_context(&self) -> &str {
-        &self.context
-    }
-
     pub(super) fn document_identity(&self) -> &DocumentIdentity {
         &self.identity
     }

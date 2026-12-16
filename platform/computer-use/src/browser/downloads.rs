@@ -67,7 +67,7 @@ impl Store {
         extension_id: &str,
     ) -> Result<Value, ToolError> {
         if extension_id.is_empty() {
-            return Err(failed("playwright_download_path requires a download_id"));
+            return Err(failed("download requires a download_id"));
         }
         let metadata = self
             .owners
@@ -259,20 +259,6 @@ impl Tab {
     pub(super) async fn cleanup_downloads(&mut self) -> Result<(), ToolError> {
         if let Some(downloads) = self.downloads.as_mut() {
             downloads.close().await?;
-        }
-        self.downloads = None;
-        Ok(())
-    }
-
-    /// Explicit Close still owns its current admitted operation. A held
-    /// response must use that current socket, not a completed producer clone.
-    pub(super) async fn cleanup_downloads_current(&mut self) -> Result<(), ToolError> {
-        let socket = self.connection.as_ref().map(TabConnection::socket).cloned();
-        if let Some(downloads) = self.downloads.as_mut() {
-            let socket = socket.ok_or_else(|| {
-                cleanup("Explicit Close lost its current admitted browser transport")
-            })?;
-            downloads.close_with_socket(Some(socket)).await?;
         }
         self.downloads = None;
         Ok(())

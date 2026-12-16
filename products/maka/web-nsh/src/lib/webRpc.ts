@@ -18,7 +18,8 @@
  */
 
 import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods.js';
-import type { WebTicket } from './api';
+import type { HostUpdateRequest, HostUpdateStatus } from '../../../workbench/app/HostUpdates';
+import type { DirectorySnapshot, ServerHostEntry, WebTicket } from './api';
 
 type AgentMethods = ServiceMethods['agent'];
 type AgentMethodsByMode<M extends string> = {
@@ -58,6 +59,36 @@ export class HostOfflineError extends Error {
     this.name = 'HostOfflineError';
     this.code = code;
     this.mirrorPath = mirrorPath;
+  }
+}
+
+export function directoryAfterDisconnect(
+  directory: DirectorySnapshot | null,
+  host: ServerHostEntry | undefined,
+  error: HostOfflineError,
+) {
+  if (error.code !== 'host_revoked' || !directory || !host) return directory;
+  return {
+    ...directory,
+    hosts: directory.hosts.filter(
+      (entry) =>
+        entry.rootId !== host.rootId ||
+        entry.peerId !== host.peerId ||
+        entry.joinedAtMs !== host.joinedAtMs,
+    ),
+  };
+}
+
+export function requireUpdateHost(
+  directory: DirectorySnapshot | null,
+  target: { rootId: string; peerId: string },
+) {
+  if (
+    !directory?.hosts.some(
+      (h) => h.rootId === target.rootId && h.peerId === target.peerId && h.revokedAtMs === null,
+    )
+  ) {
+    throw new HostOfflineError('host_revoked', 'Selected Host changed or was revoked.');
   }
 }
 
@@ -712,23 +743,10 @@ export class MakaWebRpcClient {
     return Boolean(desc?.registration_epoch && this.connected.consumers[endpoint]);
   }
 
-  private async openCallChannel(
-    endpoint: string,
-    method: string,
-    input: unknown,
-    utf8Attachments?: Record<string, string>,
-    binaryAttachments?: Record<string, Uint8Array>,
-    requestId?: string,
-  ): Promise<FramedSocket> {
+  private async openChannel(): Promise<FramedSocket> {
     if (this.closed) {
       throw new HostOfflineError('disconnected', 'Connection to computer is closed.');
     }
-    const desc = this.connected.catalogue.endpoints[endpoint];
-    const consumer = this.connected.consumers[endpoint];
-    if (!desc?.registration_epoch || !consumer) {
-      throw new Error(`Host endpoint "${endpoint}" is unavailable.`);
-    }
-
     const socket = await MakaWebRpcClient.openTicketSocket(
       this.tickets,
       this.rootId,
@@ -741,6 +759,48 @@ export class MakaWebRpcClient {
       throw new HostOfflineError('disconnected', 'Connection to computer is closed.');
     }
     this.activeSockets.add(socket);
+    return socket;
+  }
+
+  async hostUpdate(request: HostUpdateRequest): Promise<HostUpdateStatus> {
+    const socket = await this.openChannel();
+    try {
+      socket.send({
+        version: HOST_PROTOCOL_VERSION,
+        epoch: this.connected.epoch,
+        client_instance: null,
+        request: { kind: 'host_update', request },
+      });
+      const response = await socket.read<HostResponseEnvelope>();
+      if (response.kind === 'peer_access_revoked') {
+        throw new HostOfflineError('host_revoked', 'Computer access was revoked.');
+      }
+      if (response.kind !== 'host_update' || !response.value) {
+        throw new Error('Unexpected Host update response.');
+      }
+      const result = response.value as { Ok: HostUpdateStatus } | { Err: string };
+      if ('Err' in result) throw new Error(result.Err);
+      return result.Ok;
+    } finally {
+      this.activeSockets.delete(socket);
+      socket.close();
+    }
+  }
+
+  private async openCallChannel(
+    endpoint: string,
+    method: string,
+    input: unknown,
+    utf8Attachments?: Record<string, string>,
+    binaryAttachments?: Record<string, Uint8Array>,
+    requestId?: string,
+  ): Promise<FramedSocket> {
+    const desc = this.connected.catalogue.endpoints[endpoint];
+    const consumer = this.connected.consumers[endpoint];
+    if (!desc?.registration_epoch || !consumer) {
+      throw new Error(`Host endpoint "${endpoint}" is unavailable.`);
+    }
+    const socket = await this.openChannel();
 
     try {
       socket.send({

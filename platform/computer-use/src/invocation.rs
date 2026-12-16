@@ -67,7 +67,7 @@ pub enum BrowserAttachmentOrigin {
 }
 
 /// Check-only authority for an actual attached page between Agent calls. This
-/// capability follows the logical Turn and VM attachment, never a saved Run.
+/// capability expires with the Run.
 pub trait BrowserAttachmentAuthorization: Send + Sync {
     /// Check the captured Host turn for fixed browser metadata or presentation
     /// on an independently verified opaque document. This grants no site read
@@ -176,24 +176,10 @@ pub trait BrowserHostEffects: Send + Sync {
 #[cfg(feature = "native-desktop")]
 #[derive(Clone)]
 pub(crate) struct BrowserServices {
-    #[cfg(feature = "native-desktop")]
-    pub files: Option<Arc<dyn crate::BrowserAssetFiles>>,
     pub attachment: Option<Arc<dyn BrowserAttachmentAuthorization>>,
     pub effects: Option<Arc<dyn BrowserHostEffects>>,
     pub settlement: Option<Arc<dyn OperationSettlement>>,
 }
-#[cfg(feature = "native-desktop")]
-pub(crate) type BrowserServicesFuture =
-    Pin<Box<dyn Future<Output = Result<BrowserServices, ToolError>> + Send>>;
-#[cfg(feature = "native-desktop")]
-pub(crate) trait BrowserServicesProvider: Send + Sync {
-    fn prepare(
-        &self,
-        access: BrowserAccess,
-        cancellation: CancellationToken,
-    ) -> BrowserServicesFuture;
-}
-
 /// Exact native routing observed by an already admitted attached-service
 /// effect. It has no Agent operation ID and is not a lease or site grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,8 +278,6 @@ pub enum BrowserPreparationTarget {
     PendingCreation,
     /// Scoped session inventory and exact metadata lookup, without a tab grant.
     SessionInventory,
-    /// Change only this logical session's managed browser-group presentation.
-    SessionPresentation,
     /// Browser-wide history transport; a separate history grant is also required.
     SessionHistory,
 }
@@ -334,7 +318,6 @@ impl BrowserSessionPreparation {
             }
             BrowserPreparationTarget::PendingCreation
             | BrowserPreparationTarget::SessionInventory
-            | BrowserPreparationTarget::SessionPresentation
             | BrowserPreparationTarget::SessionHistory => true,
         };
         if self.native_owner.is_nil()
@@ -575,192 +558,83 @@ pub trait BrowserAuthorization: Send + Sync {
     }
 }
 
-enum CompletionOutcome {
-    Ready(serde_json::Value),
-    Pending(Pin<Box<dyn Future<Output = Result<serde_json::Value, ToolError>> + Send + 'static>>),
-}
-
-/// An already admitted operation whose remaining observation owns no Session borrow.
-#[must_use]
-pub struct InvocationCompletion {
-    outcome: CompletionOutcome,
-}
-
-impl std::fmt::Debug for InvocationCompletion {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("InvocationCompletion")
-            .field("pending", &self.is_pending())
-            .finish()
-    }
-}
-
+#[cfg(feature = "native-desktop")]
+pub(crate) struct InvocationCompletion(
+    futures_util::future::BoxFuture<'static, Result<serde_json::Value, ToolError>>,
+);
+#[cfg(feature = "native-desktop")]
 impl InvocationCompletion {
-    pub(crate) fn ready(value: serde_json::Value) -> Self {
-        Self {
-            outcome: CompletionOutcome::Ready(value),
-        }
-    }
-
     pub(crate) fn pending(
         future: impl Future<Output = Result<serde_json::Value, ToolError>> + Send + 'static,
     ) -> Self {
-        Self {
-            outcome: CompletionOutcome::Pending(Box::pin(future)),
-        }
+        Self(Box::pin(future))
     }
-
-    /// Whether this completion still observes an admitted asynchronous operation.
-    pub fn is_pending(&self) -> bool {
-        matches!(self.outcome, CompletionOutcome::Pending(_))
-    }
-
-    /// Observe the same operation after releasing the embedding Session lock.
-    ///
-    /// # Errors
-    /// Returns the operation's original failure or unconfirmed settlement.
-    pub async fn wait(self) -> Result<serde_json::Value, ToolError> {
-        match self.outcome {
-            CompletionOutcome::Ready(value) => Ok(value),
-            CompletionOutcome::Pending(future) => future.await,
-        }
+    pub(crate) async fn wait(self) -> Result<serde_json::Value, ToolError> {
+        self.0.await
     }
 }
 
 /// Trusted Host context. It is never deserialized from a model command.
 #[derive(Clone)]
 pub struct InvocationContext<'a> {
+    pub(crate) safety: Option<Arc<dyn crate::Safety>>,
     session: &'a str,
     turn: &'a str,
     execution: crate::ExecutionCorrelation,
     operation_id: Option<String>,
-    native_interruption_observer: Option<Arc<dyn crate::NativeInterruptionObserver>>,
     browser_authorization: Option<Arc<dyn BrowserAuthorization>>,
     operation_settlement: Option<Arc<dyn OperationSettlement>>,
     browser_host_effects: Option<Arc<dyn BrowserHostEffects>>,
     browser_asset_files: Option<Arc<dyn crate::BrowserAssetFiles>>,
-    app_target: Option<crate::ComputerAppTarget>,
-    native_monitor_authority: Option<Arc<dyn crate::NativeMonitorAuthority>>,
-    #[cfg(feature = "native-desktop")]
-    browser_services: Option<Arc<dyn BrowserServicesProvider>>,
     browser_preparation_policy: BrowserPreparationPolicy,
-}
-
-/// Owned inputs of the same admitted invocation while a deferred observation runs.
-/// No grant, target or operation is created by this capture.
-#[cfg(feature = "native-desktop")]
-pub(crate) struct OwnedInvocationContext {
-    session: String,
-    turn: String,
-    execution: crate::ExecutionCorrelation,
-    operation_id: Option<String>,
-    native_interruption_observer: Option<Arc<dyn crate::NativeInterruptionObserver>>,
-    browser_authorization: Option<Arc<dyn BrowserAuthorization>>,
-    operation_settlement: Option<Arc<dyn OperationSettlement>>,
-    browser_host_effects: Option<Arc<dyn BrowserHostEffects>>,
-    browser_asset_files: Option<Arc<dyn crate::BrowserAssetFiles>>,
-    app_target: Option<crate::ComputerAppTarget>,
-    native_monitor_authority: Option<Arc<dyn crate::NativeMonitorAuthority>>,
-    #[cfg(feature = "native-desktop")]
-    browser_services: Option<Arc<dyn BrowserServicesProvider>>,
-    browser_preparation_policy: BrowserPreparationPolicy,
-}
-#[cfg(feature = "native-desktop")]
-impl OwnedInvocationContext {
-    pub(crate) fn borrow(&self) -> InvocationContext<'_> {
-        InvocationContext {
-            session: &self.session,
-            turn: &self.turn,
-            execution: self.execution.clone(),
-            operation_id: self.operation_id.clone(),
-            native_interruption_observer: self.native_interruption_observer.clone(),
-            browser_authorization: self.browser_authorization.clone(),
-            operation_settlement: self.operation_settlement.clone(),
-            browser_host_effects: self.browser_host_effects.clone(),
-            browser_asset_files: self.browser_asset_files.clone(),
-            app_target: self.app_target.clone(),
-            native_monitor_authority: self.native_monitor_authority.clone(),
-            #[cfg(feature = "native-desktop")]
-            browser_services: self.browser_services.clone(),
-            browser_preparation_policy: self.browser_preparation_policy.clone(),
-        }
-    }
 }
 
 impl<'a> InvocationContext<'a> {
-    #[cfg(feature = "native-desktop")]
-    pub(crate) fn capture(&self) -> OwnedInvocationContext {
-        OwnedInvocationContext {
-            session: self.session.to_owned(),
-            turn: self.turn.to_owned(),
-            execution: self.execution.clone(),
-            operation_id: self.operation_id.clone(),
-            native_interruption_observer: self.native_interruption_observer.clone(),
-            browser_authorization: self.browser_authorization.clone(),
-            operation_settlement: self.operation_settlement.clone(),
-            browser_host_effects: self.browser_host_effects.clone(),
-            browser_asset_files: self.browser_asset_files.clone(),
-            app_target: self.app_target.clone(),
-            native_monitor_authority: self.native_monitor_authority.clone(),
-            #[cfg(feature = "native-desktop")]
-            browser_services: self.browser_services.clone(),
-            browser_preparation_policy: self.browser_preparation_policy.clone(),
-        }
-    }
-
     pub fn new(session: &'a str, turn: &'a str, execution: crate::ExecutionCorrelation) -> Self {
         Self {
+            safety: None,
             session,
             turn,
             execution,
             operation_id: None,
-            native_interruption_observer: None,
             browser_authorization: None,
             operation_settlement: None,
             browser_host_effects: None,
             browser_asset_files: None,
-            app_target: None,
-            native_monitor_authority: None,
-            #[cfg(feature = "native-desktop")]
-            browser_services: None,
             browser_preparation_policy: BrowserPreparationPolicy::default(),
         }
     }
 
     #[cfg(feature = "native-desktop")]
-    pub(crate) fn with_browser_services(
-        mut self,
-        services: Arc<dyn BrowserServicesProvider>,
-    ) -> Self {
-        self.browser_services = Some(services);
-        self
-    }
-    #[cfg(feature = "native-desktop")]
     pub(crate) async fn prepare_browser_services(
         &self,
-        access: BrowserAccess,
-        cancellation: &CancellationToken,
+        _: BrowserAccess,
+        cancel: &CancellationToken,
     ) -> Result<BrowserServices, ToolError> {
-        match &self.browser_services {
-            Some(services) => services.prepare(access, cancellation.clone()).await,
-            None => Ok(BrowserServices {
-                files: self.browser_asset_files.clone(),
-                attachment: self
-                    .browser_authorization
-                    .as_ref()
-                    .and_then(|authorization| authorization.attachment()),
-                effects: self.browser_host_effects.clone(),
-                settlement: self.operation_settlement.clone(),
-            }),
+        if cancel.is_cancelled() {
+            return Err(ToolError::Failed("Browser stopped".into()));
         }
+        Ok(BrowserServices {
+            attachment: self
+                .browser_authorization
+                .as_ref()
+                .and_then(|auth| auth.attachment()),
+            effects: self.browser_host_effects.clone(),
+            settlement: self.operation_settlement.clone(),
+        })
     }
 
     /// Explicit settings from the embedding Host, never model command fields.
+    pub fn with_safety(mut self, safety: Arc<dyn crate::Safety>) -> Self {
+        self.safety = Some(safety);
+        self
+    }
     pub fn with_browser_preparation_policy(mut self, policy: BrowserPreparationPolicy) -> Self {
         self.browser_preparation_policy = policy;
         self
     }
 
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn browser_preparation_policy(&self) -> &BrowserPreparationPolicy {
         &self.browser_preparation_policy
     }
@@ -839,20 +713,7 @@ impl<'a> InvocationContext<'a> {
 
     /// Bind the native-only interruption writer from this actual Host scope.
     /// This observer grants no native action and never comes from tool args.
-    pub fn with_native_interruption_observer(
-        mut self,
-        observer: Arc<dyn crate::NativeInterruptionObserver>,
-    ) -> Self {
-        self.native_interruption_observer = Some(observer);
-        self
-    }
-
-    pub(crate) fn native_interruption_observer(
-        &self,
-    ) -> Option<Arc<dyn crate::NativeInterruptionObserver>> {
-        self.native_interruption_observer.clone()
-    }
-
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn operation_id(&self) -> Option<&str> {
         self.operation_id.as_deref()
     }
@@ -873,48 +734,28 @@ impl<'a> InvocationContext<'a> {
         self.browser_asset_files = Some(files);
         self
     }
-    pub(crate) fn browser_asset_files(&self) -> Option<Arc<dyn crate::BrowserAssetFiles>> {
-        self.browser_asset_files.clone()
-    }
+
     pub fn with_browser_host_effects(mut self, effects: Arc<dyn BrowserHostEffects>) -> Self {
         self.browser_host_effects = Some(effects);
         self
     }
 
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn operation_settlement(&self) -> Option<Arc<dyn OperationSettlement>> {
         self.operation_settlement.clone()
     }
 
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn browser_host_effects(&self) -> Option<Arc<dyn BrowserHostEffects>> {
         self.browser_host_effects.clone()
     }
 
     /// Freeze the native subject for this invocation. Approval remains Host-owned.
-    pub fn with_app_target(mut self, target: crate::ComputerAppTarget) -> Self {
-        self.app_target = Some(target);
-        self
-    }
-
-    pub fn app_target(&self) -> Option<&crate::ComputerAppTarget> {
-        self.app_target.as_ref()
-    }
-
-    pub fn with_native_monitor_authority(
-        mut self,
-        authority: Arc<dyn crate::NativeMonitorAuthority>,
-    ) -> Self {
-        self.native_monitor_authority = Some(authority);
-        self
-    }
-
-    pub fn native_monitor_authority(&self) -> Option<Arc<dyn crate::NativeMonitorAuthority>> {
-        self.native_monitor_authority.clone()
-    }
-
     pub fn turn(&self) -> &str {
         self.turn
     }
 
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn browser_authorization(&self) -> Option<Arc<dyn BrowserAuthorization>> {
         self.browser_authorization.clone()
     }

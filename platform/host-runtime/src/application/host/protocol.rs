@@ -198,6 +198,9 @@ pub enum Request {
     PreparePeerPairing(super::PeerPairingOptions),
     ListPeerPairings,
     ListPeerAccess,
+    HostUpdate {
+        request: super::update::Request,
+    },
     RevokePeerAccess {
         peer_id: String,
     },
@@ -249,6 +252,7 @@ pub enum Response {
     Pairing(Result<super::Pairing>),
     Revoked(Result<bool>),
     ServerDeviceAccessSet(Result<()>),
+    HostUpdate(Result<super::update::Status>),
     ComputerPermissionRequested(Result<()>),
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),
@@ -282,6 +286,8 @@ pub enum SessionControl {
 #[serde(deny_unknown_fields)]
 pub struct Connected {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_supported: bool,
     pub epoch: Uuid,
     pub session: Uuid,
     pub source: DeploymentRef,

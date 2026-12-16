@@ -42,12 +42,17 @@ pub struct Root {
 }
 
 impl Root {
-    pub(super) fn new(path: PathBuf, id: String, launcher: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf, id: String, launcher: PathBuf) -> Self {
         Self { path, id, launcher }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(windows)]
+    pub fn launcher(&self) -> &Path {
+        &self.launcher
     }
 
     /// Connects to the Host serving the Root. When none runs, the launcher

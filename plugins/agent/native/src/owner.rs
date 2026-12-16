@@ -30,7 +30,6 @@ mod auxiliary;
 mod checkpoints;
 pub(crate) mod compaction;
 mod completions;
-mod computer_apps;
 mod context;
 mod continuation;
 mod creation;
@@ -218,6 +217,7 @@ impl Runs {
     }
 }
 struct AgentCaller {
+    host_capabilities: HostCapabilities,
     session_id: String,
     incognito: bool,
     permissions: WorkspacePermissions,
@@ -600,21 +600,7 @@ impl Owner {
                 .as_ref()
                 .map(|root| root.canonical_path().to_owned()),
         );
-        let private_path_protection = maka_sandbox::Sandbox::Managed {
-            filesystem: maka_sandbox::filesystem::Policy {
-                default: maka_sandbox::filesystem::Access::Write,
-                rules: private_paths
-                    .map(|path| {
-                        maka_sandbox::filesystem::Rule::subtree(
-                            path,
-                            maka_sandbox::filesystem::Access::Deny,
-                        )
-                    })
-                    .collect(),
-                deny_globs: vec![],
-            },
-            network: maka_sandbox::Network::Allowed,
-        };
+        let private_path_protection = build_private_path_protection(private_paths)?;
         let configuration = Arc::new(
             ConfigurationStore::for_root(resources.configuration_root.unwrap_or(root))
                 .await
@@ -1088,6 +1074,9 @@ impl Owner {
             expected_basis: Some(view.spec.permission_basis),
         };
         Ok(Some(AgentCaller {
+            host_capabilities: caller
+                .host_capabilities
+                .intersect(view.spec.host_capabilities),
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
             permissions,
@@ -1202,8 +1191,17 @@ impl Owner {
         if admission.state().await.closing {
             return Ok(creation::PreparedCreation::Rejected(Rejection::Closed));
         }
+        let caller = self.agent_caller(scope).await?;
+        let mut host_capability_ceiling = if managed.is_some()
+            || is_room
+            || matches!(purpose, creation::Purpose::CrossRoot { .. })
+        {
+            Some(HostCapabilities::default())
+        } else {
+            caller.as_ref().map(|caller| caller.host_capabilities)
+        };
         let (incognito, parent_session_id, mut permissions, tool_ceiling, caller_fence) =
-            match self.agent_caller(scope).await? {
+            match caller {
                 None => {
                     let defaults = self
                         .configuration
@@ -1409,6 +1407,12 @@ impl Owner {
                 .await?
             {
                 Ok(resolved) => {
+                    if let Some(limit) = resolved.host_capability_ceiling {
+                        host_capability_ceiling =
+                            Some(limit.intersect(
+                                host_capability_ceiling.unwrap_or(HostCapabilities::ALL),
+                            ));
+                    }
                     role_permissions = Some(resolved.permissions);
                     role_backend = resolved.backend;
                     Some(resolved.applied)
@@ -1457,6 +1461,24 @@ impl Owner {
         if let Some(role_permissions) = role_permissions {
             permissions.access = role_permissions.clip(permissions.access);
         }
+        let delegated = parent_session_id.is_some()
+            && matches!(
+                purpose,
+                creation::Purpose::Session {
+                    session_create_tool: true
+                }
+            );
+        let host_capabilities = if delegated
+            || matches!(
+                scope.identity,
+                maka_capabilities::call::Identity::Remote { .. }
+            ) {
+            input
+                .host_capabilities
+                .intersect(host_capability_ceiling.unwrap_or(HostCapabilities::ALL))
+        } else {
+            HostCapabilities::default()
+        };
         let native_effective =
             role_permissions.map_or(native_access, |role| role.clip(native_access));
         let native_access_before_external =
@@ -1520,6 +1542,8 @@ impl Owner {
                 labels: input.labels.clone(),
                 workspace: binding,
                 permissions: permissions.clone(),
+                host_capabilities,
+                host_capability_ceiling,
                 native_access_before_external,
                 boundary_revision: 0,
             },
@@ -1532,7 +1556,7 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
-        if input.permissions.is_some()
+        if (input.permissions.is_some() || input.host_capabilities.is_some())
             && !matches!(
                 scope.identity,
                 maka_capabilities::call::Identity::Remote { .. }
@@ -1588,6 +1612,7 @@ impl Owner {
         let invalidate_grants = input.permissions.as_ref().is_some_and(|change| {
             change.settings.access != configuration.permissions.access || change.revoke_grants
         });
+        let managed = self.store.checkpoint_execution().is_some();
         // Live Runs retain their original approval ceiling.
         let enabling_requests = input.permissions.as_ref().is_some_and(|change| {
             change.settings.request_permissions && !configuration.permissions.request_permissions
@@ -1615,7 +1640,9 @@ impl Owner {
             None
         };
         self.prepare_configuration(record, ordered, guard, move |configuration| {
-            if (input.permissions.is_none() && input.pinned.is_none())
+            if (input.permissions.is_none()
+                && input.host_capabilities.is_none()
+                && input.pinned.is_none())
                 || configuration.title != input.title
             {
                 configuration.title_is_manual = true;
@@ -1625,7 +1652,24 @@ impl Owner {
             if let Some(pinned) = input.pinned {
                 configuration.pinned = pinned;
             }
-            if invalidate_grants {
+            if let Some(change) = input.permissions {
+                if change.settings.access != configuration.permissions.access {
+                    configuration.native_access_before_external = None;
+                }
+                configuration.permissions = change.settings;
+            }
+            let previous_effective = configuration.effective_host_capabilities();
+            if let Some(requested) = input.host_capabilities {
+                configuration.host_capabilities = requested;
+            }
+            if managed {
+                configuration.host_capabilities = HostCapabilities::default();
+            } else if let Some(ceiling) = configuration.host_capability_ceiling {
+                configuration.host_capabilities =
+                    configuration.host_capabilities.intersect(ceiling);
+            }
+            let next_effective = configuration.effective_host_capabilities();
+            if invalidate_grants || previous_effective != next_effective {
                 configuration.boundary_revision = configuration
                     .boundary_revision
                     .checked_add(1)
@@ -1635,12 +1679,6 @@ impl Owner {
                             "permission boundary revision exhausted".into(),
                         )
                     })?;
-            }
-            if let Some(change) = input.permissions {
-                if change.settings.access != configuration.permissions.access {
-                    configuration.native_access_before_external = None;
-                }
-                configuration.permissions = change.settings;
             }
             Ok(())
         })
@@ -1940,4 +1978,90 @@ pub(crate) fn owns_session(prefix: &str, id: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
+}
+
+fn build_private_path_protection(
+    paths: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Result<maka_sandbox::Sandbox, String> {
+    let mut rules = Vec::new();
+    for path in paths {
+        let normalized = maka_sandbox::policy_path_from_resolved(&path)
+            .map_err(|error| error.to_string())?
+            .into_owned();
+        rules.push(maka_sandbox::filesystem::Rule::subtree(
+            normalized,
+            maka_sandbox::filesystem::Access::Deny,
+        ));
+    }
+    Ok(maka_sandbox::Sandbox::Managed {
+        filesystem: maka_sandbox::filesystem::Policy {
+            default: maka_sandbox::filesystem::Access::Write,
+            rules,
+            deny_globs: vec![],
+        },
+        network: maka_sandbox::Network::Allowed,
+    })
+}
+
+#[cfg(test)]
+mod private_path_protection_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_resolved_private_paths_for_sandbox_intersection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolved = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let private_policy =
+            maka_sandbox::canonical_policy_path(dir.path()).expect("canonical private policy path");
+        let protection =
+            build_private_path_protection([resolved]).expect("normalize resolved private path");
+
+        let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
+        let workspace_policy = maka_sandbox::canonical_policy_path(workspace_dir.path())
+            .expect("canonical workspace policy path");
+        let base = maka_sandbox::Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy {
+                default: maka_sandbox::filesystem::Access::Read,
+                rules: vec![maka_sandbox::filesystem::Rule::subtree(
+                    workspace_policy.clone(),
+                    maka_sandbox::filesystem::Access::Write,
+                )],
+                deny_globs: vec![],
+            },
+            network: maka_sandbox::Network::Denied,
+        };
+        let intersected = base
+            .intersect(&protection)
+            .expect("intersect with normalized private_path_protection");
+        let maka_sandbox::Sandbox::Managed { filesystem, .. } = intersected else {
+            panic!("expected managed sandbox");
+        };
+        assert!(!filesystem.rules.is_empty());
+        assert!(
+            filesystem.rules.iter().all(|rule| {
+                !rule
+                    .path
+                    .to_str()
+                    .is_some_and(|text| text.starts_with(r"\\?\"))
+            }),
+            "policy rules must not retain Windows verbatim prefixes"
+        );
+        let compiled = filesystem.compile().expect("compile intersected policy");
+        assert_eq!(
+            compiled.access(&private_policy),
+            maka_sandbox::filesystem::Access::Deny
+        );
+        assert_eq!(
+            compiled.access(&private_policy.join("secret.txt")),
+            maka_sandbox::filesystem::Access::Deny
+        );
+        assert_eq!(
+            compiled.access(&workspace_policy),
+            maka_sandbox::filesystem::Access::Write
+        );
+        assert_eq!(
+            compiled.access(&workspace_policy.join("work.txt")),
+            maka_sandbox::filesystem::Access::Write
+        );
+    }
 }

@@ -153,6 +153,7 @@ pub(super) struct Resource {
     execution: crate::ExecutionCorrelation,
     epoch: crate::desktop::NativeEpochId,
     state: Mutex<State>,
+    settled: tokio::sync::Notify,
 }
 impl Resource {
     fn new(
@@ -165,6 +166,7 @@ impl Resource {
             turn: turn.to_owned(),
             execution: execution.clone(),
             epoch,
+            settled: tokio::sync::Notify::new(),
             state: Mutex::new(State {
                 held: Vec::new(),
                 dispatch: Dispatch::default(),
@@ -199,6 +201,13 @@ impl Resource {
             )),
             Completion::Unconfirmed(error) => Err(error.clone()),
         }
+    }
+    pub(super) async fn after_dialog(&self) -> Result<(), ToolError> {
+        let settled = self.settled.notified();
+        if matches!(self.state().completion, Completion::Running) {
+            settled.await;
+        }
+        self.check_settled()
     }
     fn interrupted(&self, message: &str) -> ToolError {
         let state = self.state();
@@ -306,7 +315,7 @@ impl Resource {
     }
     fn finish(&self) -> Result<(), ToolError> {
         let mut state = self.state();
-        if state.held.iter().any(Option::is_some) || state.cleanup_failure.is_some() {
+        let result = if state.held.iter().any(Option::is_some) || state.cleanup_failure.is_some() {
             let error = state.cleanup_failure.clone().unwrap_or_else(|| {
                 let method = state
                     .held
@@ -327,7 +336,10 @@ impl Resource {
             state.completion = Completion::Confirmed;
             drop(state.admission.take());
             Ok(())
-        }
+        };
+        drop(state);
+        self.settled.notify_waiters();
+        result
     }
 }
 

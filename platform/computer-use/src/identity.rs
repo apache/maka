@@ -19,12 +19,6 @@
 
 use maka_agent_facts::tools::ToolError;
 
-/// A PID alone is reusable. Bind to the kernel's process start identity as well.
-pub(crate) fn process(pid: u32) -> Result<String, ToolError> {
-    identity(pid)
-        .map_err(|error| ToolError::Failed(format!("process identity unavailable: {error}")))
-}
-
 pub(crate) fn live_process(pid: u32) -> Result<Option<String>, ToolError> {
     match identity(pid) {
         Ok(identity) => Ok(Some(identity)),

@@ -48,7 +48,6 @@ pub enum InteractionKind {
     Permissions,
     Form,
     ClientCapability,
-    ComputerApp,
     SystemPermission,
 }
 #[derive(Deserialize, JsonSchema)]

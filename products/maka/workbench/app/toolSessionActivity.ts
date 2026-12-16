@@ -258,7 +258,7 @@ const interactionLabels: Record<string, MessageKey> = {
   permissions: 'Permissions',
   form: 'Form',
   client_capability: 'Capability approval',
-  computer_app: 'Computer access',
+  historical: 'Approval',
   system_permission: 'System permission',
 };
 
@@ -289,7 +289,7 @@ function interaction(value: unknown): ToolSection[] | null {
   const questions = Array.isArray(request.questions) ? request.questions : [];
   const answers = Array.isArray(outcome?.answers) ? outcome.answers : [];
   const permissionRequest = record(request.request);
-  const application = record(request.display)?.name ?? request.application;
+  const application = request.application;
   const state = !outcome
     ? 'Waiting for input'
     : outcome.kind === 'closure'
@@ -303,7 +303,10 @@ function interaction(value: unknown): ToolSection[] | null {
     ...status(state, decision === 'deny' ? 'warning' : undefined),
     ...section('Request', label ? tr(label) : undefined),
     ...section('Application', application),
-    ...section('Details', permissionRequest?.reason ?? request.message ?? request.toolName),
+    ...section(
+      'Details',
+      permissionRequest?.reason ?? request.message ?? request.toolName ?? request.summary,
+    ),
     ...section('Requested command', record(permissionRequest?.command)?.command, 'code'),
     ...(state === 'Allowed' ? section('Decision', approvalDecision(outcome?.decision)) : []),
     ...questions.flatMap((question, index) => [

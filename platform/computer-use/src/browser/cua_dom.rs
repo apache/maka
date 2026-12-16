@@ -23,16 +23,17 @@ use super::*;
 use crate::browser::{DomCuaElement, DomElement, ElementRef};
 use serde::Deserialize;
 
-const SNAPSHOT: &str = include_str!("cua_dom.js");
+const SNAPSHOT: &str = concat!(
+    "function(request){return (",
+    include_str!("cua_dom.js"),
+    ")(request,",
+    include_str!("protected-input.js"),
+    ");}"
+);
 const MAX_ELEMENTS: usize = 200;
 const MAX_CHARS: usize = 20_000;
 const FRAME_BUDGET: Duration = Duration::from_secs(1);
-const REFERENCE_PLACEHOLDER: &str = "__maka_dom_ref__";
-// Keep JSON-escaped UTF-16 text intact through CDP and Rust's UTF-8 strings.
-const CAPTURE_METADATA: &str = r#"function(){return {viewport:this.viewport,clip:this.clip,items:this.items.map(({line,order})=>({lineJson:JSON.stringify(line).slice(1,-1),lineLength:line.length,order})),frames:this.frames.map(({rect,size,order})=>({rect,size,order}))};}"#;
-// Temporary markup uses a placeholder; the Host applies the final UTF-16
-// budget after substituting canonical IDs. Never return an unbounded row.
-const REFERENCE_MARKUP_ALLOWANCE: usize = 20;
+const CAPTURE_METADATA: &str = r#"function(){return {viewport:this.viewport,clip:this.clip,items:this.items.map(({order,point,role,name,value,checked,focused,bounds})=>({point,role,name,order,value,checked,focused,bounds})),frames:this.frames.map(({rect,size,order})=>({rect,size,order}))};}"#;
 
 fn shared_child_deadline(
     deadline: &mut Option<tokio::time::Instant>,
@@ -51,24 +52,18 @@ struct Capture {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Row {
-    line_json: String,
-    line_length: usize,
+    point: [f64; 2],
+    role: String,
+    name: String,
     order: usize,
-}
-impl Row {
-    fn render(&self, id: u64) -> Result<(String, usize), ToolError> {
-        let (prefix, suffix) = self
-            .line_json
-            .split_once(REFERENCE_PLACEHOLDER)
-            .ok_or_else(|| failed("Visible DOM row lacks its reference placeholder"))?;
-        let id = id.to_string();
-        let length = self
-            .line_length
-            .checked_sub(REFERENCE_PLACEHOLDER.len())
-            .and_then(|length| length.checked_add(id.len()))
-            .ok_or_else(|| failed("Visible DOM row has an invalid UTF-16 length"))?;
-        Ok((format!("{prefix}{id}{suffix}"), length))
-    }
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    checked: Option<bool>,
+    #[serde(default)]
+    focused: Option<bool>,
+    #[serde(default)]
+    bounds: Option<[i32; 4]>,
 }
 #[derive(Deserialize)]
 struct Child {
@@ -80,18 +75,8 @@ struct Scope {
     frame: frames::Frame,
     used: Vec<frames::Frame>,
     clip: Option<[f64; 4]>,
+    offset: [f64; 2],
 }
-pub(super) enum Action {
-    Click {
-        node: String,
-        count: u32,
-    },
-    Scroll {
-        node: Option<String>,
-        delta: [f64; 2],
-    },
-}
-
 fn intersection(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let value = [
         a[0].max(b[0]),
@@ -111,50 +96,6 @@ fn child_clip(rect: [f64; 4], clip: [f64; 4]) -> Option<[f64; 4]> {
             r[3] - rect[1],
         ]
     })
-}
-fn reference(value: &str) -> Result<u64, ToolError> {
-    let id = value
-        .parse::<u64>()
-        .ok()
-        .filter(|id| id.to_string() == value);
-    id.ok_or_else(|| failed(format!("DOM node {value} is stale or missing")))
-}
-fn delta(value: &Value) -> Result<f64, ToolError> {
-    if value.is_null() {
-        Ok(0.0)
-    } else {
-        value
-            .as_f64()
-            .ok_or_else(|| failed("dom_cua_scroll requires x and y numbers"))
-    }
-}
-pub(super) fn action(operation: BrowserCuaOperation) -> Result<Action, ToolError> {
-    let node = |value: String| {
-        if value.is_empty() {
-            Err(failed("DOM node id must be nonempty"))
-        } else {
-            Ok(value)
-        }
-    };
-    match operation {
-        BrowserCuaOperation::DomClick { node_id } => Ok(Action::Click {
-            node: node(node_id)?,
-            count: 1,
-        }),
-        BrowserCuaOperation::DomDoubleClick { node_id } => Ok(Action::Click {
-            node: node(node_id)?,
-            count: 2,
-        }),
-        BrowserCuaOperation::DomScroll {
-            node_id,
-            scroll_x,
-            scroll_y,
-        } => Ok(Action::Scroll {
-            node: node_id.map(node).transpose()?,
-            delta: [delta(&scroll_x)?, delta(&scroll_y)?],
-        }),
-        _ => unreachable!("only DOM node operations reach the DOM plan"),
-    }
 }
 impl Tab {
     async fn cua_dom_nodes(
@@ -207,10 +148,7 @@ impl Tab {
         proof: &origin::DocumentOrigin,
         call: crate::browser::BrowserCall<'_>,
     ) -> Result<Value, ToolError> {
-        // Retire only this projection's current handles. AX indices use this
-        // same table and allocator, so neither family can reinterpret the other.
-        self.refs
-            .retain(|_, element| !matches!(element, ElementRef::DomCua(_)));
+        self.refs.clear();
         self.ax.begin_dom(&proof.document_identity().frame_token());
         let resources = Resources::new();
         let document = self.document();
@@ -218,11 +156,12 @@ impl Tab {
             let catalog=self.frame_catalog().await?;
             let main=catalog.main()?;
             let mut frame_deadline=None;
-            let mut pending=vec![Scope{frame:main.clone(),used:vec![main],clip:None}];
-            let mut lines=Vec::new();
+            let mut pending=vec![Scope{frame:main.clone(),used:vec![main],clip:None,offset:[0.,0.]}];
+
+            let mut elements=Vec::new();
             let mut characters=0;
             while let Some(scope)=pending.pop() {
-                if lines.len()>=MAX_ELEMENTS || characters>=MAX_CHARS {break;}
+                if elements.len()>=MAX_ELEMENTS || characters>=MAX_CHARS {break;}
                 let child=scope.used.len()>1;
                 let child_deadline=if child {Some(frame_deadline.expect("main projection establishes the child window"))} else {None};
                 if child_deadline.is_some_and(|deadline|tokio::time::Instant::now()>=deadline) {continue;}
@@ -230,11 +169,12 @@ impl Tab {
                 let effect=self.read_effect();
                 let work=async {
                     proof.check_current(self).await?;
-                    let engine=self.playwright_engine(&scope.frame,&resources).await?;
-                    let maximum=MAX_ELEMENTS-lines.len();
+                    resources.register(&scope.frame);
+                    let world=self.browser_world(&scope.frame).await?;
+                    let maximum=MAX_ELEMENTS-elements.len();
                     let raw=cdp_value(self.frame_observation(scope.frame.session.as_deref(),"Runtime.callFunctionOn",json!({
-                        "objectId":engine,"functionDeclaration":SNAPSHOT,
-                        "arguments":[{"value":{"clip":scope.clip,"maxElements":maximum,"maxChars":MAX_CHARS+MAX_ELEMENTS*REFERENCE_MARKUP_ALLOWANCE,"overlayRootIds":["codex-agent-overlay-root"]}}],
+                        "executionContextId":world,"functionDeclaration":SNAPSHOT,
+                        "arguments":[{"value":{"clip":scope.clip,"maxElements":maximum,"maxChars":MAX_CHARS-characters,"overlayRootIds":["codex-agent-overlay-root"]}}],
                         "returnByValue":false,"objectGroup":resources.group,
                     })).await?)?;
                     let object=raw["objectId"].as_str().ok_or_else(||failed("Visible DOM projection did not return an object"))?.to_owned();
@@ -255,7 +195,7 @@ impl Tab {
                         ()=call.cancellation.cancelled()=>return Err(effect?.interrupted("Visible DOM read cancelled")),
                         value=tokio::time::timeout_at(deadline,work)=>match value {Ok(value)=>value,Err(_)=>continue},
                     }
-                }else{super::super::super::wait::cancellable_observation(effect?,call.cancellation,work).await};
+                }else{cancellable_observation(effect?,call.cancellation,work).await};
                 let (capture,nodes,owners)=match captured {
                     Ok(value)=>value,
                     Err(ToolError::Failed(_)) if child=>continue,
@@ -269,11 +209,39 @@ impl Tab {
                     let node=&nodes[index];
                     let element=DomElement {backend:node.backend_node_id.ok_or_else(||failed("DOM node lacks its backend identity"))?,frame:Some(scope.frame.clone())};
                     let id=self.ax.dom_reference(&proof.document_identity().frame_token(),&element)?;
-                    let (line,length)=row.render(id)?;
-                    let length=length.checked_add(usize::from(!lines.is_empty())).ok_or_else(||failed("Visible DOM row has an invalid UTF-16 length"))?;
-                    if length>limit-characters || lines.len()>=MAX_ELEMENTS {stopped=Some(row.order);break;}
-                    self.refs.insert(id,ElementRef::DomCua(DomCuaElement{element,used:scope.used.clone(),clip:capture.clip}));
-                    characters+=length;lines.push(line);
+                    let length=row.name.encode_utf16().count()+row.role.encode_utf16().count();
+                    if length>limit-characters || elements.len()>=MAX_ELEMENTS {stopped=Some(row.order);break;}
+                    self.refs.insert(id,ElementRef::DomCua(DomCuaElement{element,used:scope.used.clone()}));
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("id".into(), json!(format!("@{id}")));
+                    entry.insert("role".into(), json!(row.role));
+                    entry.insert("name".into(), json!(row.name));
+                    entry.insert(
+                        "point".into(),
+                        json!([scope.offset[0] + row.point[0], scope.offset[1] + row.point[1]]),
+                    );
+                    if let Some(v) = &row.value {
+                        entry.insert("value".into(), json!(v));
+                    }
+                    if let Some(c) = row.checked {
+                        entry.insert("checked".into(), json!(c));
+                    }
+                    if row.focused == Some(true) {
+                        entry.insert("focused".into(), json!(true));
+                    }
+                    if let Some([bx, by, bw, bh]) = row.bounds {
+                        entry.insert(
+                            "bounds".into(),
+                            json!([
+                                (scope.offset[0] + bx as f64).round() as i32,
+                                (scope.offset[1] + by as f64).round() as i32,
+                                bw,
+                                bh
+                            ]),
+                        );
+                    }
+                    elements.push(Value::Object(entry));
+                characters+=length;
                 }
                 // Ordinary children get one shared window after the main
                 // projection, including its final canonical-reference budget.
@@ -298,114 +266,15 @@ impl Tab {
                     };
                     if scope.used.contains(&frame) {continue;}
                     let mut used=scope.used.clone();used.push(frame.clone());
-                    children.push(Scope{frame,used,clip:Some(clip)});
+                    children.push(Scope{frame,used,clip:Some(clip),offset:[scope.offset[0]+child.rect[0],scope.offset[1]+child.rect[1]]});
                 }
                 pending.extend(children.into_iter().rev());
             }
             proof.check_current(self).await?;
             if self.document()!=document {return Err(failed("document changed during visible DOM snapshot"));}
-            Ok(json!({"json":format!("\"{}\"",lines.join("\\n"))}))
+            Ok(Value::Array(elements))
         }.await;
         resources.cleanup(self).await;
         result
-    }
-
-    async fn cua_dom_selected(
-        &self,
-        node: &str,
-        resources: &Resources,
-    ) -> Result<(Selected, [f64; 4]), ToolError> {
-        let id = reference(node)?;
-        let Some(ElementRef::DomCua(reference)) = self.refs.get(&id) else {
-            return Err(failed(format!("DOM node {node} is stale or missing")));
-        };
-        if !self.frame_scopes_current(&reference.used).await? {
-            return Err(failed(format!("DOM node {node} is stale or missing")));
-        }
-        let frame = reference
-            .element
-            .frame
-            .clone()
-            .ok_or_else(|| failed("DOM reference lacks its proven frame"))?;
-        resources.register(&frame);
-        let resolved = self
-            .frame_observation(
-                frame.session.as_deref(),
-                "DOM.resolveNode",
-                json!({"backendNodeId":reference.element.backend,"objectGroup":resources.group}),
-            )
-            .await?;
-        let object = resolved["object"]["objectId"]
-            .as_str()
-            .ok_or_else(|| failed(format!("DOM node {node} is stale or missing")))?
-            .to_owned();
-        Ok((
-            Selected {
-                object,
-                frame,
-                used: reference.used.clone(),
-            },
-            reference.clip,
-        ))
-    }
-    pub(super) async fn cua_dom_action(
-        &mut self,
-        action: Action,
-        proof: &origin::DocumentOrigin,
-        call: crate::browser::BrowserCall<'_>,
-        cursor: &crate::cursor::Spec,
-    ) -> Result<(), ToolError> {
-        let resources = Resources::new();
-        let result=async {
-            let node=match &action {Action::Click{node,..}=>Some(node.as_str()),Action::Scroll{node,..}=>node.as_deref()};
-            let (point,target)=if let Some(node)=node {
-                let (selected,clip)=self.cua_dom_selected(node,&resources).await?;
-                proof.check_current(self).await?;
-                self.before_input(call.cancellation,call.language).await?;
-                resources.mutated.store(true,std::sync::atomic::Ordering::Relaxed);
-                let value=cdp_value(self.frame_request(selected.frame.session.as_deref(),"Runtime.callFunctionOn",json!({
-                    "objectId":selected.object,
-                    "functionDeclaration":"function(clip){if(!this.isConnected)return null;this.scrollIntoView({block:'nearest',inline:'nearest'});for(const rect of [...this.getClientRects(),this.getBoundingClientRect()]){if(rect.width<=0||rect.height<=0)continue;const l=Math.max(rect.left,clip[0]),t=Math.max(rect.top,clip[1]),r=Math.min(rect.right,clip[2]),b=Math.min(rect.bottom,clip[3]);if(r>l&&b>t)return [(l+r)/2,(t+b)/2];}return null;}",
-                    "arguments":[{"value":clip}],"returnByValue":true,"objectGroup":resources.group,
-                })).await?)?;
-                let local:[f64;2]=serde_json::from_value(value["value"].clone()).map_err(|_|failed(format!("DOM node {node} is stale or missing")))?;
-                if !local.iter().all(|x|x.is_finite()) {return Err(failed("DOM node point is not finite"));}
-                let top=self.dom_cua_project(&selected,local,&resources,call.cancellation).await?;
-                let session=selected.frame.session.clone();
-                let input=if session.is_some() {
-                    let start=selected.used.iter().rposition(|frame|frame.session!=session).map_or(0,|index|index+1);
-                    let within=Selected{object:selected.object.clone(),frame:selected.frame.clone(),used:selected.used[start..].to_vec()};
-                    self.dom_cua_project(&within,local,&resources,call.cancellation).await?
-                }else{top};
-                (top,Some(MouseTarget{session,input,used:selected.used.clone(),main:selected.used.iter().find(|frame|frame.session==selected.frame.session).map(|frame|frame.id.clone()).unwrap_or_else(||selected.frame.id.clone())}))
-            }else{
-                let metrics=self.frame_observation(None,"Page.getLayoutMetrics",json!({})).await?;
-                let viewport=&metrics["cssVisualViewport"];
-                let width=viewport["clientWidth"].as_f64().ok_or_else(||failed("viewport width is unavailable"))?;
-                let height=viewport["clientHeight"].as_f64().ok_or_else(||failed("viewport height is unavailable"))?;
-                ([width/2.0,height/2.0],None)
-            };
-            let pointer=match action {
-                Action::Click{count,..}=>Pointer::Click{point,mask:0,button:Button::Left,count},
-                Action::Scroll{delta,..}=>Pointer::Scroll{point,mask:0,delta},
-            };
-            let mut target=target;
-            if matches!(pointer,Pointer::Scroll{..}) && let Some(target)=target.as_mut() {target.session=None;target.input=point;}
-            self.cua_pointer_at(pointer,proof,call,cursor,target).await
-        }.await;
-        resources.cleanup(self).await;
-        result.map_err(|error| {
-            if resources.mutated.load(std::sync::atomic::Ordering::Relaxed) {
-                if let ToolError::Failed(message) = error {
-                    unknown(format!(
-                        "{message}; DOM input preparation already began; do not replay"
-                    ))
-                } else {
-                    error
-                }
-            } else {
-                error
-            }
-        })
     }
 }

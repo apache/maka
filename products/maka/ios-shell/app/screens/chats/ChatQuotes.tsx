@@ -42,6 +42,7 @@ import {
   type TextViewImageContext,
 } from 'nsh/base';
 import { hasLiquidGlass } from 'nsh/mobile';
+import { Markdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { formatCount, tr } from '../../locale';
@@ -296,7 +297,8 @@ export function MessageBody(props: {
         <If
           when={props.row.first.role === 'user'}
           else={
-            <TextView
+            <Markdown
+              codeBlockActions={props.selecting ? [] : undefined}
               ref={(view) => document.set(view)}
               onHeadingsChange={({ headings }) =>
                 outline.set(headings.length >= 2 ? headings : undefined)
@@ -311,8 +313,6 @@ export function MessageBody(props: {
               }
               sourceId={sourceId()}
               sourceOffset={props.row.first.offset}
-              classes={{ codeBlockHeader: 'px-3 text-foreground' }}
-              codeBlockActions={[{ id: 'copy', label: tr('Copy') }]}
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
