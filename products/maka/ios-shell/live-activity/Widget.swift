@@ -25,26 +25,10 @@ import WidgetKit
 struct MakaLiveWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MakaActivity.self) { context in
-            let phase = ActivityPhase(context.state)
-            let fresh = !isStale(context) && !historicalWaiting(context)
-            HStack(alignment: .center, spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    MakaSignature(phase: phase)
-                    ActivityDetails(state: context.state, stale: isStale(context),
-                                    historicalWaiting: historicalWaiting(context))
-                }
-                Spacer(minLength: 0)
-                ThinkingMark(phase: phase, fresh: fresh)
-                    .frame(width: 42, height: 42).privacySensitive()
-            }
-            .padding()
-            .foregroundStyle(.white)
-            .background(alignment: .trailing) {
-                MakaGlow(tint: phase.tint(fresh: fresh)).privacySensitive()
-            }
-            .clipped()
-            .activityBackgroundTint(ActivityPhase.surface)
-            .widgetURL(URL(string: "maka://activity"))
+            ActivityCard(state: context.state, startedAt: context.attributes.startedAt,
+                         stale: isStale(context), historicalWaiting: historicalWaiting(context))
+                .activityBackgroundTint(ActivityPhase.surface)
+                .widgetURL(URL(string: "maka://activity"))
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { MakaSignature(phase: ActivityPhase(context.state)) }
@@ -86,24 +70,70 @@ private func isStale(_ context: ActivityViewContext<MakaActivity>) -> Bool {
     return false
 }
 
+private struct ActivityCard: View {
+    @Environment(\.isLuminanceReduced) private var dimmed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let state: MakaActivity.ContentState
+    let startedAt: Date
+    let stale: Bool
+    let historicalWaiting: Bool
+
+    var body: some View {
+        let phase = ActivityPhase(state)
+        let fresh = !stale && !historicalWaiting
+        let tint = phase.tint(fresh: fresh)
+        let expires = state.observedAt.addingTimeInterval(MakaActivity.freshness)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    MakaSignature(phase: phase)
+                    if #available(iOS 16.2, *), fresh, !state.finished, !dimmed,
+                       !reduceMotion, startedAt < expires {
+                        Text(timerInterval: startedAt...expires, countsDown: false)
+                            .font(.subheadline.monospacedDigit().weight(.medium))
+                            .foregroundStyle(tint)
+                            .privacySensitive()
+                    }
+                }
+                ActivityDetails(state: state, stale: stale, historicalWaiting: historicalWaiting)
+            }
+            Spacer(minLength: 0)
+            ThinkingMark(phase: phase, fresh: fresh)
+                .frame(width: 44, height: 44).privacySensitive()
+        }
+        .padding()
+        .foregroundStyle(.white)
+        .background(alignment: .trailing) {
+            MakaGlow(tint: tint).privacySensitive()
+        }
+        .clipped()
+    }
+}
+
 private struct ActivityDetails: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isLuminanceReduced) private var dimmed
     let state: MakaActivity.ContentState
     let stale: Bool
     let historicalWaiting: Bool
 
     var body: some View {
+        let messages = activityMessages(state: state, stale: stale, historicalWaiting: historicalWaiting)
+        let motion = !reduceMotion && !dimmed
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(activityMessages(state: state, stale: stale, historicalWaiting: historicalWaiting)) { message in
+            ForEach(messages) { message in
                 ActivityMessageText(message: message)
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
+                    .transition(motion ? .push(from: .bottom) : .identity)
             }
             (Text(LocalizedStringKey(stale || historicalWaiting ? "Last observed" : "Observed at"))
                 + Text(" ") + Text(state.observedAt, style: .time))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.white.opacity(0.72))
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .animation(motion ? .easeInOut(duration: 0.32) : nil, value: messages)
         .privacySensitive()
     }
 }
@@ -132,6 +162,7 @@ private struct ActivityMessageText: View {
 private struct MakaGlow: View {
     @Environment(\.isLuminanceReduced) private var reducedLuminance
     @Environment(\.redactionReasons) private var redaction
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let tint: Color
 
     var body: some View {
@@ -151,6 +182,7 @@ private struct MakaGlow: View {
                 RadialGradient(colors: [tint.opacity(0.32), tint.opacity(0.12), .clear],
                                center: UnitPoint(x: 0.78, y: 0.5), startRadius: 0, endRadius: 68)
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: tint)
             .frame(width: 168, height: 168)
             .mask(LinearGradient(colors: [.clear, .white, .white], startPoint: .leading, endPoint: .trailing))
             .accessibilityHidden(true)

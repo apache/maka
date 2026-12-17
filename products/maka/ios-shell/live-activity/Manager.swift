@@ -50,7 +50,7 @@ final class ActivityManager {
                 await Self.end(activities)
                 return
             }
-            guard observedAt.addingTimeInterval(300) > Date() else {
+            guard observedAt.addingTimeInterval(MakaActivity.freshness) > Date() else {
                 await Self.end(activities.filter { !Self.state($0).finished && Self.state($0).waiting == 0 })
                 return
             }
@@ -81,7 +81,7 @@ final class ActivityManager {
             let activity = active.first
             await Self.end(Array(active.dropFirst()))
             if #available(iOS 16.2, *) {
-                let content = ActivityContent(state: state, staleDate: observedAt.addingTimeInterval(300))
+                let content = ActivityContent(state: state, staleDate: observedAt.addingTimeInterval(MakaActivity.freshness))
                 if let activity {
                     await activity.update(content)
                 } else {
@@ -110,10 +110,10 @@ final class ActivityManager {
         enqueue {
             let activities = Activity<MakaActivity>.activities
             let expired = activities.filter {
-                !Self.hasExtension() || Self.state($0).finished || (Self.state($0).waiting == 0 && Self.state($0).observedAt.addingTimeInterval(300) <= Date())
+                !Self.hasExtension() || Self.state($0).finished || (Self.state($0).waiting == 0 && Self.state($0).observedAt.addingTimeInterval(MakaActivity.freshness) <= Date())
             }
             await Self.end(expired)
-            if Self.hasExtension(), let current = activities.first(where: { !Self.state($0).finished && Self.state($0).observedAt.addingTimeInterval(300) > Date() }) {
+            if Self.hasExtension(), let current = activities.first(where: { !Self.state($0).finished && Self.state($0).observedAt.addingTimeInterval(MakaActivity.freshness) > Date() }) {
                 self.scheduleExpiry(Self.state(current).observedAt)
             }
         }
@@ -122,13 +122,13 @@ final class ActivityManager {
     private func scheduleExpiry(_ observedAt: Date) {
         expiry?.cancel()
         expiry = Task {
-            let delay = max(0, observedAt.addingTimeInterval(300).timeIntervalSinceNow)
+            let delay = max(0, observedAt.addingTimeInterval(MakaActivity.freshness).timeIntervalSinceNow)
             do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             catch is CancellationError { return }
             catch { NSLog("Live Activity expiry timer failed: %@", String(describing: error)); return }
             enqueue {
                 let expired = Activity<MakaActivity>.activities.filter {
-                    !Self.state($0).finished && Self.state($0).waiting == 0 && Self.state($0).observedAt <= observedAt && Self.state($0).observedAt.addingTimeInterval(300) <= Date()
+                    !Self.state($0).finished && Self.state($0).waiting == 0 && Self.state($0).observedAt <= observedAt && Self.state($0).observedAt.addingTimeInterval(MakaActivity.freshness) <= Date()
                 }
                 await Self.end(expired)
             }

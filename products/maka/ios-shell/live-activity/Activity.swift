@@ -22,6 +22,9 @@ import Foundation
 
 @available(iOS 16.1, *)
 struct MakaActivity: ActivityAttributes {
+    var startedAt = Date()
+    static let freshness: TimeInterval = 300
+
     struct ContentState: Codable, Hashable {
         var running: Int
         var waiting: Int
