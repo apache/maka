@@ -68,7 +68,7 @@ function settingsError(cause: unknown) {
 
 export async function openNotificationSettings() {
   try {
-    if (!(await AppSettings.open())) showToast(tr('Could not read or update settings.'));
+    if (!(await AppSettings.open()).opened) showToast(tr('Could not read or update settings.'));
   } catch (cause) {
     settingsError(cause);
   }
