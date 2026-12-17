@@ -377,16 +377,13 @@ mod windows_shortcuts {
         DEFAULT_APP_USER_MODEL_ID.to_owned()
     }
 
-    fn icon_file_prefix(aumid: &str) -> String {
-        let normalized = aumid.to_ascii_lowercase();
-        if normalized == DEFAULT_APP_USER_MODEL_ID {
-            ICON_FILE_PREFIX.to_owned()
-        } else {
-            format!(
-                "{ICON_FILE_PREFIX}{:016x}-",
-                fnv1a_64(normalized.as_bytes())
-            )
-        }
+    fn icon_file_prefix(aumid: &str, exe: &str) -> String {
+        // Older ICO names lack installation identity and may still be referenced by other pins.
+        let scope = format!("{aumid}\0{exe}").to_ascii_lowercase();
+        format!(
+            "{ICON_FILE_PREFIX}install-{:016x}-",
+            fnv1a_64(scope.as_bytes())
+        )
     }
 
     fn is_scoped_ico_file(file_name: &str, prefix: &str) -> bool {
@@ -631,7 +628,7 @@ mod windows_shortcuts {
         }
         let _com = ComGuard::init()?;
         let expected_exe = normalize_windows_path(current_exe);
-        let prefix = icon_file_prefix(expected_aumid);
+        let prefix = icon_file_prefix(expected_aumid, &expected_exe);
 
         // Compute the content-addressed target path in memory before scanning shortcuts so
         // the read-only pass can skip already-matching shortcuts without opening STGM_READWRITE
@@ -640,7 +637,7 @@ mod windows_shortcuts {
             Some(bytes) => {
                 let ico = wrap_png_as_ico(bytes)?;
                 // Content-addressed filename busts Explorer's per-path icon cache on icon switch,
-                // and the AUMID-scoped prefix prevents channels sharing a root from deleting each other's ICOs.
+                // and the prefix limits cleanup to this installation and channel.
                 let path = dir.join(format!("{prefix}{:016x}.ico", fnv1a_64(&ico)));
                 Some((ico, path))
             }
@@ -1078,12 +1075,38 @@ mod tests {
             Ok(())
         }
 
-        fn read_shortcut(lnk: &Path) -> Result<(String, i32, String), Error> {
+        fn load_shortcut(lnk: &Path) -> Result<IShellLinkW, Error> {
             unsafe {
                 let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
                 let persist: IPersistFile = link.cast()?;
                 let lnk_w = HSTRING::from(lnk.as_os_str());
                 persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ)?;
+                Ok(link)
+            }
+        }
+
+        fn launch_info(lnk: &Path) -> Result<(Vec<u16>, Vec<u16>, String), Error> {
+            let link = load_shortcut(lnk)?;
+            let store: IPropertyStore = link.cast()?;
+            let mut target = vec![0; 1024];
+            let mut args = vec![0; 1024];
+            // SAFETY: the loaded link owns the property store and both output buffers are writable.
+            unsafe {
+                link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
+                link.GetArguments(&mut args)?;
+                target.truncate(target.iter().position(|&c| c == 0).unwrap_or(target.len()));
+                args.truncate(args.iter().position(|&c| c == 0).unwrap_or(args.len()));
+                Ok((
+                    target,
+                    args,
+                    store.GetValue(&PKEY_AppUserModel_ID)?.to_string(),
+                ))
+            }
+        }
+
+        fn read_shortcut(lnk: &Path) -> Result<(String, i32, String), Error> {
+            let link = load_shortcut(lnk)?;
+            unsafe {
                 let mut buf = [0u16; 1024];
                 let mut idx = 0i32;
                 link.GetIconLocation(&mut buf, &mut idx)?;
@@ -1164,6 +1187,40 @@ mod tests {
             assert_eq!(read_shortcut(&foreign_aumid)?.0, "");
             assert_eq!(read_shortcut(&foreign_exe)?.0, "");
             assert_eq!(read_shortcut(&dev_pinned)?.0, "");
+
+            let second = tmp.path().join("Second Install");
+            fs::create_dir(&second)?;
+            let second_exe = second.join("maka-desktop-shell.exe");
+            let second_service = second.join("maka-service.exe");
+            fs::write(&second_exe, b"")?;
+            fs::write(&second_service, b"")?;
+            let second_pin = second.join("Pinned.lnk");
+            create_shortcut(
+                &second_pin,
+                &second_service,
+                RELEASE_AUMID,
+                r#"desktop --root "C:\Second Root""#,
+            )?;
+            let launch = launch_info(&second_pin)?;
+            let both = [pinned.clone(), second_pin.clone()];
+            let legacy = dir.join("taskbar-1234567890abcdef.ico");
+            fs::copy(&icon1, &legacy)?;
+            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &both, &second_exe, RELEASE_AUMID)?;
+            windows_shortcuts::sync_shortcuts(&dir, Some(gold), &both, &second_exe, RELEASE_AUMID)?;
+            assert_eq!(launch_info(&second_pin)?, launch);
+            let second_icon = read_shortcut(&second_pin)?.0;
+            assert!(Path::new(&second_icon).is_file());
+            assert_eq!(Path::new(&read_shortcut(&pinned)?.0), Path::new(&icon1));
+            assert!(Path::new(&icon1).is_file());
+            windows_shortcuts::sync_shortcuts(&dir, Some(ink), &both, &exe, RELEASE_AUMID)?;
+            assert!(Path::new(&second_icon).is_file());
+            windows_shortcuts::sync_shortcuts(&dir, None, &both, &second_exe, RELEASE_AUMID)?;
+            assert!(Path::new(&icon1).is_file());
+            assert!(legacy.is_file());
+            assert_eq!(launch_info(&second_pin)?, launch);
+            assert!(!Path::new(&second_icon).exists());
+            assert_eq!(Path::new(&read_shortcut(&second_pin)?.0), second_exe);
+            assert_eq!(Path::new(&read_shortcut(&pinned)?.0), Path::new(&icon1));
 
             // Dev channel sharing the same app-icons/ directory syncs its own pinned shortcut
             // without touching release shortcuts or release ICO files.
