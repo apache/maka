@@ -98,9 +98,19 @@ void maka_catalog_search_detach(MakaCatalogSearch *view) {
     UIViewController *page = view.page;
     UINavigationItem *item = page.navigationItem;
     if (item.searchController != view.search) return;
-    view.search.active = NO;
-    item.searchController = nil;
-    item.hidesSearchBarWhenScrolling = view.hidSearch;
-    if (@available(iOS 16, *)) item.preferredSearchBarPlacement = view.placement;
-    page.definesPresentationContext = view.definedContext;
+    view.page = nil;
+    void (^removeSearch)(void) = ^{
+        if (item.searchController != view.search) return;
+        item.searchController = nil;
+        item.hidesSearchBarWhenScrolling = view.hidSearch;
+        if (@available(iOS 16, *)) item.preferredSearchBarPlacement = view.placement;
+        page.definesPresentationContext = view.definedContext;
+    };
+    if (view.search.active) {
+        // UIKit still owns the visible bar during the deactivation turn.
+        view.search.active = NO;
+        dispatch_async(dispatch_get_main_queue(), removeSearch);
+    } else {
+        removeSearch();
+    }
 }
