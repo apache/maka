@@ -26,6 +26,7 @@ import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
 import { SheetHeader } from '../../ui/SheetHeader';
+import { chatDrag } from './chatDrag';
 import { ImageTooLarge, renderReplyImage, replyImageWidth } from './replyImage';
 
 export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close(): void }) {
@@ -71,6 +72,10 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
   void render();
 
   const ready = () => alive && (phase() === 'ready' || phase() === 'shareFailed');
+  const drag = chatDrag(() => {
+    const current = image();
+    if (current && ready()) return { image: current.url };
+  });
   const share = async () => {
     const current = image();
     if (!current || !ready()) return;
@@ -136,6 +141,7 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
             {(preview) => (
               <Scroll style={{ flex: 1 }} minimumZoomScale={1} maximumZoomScale={4} centerContent>
                 <Image
+                  ref={drag}
                   src={preview().url}
                   accessibilityLabel={preview().accessible}
                   style={{

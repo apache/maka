@@ -63,8 +63,10 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbenc
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
+  appendFileQuote,
   appendSideLink,
   assembleHistoryRows,
+  formatFilePath,
   isCompleteHistoryRow,
   backendKey,
   displayModelKey,
@@ -194,6 +196,7 @@ import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
+import { chatDrag, dragScope } from './chatDrag';
 import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
@@ -1660,6 +1663,38 @@ export function ChatScreen(
     !composing() &&
     !queueEditor() &&
     !ctrl.sending();
+  const referenceScope = computed(() =>
+    mainDraft() && canSelect() && !quoteLimitReached() && drop?.listening()
+      ? dragScope(rootId, sessionId)
+      : undefined,
+  );
+  const composerDrop = chatDrag(() => {
+    const scope = referenceScope();
+    if (!scope) return;
+    return {
+      scope,
+      key: '',
+      event(key: string) {
+        const current = () => referenceScope() === scope;
+        if (!current()) return;
+        if (key.startsWith('file:')) {
+          if (
+            appendFileQuote(
+              rootId,
+              sessionId,
+              formatFilePath(Buffer.from(key.slice('file:'.length), 'base64')),
+              1,
+            )
+          )
+            hapticSelection();
+          return;
+        }
+        const id = key.slice('message:'.length);
+        const turn = turns().find((turn) => turn.key === id);
+        if (turn && selection.candidate(turn)?.quotable) void addReplies([turn], current);
+      },
+    };
+  });
   const startSelecting = (turn?: DisplayTurn) => {
     if (!canSelect()) return;
     const initial = turn && selection.candidate(turn);
@@ -2034,6 +2069,10 @@ export function ChatScreen(
         previewImage,
       );
     });
+    const drag = chatDrag(() => {
+      const scope = referenceScope();
+      if (scope && candidate()?.quotable) return { scope, key: 'message:' + props.turn.key };
+    });
     const select = () => startSelecting(props.turn);
     return (
       <View style={{ flexDirection: 'row' }}>
@@ -2050,6 +2089,7 @@ export function ChatScreen(
         </If>
         <View style={{ flex: 1, minWidth: 0 }}>
           <AgentMessage
+            drag={drag}
             turn={props.turn}
             share={share()}
             onSelectMessages={canSelect() && candidate() ? select : undefined}
@@ -2059,6 +2099,7 @@ export function ChatScreen(
     );
   };
   const AgentMessage = (props: {
+    drag: (view: ViewRef) => void;
     turn: DisplayTurn;
     share?: ReplyShare;
     onSelectMessages?: () => void;
@@ -2102,6 +2143,7 @@ export function ChatScreen(
               }
             >
               <ReplyActions
+                drag={props.drag}
                 onSelectMessages={props.onSelectMessages}
                 share={props.share}
                 bodies={props.turn.bodies}
@@ -4020,6 +4062,7 @@ export function ChatScreen(
               </MenuButton>
             </If>
             <View
+              ref={composerDrop}
               testID="chat-composer-input"
               accessible={false}
               onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}
