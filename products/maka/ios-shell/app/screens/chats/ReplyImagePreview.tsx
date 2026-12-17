@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, Image, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { cleanup, Clipboard, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
@@ -27,6 +27,7 @@ import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
 import { SheetHeader } from '../../ui/SheetHeader';
 import { ImageTooLarge, renderReplyImage, replyImageWidth } from './replyImage';
+import { PreviewImage } from './PreviewImage';
 
 export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close(): void }) {
   const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
@@ -135,7 +136,7 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
           >
             {(preview) => (
               <Scroll style={{ flex: 1 }} minimumZoomScale={1} maximumZoomScale={4} centerContent>
-                <Image
+                <PreviewImage
                   src={preview().url}
                   accessibilityLabel={preview().accessible}
                   style={{
