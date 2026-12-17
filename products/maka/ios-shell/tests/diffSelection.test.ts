@@ -1,0 +1,63 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { diffLines } from '../app/diffSelection.ts';
+
+const diff = diffLines(
+  '--- a/file\n+++ b/file\n@@ -10,3 +21,4 @@\n same\n-before\n+  after\n+你好\n tail\n@@ -90 +101 @@\n-last\n+end\n\\ No newline at end of file\n',
+);
+
+test('arrows follow unified rows through a replacement', () => {
+  const top = diff.move(null, 1, false)!;
+  assert.equal(diff.move(top, -1, false), undefined);
+  const deleted = diff.move(top, 1, false)!;
+  assert.equal(diff.label(deleted), '11');
+  assert.equal(diff.snippet(deleted), 'before');
+  const added = diff.move(deleted, 1, false)!;
+  assert.equal(diff.label(added), '22');
+  assert.equal(diff.snippet(added), '  after');
+});
+
+test('Shift reverses at the anchor and never mixes the opposite side into a quote', () => {
+  const anchor = diff.move(diff.first, 1, false)!;
+  const up = diff.move(anchor, -1, true)!;
+  assert.equal(diff.label(up), '10-11');
+  assert.equal(diff.snippet(up), 'same\nbefore');
+  const back = diff.move(up, 1, true)!;
+  assert.equal(diff.snippet(back), 'before');
+  const down = diff.move(back, 1, true)!;
+  assert.equal(diff.snippet(down), 'before\ntail');
+});
+
+test('quotes and copy include all selected lines but not hidden gaps or EOF markers', () => {
+  const range = { side: 'new', start: 1, end: 4 } as const;
+  assert.equal(diff.label(range), '22-24,101');
+  assert.equal(diff.snippet(range), '  after\n你好\ntail\nend');
+});
+
+test('deletion-only patches start on the old side and empty patches offer no line', () => {
+  const deleted = diffLines('@@ -1,2 +0,0 @@\n-first\n-');
+  assert.equal(deleted.snippet(deleted.first), 'first');
+  const both = deleted.move(deleted.first, 1, true)!;
+  assert.equal(deleted.snippet(both), 'first\n');
+  assert.equal(deleted.move(both, 1, true), undefined);
+  assert.equal(diffLines('Binary files differ').first, undefined);
+});
