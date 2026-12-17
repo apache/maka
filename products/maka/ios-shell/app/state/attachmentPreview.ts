@@ -351,6 +351,7 @@ export function createAttachmentPreview(
   };
   const rows = new Map<string, Row>();
   const cache = new Map<string, Entry>();
+  const cacheRevision = signal(0);
   const durations = new Map<string, Promise<number | undefined>>();
   let cachedBytes = 0;
   const state = signal<PreviewState | null>(null);
@@ -360,6 +361,7 @@ export function createAttachmentPreview(
   const evict = (key: string) => {
     const entry = cache.get(key)!;
     cache.delete(key);
+    cacheRevision.update((n) => n + 1);
     cachedBytes -= entry.blob.size;
     for (const notify of rows.get(key)?.listeners ?? []) notify();
     URL.revokeObjectURL(entry.url);
@@ -550,6 +552,7 @@ export function createAttachmentPreview(
         cachedBytes += blob.size;
       }
       cache.set(key, entry);
+      cacheRevision.update((n) => n + 1);
       if (row) row.failed = false;
       if (job.preview)
         state.set({
@@ -629,24 +632,36 @@ export function createAttachmentPreview(
   });
   cleanup(clearCache);
 
+  function cachedReplyImage(artifactId: string, url: string) {
+    if (!active()) return;
+    const entry = cache.get(keyFor({ kind: 'artifact', id: artifactId }));
+    if (!entry || entry.url !== url || entry.epoch !== generation()) return;
+    return {
+      rootId,
+      sessionId,
+      generation: entry.epoch,
+      artifactId,
+      name: replyImageInfo({ mimeType: entry.blob.type, totalBytes: entry.blob.size }).name,
+      blob: entry.blob,
+    };
+  }
+
   return {
     state,
     inlineImage,
+    cachedReplyImage,
+    cachedUrl(info: AttachmentInfo, source: AgentAttachmentImageSource) {
+      cacheRevision();
+      if (!active()) return;
+      const entry = verifiedEntry(keyFor(source), JSON.stringify(sourceKey(source)), info);
+      if (entry && entry.epoch === generation()) return entry.url;
+    },
     replyImage() {
       const preview = state();
-      if (preview?.kind !== 'ready' || !active()) return;
-      const { location, info } = preview.request;
-      if (location.kind !== 'remote' || location.source.kind !== 'artifact') return;
-      const entry = cache.get(keyFor(location.source));
-      if (!entry || entry.url !== preview.url || entry.epoch !== generation()) return;
-      return {
-        rootId,
-        sessionId,
-        generation: entry.epoch,
-        artifactId: location.source.id,
-        name: info.name,
-        blob: entry.blob,
-      };
+      if (preview?.kind !== 'ready') return;
+      const { location } = preview.request;
+      if (location.kind === 'remote' && location.source.kind === 'artifact')
+        return cachedReplyImage(location.source.id, preview.url);
     },
     duration(source: AgentAttachmentImageSource) {
       const epoch = syncEpoch();

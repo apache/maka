@@ -23,6 +23,21 @@
 
 use crate::url_host::ParsedUrl;
 
+/// Public origin for a local link preview. Never display userinfo, opaque
+/// scheme data, paths, query strings or fragments.
+#[doc(hidden)]
+pub fn preview_origin(href: &str) -> Option<String> {
+    let url = ParsedUrl::parse(href).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    Some(format!(
+        "{}://{}",
+        url.scheme(),
+        &url.as_str()[url.before_host()..url.after_port()]
+    ))
+}
+
 /// The longest URL opened, in bytes (a `mailto:` link with a body fits).
 pub const MAX_URL_LEN: usize = 16 * 1024;
 
@@ -356,6 +371,24 @@ fn escaped(href: &str, text: HintText) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_shows_only_the_web_origin() {
+        assert_eq!(
+            preview_origin("https://alice:secret@example.org:8443/token?q=secret#secret")
+                .as_deref(),
+            Some("https://example.org:8443")
+        );
+        for url in [
+            "maka://pair/secret",
+            "file:///private/path",
+            "notes/secret.md",
+            "data:text/plain,secret",
+            "https://",
+        ] {
+            assert_eq!(preview_origin(url), None);
+        }
+    }
 
     /// The longest line the tests show.
     const SHOWN: usize = 48;

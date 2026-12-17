@@ -45,7 +45,7 @@ import {
 } from 'nsh';
 import { Input, MenuButton, NavPage, TextView, type MenuButtonItem } from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
-import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
+import { codeBlockOpen, ChatMarkdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
 import {
   hostQuery,
@@ -65,8 +65,10 @@ import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbenc
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
   appendDraftQuotes,
+  appendFileQuote,
   appendSideLink,
   assembleHistoryRows,
+  formatFilePath,
   isCompleteHistoryRow,
   backendKey,
   displayModelKey,
@@ -199,6 +201,7 @@ import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
+import { chatDrag, dragScope } from './chatDrag';
 import { SwipeReply } from './SwipeReply';
 import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
@@ -1109,23 +1112,24 @@ export function ChatScreen(
     }
   }
   const openRemotePreview: OnAttachmentPreview = {
-    open(info, source) {
+    open(info, source, zoomSource) {
       if (
         isPreviewableImage(info.mimeType) &&
         (source.kind === 'history' || source.kind === 'room')
       ) {
         const image = conversationImage(source, attachmentRows());
-        if (image) openPreview(image);
+        if (image) openPreview({ ...image, zoomSource });
       } else {
-        openPreview({ info, location: { kind: 'remote', source } });
+        openPreview({ info, zoomSource, location: { kind: 'remote', source } });
       }
     },
+    cachedUrl: attachmentPreview.cachedUrl,
     duration: attachmentPreview.duration,
   };
   const openDraftPreview = (item: DraftAttachment, zoomSource?: string) => {
-    const draft = { info: item.info, draftKey: item.key };
+    const draft = { info: item.info, draftKey: item.key, zoomSource };
     if (item.local) {
-      openPreview({ ...draft, zoomSource, location: { kind: 'local', url: item.local.url } });
+      openPreview({ ...draft, location: { kind: 'local', url: item.local.url } });
     } else if (item.kind === 'ready') {
       openPreview({
         ...draft,
@@ -1141,7 +1145,7 @@ export function ChatScreen(
       attachmentPreview.close();
     }
   });
-  const imageDraftAction = () => {
+  const imageDraftAction = (image = attachmentPreview.replyImage()) => {
     if (
       !attachments ||
       !composerAvailable() ||
@@ -1150,7 +1154,6 @@ export function ChatScreen(
       ctrl.sending()
     )
       return;
-    const image = attachmentPreview.replyImage();
     if (!image) return;
     return {
       issue: attachments.replyImageIssue(image),
@@ -1788,6 +1791,38 @@ export function ChatScreen(
     !composing() &&
     !queueEditor() &&
     !ctrl.sending();
+  const referenceScope = computed(() =>
+    mainDraft() && canSelect() && !quoteLimitReached() && drop?.listening()
+      ? dragScope(rootId, sessionId)
+      : undefined,
+  );
+  const composerDrop = chatDrag(() => {
+    const scope = referenceScope();
+    if (!scope) return;
+    return {
+      scope,
+      key: '',
+      event(key: string) {
+        const current = () => referenceScope() === scope;
+        if (!current()) return;
+        if (key.startsWith('file:')) {
+          if (
+            appendFileQuote(
+              rootId,
+              sessionId,
+              formatFilePath(Buffer.from(key.slice('file:'.length), 'base64')),
+              1,
+            )
+          )
+            hapticSelection();
+          return;
+        }
+        const id = key.slice('message:'.length);
+        const turn = turns().find((turn) => turn.key === id);
+        if (turn && selection.candidate(turn)?.quotable) void addReplies([turn], current);
+      },
+    };
+  });
   const startSelecting = (turn?: DisplayTurn) => {
     if (!canSelect()) return;
     const initial = turn && selection.candidate(turn);
@@ -2091,6 +2126,10 @@ export function ChatScreen(
         }
         onLink={onLink}
         row={props.row}
+        imageActions={(id, url) => {
+          const image = attachmentPreview.cachedReplyImage(id, url);
+          if (image) return { name: image.name, draft: imageDraftAction(image) };
+        }}
         details={detailsAction(props.row.key)}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
@@ -2194,6 +2233,10 @@ export function ChatScreen(
         previewImage,
       );
     });
+    const drag = chatDrag(() => {
+      const scope = referenceScope();
+      if (scope && candidate()?.quotable) return { scope, key: 'message:' + props.turn.key };
+    });
     const select = () => startSelecting(props.turn);
     const hasReply = () =>
       props.turn.bodies.length > 0 && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
@@ -2219,6 +2262,7 @@ export function ChatScreen(
             onReply={() => actions.quoteReply(appendQuote)}
           >
             <AgentMessage
+              drag={drag}
               actions={actions}
               hasReply={hasReply()}
               turn={props.turn}
@@ -2231,6 +2275,7 @@ export function ChatScreen(
     );
   };
   const AgentMessage = (props: {
+    drag: (view: ViewRef) => void;
     actions: ReturnType<typeof createReplyActions>;
     hasReply: boolean;
     turn: DisplayTurn;
@@ -2275,6 +2320,7 @@ export function ChatScreen(
               }
             >
               <ReplyActions
+                drag={props.drag}
                 details={detailsAction(props.turn.key)}
                 onSelectMessages={props.onSelectMessages}
                 share={props.share}
@@ -3649,7 +3695,7 @@ export function ChatScreen(
                     }}
                   />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <Markdown
+                    <ChatMarkdown
                       markdown={ctrl.livePreview().body}
                       options={{
                         streaming: true,
@@ -4104,6 +4150,7 @@ export function ChatScreen(
               </MenuButton>
             </If>
             <View
+              ref={composerDrop}
               testID="chat-composer-input"
               accessible={false}
               onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}

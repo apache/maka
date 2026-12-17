@@ -39,17 +39,31 @@ function signal(value) {
   return read;
 }
 
-test('Quick Look ignores a rejection after unmount', async (t) => {
+function documentPreview(t, mimeType = 'application/pdf', kind = 'ready') {
   const modal = new URL('../screens/chats/AttachmentPreviewModal.tsx', file);
   const { code } = transformSync(readFileSync(modal, 'utf8'), { loader: 'tsx', format: 'cjs' });
   const pending = Promise.withResolvers();
   const dispose = t.mock.fn();
+  const present = t.mock.fn(() => pending.promise);
+  const open = t.mock.fn((mime) => (mime === 'application/pdf' ? { present, dispose } : null));
+  const close = t.mock.fn();
   const warn = t.mock.fn();
+  const request = { info: { mimeType, name: 'Report.pdf' } };
+  const state = signal({ request, kind, url: kind === 'ready' ? 'blob:report' : undefined });
+  let refresh;
   let unmount;
   const modules = {
+    'maka/host': { iosAttachments: { documentPreview: open } },
+    '../../state/attachments': {
+      isPreviewableImage: (mime) => mime === 'image/png',
+      isVideo: (mime) => mime === 'video/mp4',
+    },
     nsh: {
       signal,
-      effect: (fn) => fn(),
+      effect: (fn) => {
+        refresh = fn;
+        fn();
+      },
       cleanup: (fn) => {
         unmount = fn;
       },
@@ -57,17 +71,62 @@ test('Quick Look ignores a rejection after unmount', async (t) => {
   };
   const mod = { exports: {} };
   compileFunction(code, ['module', 'require', 'console'])(mod, (name) => modules[name], { warn });
-  const { action, quickLook } = mod.exports.createPreviewActions(
-    () => 'blob:report',
-    () => ({ present: () => pending.promise, dispose }),
+  const actions = mod.exports.createPreviewActions({ state, close });
+  const ready = () => {
+    unmount();
+    state.set({ request, kind: 'ready', url: 'blob:verified' });
+    refresh();
+  };
+  return { ...actions, pending, present, dispose, open, close, warn, unmount, ready };
+}
+
+test('Quick Look opens once on a ready blob and dismissal closes the preview', async (t) => {
+  const preview = documentPreview(t);
+  assert.equal(preview.route(), 'native');
+  assert.deepEqual(
+    preview.present.mock.calls.map((call) => call.arguments),
+    [['blob:report']],
   );
-  const presenting = quickLook('blob:report');
+  assert.equal(preview.close.mock.callCount(), 0);
+  preview.pending.resolve();
+  await setImmediate();
+  assert.equal(preview.close.mock.callCount(), 1);
+});
+
+test('Quick Look waits for the verified remote blob and exposes presentation failure', async (t) => {
+  const preview = documentPreview(t, 'application/pdf', 'loading');
+  assert.equal(preview.route(), 'download');
+  assert.equal(preview.present.mock.callCount(), 0);
+  preview.ready();
+  assert.deepEqual(
+    preview.present.mock.calls.map((call) => call.arguments),
+    [['blob:verified']],
+  );
+  preview.pending.reject(new Error('Could not present Quick Look'));
+  await setImmediate();
+  assert.equal(preview.route(), 'viewer');
+  assert.equal(preview.action(), 'previewFailed');
+  assert.equal(preview.sharing(), false);
+  assert.equal(preview.close.mock.callCount(), 0);
+});
+
+test('unsupported documents and media keep the attachment viewer', (t) => {
+  for (const mime of ['text/html', 'video/mp4', 'image/png']) {
+    const preview = documentPreview(t, mime);
+    assert.equal(preview.route(), 'viewer');
+    assert.equal(preview.open.mock.callCount(), mime === 'text/html' ? 1 : 0);
+    assert.equal(preview.present.mock.callCount(), 0);
+  }
+});
+
+test('Quick Look ignores a rejection after unmount', async (t) => {
+  const { action, unmount, dispose, pending, warn } = documentPreview(t);
   assert.equal(action(), 'preview');
   unmount();
   assert.equal(dispose.mock.callCount(), 1);
   const changes = t.mock.method(action, 'set');
   pending.reject(new Error('Could not present Quick Look'));
-  await presenting;
+  await setImmediate();
   assert.equal(warn.mock.callCount(), 0);
   assert.equal(changes.mock.callCount(), 0);
 });
@@ -246,6 +305,30 @@ test('rows and a tap share one verified paged read across recycling', async (t) 
     ['shot', 32768],
     ['shot', 65536],
   ]);
+});
+
+test('menu reads only verified local bytes and drops stale actions on reconnect', async (t) => {
+  const { preview, mount, reads, transition } = chat(t, 12);
+  const source = { kind: 'uploaded', id: 'doc' };
+  const info = { name: 'shot.png', bytes: 12, mimeType: 'image/png' };
+  assert.equal(preview.cachedUrl(info, source), undefined);
+  assert.deepEqual(reads, []);
+  await preview.open({ location: { kind: 'remote', source }, info });
+  const url = preview.state().url;
+  preview.close();
+  assert.equal(preview.cachedUrl(info, source), url);
+  assert.equal(preview.cachedUrl({ ...info, bytes: 13 }, source), undefined);
+  const row = mount('art');
+  await setImmediate();
+  const image = row.image().url;
+  assert.equal(preview.cachedReplyImage('art', image).blob.size, 12);
+  assert.equal(preview.cachedReplyImage('art', url), undefined);
+  assert.equal(preview.state(), null);
+  assert.equal(reads.length, 2);
+  transition(row, false);
+  assert.equal(preview.cachedReplyImage('art', image), undefined);
+  assert.equal(preview.cachedUrl(info, source), undefined);
+  row.unmount();
 });
 
 test('a full cache defers a mounted row until the last owner releases the bytes', async (t) => {
