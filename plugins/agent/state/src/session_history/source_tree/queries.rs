@@ -586,6 +586,44 @@ impl Query for ReportedModelAt {
     }
 }
 
+pub(super) struct HasRunToolUpdate(
+    pub(super) HistoryNamespace,
+    pub(super) RunId,
+    pub(super) u64,
+    pub(super) u64,
+);
+impl Query for HasRunToolUpdate {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        if self.2 >= self.3 {
+            return Ok(false);
+        }
+        let Some(ns_id) = crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        else {
+            return Ok(false);
+        };
+        let exists: Option<i64> = c
+            .prepare_cached(
+                "SELECT 1 FROM agent_session_history
+                 WHERE namespace_id = ?1 AND run = ?2 AND sequence > ?3 AND sequence <= ?4
+                   AND tool_use_id IS NOT NULL AND tool_start = 0
+                   AND kind IN ('tool_decided', 'tool_admitted', 'cell')
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    ns_id,
+                    self.1.to_string(),
+                    sql::bind_u64(self.2)?,
+                    sql::bind_u64(self.3)?,
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+}
+
 pub(in crate::session_history) struct ProjectedToolAt(
     pub(in crate::session_history) HistoryNamespace,
     pub(in crate::session_history) HistoryCut,

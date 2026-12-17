@@ -44,9 +44,9 @@ import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
 import {
   canonicalCallForTool,
-  groupLatestIsThought,
   groupLatestToolPresentation,
   groupThought,
+  resolveActiveGroupTitle,
   turnOutcome,
   turnThought,
 } from './processGroups';
@@ -163,10 +163,6 @@ export function groupWork(group: ProcessGroup, row: (id: string) => Row | undefi
 
 function liveStepRow(value: Row | undefined): boolean {
   return value !== undefined && value.position === undefined;
-}
-
-function latestWork(group: ProcessGroup, row: (id: string) => Row | undefined) {
-  return liveStepRow(row(group.rowIds.at(-1) ?? '')) ? undefined : groupWork(group, row);
 }
 
 function stepKind(value: Row | undefined): StepKind | undefined {
@@ -1100,30 +1096,23 @@ function GroupHeader(props: TurnPanelProps) {
       : tr('Process'));
   const desiredTitle = computed(() => {
     if (!active()) return counts();
-    const activity = props.activity();
-    if (activity.kind === 'waiting_for_user') return tr('Waiting for your response');
-    if (activity.kind === 'retrying') return tr('Waiting to retry');
-    const tool = props.toolActivity();
-    if (tool)
-      return runningToolTitle(
-        tool,
-        canonicalCallForTool(tool, [props.group()], props.row),
-        plugins,
-      );
-    if (
-      activity.kind === 'thinking' &&
-      activity.rowId &&
-      props.group().rowIds.includes(activity.rowId)
-    )
-      // On the desktop the thought itself passes under the header while it is
-      // folded, and under its own step while the steps are open.
-      return desktop
-        ? tr('Analyzing the request')
-        : `${tr('Analyzing the request')}${activity.detail ? ` · ${activity.detail}` : ''}`;
-    if (groupLatestIsThought(props.group(), props.row)) return tr('Analyzing the request');
-    const work = latestWork(props.group(), props.row);
-    const latest = work ? work.lastCall : props.row(props.group().rowIds.at(-1) ?? '')?.tool?.call;
-    return latest ? activityTitle(latest, plugins) : tr('Working…');
+    return resolveActiveGroupTitle({
+      group: props.group(),
+      activity: props.activity(),
+      tool: props.toolActivity(),
+      row: props.row,
+      desktop,
+      labels: {
+        waitingForUser: tr('Waiting for your response'),
+        waitingToRetry: tr('Waiting to retry'),
+        analyzing: tr('Analyzing the request'),
+        working: tr('Working…'),
+        preparing: tr('Preparing tool'),
+        running: tr('Running tool'),
+        displayText,
+        activityTitle: (value) => activityTitle(value, plugins),
+      },
+    });
   });
   // On the desktop a title stays long enough to be read: one that is replaced
   // sooner is never shown, so the row does not flicker through every state.

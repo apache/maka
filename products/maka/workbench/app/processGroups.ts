@@ -26,7 +26,12 @@ import {
   type Row,
 } from './history.ts';
 import type { HistoryOrder, HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import type { ToolActivity } from './toolActivity';
+import {
+  latestToolActivity,
+  runningToolActivityTitle,
+  type RunningToolCall,
+  type ToolActivity,
+} from './toolActivity.ts';
 
 /** Source identity, ordering, failure text and whether text has appeared. */
 export type ProcessRow = Pick<
@@ -281,6 +286,122 @@ export function canonicalCallForTool(
     if (stepMatch) return stepMatch.call;
   }
   return undefined;
+}
+
+/**
+ * Whether a live ToolActivity belongs to this process group, including outer Code Mode
+ * callers hidden from the rendered `rowIds`/`toolIds` lists once child steps load.
+ */
+export function groupOwnsToolActivity(
+  group: ProcessGroup,
+  toolUseId: string,
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+): boolean {
+  if (group.toolIds.includes(toolUseId)) return true;
+  if (group.members.some((member) => member.toolUseId === toolUseId)) return true;
+  for (let i = group.rowIds.length - 1; i >= 0; i -= 1) {
+    const call = row(group.rowIds[i])?.tool?.call;
+    if (call?.origin === 'code_mode' && call.ancestorToolUseIds.includes(toolUseId)) return true;
+  }
+  const work = group.workRowId ? row(group.workRowId)?.work : undefined;
+  return Boolean(
+    work &&
+      (work.firstToolUseId === toolUseId ||
+        work.lastToolUseId === toolUseId ||
+        work.lastCall?.ancestorToolUseIds.includes(toolUseId)),
+  );
+}
+
+export function activeGroupToolActivity(
+  group: ProcessGroup,
+  active: ToolActivity[],
+  runId: ToolActivity['runId'] | null,
+  turnId: string | null,
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+): ToolActivity | undefined {
+  return latestToolActivity(
+    active.filter((item) => groupOwnsToolActivity(group, item.toolUseId, row)),
+    runId,
+    turnId,
+  );
+}
+
+function freshPendingGroupCall(
+  group: ProcessGroup,
+  row: (id: string) => Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'> | undefined,
+  workRow: Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'> | undefined,
+) {
+  const work = workRow?.work;
+  const workCall = work?.lastCall;
+  for (let i = group.rowIds.length - 1; i >= 0; i -= 1) {
+    const stepRow = row(group.rowIds[i]);
+    const candidate = stepRow?.tool;
+    if (!candidate?.call?.pending || candidate.result) continue;
+    if (
+      stepRow.position !== undefined &&
+      workRow &&
+      ((workRow.metadataThrough != null &&
+        stepRow.metadataThrough != null &&
+        stepRow.metadataThrough < workRow.metadataThrough) ||
+        (work?.lastToolUseId === candidate.toolUseId && !workCall?.pending))
+    )
+      continue;
+    return candidate.call;
+  }
+  return undefined;
+}
+
+/** Active-state title for a process group's header, shared by desktop and terminal layouts. */
+export function resolveActiveGroupTitle(input: {
+  group: ProcessGroup;
+  activity: {
+    kind: 'working' | 'thinking' | 'response' | 'waiting_for_user' | 'retrying';
+    detail: string;
+    rowId?: string;
+  };
+  tool: ToolActivity | undefined;
+  row: (
+    id: string,
+  ) => Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough' | 'field' | 'text'> | undefined;
+  desktop: boolean;
+  labels: {
+    waitingForUser: string;
+    waitingToRetry: string;
+    analyzing: string;
+    working: string;
+    preparing: string;
+    running: string;
+    displayText: Parameters<typeof runningToolActivityTitle>[2]['displayText'];
+    activityTitle(call: RunningToolCall): string;
+  };
+}): string {
+  const { group, activity, tool, row, desktop, labels } = input;
+  if (activity.kind === 'waiting_for_user') return labels.waitingForUser;
+  if (activity.kind === 'retrying') return labels.waitingToRetry;
+  if (tool) {
+    return runningToolActivityTitle(tool, canonicalCallForTool(tool, [group], row), labels);
+  }
+  if (activity.kind === 'thinking' && activity.rowId && group.rowIds.includes(activity.rowId)) {
+    return desktop
+      ? labels.analyzing
+      : labels.analyzing + (activity.detail ? ' · ' + activity.detail : '');
+  }
+  if (groupLatestIsThought(group, row)) return labels.analyzing;
+  const lastRow = row(group.rowIds.at(-1) ?? '');
+  const workRow =
+    lastRow && lastRow.position === undefined
+      ? undefined
+      : group.workRowId
+        ? row(group.workRowId)
+        : undefined;
+  const work = workRow?.work;
+  const latest =
+    work && !work.lastCall?.pending
+      ? (freshPendingGroupCall(group, row, workRow) ?? work.lastCall)
+      : work
+        ? work.lastCall
+        : lastRow?.tool?.call;
+  return latest ? labels.activityTitle(latest) : labels.working;
 }
 
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {

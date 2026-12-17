@@ -9528,6 +9528,10 @@ export interface AgentHistoryRead {
   includeThinking?: boolean;
   view?: HistoryView;
   thought?: Cursor | null;
+  /**
+   * Sequence fence at which the caller's tail WorkGroup was last summarized.
+   */
+  workThrough?: number | null;
 }
 /**
  * Byte offset in one message field's UTF-8 text, not a bearer capability.

@@ -115,6 +115,12 @@ pub(crate) async fn read(
             .validate(input.through, input.include_thinking)
             .map_err(|e| e.to_string())?;
     }
+    if let Some(work_through) = input.work_through {
+        const MAX: u64 = 9_007_199_254_740_991;
+        if work_through > MAX || input.through.is_some_and(|through| work_through > through) {
+            return Err("invalid execution request: invalid history read".into());
+        }
+    }
     authorize(owner, scope, &input.session_id).await?;
     let state = scoped_state(owner, scope)?;
     let rooms = state.rooms(owner.run_owner());
@@ -331,6 +337,7 @@ async fn window(
         Some(cut.through_sequence),
         input.position.clone(),
         input.thought.as_ref(),
+        input.work_through,
         input.include_thinking,
         input.view,
         &scope.cancellation,
@@ -363,7 +370,17 @@ pub async fn snapshot_page(
     let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| error.to_string())?;
-    tree_window(&tree, through, position, None, include_thinking, view, stop).await
+    tree_window(
+        &tree,
+        through,
+        position,
+        None,
+        None,
+        include_thinking,
+        view,
+        stop,
+    )
+    .await
 }
 
 pub async fn stream_snapshot_text_chunks<E: From<String>>(
@@ -462,11 +479,16 @@ pub async fn stream_snapshot_text_chunks<E: From<String>>(
     }
     Ok(())
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, and cancellation"
+)]
 async fn tree_window(
     tree: &maka_agent_state::session_history::source_tree::SourceTree,
     through: Option<u64>,
     position: wire::Position,
     thought: Option<&wire::Cursor>,
+    work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
     stop: &tokio_util::sync::CancellationToken,
@@ -607,11 +629,18 @@ async fn tree_window(
                 .is_some_and(|timing| timing.finished.is_none())
         {
             let mut resummarize = false;
-            if let Some(tool) = &selected.row.chunk.tool
-                && source::tool_end_state(tool) > anchor.offset
+            if let Some(work_through) = work_through
+                && let Some(cut_sequence) = through
+                && work_through < cut_sequence
+                && let maka_agent_state::session_history::source_tree::SourceItem::Canonical(item) =
+                    &selected.item
+                && tree
+                    .has_run_tool_update(item.recorded.run, work_through, cut_sequence)
+                    .await
+                    .map_err(|error| error.to_string())?
             {
-                // Tool display or admission advanced after this WorkGroup cursor was issued;
-                // re-summarize so `work.lastCall` and `work.end.offset` catch up.
+                // Tool metadata or admission updated in (work_through, cut_sequence] without adding
+                // a visible row after `work.end`; re-summarize the unfinished tail WorkGroup.
                 shape = source::Shape::Groups { cursor: false };
                 resummarize = true;
             } else if selected.row.chunk.tool.is_none()
@@ -1965,6 +1994,7 @@ mod readable_context_tail_tests {
             Some(cut1.through_sequence),
             wire::Position::Tail,
             None,
+            None,
             true,
             wire::HistoryView::Chat,
             &stop,
@@ -2150,6 +2180,7 @@ mod readable_context_tail_tests {
             &tree2,
             Some(cut2.through_sequence),
             wire::Position::Tail,
+            None,
             None,
             true,
             wire::HistoryView::Chat,
@@ -2370,21 +2401,31 @@ mod readable_context_tail_tests {
             .await
             .unwrap();
 
+        async fn chat_chunks(
+            history: &SessionHistory,
+            cut: &HistoryCut,
+            position: wire::Position,
+            work_through: Option<u64>,
+            stop: &CancellationToken,
+        ) -> Vec<wire::Chunk> {
+            let tree = SourceTree::live(history, cut).await.unwrap();
+            let wire::Page::Ready { chunks, .. } = Box::pin(tree_window(
+                &tree,
+                Some(cut.through_sequence),
+                position,
+                None,
+                work_through,
+                true,
+                wire::HistoryView::Chat,
+                stop,
+            ))
+            .await
+            .unwrap();
+            chunks
+        }
+
         let cut1 = fx.history.capture().await.unwrap();
-        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
-        let wire::Page::Ready {
-            chunks: chunks1, ..
-        } = tree_window(
-            &tree1,
-            Some(cut1.through_sequence),
-            wire::Position::Tail,
-            None,
-            true,
-            wire::HistoryView::Chat,
-            &stop,
-        )
-        .await
-        .unwrap();
+        let chunks1 = chat_chunks(&fx.history, &cut1, wire::Position::Tail, None, &stop).await;
         let work1 = chunks1
             .iter()
             .rev()
@@ -2429,29 +2470,24 @@ mod readable_context_tail_tests {
             .await
             .unwrap();
 
-        // Incremental Chat -> After follow from work1.end must re-summarize with the new title.
+        // Incremental Chat -> After follow from work1.end must re-summarize with the new title
+        // while keeping work.end.offset == 0 (UTF-8 byte offset invariant).
         let cut2 = fx.history.capture().await.unwrap();
-        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
-        let wire::Page::Ready {
-            chunks: chunks2, ..
-        } = tree_window(
-            &tree2,
-            Some(cut2.through_sequence),
+        let chunks2 = chat_chunks(
+            &fx.history,
+            &cut2,
             wire::Position::After {
                 cursor: work1.end.clone(),
             },
-            None,
-            true,
-            wire::HistoryView::Chat,
+            Some(cut1.through_sequence),
             &stop,
         )
-        .await
-        .unwrap();
+        .await;
         let work2 = chunks2
             .iter()
             .find_map(|chunk| chunk.work.as_ref())
             .expect("Chat After must re-summarize WorkGroup on ChildDisplayRecorded/ChildAdmitted");
-        assert_eq!(work2.end.offset, 3);
+        assert_eq!(work2.end.offset, 0);
         let expected_child_id =
             maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_op}"));
         assert_eq!(
@@ -2465,22 +2501,17 @@ mod readable_context_tail_tests {
             Some(&maka_agent_facts::display::Text::plain("Run cargo test"))
         );
 
-        // Following again from work2.end at the same cut returns no duplicate chunk.
-        let wire::Page::Ready {
-            chunks: chunks3, ..
-        } = tree_window(
-            &tree2,
-            Some(cut2.through_sequence),
+        // Following again at the same cut (work_through == cut2) is idempotent and returns empty.
+        let chunks3 = chat_chunks(
+            &fx.history,
+            &cut2,
             wire::Position::After {
                 cursor: work2.end.clone(),
             },
-            None,
-            true,
-            wire::HistoryView::Chat,
+            Some(cut2.through_sequence),
             &stop,
         )
-        .await
-        .unwrap();
+        .await;
         assert!(chunks3.is_empty());
 
         // Also verify delivery::dispatched_tool uses the O(1) projected fast path at cut1 and
@@ -2517,5 +2548,160 @@ mod readable_context_tail_tests {
                 .is_some(),
             "at latest cut2 projected_tool_at hits the O(1) fast path"
         );
+
+        // Parallel non-tail update: child B prepared (no title) -> sibling A returns (taking
+        // work.end onto A's tool_result row) -> child B gets ChildDisplayRecorded + ChildAdmitted.
+        let child_b = uuid::Uuid::new_v4();
+        let view2 = fx.history.view_at(&cut2, run).await.unwrap();
+        let child_return = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: maka_agent_facts::cells::StoredCellReturn::Inline(
+                maka_agent_facts::cells::CellReturnedResult {
+                    output: maka_agent_facts::tool_output::ToolOutput::Text("ok".into()),
+                    projection: Some(maka_agent_facts::tool_output::DurableToolProjection::Text {
+                        text: "ok".into(),
+                    }),
+                    is_error: false,
+                },
+            ),
+        })
+        .unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view2),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_b,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(311),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::LocalChildReturned {
+                                cell,
+                                operation: child_op,
+                                result: child_return.reference().clone(),
+                                is_error: false,
+                                settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                            },
+                        },
+                        UnixMillis(312),
+                    ),
+                ],
+                vec![child_return],
+            )
+            .await
+            .unwrap();
+
+        let cut3 = fx.history.capture().await.unwrap();
+        let chunks_before_b = chat_chunks(
+            &fx.history,
+            &cut3,
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            Some(cut2.through_sequence),
+            &stop,
+        )
+        .await;
+        let work3 = chunks_before_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("WorkGroup after B prepared and A returned");
+        assert_eq!(work3.end.offset, 0);
+        let expected_child_b_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_b}"));
+        assert_eq!(
+            work3.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        assert_eq!(work3.last_call.as_ref().unwrap().title, None);
+        assert!(!work3.last_call.as_ref().unwrap().dispatched);
+
+        // Now B receives display + admission while work3.end sits on A's tool_result row.
+        let view3 = fx.history.view_at(&cut3, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view3),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_b,
+                                display: ToolDisplay {
+                                    title: Some("Build bundle".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(313),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_b,
+                            },
+                        },
+                        UnixMillis(314),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let cut4 = fx.history.capture().await.unwrap();
+        let chunks_after_b = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work3.end.clone(),
+            },
+            Some(cut3.through_sequence),
+            &stop,
+        )
+        .await;
+        let work4 = chunks_after_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize non-tail child B when work.end is A's result");
+        assert_eq!(work4.end.offset, 0);
+        assert_eq!(
+            work4.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        let last_call4 = work4.last_call.as_ref().expect("updated child B call");
+        assert!(last_call4.dispatched);
+        assert!(last_call4.pending);
+        assert_eq!(
+            last_call4.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Build bundle"))
+        );
+
+        // Same-cut follow is idempotent and yields no duplicate chunk.
+        let chunks_idempotent = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work4.end.clone(),
+            },
+            Some(cut4.through_sequence),
+            &stop,
+        )
+        .await;
+        assert!(chunks_idempotent.is_empty());
     }
 }

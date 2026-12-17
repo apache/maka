@@ -381,6 +381,7 @@ import type {
   TurnViewState,
 } from '../../../../products/maka/workbench/app/TurnPanel';
 import {
+  activeGroupToolActivity,
   groupLatestIsThought,
   projectProcessGroups,
   sameProcessActivity,
@@ -2736,6 +2737,7 @@ export function Conversation(props: ConversationProps) {
     position: HistoryPosition,
     view: HistoryListView | 'turn' | 'steps' = 'conversation',
     thought?: HistoryCursor,
+    workThrough?: number,
   ) => {
     const page = await host.query('agent', 'history', {
       sessionId,
@@ -2744,6 +2746,7 @@ export function Conversation(props: ConversationProps) {
       includeThinking: true,
       view,
       ...(thought ? { thought } : {}),
+      ...(workThrough !== undefined ? { workThrough } : {}),
     });
     if (page.kind !== 'ready') throw new Error('Expected conversation history.');
     if (page.through === null || (through !== null && page.through !== through))
@@ -3274,6 +3277,13 @@ export function Conversation(props: ConversationProps) {
                   offset: tail.work.lastThought.offset,
                 }
               : undefined;
+          const workThrough =
+            owner.view === 'chat' &&
+            initial.kind === 'after' &&
+            tail?.work &&
+            tail.metadataThrough != null
+              ? tail.metadataThrough
+              : undefined;
           let tailThought: ConversationHistoryPage['tailThought'] = null;
           let position = initial;
           for (;;) {
@@ -3282,6 +3292,7 @@ export function Conversation(props: ConversationProps) {
               position,
               owner.view,
               position === initial ? thoughtCursor : undefined,
+              position === initial ? workThrough : undefined,
             );
             if (!ownsWindow(owner.identity)) return;
             chunks.push(...page.chunks);
@@ -7716,10 +7727,12 @@ export function Conversation(props: ConversationProps) {
             if (!first) return <View />;
             const turn = () => projectedTurn(initial.group.turnKey) ?? first;
             const tool = () =>
-              latestToolActivity(
-                toolActivity().filter((item) => group().toolIds.includes(item.toolUseId)),
+              activeGroupToolActivity(
+                group(),
+                toolActivity(),
                 runId(),
                 group().turnKey === runTurn() ? runTurn() : null,
+                currentRow,
               );
             effect(() => {
               const id = group().workRowId;

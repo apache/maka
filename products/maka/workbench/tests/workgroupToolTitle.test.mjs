@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalCallForTool, projectProcessGroups } from '../app/processGroups.ts';
+import {
+  activeGroupToolActivity,
+  canonicalCallForTool,
+  projectProcessGroups,
+  resolveActiveGroupTitle,
+} from '../app/processGroups.ts';
 import { runningToolActivityTitle, updateToolActivity } from '../app/toolActivity.ts';
 
 const labels = {
@@ -442,4 +447,194 @@ test('re-folded group prefers newer WorkGroup summary C over stale cached step r
     settledOnly.rowsById.get(id),
   );
   assert.equal(settledCall, undefined);
+});
+
+test('GroupHeader matches hidden outer exec caller and selects active child A over settled B', () => {
+  const execActivity = nativeActivity({
+    toolUseId: 'tu-exec',
+    name: 'exec',
+    phase: 'running',
+    title: { kind: 'plain', text: 'Run script' },
+  });
+  const execCall = {
+    name: 'exec',
+    origin: 'model',
+    ancestorToolUseIds: [],
+    presentation: null,
+    title: { kind: 'plain', text: 'Run script' },
+    pending: true,
+    dispatched: true,
+    position: { kind: 'live', sequence: 2, fact: 'f-2', itemIndex: 0 },
+  };
+  const runningChildA = {
+    name: 'Shell',
+    origin: 'code_mode',
+    ancestorToolUseIds: ['tu-exec'],
+    presentation: 'maka.workspace.Shell@1/Shell',
+    title: { kind: 'plain', text: 'long-A' },
+    pending: true,
+    dispatched: true,
+    position: { kind: 'live', sequence: 4, fact: 'f-4', itemIndex: 0 },
+  };
+  const settledChildB = {
+    name: 'Shell',
+    origin: 'code_mode',
+    ancestorToolUseIds: ['tu-exec'],
+    presentation: 'maka.workspace.Shell@1/Shell',
+    title: { kind: 'plain', text: 'short-B' },
+    pending: false,
+    dispatched: true,
+    position: { kind: 'live', sequence: 6, fact: 'f-6', itemIndex: 0 },
+  };
+  const headerLabels = {
+    waitingForUser: 'Waiting for your response',
+    waitingToRetry: 'Waiting to retry',
+    analyzing: 'Analyzing the request',
+    working: 'Working…',
+    ...labels,
+  };
+
+  // Expanded: outer exec row + running child A + settled child B.
+  // projectProcessGroups hides outer exec from group.rowIds and group.toolIds.
+  const expanded = projectProcessGroups({
+    rows: [
+      workRow(
+        {
+          firstToolUseId: 'tu-exec',
+          lastToolUseId: 'tu-child-b',
+          lastCall: settledChildB,
+        },
+        { metadataThrough: 20 },
+      ),
+      {
+        key: 'row-exec',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 2,
+        metadataThrough: 20,
+        position: execCall.position,
+        order: { path: [2], itemIndex: 0 },
+        tool: { toolUseId: 'tu-exec', call: execCall },
+      },
+      {
+        key: 'row-a',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 4,
+        metadataThrough: 20,
+        position: runningChildA.position,
+        order: { path: [4], itemIndex: 0 },
+        tool: { toolUseId: 'tu-child-a', call: runningChildA },
+      },
+      {
+        key: 'row-b',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 6,
+        metadataThrough: 20,
+        position: settledChildB.position,
+        order: { path: [6], itemIndex: 0 },
+        tool: {
+          toolUseId: 'tu-child-b',
+          call: settledChildB,
+          result: { isError: false, settlement: 'returned', position: settledChildB.position },
+        },
+      },
+    ],
+    toolActivity: [execActivity],
+    activeTurnId: 'turn-1',
+  });
+  const expandedGroup = expanded.entries.find((entry) => entry.kind === 'process');
+  assert.ok(expandedGroup);
+  // Outer exec is hidden from shown toolIds/rowIds, yet activeGroupToolActivity still matches it.
+  assert.ok(!expandedGroup.toolIds.includes('tu-exec'));
+  const rowLookup = (id) => expanded.rowsById.get(id);
+  const matchedTool = activeGroupToolActivity(
+    expandedGroup,
+    [execActivity],
+    'run-1',
+    'turn-1',
+    rowLookup,
+  );
+  assert.equal(matchedTool?.toolUseId, 'tu-exec');
+  assert.equal(
+    resolveActiveGroupTitle({
+      group: expandedGroup,
+      activity: { kind: 'working', detail: '' },
+      tool: matchedTool,
+      row: rowLookup,
+      desktop: true,
+      labels: headerLabels,
+    }),
+    'Running tool · long-A',
+  );
+  // Even without live toolActivity (e.g. mid-run reconnect), fallback picks active A over settled B.
+  assert.equal(
+    resolveActiveGroupTitle({
+      group: expandedGroup,
+      activity: { kind: 'working', detail: '' },
+      tool: undefined,
+      row: rowLookup,
+      desktop: true,
+      labels: headerLabels,
+    }),
+    'long-A',
+  );
+
+  // Cached B still marked pending at cut 10, while fresher summary at cut 20 confirmed B settled.
+  const staleCache = projectProcessGroups({
+    rows: [
+      workRow(
+        {
+          firstToolUseId: 'tu-exec',
+          lastToolUseId: 'tu-child-b',
+          lastCall: settledChildB,
+        },
+        { metadataThrough: 20 },
+      ),
+      {
+        key: 'row-b',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 6,
+        metadataThrough: 10,
+        position: settledChildB.position,
+        order: { path: [6], itemIndex: 0 },
+        tool: { toolUseId: 'tu-child-b', call: { ...settledChildB, pending: true } },
+      },
+    ],
+    toolActivity: [execActivity],
+    activeTurnId: 'turn-1',
+  });
+  const staleGroup = staleCache.entries.find((entry) => entry.kind === 'process');
+  assert.ok(staleGroup);
+  assert.ok(!staleGroup.toolIds.includes('tu-exec'));
+  const staleRowLookup = (id) => staleCache.rowsById.get(id);
+  const staleMatchedTool = activeGroupToolActivity(
+    staleGroup,
+    [execActivity],
+    'run-1',
+    'turn-1',
+    staleRowLookup,
+  );
+  assert.equal(staleMatchedTool?.toolUseId, 'tu-exec');
+  assert.equal(
+    resolveActiveGroupTitle({
+      group: staleGroup,
+      activity: { kind: 'working', detail: '' },
+      tool: staleMatchedTool,
+      row: staleRowLookup,
+      desktop: true,
+      labels: headerLabels,
+    }),
+    'Running tool · Run script',
+  );
 });
