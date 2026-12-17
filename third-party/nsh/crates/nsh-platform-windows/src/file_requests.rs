@@ -19,7 +19,11 @@ use nsh_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_CANCELLED, HWND},
+        Foundation::{
+            E_FAIL, E_OUTOFMEMORY, ERROR_ACCESS_DENIED, ERROR_BAD_FORMAT, ERROR_CANCELLED,
+            ERROR_DLL_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION,
+            ERROR_NOT_ENOUGH_MEMORY, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HWND,
+        },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoTaskMemFree, CoUninitialize,
@@ -140,9 +144,105 @@ fn answer(id: u32, owner: HWND, request: &FileRequest) -> EventPayload {
     }
 }
 
+/// Normalizes `path` for Win32 shell APIs (`ShellExecuteW`, `ILCreateFromPathW`,
+/// `SHCreateItemFromParsingName`), which reject `\\?\` verbatim prefixes and
+/// forward slashes.
+fn shell_path(path: &Path) -> HSTRING {
+    use std::os::windows::ffi::OsStrExt;
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+
+    // Verbatim UNC: `\\?\UNC\server\share...` -> `\\server\share...`
+    if units.len() >= 8
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
+        && units[2] == QUESTION
+        && units[3] == BACKSLASH
+        && matches!(units[4], 0x55 | 0x75)
+        && matches!(units[5], 0x4E | 0x6E)
+        && matches!(units[6], 0x43 | 0x63)
+        && units[7] == BACKSLASH
+    {
+        let mut out = Vec::with_capacity(units.len() - 6);
+        out.push(BACKSLASH);
+        out.push(BACKSLASH);
+        out.extend(
+            units[8..]
+                .iter()
+                .map(|&u| if u == SLASH { BACKSLASH } else { u }),
+        );
+        return HSTRING::from_wide(&out);
+    }
+
+    // Verbatim disk: `\\?\C:\...` or `\\?\C:` -> `C:\...` or `C:`
+    if units.len() >= 6
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
+        && units[2] == QUESTION
+        && units[3] == BACKSLASH
+        && u8::try_from(units[4]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && units[5] == COLON
+        && (units.len() == 6 || units[6] == BACKSLASH)
+    {
+        let normalized: Vec<u16> = units[4..]
+            .iter()
+            .map(|&u| if u == SLASH { BACKSLASH } else { u })
+            .collect();
+        return HSTRING::from_wide(&normalized);
+    }
+
+    // Leave other verbatim (`\\?\Volume{...}\...`) or Win32 device (`\\.\...`) paths untouched.
+    if units.len() >= 4
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
+        && (units[2] == QUESTION || units[2] == DOT)
+        && units[3] == BACKSLASH
+    {
+        return HSTRING::from_wide(&units);
+    }
+
+    let normalized: Vec<u16> = units
+        .into_iter()
+        .map(|u| if u == SLASH { BACKSLASH } else { u })
+        .collect();
+    HSTRING::from_wide(&normalized)
+}
+
+/// Maps a failing `ShellExecuteW` return code (`<= 32`) to a non-OK `Error`.
+fn shell_execute_error(code: usize) -> windows::core::Error {
+    let win32 = match code {
+        0 => return windows::core::Error::from_hresult(E_OUTOFMEMORY),
+        2 => Some(ERROR_FILE_NOT_FOUND),
+        3 => Some(ERROR_PATH_NOT_FOUND),
+        5 => Some(ERROR_ACCESS_DENIED),
+        8 => Some(ERROR_NOT_ENOUGH_MEMORY),
+        11 => Some(ERROR_BAD_FORMAT),
+        26 => Some(ERROR_SHARING_VIOLATION),
+        31 => Some(ERROR_NO_ASSOCIATION),
+        32 => Some(ERROR_DLL_NOT_FOUND),
+        _ => None,
+    };
+    if let Some(err) = win32 {
+        return windows::core::Error::from_hresult(HRESULT::from_win32(err.0));
+    }
+    let thread = windows::core::Error::from_thread();
+    if thread.code().is_err() {
+        thread
+    } else {
+        windows::core::Error::new(E_FAIL, format!("ShellExecuteW failed with code {code}"))
+    }
+}
+
 fn item(path: &Path) -> windows::core::Result<IShellItem> {
+    let target = shell_path(path);
     // SAFETY: a NUL-terminated path that outlives the call.
-    unsafe { SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None) }
+    unsafe { SHCreateItemFromParsingName(&target, None) }
 }
 
 fn item_path(item: &IShellItem) -> windows::core::Result<Option<PathBuf>> {
@@ -317,34 +417,46 @@ fn pick_save_path(owner: HWND, request: &SaveDialog) -> windows::core::Result<Op
 
 /// Opens `path` with its default app (its `open` verb).
 fn open(path: &Path) -> windows::core::Result<()> {
+    let target = shell_path(path);
     // SAFETY: plain call with valid NUL-terminated strings.
     let instance = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
-            &HSTRING::from(path.as_os_str()),
+            &target,
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
     };
     // Above 32 is success; the rest are error codes.
-    if instance.0 as isize > 32 {
+    let code = instance.0 as isize;
+    if code > 32 {
         Ok(())
     } else {
-        Err(windows::core::Error::from_thread())
+        Err(shell_execute_error(code.max(0) as usize))
     }
 }
 
 /// Shows `path` selected in File Explorer.
 fn reveal(path: &Path) -> windows::core::Result<()> {
+    let target = shell_path(path);
     // SAFETY: the ID list made of a NUL-terminated path is freed after the
     // call that reads it; with no items, the shell selects the item the
     // list names.
     unsafe {
-        let list = ILCreateFromPathW(&HSTRING::from(path.as_os_str()));
+        let list = ILCreateFromPathW(&target);
         if list.is_null() {
-            return Err(windows::core::Error::from_thread());
+            let err = windows::core::Error::from_thread();
+            if err.code().is_err() {
+                return Err(err);
+            }
+            let fallback = if path.exists() {
+                windows::core::Error::new(E_FAIL, "cannot resolve path for File Explorer")
+            } else {
+                windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0))
+            };
+            return Err(fallback);
         }
         let shown = SHOpenFolderAndSelectItems(list, None, 0);
         ILFree(Some(list));
@@ -371,4 +483,130 @@ fn trash(path: &Path) -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_path_normalizes_verbatim_and_forward_slash_paths() {
+        assert_eq!(
+            shell_path(Path::new(r"C:/Users/alice/demo.txt")).to_string_lossy(),
+            r"C:\Users\alice\demo.txt"
+        );
+        assert_eq!(
+            shell_path(Path::new("//server/share/dir/demo.txt")).to_string_lossy(),
+            r"\\server\share\dir\demo.txt"
+        );
+        assert_eq!(
+            shell_path(Path::new(r"\\?\C:\Users\alice\demo.txt")).to_string_lossy(),
+            r"C:\Users\alice\demo.txt"
+        );
+        assert_eq!(
+            shell_path(Path::new(r"\\?\C:\Users\alice/demo.txt")).to_string_lossy(),
+            r"C:\Users\alice\demo.txt"
+        );
+        assert_eq!(shell_path(Path::new(r"\\?\C:")).to_string_lossy(), r"C:");
+        assert_eq!(
+            shell_path(Path::new(r"\\?\UNC\server\share\dir\demo.txt")).to_string_lossy(),
+            r"\\server\share\dir\demo.txt"
+        );
+        assert_eq!(
+            shell_path(Path::new(r"\\?\UNC\server\share\dir/demo.txt")).to_string_lossy(),
+            r"\\server\share\dir\demo.txt"
+        );
+        assert_eq!(
+            shell_path(Path::new(r"\\?\unc\server\share\demo.txt")).to_string_lossy(),
+            r"\\server\share\demo.txt"
+        );
+        assert_eq!(
+            shell_path(Path::new(
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt"
+            ))
+            .to_string_lossy(),
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt"
+        );
+        assert_eq!(
+            shell_path(Path::new(r"\\.\pipe\maka")).to_string_lossy(),
+            r"\\.\pipe\maka"
+        );
+    }
+
+    #[test]
+    fn shell_execute_error_maps_known_codes_to_failing_hresults() {
+        assert_eq!(
+            shell_execute_error(2).code(),
+            HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+        );
+        assert_eq!(
+            shell_execute_error(3).code(),
+            HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+        );
+        assert_eq!(
+            shell_execute_error(5).code(),
+            HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+        );
+        assert_eq!(
+            shell_execute_error(31).code(),
+            HRESULT::from_win32(ERROR_NO_ASSOCIATION.0)
+        );
+        assert_eq!(shell_execute_error(0).code(), E_OUTOFMEMORY);
+        assert!(shell_execute_error(29).code().is_err());
+    }
+
+    #[test]
+    fn shell_apis_accept_normalized_forward_slash_and_verbatim_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh_file_requests_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, b"ok").unwrap();
+
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        let canonical_str = canonical.to_string_lossy();
+        let stripped = if let Some(rest) = canonical_str.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else {
+            canonical_str
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&canonical_str)
+                .to_owned()
+        };
+        let forward = PathBuf::from(stripped.replace('\\', "/"));
+        let canonical_dir_slash_file = PathBuf::from(format!(
+            "{}/sample.txt",
+            canonical.parent().unwrap().display()
+        ));
+
+        with_com(|| {
+            for candidate in [&canonical, &forward, &canonical_dir_slash_file] {
+                let target = shell_path(candidate);
+                // SAFETY: `ILCreateFromPathW` returns an owned PIDL freed immediately.
+                unsafe {
+                    let pidl = ILCreateFromPathW(&target);
+                    assert!(
+                        !pidl.is_null(),
+                        "ILCreateFromPathW rejected normalized path for {candidate:?}"
+                    );
+                    ILFree(Some(pidl));
+                }
+                assert!(
+                    item(candidate).is_ok(),
+                    "SHCreateItemFromParsingName rejected normalized path for {candidate:?}"
+                );
+            }
+
+            let missing = dir.join("does_not_exist.txt");
+            let err = reveal(&missing).unwrap_err();
+            assert!(
+                err.code().is_err(),
+                "reveal error must never be S_OK: {err}"
+            );
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
