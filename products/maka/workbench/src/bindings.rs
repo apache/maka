@@ -45,6 +45,7 @@ mod ssh_onboarding;
 mod system_permission;
 mod terminal;
 mod terminal_grid;
+mod terminal_view;
 mod ui_services;
 mod uploads;
 
@@ -584,6 +585,7 @@ pub fn ui_registry() -> Registry {
     registry.register::<uploads::AttachmentPicker>();
     registry.class::<dictation::MessageDictation>();
     registry.class::<terminal_grid::TerminalGrid>();
+    registry.register::<terminal_view::TerminalView>();
     registry.class::<uploads::UploadIntake>();
     registry.class::<uploads::StagedFile>();
     registry.class::<ui_services::UiScope>();

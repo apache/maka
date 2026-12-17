@@ -138,9 +138,12 @@ export function ModelSelect(props: {
   });
   const model = () => {
     const details = owner.modelDetails();
-    return details.kind === 'ready' && selectionForChoice(owner.backend(), details.choice)
-      ? details.choice.label
-      : modelCaption(owner.backend(), details);
+    if (details.kind === 'ready' && selectionForChoice(owner.backend(), details.choice)) {
+      return details.choice.hostName
+        ? `${details.choice.label} · ${details.choice.hostName}`
+        : details.choice.label;
+    }
+    return modelCaption(owner.backend(), details);
   };
   const compactEffort = () => effortCaption(owner.backend(), owner.modelDetails());
   const modifiers = () =>
@@ -625,7 +628,9 @@ function ModelMenu(props: {
                           singleLineText,
                         ]}
                       >
-                        {choice().sourceName}
+                        {choice().hostName
+                          ? `${choice().hostName} · ${choice().sourceName}`
+                          : choice().sourceName}
                       </Text>
                     </View>
                     <View style={[{ width: 16 }, { pointerEvents: 'none' }]}>

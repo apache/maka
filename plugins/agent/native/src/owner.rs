@@ -309,7 +309,8 @@ pub(crate) struct Owner {
     model_reader_process: maka_process::lifetime::ProcessIdentity,
     pub store: Arc<RootStore>,
     root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
-    helper: std::path::PathBuf,
+    pub(crate) remote_inference: Arc<crate::remote_inference::RemoteInference>,
+    pub(crate) helper: std::path::PathBuf,
     pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
     activation_budget: Option<maka_agent_facts::durable::Budget>,
     initial_permissions: Option<WorkspacePermissions>,
@@ -573,8 +574,13 @@ impl Owner {
             revision: context.package().revision.clone(),
         };
         // Match Codex's five-minute stream idle allowance for slow model steps.
-        let models = ModelExecutor::for_source(Duration::from_secs(300), revision.clone())
+        let mut models = ModelExecutor::for_source(Duration::from_secs(300), revision.clone())
             .map_err(|_| "agent_executor_unavailable")?;
+        if let Some(router) = context.root_router() {
+            models = models.with_remote_dispatcher(
+                crate::remote_inference::model::RemoteModelClient::new(router),
+            );
+        }
         let run_owner = maka_agent_facts::durable::RunOwner {
             deployment: data_source.deployment,
             namespace: data_source.namespace.clone(),
@@ -594,6 +600,7 @@ impl Owner {
         let skills = skills::Library::select(&context, &settings, revision.clone())?;
         let decisions = decisions::Client::select(&context)?;
         let instruction_home = assistant::open_home(settings.assistant.as_ref())?;
+        let remote_inference = crate::remote_inference::RemoteInference::new(context.root_router());
         let executors = crate::executor::Executors::capture(
             &context,
             &settings.executors,
@@ -759,6 +766,7 @@ impl Owner {
             #[cfg(test)]
             observation: None,
             executor: models.clone(),
+            router: context.root_router(),
             inventory: Arc::new(crate::model::codex_inventory::Authority::new(
                 workers.clone(),
                 stop.clone(),
@@ -835,6 +843,7 @@ impl Owner {
             recall,
             store: persistence.store().clone(),
             root_router: context.root_router(),
+            remote_inference,
             model_reader_process,
             durable,
             services: context.services().clone(),
@@ -892,7 +901,86 @@ impl Owner {
         if let Err(error) = owner.restore_discovery().await {
             return Err(initialization::InitializationError::instance(error, owner));
         }
+        owner
+            .remote_inference
+            .install_handlers(&context, Arc::downgrade(&owner));
         Ok(owner)
+    }
+
+    pub(crate) fn credentials_clone(&self) -> crate::model::Credentials {
+        let mut creds = self.credentials.clone();
+        // Remote requests served by this Host must always resolve locally (never hop to a 3rd Host).
+        creds.router = None;
+        creds
+    }
+
+    pub(crate) fn source_revision_clone(&self) -> SourceRevision {
+        self.revision.clone()
+    }
+
+    pub(crate) fn model_executor(&self) -> &ModelExecutor {
+        &self.credentials.executor
+    }
+
+    pub(crate) fn local_external_owner(&self) -> Option<Arc<crate::executor::external::External>> {
+        self.executors.local_external_owner()
+    }
+
+    pub(crate) async fn local_native_choices(&self) -> Result<Vec<ModelChoice>, String> {
+        self.native_choices().await
+    }
+
+    pub(crate) async fn local_external_choices(
+        &self,
+        refresh: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<ModelChoice>, String> {
+        let read = if refresh {
+            crate::executor::CatalogRead::Refresh
+        } else {
+            crate::executor::CatalogRead::Snapshot
+        };
+        let (choices, _, _) = self
+            .external_choices(None, read, cancellation)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(choices)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_local_image_generation(
+        self: &Arc<Self>,
+        connection_id: &str,
+        model_id: &str,
+        session_id: &str,
+        prompt: &str,
+        reference_images: Vec<maka_model::image_generation::ImageInputBytes>,
+        mask: Option<maka_model::image_generation::ImageInputBytes>,
+        aspect_ratio: Option<maka_model::image_generation::AspectRatio>,
+        quality: Option<maka_model::image_generation::ImageQuality>,
+        background: Option<maka_model::image_generation::ImageBackground>,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        (
+            maka_providers::image_generation::ImageCandidate,
+            maka_model::image_generation::ImageGenerationResponse,
+        ),
+        String,
+    > {
+        image_generation::execute_local(
+            self,
+            connection_id,
+            model_id,
+            session_id,
+            prompt,
+            reference_images,
+            mask,
+            aspect_ratio,
+            quality,
+            background,
+            cancellation,
+        )
+        .await
     }
     pub(crate) fn private_exclusions(&self) -> Result<Vec<std::path::PathBuf>, String> {
         let root = self
@@ -1851,6 +1939,7 @@ impl Owner {
         Box::pin(async move {
             // Wake pending external startup before waiting for lifecycle readers.
             owner.stop.cancel();
+            owner.remote_inference.clear_handlers();
             owner.lsp_pool.shutdown_all();
             {
                 let mut runs = owner.runs.lock().await;

@@ -64,6 +64,13 @@ pub(super) struct Cache {
     pub chat: bool,
 }
 impl Cache {
+    pub(super) fn is_executor_run(&self, run: RunId) -> bool {
+        self.key == Some((None, run))
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|source| matches!(source.spec.backend, BackendSpec::Executor { .. }))
+    }
     pub(super) fn executor_thinking(&self, address: &wire::HistoryRowAddress) -> Option<&TextBody> {
         let wire::HistoryRowAddress::Live {
             sequence,
@@ -1003,6 +1010,10 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             .tool
             .as_ref()
             .map(|tool| tool.tool_use_id.clone()),
+        last_tool_use_id: match last {
+            Seat::Tool(index) => Some(tools[*index].0.tool_use_id.clone()),
+            _ => None,
+        },
         last_tool_presentation,
         last_call: match last {
             Seat::Tool(index) => tools[*index].0.call.clone().map(Box::new),

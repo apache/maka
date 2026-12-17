@@ -536,15 +536,8 @@ export function MarkdownFileEditor(props: {
   );
 }
 
-export function TerminalGrid(props: { text?: string; style?: StyleProp<ViewStyle> }) {
-  return (
-    <Scroll style={[{ flex: 1, minHeight: 0 }, props.style]}>
-      <Text style={{ fontFamily: 'monospace', fontSize: 12, color: C.text }}>
-        {props.text ?? ''}
-      </Text>
-    </Scroll>
-  );
-}
+export const TerminalGrid = undefined;
+export const TerminalView = undefined;
 
 export type LiveImageFrame = {
   mimeType: string;

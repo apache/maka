@@ -68,12 +68,14 @@ impl NotificationBackend {
     pub(super) fn from_preference(preference: &BackendPreference) -> Result<Self, String> {
         match preference {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
             } => Ok(Self::Model {
                 model: ModelSelection {
+                    host_root_id: host_root_id.clone(),
                     connection_id: connection_id.clone(),
                     model_id: model_id.clone(),
                     service_tier: service_tier.clone(),

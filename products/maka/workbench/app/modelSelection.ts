@@ -36,9 +36,10 @@ export type ModelDetails =
 
 export const routeKey = (backend: ModelBackend): string =>
   backend.kind === 'model'
-    ? JSON.stringify(['model', backend.connectionId, backend.modelId])
+    ? JSON.stringify(['model', backend.hostRootId ?? null, backend.connectionId, backend.modelId])
     : JSON.stringify([
         'executor',
+        backend.selection.hostRootId ?? null,
         backend.selection.executor,
         backend.selection.settings.runtime ?? null,
         backend.selection.settings.model ?? null,
@@ -76,8 +77,13 @@ export const thinkingLevel = (backend: BackendIdentity): string | null =>
 export function nativeModelSelection(
   backend: Extract<ModelBackend, { kind: 'model' }>,
 ): ModelSelection {
-  const { connectionId, modelId, serviceTier } = backend;
-  return serviceTier ? { connectionId, modelId, serviceTier } : { connectionId, modelId };
+  const { hostRootId, connectionId, modelId, serviceTier } = backend;
+  return {
+    ...(hostRootId ? { hostRootId } : {}),
+    connectionId,
+    modelId,
+    ...(serviceTier ? { serviceTier } : {}),
+  };
 }
 
 export const serviceTier = (backend: BackendIdentity): string | null =>

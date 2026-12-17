@@ -1055,6 +1055,7 @@ mod tests {
                     move |cfg| {
                         cfg.backend = Some(BackendPreference::model(
                             ModelSelection {
+                                host_root_id: None,
                                 connection_id,
                                 model_id: TEST_MODEL.into(),
                                 service_tier: None,
@@ -1144,6 +1145,7 @@ mod tests {
                 filesystem_approval_ceiling: None,
                 backend: BackendSpec::Model {
                     binding: ModelBinding {
+                        host_root_id: None,
                         connection_id: self.connection_id.clone(),
                         connection_slug: "wake-fixture".into(),
                         model: TEST_MODEL.into(),
