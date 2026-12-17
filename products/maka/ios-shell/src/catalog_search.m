@@ -19,7 +19,7 @@
 
 #import <UIKit/UIKit.h>
 
-@interface MakaCatalogSearch : UIView <UISearchResultsUpdating>
+@interface MakaCatalogSearch : UIView <UISearchResultsUpdating, UISearchControllerDelegate>
 @property(nonatomic, strong) UISearchController *search;
 @property(nonatomic, weak) UIViewController *page;
 @property(nonatomic) BOOL definedContext;
@@ -51,6 +51,11 @@
     }
     item.hidesSearchBarWhenScrolling = YES;
     item.searchController = self.search;
+}
+
+- (void)didPresentSearchController:(UISearchController *)controller {
+    [controller.searchBar.searchTextField becomeFirstResponder];
+    controller.delegate = nil;
 }
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)controller {
@@ -103,7 +108,23 @@ void maka_catalog_search_set(MakaCatalogSearch *view, NSString *name, NSString *
     }
 }
 
+void maka_catalog_search_focus(MakaCatalogSearch *view) {
+    UIViewController *page = view.page;
+    if (!view.window.isKeyWindow || page.navigationItem.searchController != view.search ||
+        (page.navigationController && page.navigationController.topViewController != page) ||
+        (page.presentedViewController && page.presentedViewController != view.search)) return;
+
+    if (view.search.active) {
+        [view.search.searchBar.searchTextField becomeFirstResponder];
+    } else {
+        // The stacked search field may still be offscreen until presentation completes.
+        view.search.delegate = view;
+        view.search.active = YES;
+    }
+}
+
 void maka_catalog_search_detach(MakaCatalogSearch *view) {
+    view.search.delegate = nil;
     view.search.searchResultsUpdater = nil;
     UIViewController *page = view.page;
     UINavigationItem *item = page.navigationItem;

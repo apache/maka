@@ -24,7 +24,11 @@ import {
   fontScale,
   computed,
   effect,
+  inputModality,
+  keymap,
   nativeComponent,
+  type NativeComponentRef,
+  type ViewRef,
   platform,
   untracked,
   reduceMotion,
@@ -42,7 +46,7 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import { AlertDialog, ContextMenu, Input, MenuButton, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
 import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
@@ -114,8 +118,8 @@ import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
+import { adjacentChatKey, selectableChats, type Selection } from './chatListSelection';
 import { recentMessages, type PreviewMessage } from './chatPreview';
-import { selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
   type ChatSelection,
@@ -292,6 +296,7 @@ async function confirmDelete(title: string, computer: string) {
   return action === 'delete';
 }
 
+const iPad = platform.os === 'ios' && platform.idiom === 'pad';
 function ChatPreview(props: { item: ScopedSession; held: boolean }) {
   const snapshot = signal<{ generation: number; messages: PreviewMessage[] } | undefined>(
     undefined,
@@ -371,7 +376,10 @@ function ChatPreview(props: { item: ScopedSession; held: boolean }) {
 }
 
 function SessionRow(props: {
+  highlighted: () => string | undefined;
   selection: ChatSelection;
+  pointerRow: Signal<string | undefined>;
+  onDelete: (item: ScopedSession) => void;
   item: ScopedSession;
   divider: boolean;
   onOpen: (item: ScopedSession) => void;
@@ -436,7 +444,7 @@ function SessionRow(props: {
     if (selection.editing() || selection.busy()) return;
     if (id === 'pin') void togglePinSession(props.item);
     else if (id === 'rename') props.onRequestRename(props.item);
-    else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
+    else if (id === actionId('delete')) props.onDelete(props.item);
     else if (id === archiveId()) void changeSessionArchive(props.item, generation());
     else showToast(tr('Refresh and try again.'));
   };
@@ -445,6 +453,18 @@ function SessionRow(props: {
     if (s().activity === 'waiting') return 'waiting' as const;
     return null;
   };
+
+  const highlighted = computed(() => props.highlighted() === props.item.key);
+  const hovered = signal<boolean | undefined>(undefined);
+  const showMenu = () =>
+    hovered() ||
+    (hovered() === false && props.pointerRow() === props.item.key && inputModality() === 'pointer');
+  let row: ViewRef | undefined;
+  if (iPad) {
+    effect(() => {
+      if (highlighted()) row?.reveal({ vertical: 'nearest', animated: false });
+    });
+  }
 
   const held = signal(false);
   const menuDisabled = () => selection.editing() || selection.busy();
@@ -460,7 +480,10 @@ function SessionRow(props: {
       ]
         .filter(Boolean)
         .join(', ')}
-      accessibilityState={{ selected: checked(), disabled: disabled() }}
+      accessibilityState={{
+        selected: checked() || highlighted(),
+        disabled: disabled(),
+      }}
       accessibilityActions={
         selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
       }
@@ -485,6 +508,11 @@ function SessionRow(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 12,
+        backgroundColor: highlighted()
+          ? token('primary-tint')
+          : hovered() && !disabled()
+            ? token('row-pressed')
+            : undefined,
       }}
     >
       <If when={selection.editing()}>
@@ -601,7 +629,7 @@ function SessionRow(props: {
       <If when={!selection.editing()}>
         <Icon
           name="chevronRight"
-          color={token('tertiary-foreground')}
+          color={showMenu() && !selection.busy() ? 'transparent' : token('tertiary-foreground')}
           size={16}
           strokeWidth={2.1}
         />
@@ -610,7 +638,18 @@ function SessionRow(props: {
   );
 
   return (
-    <View>
+    <View
+      ref={(ref) => (row = ref)}
+      onMouseEnter={
+        iPad
+          ? () => {
+              hovered.set(true);
+              props.pointerRow.set(props.item.key);
+            }
+          : undefined
+      }
+      onMouseLeave={iPad ? () => hovered.set(false) : undefined}
+    >
       <ContextMenu
         disabled={menuDisabled()}
         preview={<ChatPreview item={props.item} held={held() && !menuDisabled()} />}
@@ -622,6 +661,30 @@ function SessionRow(props: {
         onSelect={({ id }) => selectAction(id)}
         trigger={rowTrigger}
       />
+      <If when={hovered() !== undefined && !selection.editing() && !selection.busy()}>
+        <MenuButton
+          accessibilityLabel={tr('More') + ' · ' + s().title}
+          accessibilityElementsHidden={!showMenu()}
+          title={s().title}
+          items={actions()}
+          onSelect={({ id }) => selectAction(id)}
+          style={{
+            position: 'absolute',
+            end: 2,
+            top: '50%',
+            marginTop: -22,
+            width: 44,
+            height: 44,
+            alignItems: 'center',
+            justifyContent: 'center',
+            borderRadius: spacing.pillRadius,
+            opacity: showMenu() ? 1 : 0,
+            pointerEvents: showMenu() ? 'auto' : 'none',
+          }}
+        >
+          <Icon name="more" color={token('primary')} size={20} />
+        </MenuButton>
+      </If>
       <If when={props.divider}>
         <GroupDivider inset={16} />
       </If>
@@ -639,7 +702,10 @@ function projectPreview(items: readonly ScopedSession[], project?: ProjectDisclo
 }
 
 function SessionSection(props: {
+  highlighted: () => string | undefined;
   selection: ChatSelection;
+  pointerRow: Signal<string | undefined>;
+  onDelete: (item: ScopedSession) => void;
   title: string;
   items: readonly ScopedSession[];
   project?: ProjectDisclosure;
@@ -703,7 +769,10 @@ function SessionSection(props: {
           <Each of={visible()} key={(item) => item.key}>
             {(item, index) => (
               <SessionRow
+                highlighted={props.highlighted}
                 selection={props.selection}
+                pointerRow={props.pointerRow}
+                onDelete={props.onDelete}
                 item={item()}
                 divider={index() < visible().length - 1}
                 onOpen={props.onOpen}
@@ -750,6 +819,7 @@ const CatalogSearch = nativeComponent<
 
 export function ChatListScreen(props: {
   active: () => boolean;
+  shortcutsActive: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
   onOpenMirror(rootId?: string): void;
@@ -878,12 +948,12 @@ export function ChatListScreen(props: {
     yield* attention;
     yield* working;
     yield* pinned;
-    yield* recent;
     for (const { group, items } of groups) {
       const state = disclosure(group);
       if (state?.collapsed()) continue;
       yield* state?.expanded() ? items : projectPreview(items, state);
     }
+    yield* recent;
   }
   const choices = (limit?: number) => {
     const generations = new Map(
@@ -905,6 +975,73 @@ export function ChatListScreen(props: {
     selectionEpoch++;
     selection.reset();
   });
+  let search: NativeComponentRef | undefined;
+  const highlighted = signal<string | undefined>(undefined);
+  const pointerRow = signal<string | undefined>(undefined);
+  const deleting = signal(false);
+  const onDelete = (item: ScopedSession) => {
+    void deleteSession(item, async (title, computer) => {
+      deleting.set(true);
+      try {
+        return await confirmDelete(title, computer);
+      } finally {
+        deleting.set(false);
+      }
+    });
+  };
+  const clearHighlight = () => highlighted.set(undefined);
+  if (iPad) {
+    const enabled = () =>
+      props.active() &&
+      props.shortcutsActive() &&
+      !deleting() &&
+      !newChatOpen() &&
+      !renamingItem() &&
+      !selection.editing() &&
+      !selection.busy();
+    effect(() => {
+      if (inputModality() === 'pointer') clearHighlight();
+    });
+    const move = (step: -1 | 1) => {
+      highlighted.set(adjacentChatKey(visibleRows(), highlighted(), step));
+    };
+    const focusSearch = () => {
+      clearHighlight();
+      search?.command('focusSearch');
+    };
+    effect(() => {
+      catalogScope();
+      clearHighlight();
+      if (!enabled()) return;
+      const arrows = { when: 'notEditing', repeat: true } as const;
+      cleanup(keymap.bind('up', () => move(-1), arrows));
+      cleanup(keymap.bind('down', () => move(1), arrows));
+      cleanup(keymap.bind('mod+f', focusSearch, { when: 'notEditing' }));
+    });
+    effect(() => {
+      const key = highlighted();
+      if (!key) return;
+      for (const item of visibleRows()) if (item.key === key) return;
+      clearHighlight();
+    });
+    effect(() => {
+      const key = highlighted();
+      if (!key || !enabled()) return;
+      cleanup(
+        keymap.bind(
+          'enter',
+          () => {
+            for (const item of visibleRows()) {
+              if (item.key === key) return openRow(item);
+            }
+            clearHighlight();
+          },
+          { when: 'notEditing' },
+        ),
+      );
+      cleanup(keymap.bind('escape', clearHighlight, { when: 'notEditing' }));
+    });
+  }
   const beginSelection = () => {
     if (selection.begin()) selectionEpoch++;
   };
@@ -1161,6 +1298,7 @@ export function ChatListScreen(props: {
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <If when={platform.os === 'ios'}>
           <CatalogSearch
+            ref={(ref) => (search = ref)}
             style={{ position: 'absolute', width: 0, height: 0 }}
             initialQuery={initialQuery}
             placeholder={tr('Search chats or projects')}
@@ -1436,21 +1574,30 @@ export function ChatListScreen(props: {
           </Each>
 
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
+            pointerRow={pointerRow}
+            onDelete={onDelete}
             title={tr('Needs Attention')}
             items={sections().attention}
             onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
+            pointerRow={pointerRow}
+            onDelete={onDelete}
             title={tr('Running')}
             items={sections().working}
             onOpen={openRow}
             onRequestRename={openRename}
           />
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
+            pointerRow={pointerRow}
+            onDelete={onDelete}
             title={tr('Pinned')}
             items={sections().pinned}
             onOpen={openRow}
@@ -1459,7 +1606,10 @@ export function ChatListScreen(props: {
           <Each of={sections().projects} key={(section) => section.group.key}>
             {(section) => (
               <SessionSection
+                highlighted={highlighted}
                 selection={selection}
+                pointerRow={pointerRow}
+                onDelete={onDelete}
                 title={projects.title(section().group)}
                 items={section().items}
                 project={disclosure(section().group)}
@@ -1469,7 +1619,10 @@ export function ChatListScreen(props: {
             )}
           </Each>
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
+            pointerRow={pointerRow}
+            onDelete={onDelete}
             title={
               projects.grouped()
                 ? tr('Rooms')
