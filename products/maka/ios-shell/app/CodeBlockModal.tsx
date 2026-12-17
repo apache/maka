@@ -93,7 +93,9 @@ export function Markdown(props: TextViewProps) {
   return (
     <TextView
       {...props}
-      codeBlockZoom={Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()}
+      codeBlockZoom={
+        platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()
+      }
       classes={{ codeBlockHeader: 'px-3 py-3 text-foreground' }}
       codeBlockActions={
         props.codeBlockActions ?? [
@@ -125,6 +127,7 @@ export function CodeBlockModal() {
           presentation="fullScreen"
           ios={{ zoomTransition: reduceMotion() ? undefined : block().zoomSource }}
           closeOnEscape
+          closeOnSwipe={false}
           animation={reduceMotion() ? 'none' : 'fade'}
           accessibilityLabel={tr('Code block')}
           onOpenChange={({ open }) => {

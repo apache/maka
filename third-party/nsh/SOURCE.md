@@ -229,6 +229,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   dialog zoom sources visible. `hasLiquidGlass` reports native material support.
 - **TextView code zoom:** With `codeBlockZoom`, each built-in code block registers
   an opaque shared element key returned as `zoomSource` on its actions.
+  Mounted blocks track changes to the opt-in. UIKit page zoom providers
+  only return visible views inside the transition's source controller.
 - **iOS dialog zoom:** Dialogs accept the page `ios.zoomTransition`
   shared key. Sheets request zoom with UIKit's own detent and dismissal
   gestures. A matching full-screen dialog element aligns the fitted picture with the

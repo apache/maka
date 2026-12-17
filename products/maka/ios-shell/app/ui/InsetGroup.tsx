@@ -121,6 +121,7 @@ export function InsetGroup(props: {
 
 export function GroupRow(props: {
   sharedElement?: string;
+  first?: boolean;
   leading?: JSX.Element;
   title: string;
   subtitle?: string;
@@ -155,7 +156,6 @@ export function GroupRow(props: {
 
   const rowContent = (
     <View
-      sharedElement={props.sharedElement}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
@@ -223,7 +223,22 @@ export function GroupRow(props: {
   );
 
   return (
-    <View>
+    <View
+      sharedElement={props.sharedElement}
+      style={
+        props.sharedElement
+          ? {
+              backgroundColor: token('surface'),
+              overflow: 'hidden',
+              borderCurve: 'continuous',
+              borderTopLeftRadius: props.first ? spacing.groupRadius : 0,
+              borderTopRightRadius: props.first ? spacing.groupRadius : 0,
+              borderBottomLeftRadius: props.divider ? 0 : spacing.groupRadius,
+              borderBottomRightRadius: props.divider ? 0 : spacing.groupRadius,
+            }
+          : undefined
+      }
+    >
       <If
         when={props.onPress && !props.disabled}
         else={
