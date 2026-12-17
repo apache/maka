@@ -616,19 +616,26 @@ function UserBubble(props: {
   );
 }
 
+let nextChatPage = 0;
+
 export function ChatScreen(
   props: {
     item: ScopedSession;
     backToChat?: boolean;
+    zoomSource?: string;
     active: Accessor<boolean>;
     onBack: () => void;
   } & (
     | {
         mainChat?: ScopedSession;
-        onFamily: (target: FamilyTarget) => void;
+        onFamily: (target: FamilyTarget, zoomSource?: string) => void;
         onOpenProjectFiles: (item: ScopedSession) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
-        onOpenSideQuestion: (main: ScopedSession, session: AgentSession) => void;
+        onOpenSideQuestion: (
+          main: ScopedSession,
+          session: AgentSession,
+          zoomSource?: string,
+        ) => void;
         pendingSide?: never;
       }
     | {
@@ -652,6 +659,11 @@ export function ChatScreen(
 ) {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
+  const pageKey = 'chat-' + ++nextChatPage;
+  const familySource = pageKey + ':family';
+  const sidesSource = pageKey + ':sides';
+  const replySource = (row: HistoryRow) => pageKey + ':reply:' + row.key;
+  const sideSource = (key: string) => pageKey + ':side:' + key;
   const pending = props.pendingSide;
   const sideDraft =
     pending &&
@@ -704,9 +716,8 @@ export function ChatScreen(
 
   const session = () => ctrl.observation()?.session ?? props.item.session;
   const side = () => !!session().branch?.side;
-  const familyEnabled = computed(
-    () => !pending && !ctrl.isRoom() && props.active() && activeHostInfo(rootId) != null,
-  );
+  const supportsFamily = () => !pending && !ctrl.isRoom() && activeHostInfo(rootId) != null;
+  const familyEnabled = computed(() => supportsFamily() && props.active());
   const childrenCatalog = watchRelatedSessions(rootId, sessionId, familyEnabled, 'children');
   const familyAvailable = computed(
     () =>
@@ -1183,11 +1194,16 @@ export function ChatScreen(
     const list = sideList();
     return list?.kind === 'anchor' ? (sideAtAnchor().get(list.key) ?? []) : sideCatalog.sessions();
   };
-  const openSide = (sideSession: AgentSession) => {
+  const openSide = (sideSession: AgentSession, zoomSource = sidesSource) => {
     if (!props.active()) return;
+    const list = sideList();
     sideList.set(null);
     inputRef?.blur();
-    props.onOpenSideQuestion?.({ ...props.item, session: session() }, sideSession);
+    props.onOpenSideQuestion?.(
+      { ...props.item, session: session() },
+      sideSession,
+      list?.kind === 'anchor' ? sideSource(list.key) : zoomSource,
+    );
   };
   let checkingMain = false;
   const bringBack = async () => {
@@ -1967,7 +1983,10 @@ export function ChatScreen(
     publishOutline?: (value: ReplyOutline) => () => void;
     onSelectMessages?: () => void;
   }) => (
-    <View style={{ gap: 2 }}>
+    <View
+      sharedElement={props.projected && isFinalBody(props.row) ? replySource(props.row) : undefined}
+      style={{ gap: 2 }}
+    >
       <MessageBody
         publishOutline={
           props.publishOutline &&
@@ -2023,7 +2042,8 @@ export function ChatScreen(
             }}
             onPress={() => {
               closeSearch();
-              if (items().length === 1) openSide(items()[0]);
+              if (items().length === 1)
+                openSide(items()[0], sideSource(historyAddressKey(props.row.first.position)));
               else
                 sideList.set({
                   kind: 'anchor',
@@ -2032,6 +2052,7 @@ export function ChatScreen(
             }}
           >
             <View
+              sharedElement={sideSource(historyAddressKey(props.row.first.position))}
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -2432,6 +2453,7 @@ export function ChatScreen(
 
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
+    zoomTransition: reduceMotion() ? undefined : props.zoomSource,
     headerRightItems:
       sideDraft || selection.active()
         ? []
@@ -2587,7 +2609,8 @@ export function ChatScreen(
       if (goal && !goal.dismissed) {
         items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
       }
-      const children = familyAvailable() && !childrenCatalog.error() && childrenCatalog.sessions();
+      // Keep the source card mounted beneath a pushed chat while its catalog watch is paused.
+      const children = supportsFamily() && !childrenCatalog.error() && childrenCatalog.sessions();
       if (children && children.length) {
         let waiting = 0;
         let working = 0;
@@ -2597,6 +2620,7 @@ export function ChatScreen(
         }
         items.push({
           id: 'family',
+          zoomSource: familySource,
           title: tr('Subagents') + ' (' + formatCount(children.length) + ')',
           detail:
             [
@@ -2611,6 +2635,7 @@ export function ChatScreen(
       if (sides && sides.length) {
         items.push({
           id: 'sides',
+          zoomSource: sidesSource,
           title: tr('Side questions ({count})', { count: sides.length }),
           detail: sides[0].title,
         });
@@ -4362,7 +4387,12 @@ export function ChatScreen(
             childrenCatalog={childrenCatalog}
             sides={canBranch() ? sideCatalog : undefined}
             onOpenSide={openSide}
-            onOpen={props.onFamily!}
+            onOpen={(target) => {
+              // The picker row disappears with its sheet. Only children have a card on this page.
+              const child =
+                target.kind === 'session' && target.session.parentSessionId === sessionId;
+              props.onFamily!(target, child ? familySource : undefined);
+            }}
             onClose={() => familyOpen.set(false)}
           />
         </If>
@@ -4515,7 +4545,13 @@ export function ChatScreen(
           </ChatSheet>
         </If>
         <If when={replyImage()}>
-          {(rows) => <ReplyImagePreview rows={rows()} close={() => replyImage.set(null)} />}
+          {(rows) => (
+            <ReplyImagePreview
+              rows={rows()}
+              zoomSource={replySource(rows()[0])}
+              close={() => replyImage.set(null)}
+            />
+          )}
         </If>
         <If when={attachmentPreview.state() !== null}>
           <AttachmentPreviewModal
