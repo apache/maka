@@ -9,3 +9,8 @@ test("a video in the data directory plays from its path and its file URL", async
   await app.waitFor("text:path: duration 3.0", { timeout: 20_000 });
   await app.waitFor("text:url: duration 3.0", { timeout: 20_000 });
 });
+
+test("a revoked Blob still seeks but cannot be loaded again", async () => {
+  const app = await open("./Blob.tsx");
+  await app.waitFor("text:retry: unknown or revoked video Blob URL", { timeout: 20_000 });
+});

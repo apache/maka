@@ -131,7 +131,7 @@ test('Quick Look ignores a rejection after unmount', async (t) => {
   assert.equal(changes.mock.callCount(), 0);
 });
 
-function chat(t, bytes, intercept) {
+function chat(t, bytes, intercept, attachmentRange) {
   const cleanups = [];
   const effects = [];
   let epoch = 1;
@@ -153,6 +153,7 @@ function chat(t, bytes, intercept) {
     './chat': {},
     './attachments': { isPreviewableImage: (mime) => mime === 'image/png' },
     '../bridge': {
+      attachmentRange,
       async hostQuery(endpoint, method, { source, offset }, rootId, generation) {
         assert.equal(generation, epoch);
         assert.equal(endpoint, 'agent');
@@ -205,6 +206,81 @@ function chat(t, bytes, intercept) {
   }
   return { preview, mount, reads, data, transition };
 }
+
+test('chat links keep workspace files in the source session and web links in the browser', async (t) => {
+  const pool = new URL('./hostPool.ts', file);
+  const { code } = transformSync(readFileSync(pool, 'utf8'), { loader: 'ts', format: 'cjs' });
+  const web = [];
+  const mod = { exports: {} };
+  const modules = {
+    nsh: { signal, computed: (fn) => fn, openUrl: (url) => web.push(url) },
+    '../locale': { tr: (key) => key },
+  };
+  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
+  const { openChatLink, currentDeepLink, dismissToast } = mod.exports;
+  t.after(dismissToast);
+  const files = [];
+  const open = (url) => openChatLink(url, 'root', (path) => files.push(path));
+  open('ios-send-motion-v2-light.mp4');
+  open('./clips/%E6%B5%85%20v2.mp4?download=1#t=4');
+  open('https://example.org/movie.mp4');
+  open('maka://session/other');
+  for (const bad of [
+    '%2e%2e/secret',
+    '/absolute',
+    'file:///tmp/video',
+    'C:/bad.mp4',
+    '%FF',
+    '#section',
+  ])
+    open(bad);
+  assert.deepEqual(files, ['ios-send-motion-v2-light.mp4', 'clips/浅 v2.mp4']);
+  assert.deepEqual(web, ['https://example.org/movie.mp4']);
+  assert.equal(currentDeepLink().rootId, 'root');
+  assert.equal(currentDeepLink().sessionId, 'other');
+});
+
+test('workspace movies pin range versions and revalidate the path when reopened', async (t) => {
+  const path = 'clips/浅 v2.mp4';
+  const movie = Buffer.alloc(256 * 1024 + 31, 9);
+  const calls = [];
+  const { preview } = chat(t, 0, undefined, async (root, generation, input) => {
+    const { offset, limit } = input;
+    calls.push({ root, generation, ...input });
+    return {
+      version: 'sha256:' + String(movie[0]).repeat(64),
+      mimeType: 'video/quicktime',
+      totalBytes: movie.length,
+      dataBase64: movie.subarray(offset, offset + limit).toString('base64'),
+    };
+  });
+  const open = () =>
+    preview.open({ location: { kind: 'remote', source: { kind: 'workspace', path } } });
+  for (const value of [9, 3]) {
+    movie[0] = value;
+    calls.length = 0;
+    await open();
+    const state = preview.state();
+    assert.equal(state.kind, 'ready');
+    assert.deepEqual(state.request.info, {
+      name: '浅 v2.mp4',
+      mimeType: 'video/quicktime',
+      bytes: movie.length,
+    });
+    assert.deepEqual(Buffer.from(await (await fetch(state.url)).arrayBuffer()), movie);
+    for (const call of calls) {
+      assert.equal(call.root, 'root');
+      assert.equal(call.sessionId, 'chat');
+      assert.equal(call.generation, 1);
+      assert.deepEqual(call.path, { bytesBase64: Buffer.from(path).toString('base64') });
+      assert.equal(
+        call.expectedVersion,
+        call.offset ? 'sha256:' + String(value).repeat(64) : undefined,
+      );
+    }
+    preview.close();
+  }
+});
 
 test('rows and a tap share one verified paged read across recycling', async (t) => {
   const gate = Promise.withResolvers();
