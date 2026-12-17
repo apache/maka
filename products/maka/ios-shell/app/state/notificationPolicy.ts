@@ -22,20 +22,29 @@ import type { SavedHostItem, AgentInteractionSummary } from '../bridge';
 
 export const categories = ['approvals', 'questions', 'completed', 'failed'] as const;
 export type Category = (typeof categories)[number];
-type Pending = { sessionId: string; summary: AgentInteractionSummary };
+export type AlertSource = {
+  sessionId: string;
+  generation: number;
+  sessionTitle: string;
+  incognito?: boolean;
+};
+type Pending = AlertSource & { summary: AgentInteractionSummary };
 
 function pendingGroups(rows: Pending[]) {
-  const groups = new Map<
-    string,
-    { sessionId: string; category: Category; requests: Set<string> }
-  >();
-  for (const { sessionId, summary } of rows) {
+  const groups = new Map<string, { source: Pending; category: Category; requests: Set<string> }>();
+  for (const source of rows) {
+    const { sessionId, summary } = source;
     const category =
       summary.kind === 'question' || summary.kind === 'form' ? 'questions' : 'approvals';
     const key = category + ':' + sessionId;
     const group = groups.get(key);
     if (group) group.requests.add(summary.requestId);
-    else groups.set(key, { sessionId, category, requests: new Set([summary.requestId]) });
+    else
+      groups.set(key, {
+        source,
+        category,
+        requests: new Set([summary.requestId]),
+      });
   }
   return groups;
 }
@@ -44,14 +53,14 @@ export function pendingChanges(previous: Pending[] | undefined, items: Pending[]
   if (!previous) return [];
   const before = pendingGroups(previous);
   const next = pendingGroups(items);
-  const changes: { sessionId: string; category: Category; show: boolean }[] = [];
-  for (const [key, { sessionId, category, requests }] of next) {
+  const changes: { source: AlertSource; category: Category; show: boolean }[] = [];
+  for (const [key, { source, category, requests }] of next) {
     const old = before.get(key);
     if ([...requests].some((id) => !old?.requests.has(id)))
-      changes.push({ sessionId, category, show: true });
+      changes.push({ source, category, show: true });
   }
-  for (const [key, { sessionId, category }] of before) {
-    if (!next.has(key)) changes.push({ sessionId, category, show: false });
+  for (const [key, { source, category }] of before) {
+    if (!next.has(key)) changes.push({ source, category, show: false });
   }
   return changes;
 }

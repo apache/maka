@@ -19,7 +19,13 @@
 
 import { effect, lifecycle, Notifications, signal, Storage, untracked } from 'nsh';
 import { AppSettings } from 'nsh/mobile';
-import { hostQuery, watchHost, type AgentDeliveryPage, type ServiceMethods } from '../bridge';
+import {
+  hostQuery,
+  watchHost,
+  type AgentDeliveryPage,
+  type AgentSession,
+  type ServiceMethods,
+} from '../bridge';
 import { tr } from '../locale';
 import {
   activeHostInfo,
@@ -37,6 +43,7 @@ import {
   notificationTarget,
   pendingChanges,
   trackTurns,
+  type AlertSource,
   type Category,
 } from './notificationPolicy';
 
@@ -111,7 +118,8 @@ const titles = {
   failed: 'Turn failed',
 } as const;
 
-function notify(rootId: string, sessionId: string, category: Category, show = true) {
+function notify(rootId: string, source: AlertSource, category: Category, show = true) {
+  const { sessionId, generation, sessionTitle, incognito } = source;
   const binding = notificationBinding(hostById(rootId));
   if (!binding) return;
   const id = ['maka', category, binding, sessionId].join(':');
@@ -123,10 +131,16 @@ function notify(rootId: string, sessionId: string, category: Category, show = tr
   writes = writes
     .then(async () => {
       if (delivered.get(id) !== item) return;
+      const host = hostById(rootId);
+      if (!host || notificationBinding(host) !== binding) return close(id);
+      const title =
+        !incognito && activeHostInfo(rootId)?.generation === generation ? sessionTitle.trim() : '';
+      const body = [host.hostName, title].filter(Boolean).join(' · ');
       if (
         !(await Notifications.show({
           id,
           title: tr(titles[category]),
+          body,
           silent: category === 'completed',
         }))
       ) {
@@ -139,7 +153,7 @@ function notify(rootId: string, sessionId: string, category: Category, show = tr
 
 export async function notifyEnd(
   rootId: string,
-  sessionId: string,
+  source: AlertSource,
   failed: boolean,
   confirmFailure: () => Promise<boolean>,
   current: () => boolean,
@@ -147,14 +161,14 @@ export async function notifyEnd(
   const category = failed ? 'failed' : 'completed';
   if (
     !notificationEnabled(category) ||
-    viewing({ rootId, sessionId }) ||
+    viewing({ rootId, sessionId: source.sessionId }) ||
     !current() ||
     !notificationBinding(hostById(rootId))
   )
     return;
   // The delivery bit also covers cancellation.
   if (failed && !(await confirmFailure())) return;
-  if (current()) notify(rootId, sessionId, category);
+  if (current()) notify(rootId, source, category);
 }
 
 // Pushing a chat hides the tab bar. Popping it releases the screen but
@@ -169,8 +183,15 @@ export function watchConversation(
   through: number | undefined,
   runId: string | undefined,
   receive: ((page: AgentDeliveryPage) => void) | undefined,
+  session?: Pick<AgentSession, 'id' | 'title' | 'incognito'>,
 ) {
   const { sessionId } = input;
+  const source = {
+    sessionId,
+    generation,
+    sessionTitle: session?.id === sessionId ? session.title : '',
+    incognito: session?.incognito,
+  };
   const key = rootId + ':' + sessionId;
   finishing.get(key)?.stop();
   const binding = notificationBinding(hostById(rootId));
@@ -202,7 +223,7 @@ export function watchConversation(
       if (!receive) stop();
       void notifyEnd(
         rootId,
-        sessionId,
+        source,
         latest.fact.failed,
         async () => {
           const result = await hostQuery<ServiceMethods['agent']['execution']['output']>(
@@ -286,11 +307,11 @@ export function startNotifications() {
       if (notificationEnabled('approvals') || notificationEnabled('questions')) {
         for (const rootId of new Set([...Object.keys(previous), ...Object.keys(next)])) {
           if (next[rootId] === previous[rootId]) continue;
-          for (const { sessionId, category, show } of pendingChanges(
+          for (const { source, category, show } of pendingChanges(
             previous[rootId],
             next[rootId] ?? [],
           ))
-            notify(rootId, sessionId, category, show);
+            notify(rootId, source, category, show);
         }
       }
       previous = next;

@@ -49,6 +49,8 @@ export interface InboxItem {
   hostName: string;
   sessionId: string;
   sessionTitle: string;
+  incognito?: boolean;
+  generation: number;
   workspaceName: string;
   requestId: string;
   summary: AgentInteractionSummary;
@@ -267,6 +269,8 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
             hostName,
             sessionId: session.id,
             sessionTitle: session.title,
+            incognito: session.incognito,
+            generation: host.connectionGeneration,
             workspaceName,
             requestId: summary.requestId,
             summary,

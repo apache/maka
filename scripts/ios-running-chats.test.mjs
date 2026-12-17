@@ -348,7 +348,7 @@ function alerts(host) {
 }
 
 test('iOS alerts require opt-in, diff complete inboxes and route only the original pairing', async () => {
-  const host = { rootId: 'root', pairingId: 'aa-bb' };
+  const host = { rootId: 'root', hostName: 'MacBook Air', pairingId: 'aa-bb' };
   const { hosts, inbox, shown, closed, opened, badges, store, asked, press } = alerts(host);
   await setImmediate();
   assert.equal(asked(), 0);
@@ -358,6 +358,8 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
     sessionId,
     summary: { kind, requestId },
     sessionTitle: 'secret',
+    generation: 2,
+    incognito: true,
   });
   const first = request('old');
   inbox.set({ root: [first] });
@@ -372,6 +374,7 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
   await setImmediate();
   assert.equal(shown.length, 1);
   assert.equal(shown[0].title, 'Needs approval');
+  assert.equal(shown[0].body, 'MacBook Air');
   assert.doesNotMatch(JSON.stringify(shown), /secret/);
   press(shown[0]);
   inbox.set({ root: [] });
@@ -380,14 +383,14 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
   await store.setNotification('failed', true);
   await store.notifyEnd(
     'root',
-    'chat',
+    { sessionId: 'chat', generation: 2, sessionTitle: 'Release' },
     true,
     async () => false,
     () => true,
   );
   await store.notifyEnd(
     'root',
-    'chat',
+    { sessionId: 'chat', generation: 2, sessionTitle: 'Release' },
     true,
     async () => true,
     () => true,
@@ -397,10 +400,47 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
     shown.map(({ title }) => title),
     ['Needs approval', 'Turn failed'],
   );
+  assert.equal(shown[1].body, 'MacBook Air · Release');
   assert.equal(asked(), 1);
   hosts.set([{ ...host, pairingId: 'ee-ff' }]);
   press(shown[0]);
   assert.deepEqual(opened, [{ rootId: 'root', binding: host.pairingId, sessionId: 'chat' }]);
+});
+
+test('iOS inbox alerts show names only from the current connection and never request text', async () => {
+  const { inbox, shown, store } = alerts({
+    rootId: 'root',
+    hostName: 'MacBook Air',
+    pairingId: 'aa-bb',
+  });
+  await setImmediate();
+  await store.setNotification('approvals', true);
+  await store.setNotification('questions', true);
+  inbox.set({ root: [] });
+  const item = (kind, generation, sessionTitle) => ({
+    sessionId: kind,
+    generation,
+    sessionTitle,
+    incognito: false,
+    summary: { kind, requestId: kind, text: 'secret' },
+  });
+  inbox.set({
+    root: [
+      item('permissions', 2, 'Release'),
+      item('question', 2, 'Review'),
+      item('form', 1, 'secret'),
+    ],
+  });
+  await setImmediate();
+  assert.deepEqual(
+    shown.map(({ title, body }) => [title, body]),
+    [
+      ['Needs approval', 'MacBook Air · Release'],
+      ['Question waiting for answer', 'MacBook Air · Review'],
+      ['Question waiting for answer', 'MacBook Air'],
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(shown), /secret/);
 });
 
 test('iOS turn alerts skip history, replay and unfenced watches', () => {
@@ -414,7 +454,12 @@ test('iOS turn alerts skip history, replay and unfenced watches', () => {
 });
 
 test('Server watch survives switching tabs and background; clicks cannot cross a grant change', async () => {
-  const host = { rootId: 'root', mirrored: true, serverBinding: 'server-' + 'a'.repeat(64) };
+  const host = {
+    rootId: 'root',
+    hostName: 'MacBook Air',
+    mirrored: true,
+    serverBinding: 'server-' + 'a'.repeat(64),
+  };
   const {
     nsh,
     server,
@@ -440,11 +485,19 @@ test('Server watch survives switching tabs and background; clicks cannot cross a
   nsh.effect(() =>
     store.viewingSession(lifecycle() === 'active' && chatVisible() ? target : undefined),
   );
-  const start = () =>
-    store.watchConversation('root', 2, { sessionId: 'chat', after: 2 }, 2, undefined, () => {
-      assert.ok(chatVisible());
-    });
-  const watch = start();
+  const start = (session) =>
+    store.watchConversation(
+      'root',
+      2,
+      { sessionId: 'chat', after: 2 },
+      2,
+      undefined,
+      () => {
+        assert.ok(chatVisible());
+      },
+      session,
+    );
+  const watch = start({ id: 'chat', title: 'Review', incognito: false });
   bridge.onWatchAvailability((available) => watch.setAvailable(available), chatVisible);
   await setImmediate();
   const emit = (sequence, kind = 'ended', runId = 'run') =>
@@ -467,6 +520,7 @@ test('Server watch survives switching tabs and background; clicks cannot cross a
     shown.map((note) => note.title),
     ['Turn completed'],
   );
+  assert.equal(shown[0].body, 'MacBook Air · Review');
   assert.deepEqual(stopped, [subscription()]);
   server.set({ sync: 'loading' });
   press(shown[0]);
@@ -474,16 +528,28 @@ test('Server watch survives switching tabs and background; clicks cannot cross a
   server.set({ sync: 'ready' });
   assert.deepEqual(opened, [{ ...target, binding: host.serverBinding }]);
   chatVisible.set(true);
-  const active = start();
+  const active = start({ id: 'other', title: 'secret', incognito: false });
   await setImmediate();
   lifecycle.set('background');
   emit(8);
-  inbox.set({ root: [{ sessionId: 'chat', summary: { kind: 'question', requestId: 'q' } }] });
+  inbox.set({
+    root: [
+      {
+        sessionId: 'chat',
+        sessionTitle: 'secret',
+        generation: 2,
+        incognito: true,
+        summary: { kind: 'question', requestId: 'q' },
+      },
+    ],
+  });
   await setImmediate();
   assert.deepEqual(
     shown.slice(1).map((note) => note.title),
     ['Turn completed', 'Question waiting for answer'],
   );
+  assert.equal(shown[1].body, 'MacBook Air');
+  assert.doesNotMatch(JSON.stringify(shown), /secret/);
   emit(9, 'opened');
   active.leave();
   const replacement = { ...host, serverBinding: 'server-' + 'b'.repeat(64) };
