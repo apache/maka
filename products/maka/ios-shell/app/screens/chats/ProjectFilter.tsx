@@ -20,6 +20,7 @@
 import { computed, Scroll, Text, token, View } from 'nsh';
 import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
+import { catalogPager } from './catalogPager';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
 import { hostListStatus, scopedHosts, selectedScopeRootId } from '../../state/hostPool';
@@ -35,7 +36,6 @@ import {
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import {
-  ActionButton,
   Button,
   glassContentPressStyle,
   glassSurfaceStyle,
@@ -91,8 +91,9 @@ export function projectMenu(projects: Projects): MenuItem[] {
   ];
 }
 
-export function ProjectFilter(props: { projects: Projects }) {
+export function ProjectFilter(props: { projects: Projects; pagingScope: () => string }) {
   const projects = props.projects;
+  const pager = catalogPager(props.pagingScope, canLoadMoreSessions, loadMoreSessions);
   const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const statusText = () => {
@@ -178,6 +179,9 @@ export function ProjectFilter(props: { projects: Projects }) {
       >
         <SheetHeader title={tr('Projects')} action={tr('Cancel')} onPress={close} />
         <Scroll
+          onScrollDragStart={pager.start}
+          onScroll={pager.scroll}
+          onScrollEnd={pager.end}
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{ paddingBottom: layout.bottomPadding() }}
         >
@@ -242,13 +246,6 @@ export function ProjectFilter(props: { projects: Projects }) {
                 {text()}
               </Text>
             )}
-          </If>
-          <If when={canLoadMoreSessions()}>
-            <ActionButton
-              variant="quiet"
-              title={tr('Load more chats')}
-              onPress={() => void loadMoreSessions()}
-            />
           </If>
         </Scroll>
       </Sheet>
