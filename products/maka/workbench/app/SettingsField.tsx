@@ -19,7 +19,6 @@
 
 import { Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { windowSize } from 'nsh';
 import { draftFieldFocus } from './SettingsPage';
 import {
   C,
@@ -41,6 +40,7 @@ type SettingsInputProps = {
   readonly?: boolean;
   disabled?: boolean;
   autoFocus?: boolean;
+  selectedRange?: { start: number; end?: number };
   placeholder?: string;
 };
 
@@ -63,6 +63,7 @@ export function SettingsEditor(props: SettingsInputProps) {
       {...focus}
       accessibilityLabel={props.label}
       autoFocus={props.autoFocus}
+      selectedRange={props.selectedRange}
       value={props.value}
       placeholder={props.placeholder}
       onChange={({ value }) => props.change(value)}
@@ -86,7 +87,6 @@ export function SettingsField(
   props: SettingsInputProps & {
     hint?: string;
     masked?: boolean;
-    multiline?: boolean;
     error?: string;
   },
 ) {
@@ -106,12 +106,12 @@ export function SettingsField(
         {...focus}
         accessibilityLabel={props.label}
         autoFocus={props.autoFocus}
+        selectedRange={props.selectedRange}
         value={props.value}
         placeholder={props.placeholder}
         onChange={({ value }) => props.change(value)}
         onCompositionChange={({ composing }) => props.composing?.(composing)}
         masked={props.masked}
-        multiline={props.multiline}
         readonly={props.readonly || props.disabled}
         autoCapitalize="none"
         autoCorrect={false}
@@ -119,9 +119,7 @@ export function SettingsField(
           ...inputStyle(props.disabled),
           ...(props.error ? { borderColor: C.danger } : {}),
           placeholderColor: C.muted,
-          height: props.multiline ? undefined : 32,
-          minHeight: props.multiline && !compact() ? 96 : 32,
-          maxHeight: props.multiline ? windowSize().height / 2 : undefined,
+          height: 32,
         }}
         focusStyle={{ borderColor: C.accent }}
       />
