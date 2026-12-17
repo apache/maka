@@ -1,4 +1,9 @@
 {
+  "Show message details": "Mostra dettagli dei messaggi",
+  "Hide message details": "Nascondi dettagli dei messaggi",
+  "{count} input tokens": "{count} token di input",
+  "{count} output tokens": "{count} token di output",
+  "Cache hit {rate}": "Hit cache {rate}",
   "A name cannot be empty.": "Il nome non può essere vuoto.",
   "A name cannot contain control characters.": "Il nome non può contenere caratteri di controllo.",
   "A server with this name already exists at this location.": "Esiste già un server con questo nome in questa posizione.",
@@ -674,6 +679,7 @@
   "Update": "Aggiorna",
   "Updating goal…": "Aggiornamento dell’obiettivo…",
   "Usage": "Utilizzo",
+  "Resets {time}": "Ripristino: {time}",
   "Usage & Details": "Utilizzo e dettagli",
   "Usage credential": "Credenziale per l’utilizzo",
   "Usage is incomplete. To resume now, remove the limit.": "I dati sull’utilizzo sono incompleti. Rimuovi il limite per riprendere ora.",
