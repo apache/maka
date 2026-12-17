@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { List, openUrl, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
+import { List, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
 import { NavPage } from 'nsh/base';
 import { Markdown } from '../CodeBlockModal';
 import {
@@ -41,6 +41,8 @@ import {
   joinedServer,
   hostById,
   manualHostConnection,
+  openChatLink,
+  showToast,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
@@ -240,7 +242,7 @@ function compactMirrorMessages(messages: readonly MirrorMessage[]): CompactMirro
   return out;
 }
 
-function MirrorMessageView(props: { message(): MirrorMessage }) {
+function MirrorMessageView(props: { rootId: string; message(): MirrorMessage }) {
   const role = () => props.message().role;
   const time = () => props.message().createdAtMs;
   return (
@@ -266,7 +268,9 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
                     lineHeight: 24,
                   },
                 }}
-                onLinkPress={({ url }) => void openUrl(url)}
+                onLinkPress={({ url }) =>
+                  openChatLink(url, props.rootId, () => showToast(tr('Computer is offline')))
+                }
               />
             </View>
           }
@@ -317,7 +321,7 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
   );
 }
 
-function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
+function MirrorTranscriptList(props: { rootId: string; ctx: MirrorTranscriptContext }) {
   const insets = safeAreaInsets();
   const rows = () => compactMirrorMessages(props.ctx.messages());
   const loadMoreIfReady = () => {
@@ -423,6 +427,7 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
               when={entry().kind === 'activity'}
               else={
                 <MirrorMessageView
+                  rootId={props.rootId}
                   message={() =>
                     (entry() as Extract<CompactMirrorRow, { kind: 'message' }>).message
                   }
@@ -482,7 +487,9 @@ export function ServerMirror(props: {
         hideHeaderTitle
         connect={needsConnect() ? (id) => void connectSavedHost(id) : undefined}
         theme={() => iosServerTheme('canvas')}
-        renderTranscript={(ctx) => <MirrorTranscriptList ctx={ctx} />}
+        renderTranscript={(ctx) => (
+          <MirrorTranscriptList rootId={props.session()!.rootId} ctx={ctx} />
+        )}
         formatError={(cause) =>
           cause instanceof Error && cause.message.trim()
             ? cause.message

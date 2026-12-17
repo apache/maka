@@ -4380,6 +4380,9 @@ pub enum NativeProp {
     /// `src` of a web view or video: the URL it loads.
     #[prop(js = "src", on = WEBVIEW | VIDEO, shared)]
     Src(Option<Arc<str>>),
+    /// A video src resolved in the owning VM: object URL, MIME and bytes.
+    #[prop(internal, reset = NativeProp::Src(None))]
+    VideoBlob(Arc<str>, Arc<str>, crate::ImageData),
     /// `poster` (videos): an image shown until the video's first frame is ready.
     #[prop(js = "poster", on = VIDEO)]
     Poster(Option<Arc<str>>),
