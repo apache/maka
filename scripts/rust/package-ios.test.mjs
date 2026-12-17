@@ -552,6 +552,14 @@ test('optional Live Activity package builds a separate iOS IPA with its extensio
       extract(join(widget, 'Info.plist'), 'NSExtension.NSExtensionPointIdentifier'),
       'com.apple.widgetkit-extension',
     );
+    const widgetBinary = join(widget, 'MakaLiveWidget');
+    const loadCommands = execFileSync('otool', ['-l', widgetBinary], { encoding: 'utf8' });
+    const entryOffset = loadCommands.match(/cmd LC_MAIN\s+cmdsize \d+\s+entryoff (\d+)/);
+    const textAddress = loadCommands.match(/segname __TEXT\s+vmaddr (0x[\da-f]+)/);
+    assert.ok(entryOffset && textAddress, 'extension binary must have a Mach-O entry point');
+    const entryAddress = (BigInt(textAddress[1]) + BigInt(entryOffset[1])).toString(16);
+    const symbols = execFileSync('otool', ['-Iv', widgetBinary], { encoding: 'utf8' });
+    assert.match(symbols, new RegExp(`0x0*${entryAddress}\\s+\\d+\\s+_NSExtensionMain\\b`));
     for (const locale of ['en', 'zh-Hans', 'zh-Hant']) {
       const strings = join(widget, `${locale}.lproj`, 'Localizable.strings');
       execFileSync('plutil', ['-lint', strings]);

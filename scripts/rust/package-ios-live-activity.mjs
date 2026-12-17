@@ -120,8 +120,13 @@ async function buildNested(app, settings) {
     '-o',
     join(library, 'MakaLiveActivity'),
   ]);
+  // WidgetKit must bootstrap through the extension entry point, not Swift's default main.
   swift([
     '-application-extension',
+    '-Xlinker',
+    '-e',
+    '-Xlinker',
+    '_NSExtensionMain',
     join(source, 'Activity.swift'),
     join(source, 'Widget.swift'),
     '-o',
