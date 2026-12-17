@@ -21,7 +21,7 @@ import { Image, type ImageProps, type ViewRef } from 'nsh';
 import { iosAttachments } from 'maka/host';
 
 export function PreviewImage(props: Omit<ImageProps, 'ref'> & { ref?: (view: ViewRef) => void }) {
-  let view: ViewRef | undefined;
+  let view: ViewRef;
   return (
     <Image
       {...props}
