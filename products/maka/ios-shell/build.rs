@@ -19,15 +19,16 @@
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        println!("cargo:rerun-if-changed=src/attachments/drag.m");
         let source = "src/attachments/document_scan.m";
         println!("cargo:rerun-if-changed=src/refresh.m");
-        println!("cargo:rerun-if-changed=src/attachments/drag.m");
         println!("cargo:rustc-link-lib=framework=BackgroundTasks");
         println!("cargo:rerun-if-changed={source}");
         cc::Build::new()
+            .object(live_text())
+            .file("src/attachments/drag.m")
             .file(source)
             .file("src/refresh.m")
-            .file("src/attachments/drag.m")
             .flag("-fobjc-arc")
             .compile("maka_document_scan");
         println!("cargo:rustc-link-lib=framework=VisionKit");
@@ -68,4 +69,35 @@ fn main() {
         )
         .expect("write compiled iOS shell UI");
     }
+}
+
+fn live_text() -> std::path::PathBuf {
+    use std::{env, path::PathBuf, process::Command};
+
+    let source = "src/attachments/LiveText.swift";
+    println!("cargo:rerun-if-changed={source}");
+    let (sdk, target) = match env::var("TARGET").unwrap().as_str() {
+        "aarch64-apple-ios" => ("iphoneos", "arm64-apple-ios15.0"),
+        "aarch64-apple-ios-sim" => ("iphonesimulator", "arm64-apple-ios15.0-simulator"),
+        "x86_64-apple-ios" => ("iphonesimulator", "x86_64-apple-ios15.0-simulator"),
+        target => panic!("unsupported iOS target {target}"),
+    };
+    let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("LiveText.o");
+    let status = Command::new("xcrun")
+        .args(["--sdk", sdk, "swiftc", "-target", target])
+        .args(["-parse-as-library", "-emit-object", source, "-o"])
+        .arg(&object)
+        .status()
+        .expect("compile Live Text");
+    assert!(status.success(), "swiftc failed: {status}");
+
+    let swift = Command::new("xcrun")
+        .args(["--find", "swiftc"])
+        .output()
+        .unwrap();
+    assert!(swift.status.success(), "could not locate Swift toolchain");
+    let swift = PathBuf::from(String::from_utf8(swift.stdout).unwrap().trim());
+    let runtime = swift.parent().unwrap().join("../lib/swift").join(sdk);
+    println!("cargo:rustc-link-search=native={}", runtime.display());
+    object
 }

@@ -23,7 +23,7 @@ mod drag;
 
 use crate::{
     bridge::AttachmentHost,
-    media::{self, MediaPick, Playback},
+    media::{self, MediaPick},
 };
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
@@ -214,10 +214,6 @@ impl IosAttachments {
         Later::new(media::pick(camera, limit))
     }
 
-    pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
-        Later::new(media::playback(blob.0, mime_type))
-    }
-
     pub fn document_preview(
         &self,
         mime_type: String,
@@ -231,6 +227,26 @@ impl IosAttachments {
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
+    }
+
+    pub fn live_text(&self, image: nsh_core::element::NodeRef) {
+        #[cfg(target_os = "ios")]
+        drop(nsh_core::element::run_on_main_thread(move || {
+            use objc2::MainThreadMarker;
+            use objc2_ui_kit::UIView;
+
+            unsafe extern "C" {
+                fn maka_live_text(view: &UIView);
+            }
+
+            let mtm = MainThreadMarker::new().expect("NSH iOS main thread");
+            if let Some(view) = nsh_platform_ios::native_view(mtm, image.0) {
+                // SAFETY: Swift borrows this retained view on the main thread.
+                unsafe { maka_live_text(&view) };
+            }
+        }));
+        #[cfg(not(target_os = "ios"))]
+        let _ = image;
     }
 
     pub fn scan_available(&self, sys: System) -> Later<bool> {

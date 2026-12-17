@@ -3,6 +3,8 @@
 //! AVKit are loaded on first use (`dlopen`), so apps without videos do not
 //! pay for them at launch.
 
+mod blob;
+
 use std::{
     cell::Cell,
     ffi::CStr,
@@ -11,7 +13,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use blob::Clip;
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use nsh_core::{
     AudioSession, EventKind, EventPayload, NodeId, PayloadValue, ResizeMode, VideoProps,
 };
@@ -28,6 +32,12 @@ use objc2_foundation::{
 use objc2_ui_kit::{UIImage, UIView, UIViewAutoresizing};
 
 use crate::{image::AssetBase, native_view::NshView};
+
+fn worker() -> dispatch2::DispatchRetained<DispatchQueue> {
+    DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::Priority(
+        dispatch2::DispatchQueueGlobalPriority::Default,
+    ))
+}
 
 /// CoreMedia's `CMTime`.
 #[repr(C)]
@@ -225,6 +235,7 @@ static NEXT_AUDIO_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// What the player has reported so far.
 #[derive(Default)]
 struct Status {
+    closed: Cell<bool>,
     loaded: Cell<bool>,
     failed: Cell<bool>,
     buffering: Cell<bool>,
@@ -249,6 +260,9 @@ pub(crate) struct VideoHost {
     end_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     status: Rc<Status>,
     props: VideoProps,
+    pending: Option<Arc<()>>,
+    pending_seek: Cell<Option<f64>>,
+    clip: Option<Clip>,
     repeat: Rc<Cell<bool>>,
     /// The item played to its end (and does not loop).
     ended: Rc<Cell<bool>>,
@@ -279,6 +293,9 @@ impl VideoHost {
             end_observer: None,
             status: Rc::default(),
             props: VideoProps::default(),
+            pending: None,
+            pending_seek: Cell::new(None),
+            clip: None,
             repeat: Rc::default(),
             ended: Rc::default(),
             audio_key: NEXT_AUDIO_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -304,13 +321,21 @@ impl VideoHost {
         NSURL::URLWithString(&NSString::from_str(&resolved))
     }
 
-    pub(crate) fn configure(&mut self, p: VideoProps) {
+    pub(crate) fn configure(
+        &mut self,
+        p: VideoProps,
+        ready: impl FnOnce(std::io::Result<Clip>) + Send + 'static,
+    ) {
         if !av_foundation() {
             return log::error!("cannot load AVFoundation");
         }
-        let reopened = p.source != self.props.source || self.player.is_none();
+        let reopened =
+            p.source != self.props.source || p.blob.is_some() != self.props.blob.is_some();
         if reopened {
-            self.open(p.source.as_deref());
+            self.close();
+            self.status = Rc::default();
+            self.ended.set(false);
+            self.load(&p, ready);
         }
         if reopened || p.poster != self.props.poster {
             self.clear_poster();
@@ -322,6 +347,61 @@ impl VideoHost {
             // SAFETY: a Core Animation setter.
             poster.setContentsGravity(gravity(p.resize_mode));
         }
+        self.apply(p, reopened);
+    }
+
+    fn load(&mut self, p: &VideoProps, ready: impl FnOnce(std::io::Result<Clip>) + Send + 'static) {
+        let Some(source) = p.source.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        self.control
+            .dispatch_event(self.id, EventKind::LoadStart, EventPayload::None);
+        if let Some((mime, data)) = p.blob.clone() {
+            // Only this load owns the ticket. Switching sources or dropping the
+            // host invalidates both queued writes and late completions.
+            let ticket = Arc::downgrade(self.pending.insert(Arc::new(())));
+            worker().exec_async(move || {
+                if ticket.upgrade().is_none() {
+                    return;
+                }
+                let result = Clip::write(&mime, data.bytes());
+                DispatchQueue::main().exec_async(move || {
+                    if ticket.upgrade().is_some() {
+                        ready(result);
+                    } else {
+                        worker().exec_async(move || drop(result));
+                    }
+                });
+            });
+        } else if source
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("blob:"))
+        {
+            self.error("unknown or revoked video Blob URL".into());
+        } else if let Some(url) = self.url(source) {
+            self.open(&url);
+        } else {
+            self.error(format!("{source}: cannot resolve the video's location"));
+        }
+    }
+
+    pub(crate) fn blob_ready(&mut self, result: std::io::Result<Clip>) {
+        self.pending = None;
+        match result {
+            Ok(clip) => {
+                let url = NSURL::fileURLWithPath(&NSString::from_str(&clip.0.to_string_lossy()));
+                self.clip = Some(clip);
+                self.open(&url);
+                self.apply(self.props.clone(), true);
+                if let Some(seconds) = self.pending_seek.take() {
+                    self.seek(seconds);
+                }
+            }
+            Err(error) => self.error(format!("cannot prepare video Blob: {error}")),
+        }
+    }
+
+    fn apply(&mut self, p: VideoProps, reopened: bool) {
         if p.controls != self.props.controls || self.layer.is_none() && self.controller.is_none() {
             self.attach(p.controls);
         }
@@ -449,39 +529,31 @@ impl VideoHost {
         }
     }
 
-    /// Starts playing `source` (or nothing).
-    fn open(&mut self, source: Option<&str>) {
-        self.close();
-        self.ended.set(false);
-        let Some(source) = source.filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let Some(url) = self.url(source) else {
-            // Nothing AVPlayer can open: say so, as macOS does.
-            self.control.dispatch_event(
-                self.id,
-                EventKind::Error,
-                EventPayload::Map(vec![(
-                    "message",
-                    PayloadValue::Str(format!("{source}: cannot resolve the video's location")),
-                )]),
-            );
-            return;
-        };
+    fn error(&self, message: String) {
+        self.control.dispatch_event(
+            self.id,
+            EventKind::Error,
+            EventPayload::Map(vec![("message", PayloadValue::Str(message))]),
+        );
+    }
+
+    fn open(&mut self, url: &NSURL) {
         let Some(cls) = class(c"AVPlayer") else {
-            return;
+            return self.error("AVPlayer unavailable".into());
         };
         // SAFETY: AVPlayer's documented API.
-        let player: Retained<AnyObject> = unsafe { msg_send![cls, playerWithURL: &*url] };
-        self.control
-            .dispatch_event(self.id, EventKind::LoadStart, EventPayload::None);
+        let player: Retained<AnyObject> = unsafe { msg_send![cls, playerWithURL: url] };
         // The end of the item: report it, and loop if asked.
         // SAFETY: AVPlayer's documented API.
         let item: Option<Retained<AnyObject>> = unsafe { msg_send![&player, currentItem] };
         let (control, id, repeat) = (self.control.clone(), self.id, self.repeat.clone());
         let (audio_key, ended) = (self.audio_key, self.ended.clone());
         let weak_player = objc2::rc::Weak::from_retained(&player);
+        let status = self.status.clone();
         let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            if status.closed.get() {
+                return;
+            }
             control.dispatch_event(id, EventKind::End, EventPayload::None);
             ended.set(!repeat.get());
             if !repeat.get() {
@@ -511,15 +583,14 @@ impl VideoHost {
             )
         });
         self.player = Some(player);
-        self.status = Rc::default();
-        self.attach(self.props.controls);
-        self.time_observer = None;
-        self.observe(self.props.progress_interval_ms);
         // Report the load even while paused (no time passes then).
         self.poll_load(0);
     }
 
     fn close(&mut self) {
+        self.status.closed.set(true);
+        self.pending = None;
+        self.pending_seek.set(None);
         audio_playing(self.audio_key, None);
         self.clear_poster();
         if let (Some(player), Some(token)) = (&self.player, self.time_observer.take()) {
@@ -535,6 +606,9 @@ impl VideoHost {
             let _: () = unsafe { msg_send![&player, pause] };
         }
         self.detach();
+        if let Some(clip) = self.clip.take() {
+            worker().exec_async(move || drop(clip));
+        }
     }
 
     /// Shows the player in a layer, or with the platform's controls.
@@ -605,6 +679,9 @@ impl VideoHost {
         let (control, id, status) = (self.control.clone(), self.id, self.status.clone());
         let weak = objc2::rc::Weak::from_retained(player);
         let block = RcBlock::new(move |time: CMTime| {
+            if status.closed.get() {
+                return;
+            }
             let Some(player) = weak.load() else { return };
             report(&player, &control, id, &status);
             let duration = item_duration(&player);
@@ -653,6 +730,10 @@ impl VideoHost {
     }
 
     pub(crate) fn seek(&self, seconds: f64) {
+        if self.pending.is_some() {
+            self.pending_seek.set(Some(seconds));
+            return;
+        }
         let Some(player) = &self.player else { return };
         seek_exactly(player, seconds);
         // The player stopped itself at the end; a video the app has not
@@ -712,10 +793,7 @@ impl VideoHost {
         let id = self.id;
         let req = request.to_owned();
         let generator = SendObj(generator);
-        dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::Priority(
-            dispatch2::DispatchQueueGlobalPriority::Default,
-        ))
-        .exec_async(move || {
+        worker().exec_async(move || {
             let generator = generator;
             objc2::rc::autoreleasepool(|_| {
                 let payload = capture_av_frame(&generator.0, target, req);
@@ -832,6 +910,9 @@ impl Drop for VideoHost {
 /// Reports the player's state every 100ms until it loaded or failed (for
 /// at most 30 seconds).
 fn poll(player: &AnyObject, control: EngineControl, id: NodeId, status: Rc<Status>, attempt: u32) {
+    if status.closed.get() {
+        return;
+    }
     report(player, &control, id, &status);
     if status.loaded.get() || status.failed.get() || attempt >= 300 {
         return;

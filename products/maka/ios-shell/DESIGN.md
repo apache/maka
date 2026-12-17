@@ -49,9 +49,11 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
+| Swipe to reply | A left pan moves the message and reveals local time at the touch height, even when quoting is unavailable. For eligible replies, reveal the arrow near 80 pt and tick once at that mark. Scale the arrow with the drag unless Reduce Motion is on. Release past that mark to quote or reply; retreat or cancel to dismiss. Spring home, or reset immediately under Reduce Motion. |
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
 | Chat search | Replace the context pill in place, focus the field and use native keyboard dismissal. Keep one row visible above the keyboard by hiding the dock in place when needed. Update the count and row outline without animation. Scroll to a selected result natively, instantly under Reduce Motion; keep the reading position as history arrives. |
-| Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
+| Roster activity, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
+| Outgoing messages | A neutral pending bubble rises into the composer dock using the normal entrance. On a matching confirmed history row, shared bounds move and crossfade to the transcript in 340 ms; if either end is offscreen, reveal the row in place. Failure and uncertain states stay in the dock, with a native menu on the warning. Under Reduce Motion both transitions are immediate. |
 | Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
 | Quote return and latest controls | Shift the return button toward the unbadged arrow with the normal ease-out timing; place it immediately under Reduce Motion. Reserve a separate row below the floating computer preview. |
 | Code blocks | Present the reader full screen with a fade, immediately under Reduce Motion. Keep wrap, line numbers and copy feedback in place; the editor owns scrolling. |
