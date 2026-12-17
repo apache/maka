@@ -107,6 +107,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   changes or engine reconfiguration; teardown runs off the notification queue.
   The iOS multiline Input accepts an `appendParagraph` native command to insert
   at UIKit’s live document end without relying on a selection from a JS snapshot.
+- **iOS context menus:** Custom previews report when UIKit requests and releases them. Changing `previewRevision` refreshes the presented snapshot without moving the source view.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
 - **iOS keyboard:** Non-directional UIKit focus updates for pressable views
   and native buttons do not transfer the first responder away from an editor.

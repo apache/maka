@@ -31,6 +31,7 @@ import {
   type AgentBackendPreference,
   type AgentProject,
   type AgentSession,
+  type AgentHistoryPage,
   type ServiceMethods,
   type AgentSessionPage,
   type AgentWorkspaceSelection,
@@ -1034,6 +1035,27 @@ export async function listHostDirectoryRoots(
 export type RoomState = ServiceMethods['agent']['roomState']['output'];
 export type RoomMember = RoomState['members'][number];
 export type RoomAction = ServiceMethods['agent']['roomManage']['input']['action'];
+
+export function previewGeneration({ rootId, session }: ScopedSession) {
+  const host = activeHostInfo(rootId);
+  if (session.incognito !== false || !host || !hasAgentEndpoint(host)) return;
+  if (sessionsByHost()[rootId]?.snapshot?.generation === host.generation) return host.generation;
+}
+
+export function readPreview(item: ScopedSession, generation: number) {
+  return hostQuery<AgentHistoryPage>(
+    'agent',
+    'history',
+    {
+      sessionId: item.session.id,
+      position: { kind: 'tail' },
+      includeThinking: false,
+      view: 'chat',
+    },
+    item.rootId,
+    generation,
+  );
+}
 
 export function readRoom(rootId: string, sessionId: string) {
   return hostQuery<RoomState>('agent', 'roomState', { sessionId }, rootId);
