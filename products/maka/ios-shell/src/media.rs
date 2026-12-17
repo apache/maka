@@ -47,14 +47,19 @@ struct StagedFile {
 }
 
 impl StagedFile {
+    #[cfg(any(target_os = "ios", test))]
     fn new(name: &str) -> Result<Self, JsError> {
+        Self::new_in(&std::env::temp_dir(), name)
+    }
+
+    fn new_in(root: &Path, name: &str) -> Result<Self, JsError> {
         if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name)
             || name.contains(['\\', ':'])
             || name.chars().any(char::is_control)
         {
             return Err(error("Invalid attachment name"));
         }
-        let directory = tempfile::tempdir().map_err(error)?;
+        let directory = tempfile::tempdir_in(root).map_err(error)?;
         let path = directory.path().join(name);
         Ok(Self {
             _directory: directory,
@@ -75,9 +80,9 @@ impl StagedFile {
         Ok(file)
     }
 
-    async fn write(name: String, blob: ImageData) -> Result<Self, JsError> {
+    async fn write(root: PathBuf, name: String, blob: ImageData) -> Result<Self, JsError> {
         blocking(move || {
-            let file = Self::new(&name)?;
+            let file = Self::new_in(&root, &name)?;
             std::fs::write(&file.path, blob.bytes()).map_err(error)?;
             Ok(file)
         })
@@ -120,7 +125,7 @@ pub(crate) async fn preview_document(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    let file = StagedFile::write(name, blob).await?;
+    let file = StagedFile::write(std::env::temp_dir(), name, blob).await?;
     let result = ios::quick_look::show(&file.path, cancel).await;
     blocking(move || file._directory.close())
         .await
@@ -164,14 +169,21 @@ impl Playback {
     }
 }
 
-pub(crate) async fn playback(blob: ImageData, mime: String) -> Result<Instance<Playback>, JsError> {
-    let file = StagedFile::write(video_name(&mime)?.into(), blob).await?;
+pub(crate) async fn playback(
+    root: PathBuf,
+    blob: ImageData,
+    mime: String,
+) -> Result<Instance<Playback>, JsError> {
+    let file = StagedFile::write(root, video_name(&mime)?.into(), blob).await?;
     Ok(Instance::new(Playback { file }))
 }
 
 #[cfg(target_os = "ios")]
 pub(crate) async fn share(blob: ImageData, name: String) -> Result<(), JsError> {
-    ios::share(Arc::new(StagedFile::write(name, blob).await?)).await
+    ios::share(Arc::new(
+        StagedFile::write(std::env::temp_dir(), name, blob).await?,
+    ))
+    .await
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -445,10 +457,24 @@ mod tests {
             assert!(StagedFile::new(name).is_err());
         }
         assert!(video_name("image/png").is_err());
-        let file = playback(ImageData::new(b"movie"), "video/quicktime".into())
-            .await
-            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let file = playback(
+            root.path().into(),
+            ImageData::new(b"movie"),
+            "video/quicktime".into(),
+        )
+        .await
+        .unwrap();
         let path = file.with(Playback::path);
+        let access = crate::shell_bundle(Some(root.path())).policy.access();
+        let files = nsh_core::access::MediaFiles::new(&access, None, &Default::default(), true);
+        assert!(access.media_url(&path, None, Some(&files)).is_some());
+        let other = tempfile::NamedTempFile::new().unwrap();
+        assert!(
+            access
+                .media_url(other.path().to_str().unwrap(), None, Some(&files))
+                .is_none()
+        );
         assert!(path.ends_with(".mov"));
         assert_eq!(std::fs::read(&path).unwrap(), b"movie");
         drop(file);

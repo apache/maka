@@ -138,17 +138,22 @@ impl DocumentPreview {
 
 #[nsh_core::element::class]
 struct IosAttachments {
+    playback_root: std::path::PathBuf,
     host: Option<AttachmentHost>,
     scan: Option<CancellationToken>,
     attempts: Attempts,
     slot: Arc<Semaphore>,
 }
 
-pub(crate) fn registry(host: Option<AttachmentHost>) -> Registry {
+pub(crate) fn registry(
+    host: Option<AttachmentHost>,
+    playback_root: std::path::PathBuf,
+) -> Registry {
     let mut registry = Registry::ui_set("maka/host");
     let slot = Arc::new(Semaphore::new(1));
     registry.value("iosAttachments", move || {
         Instance::new(IosAttachments {
+            playback_root: playback_root.clone(),
             host: host.clone(),
             scan: None,
             attempts: Default::default(),
@@ -182,7 +187,11 @@ impl IosAttachments {
     }
 
     pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
-        Later::new(media::playback(blob.0, mime_type))
+        Later::new(media::playback(
+            self.playback_root.clone(),
+            blob.0,
+            mime_type,
+        ))
     }
 
     pub fn document_preview(

@@ -33,7 +33,7 @@ unsafe extern "C" {
     fn maka_refresh_finish(ticket: u64, success: bool);
 }
 
-pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle) {
+pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle, playback: PathBuf) {
     on_application_event(move |event| {
         if !matches!(event, ApplicationEvent::Launched { .. }) {
             return;
@@ -41,6 +41,7 @@ pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle) 
         let host = host.clone();
         let support_dir = support_dir.clone();
         let runtime = runtime.clone();
+        let playback = playback.clone();
         let attach = RcBlock::new(move || {
             let result = runtime.block_on(HostBridge::attach(
                 host.clone(),
@@ -50,7 +51,7 @@ pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle) 
             let bridge = match result {
                 Ok(bridge) => bridge,
                 Err(cause) => {
-                    nsh_platform_ios::set_ui_sets(crate::ui_sets(None));
+                    nsh_platform_ios::set_ui_sets(crate::ui_sets(None, &playback));
                     host.handle("ios.bootstrap", move |call| call.reject(cause.clone()));
                     log::error!("iOS Host bridge unavailable at launch");
                     return 0;
@@ -59,7 +60,7 @@ pub(crate) fn install(host: HostChannel, support_dir: PathBuf, runtime: Handle) 
             if let Ok(uri) = std::env::var("MAKA_IOS_PAIR_URI") {
                 bridge.queue_onboarding_uri(uri);
             }
-            nsh_platform_ios::set_ui_sets(crate::ui_sets(Some(&bridge)));
+            nsh_platform_ios::set_ui_sets(crate::ui_sets(Some(&bridge), &playback));
             super::super::preview::install(&bridge);
             HOST.with(|slot| assert!(slot.set(bridge).is_ok()));
             1
