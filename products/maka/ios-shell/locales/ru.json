@@ -738,6 +738,7 @@
   "{used} tokens used": "Использовано токенов: {used}",
   "{window} token window": "Окно контекста: {window} токенов",
   "“{title}” on {computer} will be permanently deleted.": "«{title}» на {computer} будет удалён безвозвратно.",
+  "View computer preview full screen": "Открыть предпросмотр компьютера на весь экран",
   "Computer preview": "Предпросмотр компьютера",
   "Computer preview ended": "Предпросмотр компьютера завершён",
   "Follow agent": "Следовать за агентом",
