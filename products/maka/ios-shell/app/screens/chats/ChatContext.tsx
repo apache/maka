@@ -17,12 +17,22 @@
  * under the License.
  */
 
-import { fontScale, Scroll, type ScrollRef, Text, token, View } from 'nsh';
+import {
+  createAnimatedValue,
+  effect,
+  fontScale,
+  reduceMotion,
+  Scroll,
+  type ScrollRef,
+  Text,
+  token,
+  View,
+} from 'nsh';
 import { MenuButton } from 'nsh/base';
 import { hostStatusKind, hostStatusText } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
-import { tr } from '../../locale';
-import { spacing, type } from '../../theme/tokens';
+import { formatCount, tr } from '../../locale';
+import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
 
 export type ContextPin = {
@@ -41,6 +51,8 @@ export function ChatContext(props: {
   rootId: string;
   subtitle: string;
   pins: readonly ContextPin[];
+  working: number;
+  active: boolean;
   folded: boolean;
   status: string | null;
   selected?: ContextPin['id'];
@@ -127,6 +139,9 @@ export function ChatContext(props: {
                     accessibilityLabel={[
                       pin().title,
                       pin().detail,
+                      ...(pin().id !== 'family' && props.working
+                        ? [tr('Subagents'), tr('{count} running', { count: props.working })]
+                        : []),
                       ...(props.status && props.status !== hostStatusText(props.rootId)
                         ? [props.status]
                         : []),
@@ -188,6 +203,9 @@ export function ChatContext(props: {
           );
         }}
       </Each>
+      <If when={props.working > 0 && props.pins[page()]?.id !== 'family'}>
+        <RunningChildren count={props.working} active={props.active} />
+      </If>
       <If when={multiple()}>
         <MenuButton
           accessibilityLabel={tr('Context')}
@@ -206,6 +224,34 @@ export function ChatContext(props: {
           </View>
         </MenuButton>
       </If>
+    </View>
+  );
+}
+
+function RunningChildren(props: { count: number; active: boolean }) {
+  const scale = createAnimatedValue(1);
+  let previous = props.count;
+  effect(() => {
+    const count = props.count;
+    if (props.active && !reduceMotion() && count !== previous) {
+      void scale.keyframes([1, 1.14, 1], { duration: motion.normal });
+    }
+    previous = count;
+    return () => scale.set(1);
+  });
+  return (
+    <View
+      accessibilityElementsHidden
+      style={{ pointerEvents: 'none', flexDirection: 'row', alignItems: 'center', gap: 4 }}
+    >
+      <View style={{ scale }}>
+        <Icon name="fork" size={16} color={token('glass-accent')} />
+      </View>
+      <Text
+        style={{ ...type.caption, fontVariant: ['tabular-nums'], color: token('glass-foreground') }}
+      >
+        {formatCount(props.count)}
+      </Text>
     </View>
   );
 }
