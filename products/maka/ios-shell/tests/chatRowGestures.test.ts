@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { selectionStroke } from '../app/screens/chats/selectionStroke.ts';
-import { actionWidth, revealOffset } from '../app/screens/chats/chatRowGestures.ts';
+import { actionWidth, revealOffset, rowReveal } from '../app/screens/chats/chatRowGestures.ts';
 
 const pair = (y: number, x = 80) =>
   [0, 1].map((identifier) => ({
@@ -66,4 +66,19 @@ test('a short drag closes, full swipes stop at the available buttons', () => {
   assert.equal(revealOffset(-390, false), -2 * actionWidth);
   assert.equal(revealOffset(390, false), actionWidth);
   assert.equal(revealOffset(390, true), 0);
+});
+
+test('a tap dismisses once, and removing a closing row cannot dismiss its successor', () => {
+  const list = rowReveal();
+  const closed: string[] = [];
+  const first = () => closed.push('first');
+  const second = () => closed.push('second');
+  list.reveal(first);
+  list.reveal(first);
+  list.reveal(second);
+  assert.deepEqual(closed, ['first']);
+  list.forget(first);
+  assert.equal(list.dismiss(), true);
+  assert.equal(list.dismiss(), false);
+  assert.deepEqual(closed, ['first', 'second']);
 });

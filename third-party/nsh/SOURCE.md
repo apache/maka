@@ -108,6 +108,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   The iOS multiline Input accepts an `appendParagraph` native command to insert
   at UIKit’s live document end without relying on a selection from a JS snapshot.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
+- **iOS bounded row pans:** `panActivation.swipeX` opts a native pan into single-touch recognition, view-local edge exclusion and clamped horizontal values with immediate reversal. The same gate leaves rejected touches to scrolling. Other platforms and ordinary pans retain their existing behavior.
 - **iOS keyboard:** Non-directional UIKit focus updates for pressable views
   and native buttons do not transfer the first responder away from an editor.
   The iOS test agent also finds native controls in the active input accessory.

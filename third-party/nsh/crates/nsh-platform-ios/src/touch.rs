@@ -320,6 +320,20 @@ define_class!(
     impl PanGate {
         #[unsafe(method(touchesBegan:withEvent:))]
         fn touches_began(&self, touches: &NSSet<UITouch>, _event: &UIEvent) {
+            if !admits_swipe(
+                self.ivars().activation.get(),
+                self.view().as_deref(),
+                touches,
+                self.ivars().finger.borrow().is_some(),
+            ) {
+                let state = self.state();
+                self.set_state(if state == UIGestureRecognizerState::Possible {
+                    UIGestureRecognizerState::Failed
+                } else {
+                    UIGestureRecognizerState::Cancelled
+                });
+                return;
+            }
             if self.ivars().finger.borrow().is_some() {
                 return;
             }
@@ -520,6 +534,28 @@ fn starts_at(activation: &PanActivation, touch: &UITouch, at: CGPoint) -> bool {
     )
 }
 
+fn admits_swipe(
+    activation: PanActivation,
+    view: Option<&UIView>,
+    touches: &NSSet<UITouch>,
+    tracking: bool,
+) -> bool {
+    let Some(swipe) = activation.swipe_x else {
+        return true;
+    };
+    let Some(view) = view else { return false };
+    let Some(touch) = touches.iter().next() else {
+        return false;
+    };
+    let bounds = view.bounds();
+    let x = touch.locationInView(Some(view)).x - bounds.origin.x;
+    swipe.admits(
+        x as f32,
+        bounds.size.width as f32,
+        touches.iter().count() + usize::from(tracking),
+    )
+}
+
 pub(crate) struct ActivatedPanIvars {
     activation: Cell<PanActivation>,
     /// The finger the activation follows and where it went down (window
@@ -546,6 +582,21 @@ define_class!(
     impl ActivatedPan {
         #[unsafe(method(touchesBegan:withEvent:))]
         fn touches_began(&self, touches: &NSSet<UITouch>, event: &UIEvent) {
+            if !admits_swipe(
+                self.ivars().activation.get(),
+                self.view().as_deref(),
+                touches,
+                self.ivars().finger.borrow().is_some(),
+            ) {
+                let state = if self.state() == UIGestureRecognizerState::Possible {
+                    UIGestureRecognizerState::Failed
+                } else {
+                    UIGestureRecognizerState::Cancelled
+                };
+                // SAFETY: `setState:` is the subclass API.
+                let _: () = unsafe { msg_send![self, setState: state] };
+                return;
+            }
             if self.ivars().finger.borrow().is_none()
                 && let Some(touch) = touches.iter().next()
             {

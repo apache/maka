@@ -6053,11 +6053,15 @@ impl Mounter {
         s.long_press_delay = props.long_press_delay;
         s.pan_scroll_handoff = props.pan_scroll_handoff;
         if let Some(pan) = &s.gestures.pan {
-            pan.setMaximumNumberOfTouches(if props.pan_scroll_handoff {
-                1
-            } else {
-                usize::MAX
-            });
+            pan.setMaximumNumberOfTouches(
+                if props.pan_scroll_handoff
+                    || props.pan_activation.is_some_and(|a| a.swipe_x.is_some())
+                {
+                    1
+                } else {
+                    usize::MAX
+                },
+            );
         }
         let activation = props.pan_activation;
         // The view's own pan follows the activation: a different one may
@@ -6552,7 +6556,20 @@ impl Mounter {
         ) {
             let start = self.slot(id).map_or([0.0; 4], |s| s.gesture_start);
             if let Some(n) = values.pan_x {
-                self.animator.set(n, start[0] + t.x as f32);
+                let translation = t.x as f32;
+                let x = if let Some(swipe) = self
+                    .slot(id)
+                    .and_then(|s| s.pan_activation.and_then(|a| a.swipe_x))
+                {
+                    let (value, rebased) = swipe.apply(start[0], translation);
+                    if let Some(s) = self.slot_mut(id) {
+                        s.gesture_start[0] = rebased;
+                    }
+                    value
+                } else {
+                    start[0] + translation
+                };
+                self.animator.set(n, x);
             }
             if let Some(n) = values.pan_y {
                 let y = self.slot(id).and_then(|s| s.pan_scroll.as_ref()).map_or(
@@ -7228,6 +7245,9 @@ fn new_pan(
     use objc2_ui_kit::{UIRectEdge, UIScreenEdgePanGestureRecognizer};
     let action = sel!(handlePan:);
     let r: Retained<UIPanGestureRecognizer> = match activation {
+        Some(a) if a.swipe_x.is_some() => {
+            Retained::into_super(crate::touch::ActivatedPan::new(mtm, a, target, action))
+        }
         Some(nsh_core::PanActivation {
             edge: Some(edge), ..
         }) => {
@@ -7261,7 +7281,7 @@ fn new_pan(
         },
     };
     r.setDelegate(Some(ProtocolObject::from_ref(&**target)));
-    if handoff {
+    if handoff || activation.is_some_and(|a| a.swipe_x.is_some()) {
         r.setMaximumNumberOfTouches(1);
     }
     r

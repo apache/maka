@@ -1045,6 +1045,17 @@ mod tests {
         );
         assert!(types.contains("direction?: PanDirection;"), "{types}");
         assert!(types.contains("edge?: PanEdge;"), "{types}");
+        let pan = types
+            .split("export interface PanActivation {")
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(
+            pan.contains("swipeX?: { min: number; max: number; inset: number };"),
+            "{pan}"
+        );
         let pan_event = types
             .split("export interface PanEvent {")
             .nth(1)

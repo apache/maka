@@ -24,3 +24,24 @@ export function revealOffset(x: number, archived: boolean) {
   if (!archived && x >= actionWidth * 0.5) return actionWidth;
   return 0;
 }
+
+export function rowReveal() {
+  let close: (() => void) | undefined;
+  const dismiss = () => {
+    if (!close) return false;
+    const hide = close;
+    close = undefined;
+    hide();
+    return true;
+  };
+  return {
+    dismiss,
+    reveal(hide: () => void) {
+      if (close !== hide) dismiss();
+      close = hide;
+    },
+    forget(hide: () => void) {
+      if (close === hide) close = undefined;
+    },
+  };
+}
