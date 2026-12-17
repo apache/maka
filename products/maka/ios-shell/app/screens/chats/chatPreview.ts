@@ -37,7 +37,12 @@ export function recentMessages(
 ): PreviewMessage[] {
   const messages: PreviewMessage[] = [];
   const add = (id: string, sender: PreviewMessage['sender'], body: string) => {
-    const text = Array.from(formatRoomPreviewText(body).slice(0, 1024)).slice(0, 512).join('');
+    let text = '';
+    let count = 0;
+    for (const point of formatRoomPreviewText(body)) {
+      text += point;
+      if (++count === 512) break;
+    }
     if (text) messages.push({ id, sender, text });
   };
   if (page.kind === 'room') {

@@ -493,6 +493,7 @@ fn picture(view: &UIView, mtm: MainThreadMarker) -> Option<Retained<UIViewContro
     };
     let controller = UIViewController::new(mtm);
     shown.setFrame(bounds);
+    shown.setContentMode(objc2_ui_kit::UIViewContentMode::ScaleAspectFit);
     controller.setView(Some(&shown));
     controller.setPreferredContentSize(bounds.size);
     Some(controller)

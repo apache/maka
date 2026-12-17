@@ -329,7 +329,8 @@ function ChatPreview(props: {
     const current = generation();
     if (current === undefined) return;
     let cancelled = false;
-    void readPreview(props.item, current)
+    const item = untracked(() => props.item);
+    void readPreview(item, current)
       .then((page) => {
         if (!cancelled && previewGeneration(props.item) === current) {
           snapshot.set({ generation: current, page });
@@ -384,7 +385,7 @@ function ChatPreview(props: {
           <View
             class="gap-1"
             style={{
-              padding: 8,
+              padding: message().sender === 'You' ? 8 : 0,
               borderRadius: 8,
               backgroundColor:
                 message().sender === 'You' ? token('user-bubble-tint') : 'transparent',
@@ -490,6 +491,7 @@ function SessionRow(props: {
     return null;
   };
 
+  const canPreview = computed(() => previewGeneration(props.item) !== undefined);
   const previewVisible = signal(false);
   const previewRevision = signal(0);
   const menuDisabled = () => selection.editing() || selection.busy();
@@ -656,7 +658,7 @@ function SessionRow(props: {
       <ContextMenu
         disabled={menuDisabled()}
         preview={
-          previewGeneration(props.item) === undefined ? undefined : (
+          !canPreview() ? undefined : (
             <ChatPreview
               item={props.item}
               visible={previewVisible() && !menuDisabled()}
