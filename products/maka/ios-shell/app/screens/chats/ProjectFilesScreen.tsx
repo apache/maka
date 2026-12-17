@@ -35,6 +35,7 @@ import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { listHostFiles, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice, EmptyState, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import { chatDrag, dragScope } from './chatDrag';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
   letter: string;
@@ -429,21 +430,32 @@ export function ProjectFilesScreen(props: {
                 <Each of={dirEntries()} key={(e) => e.path}>
                   {(entry, index) => {
                     const isFile = () => entry().kind !== 'directory';
+                    const drag = chatDrag(() => {
+                      const scope = dragScope(rootId, sessionId);
+                      if (scope && isFile() && canQuote && !limitReached())
+                        return {
+                          scope,
+                          key: 'file:' + entry().path,
+                          event: props.onQuotedBackToChat,
+                        };
+                    });
                     return (
-                      <GroupRow
-                        leading={
-                          <Icon
-                            name={isFile() ? 'file' : 'folder'}
-                            color={isFile() ? token('muted-foreground') : token('primary')}
-                            size={18}
-                          />
-                        }
-                        title={entry().name}
-                        chevron={!isFile()}
-                        divider={index() < dirEntries().length - 1}
-                        onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
-                        disabled={isFile() && canQuote && limitReached()}
-                      />
+                      <View ref={drag}>
+                        <GroupRow
+                          leading={
+                            <Icon
+                              name={isFile() ? 'file' : 'folder'}
+                              color={isFile() ? token('muted-foreground') : token('primary')}
+                              size={18}
+                            />
+                          }
+                          title={entry().name}
+                          chevron={!isFile()}
+                          divider={index() < dirEntries().length - 1}
+                          onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
+                          disabled={isFile() && canQuote && limitReached()}
+                        />
+                      </View>
                     );
                   }}
                 </Each>

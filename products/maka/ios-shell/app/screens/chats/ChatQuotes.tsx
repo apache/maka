@@ -58,6 +58,7 @@ import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import { chatDrag } from './chatDrag';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
@@ -88,6 +89,11 @@ function ReplyImage(
     height: thumbnail(),
     maxWidth: '100%' as const,
   });
+  const displayed = signal<string>();
+  const imageDrag = chatDrag(() => {
+    const url = displayed();
+    if (url && url === loaded()?.url && !linked()) return { image: url };
+  });
   const failed = signal<string | undefined>(undefined);
   const zoomSource = () =>
     loaded()?.url && loaded()?.url !== failed() && !linked()
@@ -113,7 +119,9 @@ function ReplyImage(
           sharedElement={zoomSource()}
           src={url()}
           accessibilityLabel={props.name}
+          onLoad={() => displayed.set(url())}
           onError={({ message }) => {
+            displayed.set(undefined);
             console.warn('Could not display reply image', message);
             failed.set(url());
           }}
@@ -131,6 +139,7 @@ function ReplyImage(
   );
   return (
     <View
+      ref={imageDrag}
       style={{
         maxWidth: '100%',
         alignItems: 'flex-start',
@@ -408,6 +417,7 @@ export function createReplyActions(
 }
 
 export function ReplyActions(props: {
+  drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
   bodies: readonly HistoryRow[];
   share?: ReplyShare;
@@ -463,7 +473,7 @@ export function ReplyActions(props: {
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
       {/* Keep UIKit's context recognizer off the selectable text. */}
-      <View style={{ flex: 1 }}>
+      <View ref={props.drag} style={{ flex: 1 }}>
         <ContextMenu
           trigger={
             <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
