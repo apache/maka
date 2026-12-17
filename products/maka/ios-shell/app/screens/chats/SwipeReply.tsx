@@ -58,6 +58,10 @@ export function SwipeReply(props: {
     inputRange: [-replyDistance, -replyDistance + 16],
     outputRange: [1, 0],
   });
+  const arrowScale = x.interpolate({
+    inputRange: [-replyDistance - 12, -replyDistance, -replyDistance + 16],
+    outputRange: [1, 1.08, 0.8],
+  });
   const reveal = x.interpolate({ inputRange: [-replyDistance, -18], outputRange: [0, 6] });
   const top = signal<number>();
   const time = () => {
@@ -145,7 +149,7 @@ export function SwipeReply(props: {
             )}
           </If>
           <If when={props.canReply}>
-            <View style={{ opacity: arrow }}>
+            <View style={{ opacity: arrow, scale: reduceMotion() ? 1 : arrowScale }}>
               <Icon name="reply" size={20} color={token('glass-accent')} />
             </View>
           </If>
