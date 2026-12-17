@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Canvas, cleanup, Each, If, Image, signal, Text, View } from 'nsh';
+import { Canvas, cleanup, Image, signal, Text, View } from 'nsh';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
 import {
@@ -353,6 +353,7 @@ export function WechatSettings(props: { store: WechatSettingsStore; t: WechatTra
         anchorId="wechat-pairings"
         pending={store.pendingPairings}
         reviewed={store.reviewedPairings}
+        loading={store.loading}
         busy={store.busy}
         pendingTitle={t('section.pendingPairings')}
         pendingNote={t('section.pendingPairingsNote')}

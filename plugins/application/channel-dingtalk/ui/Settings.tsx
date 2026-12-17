@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Each, If, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, signal, Text, View, type JSX } from 'nsh';
 import type {
   SettingsPageInput,
   SettingsSearchItem,
@@ -351,6 +351,7 @@ export function DingTalkSettings(props: {
           anchorId="dingtalk-pairings"
           pending={store.pendingPairings}
           reviewed={store.reviewedPairings}
+          loading={store.loading}
           busy={store.busy}
           pendingTitle={t('section.pendingPairings')}
           pendingNote={t('section.pendingPairingsNote')}

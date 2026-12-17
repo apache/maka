@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Each, If, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, signal, Text, View, type JSX } from 'nsh';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { SettingsPageInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
@@ -441,6 +441,7 @@ export function TelegramSettings(props: {
           anchorId="telegram-pairings"
           pending={store.pendingPairings}
           reviewed={store.reviewedPairings}
+          loading={store.loading}
           busy={store.busy}
           pendingTitle={t('section.pendingPairings')}
           pendingNote={t('section.pendingPairingsNote')}

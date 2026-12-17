@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Each, If, platform, signal, Text, View } from 'nsh';
+import { platform, signal, Text, View } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import { Icon } from '../../products/maka/workbench/app/Icon';
 import { tr } from '../../products/maka/workbench/app/locale';
@@ -250,6 +250,7 @@ export function ChannelPairingsSections<
   anchorId: string;
   pending: () => readonly ChannelPairingItem<Account, Pairing>[];
   reviewed: () => readonly ChannelPairingItem<Account, Pairing>[];
+  loading?: () => boolean;
   busy: () => boolean;
   pendingTitle: string;
   pendingNote?: string;
@@ -274,6 +275,7 @@ export function ChannelPairingsSections<
       <If
         when={
           revealed() &&
+          !props.loading?.() &&
           props.pending().length === 0 &&
           props.reviewed().length === 0 &&
           Boolean(props.emptyLabel)
