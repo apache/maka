@@ -74,15 +74,36 @@ fn live_text() -> std::path::PathBuf {
 
     let source = "src/attachments/LiveText.swift";
     println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=OPT_LEVEL");
+    let minimum = env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".into());
     let (sdk, target) = match env::var("TARGET").unwrap().as_str() {
-        "aarch64-apple-ios" => ("iphoneos", "arm64-apple-ios15.0"),
-        "aarch64-apple-ios-sim" => ("iphonesimulator", "arm64-apple-ios15.0-simulator"),
-        "x86_64-apple-ios" => ("iphonesimulator", "x86_64-apple-ios15.0-simulator"),
+        "aarch64-apple-ios" => ("iphoneos", format!("arm64-apple-ios{minimum}")),
+        "aarch64-apple-ios-sim" => (
+            "iphonesimulator",
+            format!("arm64-apple-ios{minimum}-simulator"),
+        ),
+        "x86_64-apple-ios" => (
+            "iphonesimulator",
+            format!("x86_64-apple-ios{minimum}-simulator"),
+        ),
         target => panic!("unsupported iOS target {target}"),
     };
     let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("LiveText.o");
-    let status = Command::new("xcrun")
-        .args(["--sdk", sdk, "swiftc", "-target", target])
+    let mut swiftc = Command::new("xcrun");
+    swiftc.args([
+        "--sdk",
+        sdk,
+        "swiftc",
+        "-target",
+        &target,
+        "-module-name",
+        "MakaLiveText",
+    ]);
+    if env::var("OPT_LEVEL").unwrap() != "0" {
+        swiftc.arg("-O");
+    }
+    let status = swiftc
         .args(["-parse-as-library", "-emit-object", source, "-o"])
         .arg(&object)
         .status()

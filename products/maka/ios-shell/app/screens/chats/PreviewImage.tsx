@@ -20,17 +20,23 @@
 import { Image, type ImageProps, type ViewRef } from 'nsh';
 import { iosAttachments } from 'maka/host';
 
-export function PreviewImage(props: ImageProps) {
-  let view: ViewRef;
+export function PreviewImage(props: Omit<ImageProps, 'ref'> & { ref?: (view: ViewRef) => void }) {
+  let view: ViewRef | undefined;
   return (
     <Image
       {...props}
-      ref={(ref) => (view = ref)}
+      ref={(ref) => {
+        view = ref;
+        props.ref?.(ref);
+      }}
       onLoad={(event) => {
-        iosAttachments.liveText(view);
+        if (view) iosAttachments.liveText(view);
         props.onLoad?.(event);
       }}
-      onLayout={() => iosAttachments.liveText(view)}
+      onLayout={(event) => {
+        if (view) iosAttachments.liveText(view);
+        props.onLayout?.(event);
+      }}
     />
   );
 }
