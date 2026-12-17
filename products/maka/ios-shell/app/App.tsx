@@ -125,6 +125,7 @@ import {
   savedHosts,
   type SessionLink,
 } from './state/hostPool';
+import { notificationBinding } from './state/notificationPolicy';
 import { startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
@@ -476,7 +477,11 @@ function MainTabShell() {
   const followSessionLink = (link: SessionLink) => {
     const request = ++openRequest;
     const hosts = savedHosts();
-    const paired = hosts.filter((host) => !host.mirrored && !host.ephemeral);
+    const eligible = (host: (typeof hosts)[number]) =>
+      link.binding !== undefined
+        ? host.rootId === link.rootId && notificationBinding(host) === link.binding
+        : !host.mirrored && !host.ephemeral;
+    const paired = hosts.filter(eligible);
     const fail = () => {
       if (currentDeepLink() !== link) return;
       clearDeepLink();
@@ -530,9 +535,7 @@ function MainTabShell() {
       if (
         (implicit && savedHosts().length !== 1) ||
         !host ||
-        (link.pairingId !== undefined && link.pairingId !== host.pairingId) ||
-        host.mirrored ||
-        host.ephemeral ||
+        !eligible(host) ||
         !paired.some((h) => h.rootId === rootId && h.peerId === host.peerId)
       )
         return fail();

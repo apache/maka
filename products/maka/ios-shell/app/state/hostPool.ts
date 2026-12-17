@@ -85,7 +85,7 @@ export type SessionLink = {
   rootId?: string;
   sessionId: string;
   inChat: boolean;
-  pairingId?: string;
+  binding?: string;
 };
 
 type DeepLink =
@@ -94,7 +94,7 @@ type DeepLink =
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
 
-export function openNotification(target: { rootId: string; sessionId: string; pairingId: string }) {
+export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
   deepLinkRequest.set({ target: 'session', ...target, inChat: false });
 }
 

@@ -58,25 +58,40 @@ export function pendingChanges(previous: Pending[] | undefined, items: Pending[]
 
 // The watch replays history for transcript reconstruction. Only events past
 // the initial read fence and the last delivered sequence can be alerts.
-export function watchEnd(through: number | undefined) {
-  return (events: readonly AgentDelivery[]) => {
-    let latest: AgentDelivery | undefined;
-    if (through === undefined) return;
-    for (const event of events) {
-      if (event.sequence <= through) continue;
-      through = event.sequence;
-      if (event.fact.kind === 'ended') latest = event;
-    }
-    return latest;
+export function trackTurns(through: number | undefined, runId?: string) {
+  return {
+    pending: () => through !== undefined && runId !== undefined,
+    end(events: readonly AgentDelivery[], finishing = false) {
+      if (through === undefined) return;
+      let latest: AgentDelivery | undefined;
+      for (const event of events) {
+        if (event.sequence <= through) continue;
+        through = event.sequence;
+        if (finishing && event.runId !== runId) continue;
+        if (event.fact.kind === 'opened') runId = event.runId;
+        if (event.fact.kind === 'ended') {
+          if (event.runId === runId) runId = undefined;
+          latest = event;
+          if (finishing) break;
+        }
+      }
+      return latest;
+    },
   };
 }
 
+export function notificationBinding(host: SavedHostItem | undefined) {
+  if (!host || host.ephemeral) return;
+  return host.mirrored ? (host.serverBinding ?? undefined) : host.pairingId;
+}
+
 export function notificationTarget(id: string, hosts: SavedHostItem[]) {
-  const match = /^maka:(approvals|questions|completed|failed):([a-f0-9-]+):([a-zA-Z0-9_-]+)$/.exec(
-    id,
-  );
+  const match =
+    /^maka:(approvals|questions|completed|failed):(server-[a-f0-9]{64}|[a-f0-9-]+):([a-zA-Z0-9_-]+)$/.exec(
+      id,
+    );
   if (!match) return;
-  const pairingId = match[2]!;
-  const host = hosts.find((h) => h.pairingId === pairingId && !h.mirrored && !h.ephemeral);
-  if (host) return { rootId: host.rootId, pairingId, sessionId: match[3]! };
+  const binding = match[2]!;
+  const host = hosts.find((h) => notificationBinding(h) === binding);
+  if (host) return { rootId: host.rootId, binding, sessionId: match[3]! };
 }

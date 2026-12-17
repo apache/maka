@@ -255,9 +255,9 @@ test('a failed next page keeps the catalog readable and can be retried on its ho
   );
 });
 
-test('iOS alerts require opt-in, diff complete inboxes and route only the original pairing', async () => {
+function alerts(host) {
   const nsh = reactive();
-  const host = { rootId: 'root', pairingId: 'aa-bb' };
+  const server = nsh.signal({ sync: 'ready' });
   const hosts = nsh.signal([host]);
   const inbox = nsh.signal({});
   const shown = [],
@@ -267,6 +267,29 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
   let asked = 0,
     press;
   const lifecycle = nsh.signal('active');
+  const events = {};
+  let subscriptionId;
+  const stopped = [];
+  const runtime = {
+    ...nsh,
+    lifecycle,
+    network: () => ({ online: true }),
+    host: {
+      on: (name, dispatch) => {
+        events[name] = dispatch;
+      },
+      call: async (method, input) => {
+        if (method === 'ios.unsubscribe') return stopped.push(input.subscriptionId);
+        assert.equal(method, 'ios.subscribe');
+        subscriptionId = input.subscriptionId;
+        return { ...input, generation: 9 };
+      },
+    },
+  };
+  const bridge = load('../bridge', { nsh: runtime });
+  bridge.hostSnapshot.set({
+    connections: { root: { status: 'connected', connection: { generation: 2 } } },
+  });
   const store = load('notifications', {
     nsh: {
       ...nsh,
@@ -276,7 +299,7 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
         on: (_, callback) => {
           press = callback;
         },
-        permission: async () => 'default',
+        permission: async () => (asked ? 'granted' : 'default'),
         requestPermission: async () => {
           asked++;
           return 'granted';
@@ -291,9 +314,12 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
       },
     },
     '../locale': { tr: (key) => key },
+    '../bridge': bridge,
     './notificationPolicy': load('notificationPolicy', {}),
     './hostPool': {
       savedHosts: hosts,
+      joinedServer: server,
+      activeHostInfo: () => ({ generation: 2 }),
       hostById: () => hosts()[0],
       isBootstrapped: () => true,
       openNotification: (target) => opened.push(target),
@@ -301,10 +327,33 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
     './inbox': { inboxSnapshot: inbox, reliablePendingCount: () => inbox().root?.length },
   });
   store.startNotifications();
+  return {
+    nsh,
+    server,
+    hosts,
+    inbox,
+    shown,
+    closed,
+    opened,
+    badges,
+    lifecycle,
+    store,
+    bridge,
+    events,
+    stopped,
+    subscription: () => subscriptionId,
+    asked: () => asked,
+    press: (note) => press(note),
+  };
+}
+
+test('iOS alerts require opt-in, diff complete inboxes and route only the original pairing', async () => {
+  const host = { rootId: 'root', pairingId: 'aa-bb' };
+  const { hosts, inbox, shown, closed, opened, badges, store, asked, press } = alerts(host);
   await setImmediate();
-  assert.equal(asked, 0);
+  assert.equal(asked(), 0);
   await store.setNotification('approvals', true);
-  assert.equal(asked, 1);
+  assert.equal(asked(), 1);
   const request = (requestId, kind = 'permissions', sessionId = 'chat') => ({
     sessionId,
     summary: { kind, requestId },
@@ -348,18 +397,119 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
     shown.map(({ title }) => title),
     ['Needs approval', 'Turn failed'],
   );
-  assert.equal(asked, 1);
+  assert.equal(asked(), 1);
   hosts.set([{ ...host, pairingId: 'ee-ff' }]);
   press(shown[0]);
-  assert.deepEqual(opened, [{ ...host, sessionId: 'chat' }]);
+  assert.deepEqual(opened, [{ rootId: 'root', binding: host.pairingId, sessionId: 'chat' }]);
 });
 
 test('iOS turn alerts skip history, replay and unfenced watches', () => {
-  const { watchEnd } = load('notificationPolicy', {});
-  const end = watchEnd(5);
+  const { trackTurns } = load('notificationPolicy', {});
+  const { end } = trackTurns(5);
   const ended = (sequence) => ({ sequence, fact: { kind: 'ended', failed: false } });
-  assert.equal(watchEnd(undefined)([ended(6)]), undefined);
+  assert.equal(trackTurns(undefined).end([ended(6)]), undefined);
   assert.equal(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), undefined);
   assert.deepEqual(end([ended(7), ended(8)]), ended(8));
   assert.equal(end([ended(8)]), undefined);
+});
+
+test('Server watch survives switching tabs and background; clicks cannot cross a grant change', async () => {
+  const host = { rootId: 'root', mirrored: true, serverBinding: 'server-' + 'a'.repeat(64) };
+  const {
+    nsh,
+    server,
+    hosts,
+    inbox,
+    shown,
+    closed,
+    opened,
+    lifecycle,
+    store,
+    press,
+    bridge,
+    events,
+    stopped,
+    subscription,
+  } = alerts(host);
+  const chatVisible = nsh.signal(true);
+  await setImmediate();
+  await store.setNotification('completed', true);
+  await store.setNotification('questions', true);
+  inbox.set({ root: [] });
+  const target = { rootId: 'root', sessionId: 'chat' };
+  nsh.effect(() =>
+    store.viewingSession(lifecycle() === 'active' && chatVisible() ? target : undefined),
+  );
+  const start = () =>
+    store.watchConversation('root', 2, { sessionId: 'chat', after: 2 }, 2, undefined, () => {
+      assert.ok(chatVisible());
+    });
+  const watch = start();
+  bridge.onWatchAvailability((available) => watch.setAvailable(available), chatVisible);
+  await setImmediate();
+  const emit = (sequence, kind = 'ended', runId = 'run') =>
+    events['ios.subscriptionItem']({
+      rootId: 'root',
+      subscriptionId: subscription(),
+      generation: 9,
+      item: { kind: 'events', events: [{ sequence, runId, fact: { kind, failed: false } }] },
+    });
+  emit(3);
+  emit(5, 'opened');
+  chatVisible.set(false);
+  watch.leave();
+  emit(6, 'ended', 'other');
+  assert.deepEqual(stopped, []);
+  emit(7);
+  emit(7);
+  await setImmediate();
+  assert.deepEqual(
+    shown.map((note) => note.title),
+    ['Turn completed'],
+  );
+  assert.deepEqual(stopped, [subscription()]);
+  server.set({ sync: 'loading' });
+  press(shown[0]);
+  assert.equal(opened.length, 0);
+  server.set({ sync: 'ready' });
+  assert.deepEqual(opened, [{ ...target, binding: host.serverBinding }]);
+  chatVisible.set(true);
+  const active = start();
+  await setImmediate();
+  lifecycle.set('background');
+  emit(8);
+  inbox.set({ root: [{ sessionId: 'chat', summary: { kind: 'question', requestId: 'q' } }] });
+  await setImmediate();
+  assert.deepEqual(
+    shown.slice(1).map((note) => note.title),
+    ['Turn completed', 'Question waiting for answer'],
+  );
+  emit(9, 'opened');
+  active.leave();
+  const replacement = { ...host, serverBinding: 'server-' + 'b'.repeat(64) };
+  hosts.set([replacement]);
+  await setImmediate();
+  assert.deepEqual(
+    closed,
+    shown.map((note) => note.id),
+  );
+  press(shown[1]);
+  assert.equal(stopped.at(-1), subscription());
+  start();
+  await setImmediate();
+  emit(9);
+  await setImmediate();
+  assert.notEqual(shown[3].id, shown[1].id);
+  hosts.set([]);
+  press(shown[3]);
+  await setImmediate();
+  assert.equal(closed.at(-1), shown[3].id);
+  hosts.set([{ ...host, serverBinding: null }]);
+  emit(10);
+  hosts.set([{ ...host, ephemeral: true }]);
+  emit(11);
+  press(shown[1]);
+  await setImmediate();
+  assert.equal(shown.length, 4);
+  assert.equal(opened.length, 1);
 });

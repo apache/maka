@@ -19,13 +19,24 @@
 
 import { effect, lifecycle, Notifications, signal, Storage, untracked } from 'nsh';
 import { AppSettings } from 'nsh/mobile';
+import { hostQuery, watchHost, type AgentDeliveryPage, type ServiceMethods } from '../bridge';
 import { tr } from '../locale';
-import { hostById, isBootstrapped, openNotification, savedHosts, showToast } from './hostPool';
+import {
+  activeHostInfo,
+  hostById,
+  isBootstrapped,
+  joinedServer,
+  openNotification,
+  savedHosts,
+  showToast,
+} from './hostPool';
 import { inboxSnapshot, reliablePendingCount } from './inbox';
 import {
   categories,
+  notificationBinding,
   notificationTarget,
   pendingChanges,
+  trackTurns,
   type Category,
 } from './notificationPolicy';
 
@@ -79,7 +90,7 @@ export async function setNotification(category: Category, checked: boolean) {
 
 type Target = { rootId: string; sessionId: string };
 let visible: Target | undefined;
-const delivered = new Map<string, Target & { category: Category; pairingId: string }>();
+const delivered = new Map<string, Target & { category: Category; binding: string }>();
 // A resolution can race UserNotifications' asynchronous add completion.
 let writes = Promise.resolve();
 function close(id: string) {
@@ -101,10 +112,10 @@ const titles = {
 } as const;
 
 function notify(rootId: string, sessionId: string, category: Category, show = true) {
-  const pairingId = hostById(rootId)?.pairingId;
-  if (!pairingId) return;
-  const id = ['maka', category, pairingId, sessionId].join(':');
-  const item = { rootId, sessionId, category, pairingId };
+  const binding = notificationBinding(hostById(rootId));
+  if (!binding) return;
+  const id = ['maka', category, binding, sessionId].join(':');
+  const item = { rootId, sessionId, category, binding };
   if (!show || !notificationEnabled(category) || viewing(item)) return close(id);
   delivered.delete(id);
   if (delivered.size >= 64) close(delivered.keys().next().value!);
@@ -138,12 +149,98 @@ export async function notifyEnd(
     !notificationEnabled(category) ||
     viewing({ rootId, sessionId }) ||
     !current() ||
-    !hostById(rootId)?.pairingId
+    !notificationBinding(hostById(rootId))
   )
     return;
   // The delivery bit also covers cancellation.
   if (failed && !(await confirmFailure())) return;
   if (current()) notify(rootId, sessionId, category);
+}
+
+// Pushing a chat hides the tab bar. Popping it releases the screen but
+// can leave one observed run to finish on its existing Host stream.
+let watchSequence = 0;
+const finishing = new Map<string, { stop: () => void; valid: () => boolean }>();
+
+export function watchConversation(
+  rootId: string,
+  generation: number,
+  input: { sessionId: string; after: number },
+  through: number | undefined,
+  runId: string | undefined,
+  receive: ((page: AgentDeliveryPage) => void) | undefined,
+) {
+  const { sessionId } = input;
+  const key = rootId + ':' + sessionId;
+  finishing.get(key)?.stop();
+  const binding = notificationBinding(hostById(rootId));
+  const current = () =>
+    activeHostInfo(rootId)?.generation === generation &&
+    binding === notificationBinding(hostById(rootId));
+  const valid = () =>
+    !!binding && current() && (notificationEnabled('completed') || notificationEnabled('failed'));
+  const turns = trackTurns(through, runId);
+  let interrupted = false;
+  const stop = () => {
+    finishing.delete(key);
+    watch();
+  };
+  const watch = watchHost<AgentDeliveryPage>(
+    rootId,
+    generation,
+    'watch:' + key + ':' + ++watchSequence,
+    'watch',
+    input,
+    (page) => {
+      receive?.(page);
+      if (page.kind === 'room') input.after = page.through;
+      if (page.kind !== 'events') return;
+      // through can be ahead of the last delivered page during catch-up.
+      input.after = page.nextAfter;
+      const latest = turns.end(page.events, !receive);
+      if (latest?.fact.kind !== 'ended') return;
+      if (!receive) stop();
+      void notifyEnd(
+        rootId,
+        sessionId,
+        latest.fact.failed,
+        async () => {
+          const result = await hostQuery<ServiceMethods['agent']['execution']['output']>(
+            'agent',
+            'execution',
+            { sessionId, runId: latest.runId },
+            rootId,
+            generation,
+          );
+          return (
+            result.kind === 'found' &&
+            result.execution.sessionId === sessionId &&
+            result.execution.runId === latest.runId &&
+            result.execution.state.kind === 'failed'
+          );
+        },
+        current,
+      ).catch(report);
+    },
+    (cause) => {
+      interrupted = true;
+      if (!receive) stop();
+      console.warn('Could not watch conversation', cause);
+    },
+    () => {
+      interrupted = false;
+    },
+  );
+  return Object.assign(watch, {
+    leave() {
+      receive = undefined;
+      if (interrupted || !turns.pending() || !valid()) return watch();
+      watch.setAvailable(false);
+      finishing.get(key)?.stop();
+      if (finishing.size >= 16) finishing.values().next().value!.stop();
+      finishing.set(key, { stop, valid });
+    },
+  });
 }
 
 export function startNotifications() {
@@ -152,6 +249,7 @@ export function startNotifications() {
   effect(() => {
     const id = pressed();
     if (!id || !isBootstrapped()) return;
+    if (id.split(':')[2]?.startsWith('server-') && joinedServer()?.sync === 'loading') return;
     pressed.set(undefined);
     const target = notificationTarget(id, savedHosts());
     if (target) openNotification(target);
@@ -170,12 +268,13 @@ export function startNotifications() {
   effect(() => {
     const hosts = savedHosts();
     const settings = enabled();
+    for (const pending of finishing.values()) if (!pending.valid()) pending.stop();
     const granted = permission() === 'granted';
     for (const [id, item] of delivered) {
       if (
         !granted ||
         !settings?.has(item.category) ||
-        !hosts.some((h) => h.pairingId === item.pairingId)
+        !hosts.some((h) => h.rootId === item.rootId && notificationBinding(h) === item.binding)
       )
         close(id);
     }

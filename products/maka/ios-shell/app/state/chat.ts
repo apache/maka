@@ -32,9 +32,7 @@ import {
   MutationNotSubmitted,
   MutationRejected,
   onRecoveredSend,
-  watchHost,
   onWatchAvailability,
-  type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
   type AgentFork,
@@ -65,8 +63,7 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
-import { watchEnd } from './notificationPolicy';
-import { notifyEnd } from './notifications';
+import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
@@ -1027,8 +1024,6 @@ export function sendPreview(draft: DraftContent) {
   );
 }
 
-let watchSeq = 0;
-
 export function createConversationController(
   rootId: string,
   initialSession: AgentSession,
@@ -1279,7 +1274,7 @@ export function createConversationController(
     pageEpoch++;
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
-  let stopSubscription: HostWatch | undefined;
+  let stopSubscription: ReturnType<typeof watchConversation> | undefined;
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -1797,24 +1792,20 @@ export function createConversationController(
   const startWatch = (gen: number) => {
     stopWatch();
     const fence = historyFence();
-    const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
     const historyThrough = fence?.generation === gen ? (fence.through ?? 0) : 0;
     const input = {
       sessionId,
       after: isRoom() ? historyThrough : accumulator.replayAfter(historyThrough, observation()),
     };
-    const end = watchEnd(
+    let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
+    stopSubscription = watchConversation(
+      rootId,
+      gen,
+      input,
       fence?.generation === gen && fence.through != null
         ? Math.max(fence.through, observation()?.through ?? 0)
         : undefined,
-    );
-    let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
-    stopSubscription = watchHost<AgentDeliveryPage>(
-      rootId,
-      gen,
-      subId,
-      'watch',
-      input,
+      observation()?.run?.runId,
       (page) => {
         if (page.kind === 'interactions') {
           if (!isCurrent(gen)) return;
@@ -1832,31 +1823,7 @@ export function createConversationController(
           return;
         }
         applyWatchItem(page, gen, historyThrough);
-        // through can be ahead of the last delivered page during catch-up.
-        if (page.kind === 'events') {
-          input.after = page.nextAfter;
-          const latest = end(page.events);
-          if (latest?.fact.kind === 'ended') {
-            void notifyEnd(
-              rootId,
-              sessionId,
-              latest.fact.failed,
-              async () => {
-                const result = await readExecution(latest.runId);
-                return (
-                  result.kind === 'found' &&
-                  result.execution.sessionId === sessionId &&
-                  result.execution.runId === latest.runId &&
-                  result.execution.state.kind === 'failed'
-                );
-              },
-              () => isCurrent(gen),
-            ).catch((cause) => console.warn('Could not verify failed run', cause));
-          }
-        }
-        if (page.kind === 'room') input.after = page.through;
       },
-      (cause) => console.warn('Could not watch conversation', cause),
     );
   };
 
@@ -3104,7 +3071,8 @@ export function createConversationController(
 
   cleanup(() => {
     disposed = true;
-    stopWatch();
+    stopSubscription?.leave();
+    stopSubscription = undefined;
   });
 
   const forking = signal(false);
