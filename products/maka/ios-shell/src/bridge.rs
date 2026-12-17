@@ -1900,7 +1900,7 @@ impl Bridge {
             &self.runtime,
         );
         if can_recover {
-            self.start_reconciliation(root_id, id, retired, calls.clone());
+            self.start_reconciliation(root_id, retired, calls.clone());
         }
         if let Some((scope, references)) = uploads {
             for reference in references {

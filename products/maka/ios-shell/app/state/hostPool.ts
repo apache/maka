@@ -44,7 +44,6 @@ import {
   onHostState,
   onHostPath,
   type PathSummary,
-  onOperationRecovery,
   removeHost,
   renameHost,
   setDictation,
@@ -53,7 +52,6 @@ import {
   type HostConnectionState,
   type HostStateSnapshot,
   type InvalidName,
-  type OperationRecovery,
   type ParsedTicketInfo,
   type SavedHostItem,
 } from '../bridge';
@@ -97,7 +95,6 @@ export const currentDeepLink = () => deepLinkRequest();
 export const clearDeepLink = () => deepLinkRequest.set(null);
 
 // Inline notices & transient feedback toast.
-const recoveryNotices = signal(new Map<string, OperationRecovery>());
 const toastMessage = signal<string | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -146,11 +143,6 @@ export function hostConnectionState(rootId: string): HostConnectionState {
 export function activeHostInfo(rootId: string): ActiveHostInfo | null {
   const state = hostConnectionState(rootId);
   return state.status === 'connected' ? state.connection : null;
-}
-
-export function hostRecoveryNotice(rootId: string): OperationRecovery | undefined {
-  const notice = recoveryNotices().get(rootId);
-  if (notice?.session === activeHostInfo(rootId)?.session) return notice;
 }
 
 export function manualHostConnection(rootId: string) {
@@ -291,14 +283,6 @@ export function dismissToast() {
   toastMessage.set(null);
 }
 
-export function dismissRecoveryNotice(rootId: string) {
-  recoveryNotices.update((previous) => {
-    const next = new Map(previous);
-    next.delete(rootId);
-    return next;
-  });
-}
-
 export function selectScope(scope: string | null) {
   hapticSelection(selectedScope(), scope);
   selectedScope.set(scope);
@@ -350,9 +334,6 @@ function applySnapshot(next: HostStateSnapshot) {
     const roots = new Set(next.hosts.map(({ rootId }) => rootId));
     const scope = selectedScope();
     if (scope !== null && !roots.has(scope)) selectedScope.set(null);
-    for (const rootId of recoveryNotices().keys()) {
-      if (!roots.has(rootId)) dismissRecoveryNotice(rootId);
-    }
     syncReconnect(prev === null);
   });
 
@@ -844,11 +825,6 @@ export function startHostPool() {
   onHostPath(({ rootId, generation, pathSummary }) => {
     if (activeHostInfo(rootId)?.generation === generation)
       paths.update((previous) => ({ ...previous, [rootId]: { generation, pathSummary } }));
-  });
-
-  onOperationRecovery((status) => {
-    // Recovery can arrive before the connection snapshot returned by the connect call.
-    recoveryNotices.update((previous) => new Map(previous).set(status.rootId, status));
   });
 
   UrlScheme.on('open', ({ url }) => {

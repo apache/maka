@@ -884,10 +884,7 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>) {
 
 const stoppedSend = () => tr('Stopped before delivery. Your message is kept.');
 
-const unconfirmedSend = () =>
-  tr(
-    'Could not confirm whether the message was sent. Check the conversation or queue before retrying.',
-  );
+const unconfirmedSend = () => tr('Delivery not confirmed.');
 
 // The fork receipt owns the first side-question send before its chat is mounted.
 export async function sendDraft(
@@ -972,6 +969,9 @@ type DeliveryCheck = { generation: number } & (
   | { kind: 'interrupted'; snapshot: QueueSnapshot }
   | { kind: 'delivered'; historyThrough: number }
 );
+
+export const canRetryPendingSend = (send: ComposerSend) =>
+  send.state === 'failed' || (send.state === 'unknown' && !!send.attempt && !!send.messageId);
 
 const sentMessageId = (send: ComposerSend) => ('messageId' in send ? send.messageId : undefined);
 
@@ -1187,26 +1187,10 @@ export function createConversationController(
     updateSends((sends) => sends.filter((send) => !ids.has(send.id)));
   });
 
-  const projectsInTranscript = (send: ComposerSend) => {
-    if (send.state === 'sending') return send.attempt.startsRun;
-    if (send.state !== 'started' && !(send.state === 'queued' && send.startsRun)) return false;
-    // A paginated tail can have advanced past an accepted send while this
-    // chat was closed. Keep it in the dock while checking that delivery.
-    const head = chunks()?.[0]?.position;
-    return (
-      earlierHistory()?.kind !== 'agent' ||
-      head?.kind !== 'live' ||
-      head.sequence <= send.historyThrough
-    );
-  };
-  const remainingSends = computed(() => {
+  const pendingSends = computed(() => {
     const hidden = new Set(handedOff());
     return composerSends().filter((send) => !hidden.has(send));
   });
-  const optimisticSends = computed(() => remainingSends().filter(projectsInTranscript));
-  const pendingSends = computed(() =>
-    remainingSends().filter((send) => !projectsInTranscript(send)),
-  );
   const isWithheld = (steering: SteeringObservation) =>
     steering.withheldBy !== undefined && steering.withheldBy === unacknowledgedSteer()?.id;
   const steeringMessages = computed(() => {
@@ -1930,6 +1914,7 @@ export function createConversationController(
       if (cancelled) forgetSteering(new Set([messageId]));
       return;
     }
+    if (send.state === 'sending' || send.state === 'failed') return;
     const { id, generation, historyThrough, draft, delivery } = send;
     const problem: ComposerSend = {
       id,
@@ -1953,7 +1938,7 @@ export function createConversationController(
     const snapshot = queueSnapshot();
     if (!snapshot || !isCurrent(snapshot.generation) || isRoom()) return;
     const { generation, value } = snapshot;
-    const local = remainingSends();
+    const local = pendingSends();
     const steering = observedSteering();
     checkFinished();
     if (!local.length && !steering.size && !deliveryChecks.size) return;
@@ -2372,10 +2357,14 @@ export function createConversationController(
               detail: unconfirmedSend(),
               messageId: preparedMessageId,
               attempt,
-            }) &&
-            foreground()
-          )
-            hapticNotification('warning');
+            })
+          ) {
+            if (foreground()) hapticNotification('warning');
+            if (isCurrent(generation)) {
+              void loadHistory();
+              void refreshQueue(generation);
+            }
+          }
         }
         return false;
       }
@@ -2473,8 +2462,7 @@ export function createConversationController(
   };
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
-    if (send?.state === 'failed' || (send?.state === 'unknown' && send.attempt && send.messageId))
-      return submit(send.draft, send.delivery, id);
+    if (send && canRetryPendingSend(send)) return submit(send.draft, send.delivery, id);
   };
 
   const runTarget = computed<RunTarget | null>(() => {
@@ -3226,7 +3214,6 @@ export function createConversationController(
     queue,
     queuedMessages,
     steeringMessages,
-    optimisticSends,
     pendingSends,
     editPendingSend,
     retryPendingSend,

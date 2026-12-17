@@ -198,6 +198,7 @@ import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
@@ -218,6 +219,7 @@ interface DisplayTurn {
   kind: 'agent';
   key: string;
   role: 'user' | 'assistant';
+  messageId?: string;
   activityKey: string;
   activity: HistoryRow[];
   bodies: HistoryRow[];
@@ -357,6 +359,7 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
           kind: 'agent',
           key: row.key,
           role: 'user',
+          messageId: ch.messageId ?? undefined,
           activityKey: row.key,
           activity: [],
           groups: [],
@@ -613,13 +616,19 @@ function CollapsibleActivity(props: {
   );
 }
 
-function UserBubble(props: { children?: JSX.Element; onHeight?: (height: number) => void }) {
+function UserBubble(props: {
+  children?: JSX.Element;
+  onHeight?: (height: number) => void;
+  motionKey?: string;
+}) {
   return (
     <View
       onLayout={({ bounds }) => props.onHeight?.(bounds.size.height)}
       style={{ alignItems: 'flex-end' }}
     >
       <View
+        sharedBounds={props.motionKey}
+        sharedTransition={sendTransition}
         style={{
           maxWidth: '84%',
           paddingHorizontal: 14,
@@ -2149,7 +2158,14 @@ export function ChatScreen(
           </View>
         }
       >
-        <UserBubble onHeight={measureHead}>
+        <UserBubble
+          onHeight={measureHead}
+          motionKey={
+            props.turn.messageId
+              ? sendMotionKey(rootId, sessionId, props.turn.messageId)
+              : undefined
+          }
+        >
           <HistoryQuotes quotes={props.turn.quotes ?? []} />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
@@ -3192,6 +3208,8 @@ export function ChatScreen(
     const pendingDock = (inSheet: boolean) => (
       <ComposerPendingDock
         ctrl={ctrl}
+        rootId={rootId}
+        sessionId={sessionId}
         editor={queueEditor}
         inSheet={inSheet}
         expanded={queueExpanded()}
@@ -3510,59 +3528,6 @@ export function ChatScreen(
                   />
                 )}
               </If>
-              <Each
-                of={sideDraft || ctrl.roomWindow() ? [] : ctrl.optimisticSends()}
-                key={(send) => send.id}
-              >
-                {(send) => {
-                  const expanded = signal(false);
-                  return (
-                    <UserBubble>
-                      <If when={send().draft.reply}>
-                        {(reply) => (
-                          <RoomReplyBar
-                            reply={reply()}
-                            name={replyName(reply())}
-                            onJump={(id) => void jumpTo(id)}
-                          />
-                        )}
-                      </If>
-                      <HistoryQuotes
-                        quotes={send().draft.quotes.map(({ reference }) => ({
-                          text: reference.text,
-                          label: reference.label ?? reference.source?.sessionName ?? null,
-                          truncated: false,
-                          ...(reference.note
-                            ? { note: { text: reference.note, truncated: false } }
-                            : {}),
-                        }))}
-                      />
-                      <If when={send().draft.input.text}>
-                        <UserMessageBody
-                          text={() =>
-                            ctrl.isRoom()
-                              ? roomText(send().draft.input.text)
-                              : send().draft.input.text
-                          }
-                          expanded={expanded()}
-                          onToggle={() => expanded.update((value) => !value)}
-                        />
-                      </If>
-                      <Each of={send().draft.links} key={(link) => link.id}>
-                        {(link) => (
-                          <Text style={{ ...type.body, color: token('primary') }}>
-                            {link().title}
-                          </Text>
-                        )}
-                      </Each>
-                      <UploadedAttachments
-                        items={send().draft.attachments}
-                        onPreview={openRemotePreview}
-                      />
-                    </UserBubble>
-                  );
-                }}
-              </Each>
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
@@ -3701,6 +3666,7 @@ export function ChatScreen(
                       </If>
                       <RoomTranscriptItem
                         rootId={rootId}
+                        motionKey={sendMotionKey(rootId, sessionId, row().key)}
                         message={(row() as RoomTranscriptRow).message}
                         members={transcriptMembers()}
                         pinned={
