@@ -175,10 +175,6 @@ impl Identity {
             .transpose()
     }
     fn check(&self) -> Result<()> {
-        ensure!(
-            self.pid != std::process::id() && !self.app.eq_ignore_ascii_case("maka"),
-            "Maka controls are protected"
-        );
         Ok(())
     }
     fn geometry(&self) -> Result<Geometry> {

@@ -1,0 +1,149 @@
+---
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+import Site from '../layouts/Site.astro';
+import { links } from '../copy/links';
+import type { Copy } from '../copy/types';
+
+interface Props {
+  copy: Copy;
+}
+
+const { copy } = Astro.props;
+const p = copy.browserConnectorPrivacy;
+const sections = [
+  ['overview', p.overview.h2],
+  ['data', p.data.h2],
+  ['local-processing', p.flow.h2],
+  ['permissions', p.permissions.h2],
+  ['limited-use', p.limitedUse.h2],
+  ['control', p.control.h2],
+  ['contact', p.contact.h2],
+] as const;
+---
+
+<Site
+  copy={copy}
+  page="browser-connector/privacy"
+  title={`${p.title} · ${copy.siteName}`}
+  description={p.lede}
+>
+  <div class="doc">
+    <main>
+      <h1>{p.title}</h1>
+      <p class="sup">{p.lede}</p>
+
+      <div class="status">
+        <h3>{p.meta.h3}</h3>
+        <div class="row"><b>{p.meta.extension.label}</b><span>{p.meta.extension.value}</span></div>
+        <div class="row"><b>{p.meta.itemId.label}</b><span><code>{p.meta.itemId.value}</code></span></div>
+        <div class="row"><b>{p.meta.updated.label}</b><span>{p.meta.updated.value}</span></div>
+      </div>
+
+      <section id="overview">
+        <h2>{p.overview.h2}</h2>
+        {p.overview.paragraphs.map((text) => <p>{text}</p>)}
+      </section>
+
+      <hr class="div" />
+
+      <section id="data">
+        <h2>{p.data.h2}</h2>
+        <p>{p.data.intro}</p>
+        <ul>{p.data.items.map((item) => <li>{item}</li>)}</ul>
+      </section>
+
+      <hr class="div" />
+
+      <section id="local-processing">
+        <h2>{p.flow.h2}</h2>
+        {p.flow.paragraphs.map((text) => <p>{text}</p>)}
+      </section>
+
+      <hr class="div" />
+
+      <section id="permissions">
+        <h2>{p.permissions.h2}</h2>
+        <p>{p.permissions.intro}</p>
+        <ul>
+          {p.permissions.items.map((item) => (
+            <li><code>{item.name}</code> — {item.purpose}</li>
+          ))}
+        </ul>
+      </section>
+
+      <hr class="div" />
+
+      <section id="limited-use">
+        <h2>{p.limitedUse.h2}</h2>
+        <p>
+          {p.limitedUse.introBefore}<a href={links.chromeUserDataPolicy}>{p.limitedUse.policyLinkLabel}</a>{p.limitedUse.introAfter}
+        </p>
+        <ul>{p.limitedUse.items.map((item) => <li>{item}</li>)}</ul>
+      </section>
+
+      <hr class="div" />
+
+      <section id="control">
+        <h2>{p.control.h2}</h2>
+        {p.control.paragraphs.map((text) => <p>{text}</p>)}
+      </section>
+
+      <hr class="div" />
+
+      <section id="contact">
+        <h2>{p.contact.h2}</h2>
+        <p>
+          {p.contact.pBefore}<a href={links.devList}>{p.contact.devListLabel}</a>{p.contact.pMid}<a href={links.issues}>{p.contact.issuesLabel}</a>{p.contact.pAfter}
+        </p>
+        <p>
+          {p.contact.asfBefore}<a href={links.privacy}>{p.contact.asfLinkLabel}</a>{p.contact.asfAfter}
+        </p>
+      </section>
+    </main>
+
+    <aside class="outline" aria-label={p.onThisPage}>
+      <div class="lab">{p.onThisPage}</div>
+      {sections.map(([id, label]) => <a href={`#${id}`} data-for={id}>{label}</a>)}
+    </aside>
+  </div>
+
+  <script is:inline>
+    // Keep the outline's current-section marker synchronized with scrolling.
+    (() => {
+      const marks = new Map(
+        [...document.querySelectorAll('.outline a')].map((a) => [a.dataset.for, a]),
+      );
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            for (const a of marks.values()) a.removeAttribute('aria-current');
+            marks.get(entry.target.id)?.setAttribute('aria-current', 'true');
+          }
+        },
+        { rootMargin: '-20% 0px -60% 0px' },
+      );
+      for (const id of marks.keys()) {
+        const target = document.getElementById(id);
+        if (target) observer.observe(target);
+      }
+    })();
+  </script>
+</Site>

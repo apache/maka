@@ -24,7 +24,7 @@ use maka_agent_api::{contract::WorkspaceAccess, session::ResolvedConfiguration};
 use maka_agent_facts::interaction::{Decision, GrantCapability, GrantScope, GrantTarget};
 use maka_computer_use::{
     AuthorizationFuture, BrowserAccess, BrowserAttachmentAuthorization, BrowserAttachmentOrigin,
-    BrowserAuthorization, BrowserDocument, BrowserSessionPreparation,
+    BrowserAuthorization, BrowserDocument,
 };
 use maka_sandbox::workspace::PermissionBasis;
 use maka_sandbox::{Destination, Network, Sandbox};
@@ -39,17 +39,7 @@ pub(super) struct Access {
     basis: PermissionBasis,
     producer: CancellationToken,
     attachment: Arc<Attachment>,
-    preparation: PreparationScope,
-}
-
-#[derive(Clone)]
-pub(super) struct PreparationScope {
-    pub operation: String,
-    /// Cancelled when the actual original native future becomes terminal.
-    /// Retained already-written replies have separate settlement custody.
-    pub active: CancellationToken,
-    /// Actual parent Host resource budgets and original Scope, not a read grant.
-    pub input_resources: Option<maka_host_runtime::application::ResourceCapturer>,
+    input_resources: Option<maka_host_runtime::application::ResourceCapturer>,
 }
 
 impl Access {
@@ -58,16 +48,14 @@ impl Access {
         call: Call,
         basis: PermissionBasis,
         producer: CancellationToken,
-        preparation: PreparationScope,
+        input_resources: Option<maka_host_runtime::application::ResourceCapturer>,
     ) -> Arc<Self> {
-        let invocation = &call.authority.call().execution;
         let attachment = Arc::new(Attachment {
             owner: Arc::downgrade(&owner),
-            session: invocation.session_id.clone(),
-            turn: invocation.turn_id.clone(),
             basis,
             authority: call.authority.clone(),
             network: ceiling(call.scope.sandbox_floor()),
+            floor: call.scope.sandbox_floor().clone(),
         });
         Arc::new(Self {
             owner,
@@ -75,12 +63,8 @@ impl Access {
             basis,
             producer,
             attachment,
-            preparation,
+            input_resources,
         })
-    }
-
-    pub(super) fn popup_attachment(&self) -> Arc<Attachment> {
-        self.attachment.clone()
     }
 
     async fn current(
@@ -104,58 +88,6 @@ impl Access {
         }
         Ok((configuration, Some(target(origin))))
     }
-    async fn session_preparation(
-        &self,
-        preparation: &BrowserSessionPreparation,
-        cancellation: &CancellationToken,
-    ) -> Result<(), ToolError> {
-        if self.preparation.active.is_cancelled() {
-            return Err(failed("Browser session preparation operation has finished"));
-        }
-        if cancellation.is_cancelled() || self.producer.is_cancelled() {
-            return Err(failed("Browser session preparation cancelled"));
-        }
-        let invocation = &self.call.authority.call().execution;
-        let operation = self.preparation.operation.as_str();
-        preparation.check_scope(
-            &invocation.turn_id,
-            &maka_computer_use::ExecutionCorrelation::new(invocation.run_id.to_string())
-                .map_err(failed)?,
-            operation,
-        )?;
-        // Check the original execution/tool ceiling as well as the retained
-        // attachment's current turn/global grant. Neither proves tab ownership.
-        let (configuration, _) = access::current(&self.owner, &self.call, "Browser").await?;
-        if configuration.permission_basis() != self.basis {
-            return Err(failed("Browser permission boundary changed"));
-        }
-        self.attachment
-            .session_preparation_current(preparation, operation, cancellation)
-            .await?;
-        if self.preparation.active.is_cancelled() {
-            return Err(failed("Browser session preparation operation has finished"));
-        }
-        Ok(())
-    }
-
-    async fn history_current(
-        &self,
-        request: &BrowserSessionPreparation,
-        cancellation: &CancellationToken,
-    ) -> Result<ResolvedConfiguration, ToolError> {
-        if request.target != maka_computer_use::BrowserPreparationTarget::SessionHistory {
-            return Err(failed(
-                "Browser history requires its exact session-history purpose",
-            ));
-        }
-        self.session_preparation(request, cancellation).await?;
-        let (configuration, _) = access::current(&self.owner, &self.call, "Browser").await?;
-        if configuration.permission_basis() != self.basis {
-            return Err(failed("Browser history permission boundary changed"));
-        }
-        Ok(configuration)
-    }
-
     async fn download_targets(
         &self,
         document: &BrowserDocument,
@@ -279,84 +211,6 @@ impl BrowserAuthorization for Access {
         cancellation: CancellationToken,
     ) -> AuthorizationFuture {
         self.check_upload_request(request, cancellation)
-    }
-
-    fn authorize_session_preparation(
-        &self,
-        preparation: BrowserSessionPreparation,
-        cancellation: CancellationToken,
-    ) -> AuthorizationFuture {
-        let access = self.clone();
-        Box::pin(async move {
-            access
-                .session_preparation(&preparation, &cancellation)
-                .await
-        })
-    }
-
-    fn check_session_preparation(
-        &self,
-        preparation: BrowserSessionPreparation,
-        cancellation: CancellationToken,
-    ) -> AuthorizationFuture {
-        let access = self.clone();
-        Box::pin(async move {
-            access
-                .session_preparation(&preparation, &cancellation)
-                .await
-        })
-    }
-
-    fn authorize_history(
-        &self,
-        request: BrowserSessionPreparation,
-        cancellation: CancellationToken,
-    ) -> AuthorizationFuture {
-        let access = self.clone();
-        Box::pin(async move {
-            let child = cancellation.child_token();
-            let authorization = async {
-                let configuration = access.history_current(&request, &child).await?;
-                access::approve_target(
-                    &access.owner,
-                    &access.call,
-                    &configuration,
-                    &child,
-                    history_target(&request),
-                )
-                .await?;
-                access.history_current(&request, &child).await?;
-                access::granted_target(
-                    &access.owner,
-                    &access.call,
-                    access.basis,
-                    &history_target(&request),
-                )
-                .await
-            };
-            tokio::pin!(authorization);
-            tokio::select! {
-                result = &mut authorization => result,
-                () = access.producer.cancelled() => { child.cancel(); authorization.await },
-            }
-        })
-    }
-    fn check_history(
-        &self,
-        request: BrowserSessionPreparation,
-        cancellation: CancellationToken,
-    ) -> AuthorizationFuture {
-        let access = self.clone();
-        Box::pin(async move {
-            access.history_current(&request, &cancellation).await?;
-            access::granted_target(
-                &access.owner,
-                &access.call,
-                access.basis,
-                &history_target(&request),
-            )
-            .await
-        })
     }
 
     fn attachment(&self) -> Option<Arc<dyn BrowserAttachmentAuthorization>> {
@@ -527,29 +381,12 @@ pub(super) fn network_allowed(network: &Network, origin: &str) -> Result<(), Too
 #[derive(Clone)]
 pub(super) struct Attachment {
     pub(super) network: Network,
+    pub(super) floor: Sandbox,
     pub(super) authority: Arc<dyn maka_agent_authority::computer::ComputerAccess>,
     owner: std::sync::Weak<Computer>,
-    session: String,
-    turn: String,
     basis: PermissionBasis,
 }
 impl Attachment {
-    pub(super) fn session(&self) -> &str {
-        &self.session
-    }
-    pub(super) fn turn(&self) -> &str {
-        &self.turn
-    }
-    pub(super) fn execution_correlation(&self) -> maka_computer_use::ExecutionCorrelation {
-        maka_computer_use::ExecutionCorrelation::new(
-            self.authority.call().execution.run_id.to_string(),
-        )
-        .expect("nonempty actual Run identity")
-    }
-    pub(super) fn basis(&self) -> PermissionBasis {
-        self.basis
-    }
-
     pub(super) fn alive(
         &self,
         cancellation: &CancellationToken,
@@ -593,45 +430,6 @@ impl Attachment {
         Ok(configuration)
     }
 
-    pub(super) async fn effect_preparation_current(
-        &self,
-        binding: &maka_computer_use::BrowserPreparationBinding,
-        cancellation: &CancellationToken,
-    ) -> Result<(), ToolError> {
-        binding.check_scope(&self.turn, &self.execution_correlation())?;
-        let owner = self.alive(cancellation)?;
-        self.current_global(&owner).await?;
-        if self.network != Network::Allowed {
-            return Err(failed(
-                "Workspace network policy cannot admit native session preparation",
-            ));
-        }
-        self.alive(cancellation)?;
-        Ok(())
-    }
-
-    pub(super) async fn session_preparation_current(
-        &self,
-        preparation: &BrowserSessionPreparation,
-        operation: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<(), ToolError> {
-        preparation.check_scope(&self.turn, &self.execution_correlation(), operation)?;
-        let owner = self.alive(cancellation)?;
-        self.current_global(&owner).await?;
-        // Fixed native helpers can use the current/replacement document's
-        // favicon/session network. A prior URL cannot confine those effects.
-        // Keep the existing workspace identity and second network ceiling;
-        // a restricted ceiling cannot admit this unbounded native helper.
-        if self.network != Network::Allowed {
-            return Err(failed(
-                "Workspace network policy cannot admit native session preparation",
-            ));
-        }
-        self.alive(cancellation)?;
-        Ok(())
-    }
-
     pub(super) async fn current(
         &self,
         owner: &Computer,
@@ -639,6 +437,9 @@ impl Attachment {
     ) -> Result<ResolvedConfiguration, ToolError> {
         let configuration = self.current_global(owner).await?;
         network_allowed(&self.network, origin)?;
+        if access::full_access(configuration.permissions.access, &self.floor) {
+            return Ok(configuration);
+        }
         if self
             .authority
             .client_grant(&target(origin.to_owned()))
@@ -690,17 +491,6 @@ pub(super) fn target(origin: String) -> GrantTarget {
     GrantTarget {
         capability: GrantCapability::Browser,
         scope: GrantScope::BrowserOrigin { origin },
-        ..api::target()
-    }
-}
-
-fn history_target(request: &BrowserSessionPreparation) -> GrantTarget {
-    GrantTarget {
-        capability: GrantCapability::BrowserHistory,
-        scope: GrantScope::BrowserProfile {
-            browser_id: request.browser_id.clone(),
-            generation: request.generation.clone(),
-        },
         ..api::target()
     }
 }

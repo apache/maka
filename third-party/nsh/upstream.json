@@ -355,9 +355,10 @@
     "crates/nsh-base/src/syntax.rs": "a9b20cfc022227f733a0d3d0927a1963e616dbf7c85eb48b5b051eb318b10cbe",
     "crates/nsh-base/src/table.rs": "9680cb5afed8a59f7c6da62e15102ef1af4bf6328ac17952d3c1407adf77b8a0",
     "crates/nsh-base/src/tabs.rs": "913839b3362cd55e931d35c3b3fee90c7f24a413b7391a482855484edc306916",
-    "crates/nsh-base/src/term/emulator.rs": "878b7f5441283a5d8445bb3f6d5d9fcb816a0fc53bf5e766837b000bc90189e3",
+    "crates/nsh-base/src/term/emulator.rs": "9c70cb3517322bc1420410984bd57a38d7c16b5f087ccce8f4167abc5f755e2f",
     "crates/nsh-base/src/term/keys.rs": "ede7328b957ac23008648d8c3e50160498455cd68f445d34a102435c81a0c843",
-    "crates/nsh-base/src/term/mod.rs": "fce130e27681132ffb24d7813a1c5decb6e47e86e7aeacb7417746f671f9ee9e",
+    "crates/nsh-base/src/term/mod.rs": "2ac55aeffc1611aaa26610fede20d495924f0d69036afa2394e0e4dccffcddc0",
+    "crates/nsh-base/src/term/palette.rs": "9078154162785c5741b6d04634ca2e3458a8a0720ac3b2d684117c3a4b75ec80",
     "crates/nsh-base/src/term/vt.rs": "0a6320ff43f16c225a32bb2adddaf9940c7a0b499f14d82f1dc738d955632753",
     "crates/nsh-base/src/terminal.rs": "d508849039cc3870ec6f2942dfe82052d40888894bd76b5bb6b25d7771668f4e",
     "crates/nsh-base/src/text_view/common.rs": "48af8c8dc65388f50f3bf4a9a9c46497f484d8021f33685e8480b5805f099d28",
@@ -472,7 +473,7 @@
     "crates/nsh-base/tests/base/submenu.rs": "9d7f7a278173a3a21f7a340d89eb21517badb7f8d354c58522341a0efff985d5",
     "crates/nsh-base/tests/base/switch.rs": "7ec14a6d5201b11ec21c3055a13ec39a0977035a0220030d23592d06242668cd",
     "crates/nsh-base/tests/base/tabs.rs": "33f34b7de028b07ca65dc5b34bff82b42d5dcd8357ad63c4203275cb30b4ec00",
-    "crates/nsh-base/tests/base/term.rs": "74e3e52ea52f292a084d5a3beb95629cf37b08b7c68a6ef62d2f363df03e3113",
+    "crates/nsh-base/tests/base/term.rs": "5a46023fe5518e6d10c546b439b8cb037506b26ac9fb2d65573f93ed0942a62b",
     "crates/nsh-base/tests/base/term_cells.rs": "e010b75bc52138d62358f616ce5e8c0e9f11a843f7de84785682da07d90e87d6",
     "crates/nsh-base/tests/base/term_input.rs": "32f89c512724bea52678f36b10cbd8c9d1f920818ab11e20f8417e3f8f83a435",
     "crates/nsh-base/tests/base/term_updates.rs": "9270935994e9c65b8e57e82e956dc680a830fa1752249520f207a0933d64b1f9",
@@ -5507,7 +5508,7 @@
     },
     "crates/nsh-base/src/term/emulator.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
+      "revision": "f1b8cadd37c8bcbaebf7d66b0ade9a625a904294"
     },
     "crates/nsh-base/src/term/keys.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5515,7 +5516,11 @@
     },
     "crates/nsh-base/src/term/mod.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "f1b8cadd37c8bcbaebf7d66b0ade9a625a904294"
+    },
+    "crates/nsh-base/src/term/palette.rs": {
+      "repository": "https://github.com/longbridge/nsh",
+      "revision": "2b84d4ffbb7bb771761f6c16cfcbed74b8adc407"
     },
     "crates/nsh-base/src/term/vt.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5975,7 +5980,7 @@
     },
     "crates/nsh-base/tests/base/term.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "f1b8cadd37c8bcbaebf7d66b0ade9a625a904294"
     },
     "crates/nsh-base/tests/base/term_cells.rs": {
       "repository": "https://github.com/longbridge/nsh",

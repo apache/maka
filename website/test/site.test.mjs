@@ -28,7 +28,7 @@ import test from 'node:test';
 const dist = new URL('../dist/', import.meta.url);
 const page = (path) => readFileSync(new URL(path, dist), 'utf8');
 const locales = ['en', 'zh-CN'];
-const pages = ['index.html', 'downloads/index.html'];
+const pages = ['index.html', 'downloads/index.html', 'browser-connector/privacy/index.html'];
 
 // DISCLAIMER is the project's copy of the Incubator disclaimer, so the
 // site has to carry that paragraph rather than a wording of its own.
@@ -63,6 +63,8 @@ const canonicalUrls = [
   'https://maka.apache.org/zh-CN/',
   'https://maka.apache.org/en/downloads/',
   'https://maka.apache.org/zh-CN/downloads/',
+  'https://maka.apache.org/en/browser-connector/privacy/',
+  'https://maka.apache.org/zh-CN/browser-connector/privacy/',
 ];
 const llmsSources = [
   'ARCHITECTURE.md',
@@ -225,6 +227,22 @@ const thirdPartyLoads = (html) =>
         name !== 'link' || /rel="(?:stylesheet|preload|modulepreload|icon)"/u.test(tag),
     )
     .flatMap(([tag]) => [...tag.matchAll(/(?:src|href)="(https?:[^"]+)"/gu)].map(([, url]) => url));
+
+test('browser connector privacy policy covers the extension, permissions and limited use', () => {
+  for (const locale of locales) {
+    const html = page(`${locale}/browser-connector/privacy/index.html`);
+    assert.ok(html.includes('Maka Browser Connector'), locale);
+    assert.ok(html.includes('hpmobaogfkdhjgnhgollmjijdopkepni'), locale);
+    assert.ok(html.includes('org.apache.maka.browser_connector'), locale);
+    for (const perm of ['nativeMessaging', 'tabs', 'tabGroups', 'debugger', 'downloads']) {
+      assert.ok(html.includes(`<code>${perm}</code>`), `${locale} ${perm}`);
+    }
+    assert.ok(
+      hrefs(html).has('https://developer.chrome.com/docs/webstore/program-policies/limited-use/'),
+      locale,
+    );
+  }
+});
 
 test('the site does not load anything from a third party', () => {
   for (const locale of locales) {

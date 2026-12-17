@@ -142,6 +142,7 @@ interface SubscriptionEndedPayload {
 
 import type {
   AgentModelChoice,
+  AgentSessionPage,
   AgentGoalChange,
   AgentGoalRead,
   AgentGoalResult,
@@ -197,6 +198,17 @@ export type {
 } from '../../../../packages/plugin-sdk/src/generated/methods';
 
 /* ---- Low-level nsh/host transport ---- */
+
+export function takeSessionHead() {
+  return host.call('ios.takeSessionHead', {}) as Promise<
+    {
+      rootId: string;
+      peerId: string;
+      generation: number | null;
+      page: AgentSessionPage;
+    }[]
+  >;
+}
 
 export function bootstrap(): Promise<BootstrapSnapshot> {
   return host.call('ios.bootstrap', {}) as Promise<BootstrapSnapshot>;

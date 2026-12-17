@@ -716,7 +716,7 @@ impl Model {
                 assert!(tabs["frame"].is_null());
                 self.step = Step::MissingTab;
                 self.exec(
-                    r#"text(await tools.Browser({"tab":"never-attached","observe":"none"}))"#
+                    r#"text(await tools.Browser({"target":"never-attached","observe":"none"}))"#
                         .into(),
                 )
             }

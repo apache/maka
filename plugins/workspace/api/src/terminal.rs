@@ -127,6 +127,9 @@ pub struct Control {
     pub controller: Controller,
     #[schemars(range(min = 1, max = 9007199254740991u64))]
     pub sequence: u64,
+    /// Raw UTF-8 terminal input, mutually exclusive with `actions`.
+    #[serde(default)]
+    pub input: Option<String>,
     #[serde(default)]
     pub actions: Vec<InputAction>,
     pub size: Option<TerminalSize>,

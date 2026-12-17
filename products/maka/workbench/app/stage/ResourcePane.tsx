@@ -20,6 +20,7 @@
 import {
   cleanup,
   effect,
+  fontScale,
   inputAction,
   keymap,
   Scroll,
@@ -64,7 +65,6 @@ import {
   quietHoverStyle,
   radius,
   shortcut,
-  stateLayer,
   textTooltip,
   fontWeights,
 } from '../ui';
@@ -120,10 +120,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const sessionId = resources.sessionId();
   const paneScope =
     sessionId !== null ? ({ kind: 'session', sessionId } as const) : ({ kind: 'root' } as const);
-  const agent = () => resources.terminalSection() === 'agent-terminals';
-  const personal = () => resources.terminalSection() === 'terminals';
-  const terminal = () => resources.activeTerminal();
-  const inTerminalSurface = () => resources.terminalSection() !== null;
+  const agent = () => resources.active() === 'agent-terminals';
+  const personal = () => resources.active() === 'terminals';
+  const terminal = resources.terminals.selected;
 
   const showTerminals = (kind: 'terminals' | 'agent-terminals') =>
     inputAction(resources.inventory, {
@@ -131,7 +130,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       kind,
     });
 
-  const nonTerminalTabs = () => resources.tabs().filter((tab) => tab.kind !== 'terminal');
+  const tabs = resources.tabs;
   const closeTarget = {
     sessionId,
     instance: resources.instance(),
@@ -185,19 +184,10 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       case 'files':
         return { icon: 'folder', label: tr('Files'), a11y: tr('Browse files') };
       case 'terminals':
-        return {
-          icon: 'terminal',
-          label: terminal()?.entry().result.cmd
-            ? basenameLabel(terminal()!.entry().result.cmd)
-            : tr('Terminal'),
-          a11y: tr('Terminal'),
-        };
+        return { icon: 'terminal', label: tr('Terminal'), a11y: tr('Terminal') };
+      case 'agent-terminals':
+        return { icon: 'app', label: tr('Agent commands'), a11y: tr('Agent commands') };
     }
-  };
-
-  const isSectionSelected = (section: StageSectionTab): boolean => {
-    if (section === 'terminals') return inTerminalSurface();
-    return resources.active() === section;
   };
 
   const resolveStageIcon = (name?: string | null): Parameters<typeof Icon>[0]['name'] => {
@@ -222,7 +212,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     }
   };
 
-  const tabDisplayTitle = (tab: ReturnType<typeof nonTerminalTabs>[number]): string => {
+  const tabDisplayTitle = (tab: ReturnType<typeof tabs>[number]): string => {
     if (tab.kind === 'stage') {
       const meta = tab.meta();
       return meta.title + (meta.dirty ? ' •' : '');
@@ -232,9 +222,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     return basenameLabel(tab.title) + (tab.kind === 'file' && tab.model.dirty() ? ' •' : '');
   };
 
-  const tabIcon = (
-    tab: ReturnType<typeof nonTerminalTabs>[number],
-  ): Parameters<typeof Icon>[0]['name'] => {
+  const tabIcon = (tab: ReturnType<typeof tabs>[number]): Parameters<typeof Icon>[0]['name'] => {
     if (tab.kind === 'stage') {
       const icon =
         tab.meta().icon ??
@@ -265,7 +253,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
 
   const tabReorder = createReorderSession<string>({
     axis: 'horizontal',
-    getOrder: () => nonTerminalTabs().map((t) => String(t.instance)),
+    getOrder: () => tabs().map((t) => String(t.instance)),
     onCommit: (id, targetIndex) =>
       resources.reorderTab({ sessionId, instance: Number(id), targetIndex }),
   });
@@ -274,6 +262,21 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     <View
       ref={(node) => {
         resources.attach(node);
+      }}
+      onLayout={({ bounds }) => {
+        const scale = Math.max(0.5, fontScale());
+        const cellW = 13 * 0.6 * scale;
+        const cellH = 18 * scale;
+        const bodyW = bounds.size.width - 16;
+        const bodyH = bounds.size.height - PANEL_HEADER_HEIGHT - 1 - 16 - 32;
+        if (bodyW >= cellW * 2 && bodyH >= cellH) {
+          const cols = Math.max(2, Math.min(1024, Math.floor(bodyW / cellW)));
+          const rows = Math.max(
+            1,
+            Math.min(1024, Math.floor(65536 / cols), Math.floor(bodyH / cellH)),
+          );
+          resources.terminals.setInitialSize({ cols, rows });
+        }
       }}
       onFocusIn={() => {
         focused.set(true);
@@ -389,7 +392,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               >
                 <Each of={resources.openSections()} key={(sec) => sec}>
                   {(sec, idx) => {
-                    const selected = () => isSectionSelected(sec());
+                    const selected = () => resources.active() === sec();
                     const meta = () => sectionMeta(sec());
                     const dragging = () => sectionReorder.state()?.id === sec();
                     const dragHandlers = sectionReorder.draggableProps(
@@ -519,7 +522,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             </If>
 
             {/* File / PR / Diff / Image / Notes Stage Tabs */}
-            <If when={nonTerminalTabs().length > 0}>
+            <If when={tabs().length > 0}>
               <View
                 ref={tabReorder.setTrackRef}
                 style={{
@@ -529,7 +532,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                   position: 'relative',
                 }}
               >
-                <Each of={nonTerminalTabs()} key={(tab) => tab.instance}>
+                <Each of={tabs()} key={(tab) => tab.instance}>
                   {(tab, idx) => {
                     const selected = () => resources.active() === tab().instance;
                     const shortTitle = () => tabDisplayTitle(tab());
@@ -538,7 +541,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                     const dragHandlers = tabReorder.draggableProps(tabId, () => ({
                       label: shortTitle(),
                       icon: tabIcon(tab()),
-                      disabled: nonTerminalTabs().length <= 1,
+                      disabled: tabs().length <= 1,
                     }));
                     return (
                       <View
@@ -589,11 +592,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                               gap: 6,
                               maxWidth: 192,
                               cursor:
-                                nonTerminalTabs().length > 1
-                                  ? dragging()
-                                    ? 'grabbing'
-                                    : 'grab'
-                                  : 'pointer',
+                                tabs().length > 1 ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
                             hoverStyle={{ opacity: 0.9 }}
                             activeStyle={{ opacity: 0.78 }}
@@ -818,110 +817,32 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         </View>
       </If>
 
-      {/* Terminal Surface (Personal & Agent Terminals with Sub-Header Switcher) */}
-      <If when={inTerminalSurface()}>
-        <View
-          style={{
-            height: 36,
-            paddingHorizontal: 12,
-            borderBottomWidth: 1,
-            borderBottomColor: C.lineSoft,
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 4,
-            flexShrink: 0,
-          }}
-        >
-          <Button
-            accessibilityLabel={tr('Show conversation terminals')}
-            selected={personal()}
-            onPress={showTerminals('terminals')}
-            style={{
-              height: 28,
-              paddingHorizontal: 8,
-              borderRadius: radius(8),
-              backgroundColor: personal() ? stateLayer('selected') : 'transparent',
-              justifyContent: 'center',
+      <If when={personal() || agent()}>
+        <View testID="terminal-page" style={{ flex: 1, minHeight: 0, padding: 8, gap: 4 }}>
+          <If when={personal()}>
+            <PersonalTerminals
+              model={resources.terminals}
+              cwd={resources.directory()}
+              open={resources.showTerminal}
+            />
+          </If>
+          <If when={agent() && !terminal()}>
+            <AgentTerminals
+              model={resources.terminals}
+              running={resources.runningAgentTerminals()}
+              finished={resources.finishedAgentTerminals()}
+              open={resources.showTerminal}
+            />
+          </If>
+          <Each of={terminal() ? [terminal()!] : []} key={(model) => model.target.ref}>
+            {(item) => {
+              const model = item();
+              return <Terminal model={model} back={resources.terminals.clearAgent} />;
             }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Text
-              style={{
-                ...captionTextStyle,
-                color: personal() ? C.text : C.secondary,
-                fontWeight: personal() ? fontWeights.medium : undefined,
-              }}
-            >
-              {tr('Terminal')}
-            </Text>
-          </Button>
-
-          <Button
-            accessibilityLabel={tr('Agent terminals')}
-            selected={agent()}
-            onPress={showTerminals('agent-terminals')}
-            style={{
-              height: 28,
-              paddingHorizontal: 8,
-              borderRadius: radius(8),
-              backgroundColor: agent() ? stateLayer('selected') : 'transparent',
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-            }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="bot" size={14} color={agent() ? C.text : C.secondary} />
-            <Text
-              style={{
-                ...captionTextStyle,
-                color: agent() ? C.text : C.secondary,
-                fontWeight: agent() ? fontWeights.medium : undefined,
-              }}
-            >
-              Agent
-            </Text>
-            <If when={resources.runningAgentTerminals().length > 0}>
-              <Text
-                accessibilityLabel={tr('{count} running commands', {
-                  count: resources.runningAgentTerminals().length,
-                })}
-                style={{
-                  ...captionTextStyle,
-                  color: C.accentText,
-                  fontWeight: fontWeights.medium,
-                }}
-              >
-                {resources.runningAgentTerminals().length}
-              </Text>
-            </If>
-          </Button>
+          </Each>
         </View>
       </If>
 
-      <If when={personal()}>
-        <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-          <PersonalTerminals
-            model={resources.terminals}
-            entries={resources.personalTerminals()}
-            selected={terminal()?.target.ref}
-            cwd={resources.directory()}
-            open={resources.showTerminal}
-          />
-        </View>
-      </If>
-      <If when={agent() && !terminal()}>
-        <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-          <AgentTerminals
-            model={resources.terminals}
-            running={resources.runningAgentTerminals()}
-            finished={resources.finishedAgentTerminals()}
-            open={resources.showTerminal}
-          />
-        </View>
-      </If>
-
-      {/* Active Tab Content: PR / File / Single Diff / Terminal / Image */}
       <Each of={resources.activeTab() ? [resources.activeTab()!] : []} key={(tab) => tab.instance}>
         {(tab) => {
           const current = tab();
@@ -1053,45 +974,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                   model={current.model}
                   review={resources.diffReview(current.model.target)}
                 />
-              </View>
-            );
-          if (current.kind === 'terminal')
-            return (
-              <View style={{ flex: 1, minHeight: 0, padding: 8, gap: 8 }}>
-                <If when={current.model.agentOwned()}>
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      gap: 4,
-                      alignItems: 'center',
-                    }}
-                  >
-                    <Button
-                      accessibilityLabel={tr('Back to Agent terminals')}
-                      onPress={showTerminals('agent-terminals')}
-                      tooltip={textTooltip(() => tr('Back to Agent terminals'))}
-                      style={{
-                        ...controlStyle(),
-                        flexDirection: 'row',
-                        gap: 4,
-                        alignItems: 'center',
-                      }}
-                      focusStyle={quietFocusStyle()}
-                    >
-                      <Icon name="back" size={14} color={C.muted} />
-                    </Button>
-                    <Text
-                      tooltip={textTooltip(() => current.title)}
-                      style={[
-                        { ...captionTextStyle, flex: 1, color: C.muted },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {current.title}
-                    </Text>
-                  </View>
-                </If>
-                <Terminal model={current.model} />
               </View>
             );
           if (current.kind === 'media')

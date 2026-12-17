@@ -46,6 +46,7 @@ import {
   stripFrontmatterForCopy,
   upsertPreviewCache,
 } from '../notes';
+import { QuickTodosTool } from './todos';
 
 type NoteSummary = Output<'notes', 'list'>['notes'][number];
 type NoteDocument = NonNullable<Output<'notes', 'read'>['note']>;
@@ -494,6 +495,16 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
           host ? (
             <QuickNotesTool input={input} host={host} />
+          ) : (
+            <UnavailableNotesTool input={input} />
+          ),
+      },
+      todos: {
+        kind: 'view',
+        contract: quickToolView.id,
+        render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
+          host ? (
+            <QuickTodosTool input={input} host={host} />
           ) : (
             <UnavailableNotesTool input={input} />
           ),

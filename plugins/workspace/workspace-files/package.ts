@@ -51,7 +51,7 @@ export default localizePackage({
         },
         'agent-terminals': {
           kind: 'stage',
-          title: { fallback: 'Agent terminals' },
+          title: { fallback: 'Agent commands' },
           icon: 'app',
           order: 30,
           singleton: true,

@@ -49,6 +49,7 @@ fn launch_args(
     resume: bool,
     mcp_config: &Path,
     user_args: &[String],
+    remote: bool,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "--dangerously-skip-permissions".into(),
@@ -57,11 +58,17 @@ fn launch_args(
         session.into(),
         "--mcp-config".into(),
         mcp_config.into(),
+    ];
+    if remote {
+        args.extend(["--strict-mcp-config".into(), "--tools".into(), "".into()]);
+    } else {
         // These tools wait for an answer in Claude's own terminal UI, which the
         // Host never shows. Questions go through the Host's AskUserQuestion tool.
-        "--disallowedTools".into(),
-        "AskUserQuestion,EnterPlanMode,ExitPlanMode".into(),
-    ];
+        args.extend([
+            "--disallowedTools".into(),
+            "AskUserQuestion,EnterPlanMode,ExitPlanMode".into(),
+        ]);
+    }
     if !appends_system_prompt(user_args) {
         args.extend(["--append-system-prompt".into(), TURN_END_NOTE.into()]);
     }
@@ -110,7 +117,17 @@ pub(in crate::executor::external) async fn execute(
         .await
         .map_err(|error| Error::Provider(format!("Claude MCP configuration failed: {error}")))?;
         let mut command = status_command(config, &cwd, &status).await?;
-        command.args(launch_args(&session, resume, &mcp_path, &config.args));
+        let remote = request
+            .get("remote")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        command.args(launch_args(
+            &session,
+            resume,
+            &mcp_path,
+            &config.args,
+            remote,
+        ));
         if let Some(model) = request["model"]
             .as_str()
             .filter(|model| *model != "default")

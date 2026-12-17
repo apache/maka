@@ -849,7 +849,7 @@ impl Owner {
                 .frontier(run)
                 .await
                 .map_err(|e| e.to_string())?;
-            if latest.terminal.is_none() || latest.blocks_followup() {
+            if latest.terminal.is_none() || self.followup_blocked(&latest).await? {
                 return Ok(AdmissionOutcome::Deferred);
             }
         }

@@ -56,6 +56,10 @@ pub enum FileCapture {
     Unsupported { file_kind: FileKind },
 }
 
+pub(super) fn captured_version(range_version: &str, digest: &str) -> String {
+    content_digest(format!("{range_version}{digest}").as_bytes())
+}
+
 impl Directory {
     /// Read relative to a captured workspace directory, preserving opaque path bytes.
     pub fn read_file(
@@ -289,19 +293,8 @@ impl Directory {
         metadata: &Metadata,
         digest: &str,
     ) -> io::Result<String> {
-        Ok(content_digest(
-            &serde_json::to_vec(&(
-                self.directory_identity(),
-                directory.directory_identity(),
-                path,
-                metadata.dev(),
-                metadata.ino(),
-                time(metadata.created().ok()),
-                time(metadata.modified().ok()),
-                digest,
-            ))
-            .map_err(io::Error::other)?,
-        ))
+        let range_version = self.workspace_file_version(directory, path, metadata)?;
+        Ok(captured_version(&range_version, digest))
     }
 
     /// Replace an existing, single-link text file only while its captured version still matches.

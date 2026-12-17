@@ -21,7 +21,7 @@
 
 #[cfg(any(feature = "native-desktop", target_os = "linux"))]
 use crate::NativeEpochId;
-use crate::{AuthorizationFuture, BrowserAccess, BrowserEffectScope};
+use crate::{AuthorizationFuture, BrowserAccess};
 use maka_agent_facts::tools::ToolError;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -45,7 +45,6 @@ pub trait PreviewAuthority: Send + Sync {
         subject: PreviewSubject,
         cancellation: CancellationToken,
     ) -> AuthorizationFuture;
-    fn browser_effect_scope(&self) -> Option<Arc<dyn BrowserEffectScope>>;
 }
 
 /// Issued for one actual client mutation. Observation authority cannot construct it.
@@ -56,7 +55,6 @@ pub trait ForegroundAuthority: Send + Sync {
         subject: PreviewSubject,
         cancellation: CancellationToken,
     ) -> AuthorizationFuture;
-    fn browser_effect_scope(&self) -> Option<Arc<dyn BrowserEffectScope>>;
 }
 
 /// Destination in the target's window coordinate system, never image pixels.

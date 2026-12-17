@@ -454,6 +454,12 @@ respective licenses (full license texts are preserved at the listed paths):
     (plot/treemap/layout.rs, from d3-hierarchy): ISC License, Copyright
     2010-2023 Mike Bostock / Copyright 2010-2021 Mike Bostock.
   Full BSD-3-Clause and ISC license texts follow below.
+- Android TLS certificate verifier
+  (third-party/nsh/crates/nsh-platform-android/java/org/rustls/platformverifier/CertificateVerifier.java):
+  Java port of rustls-platform-verifier-android 0.2.0
+  (https://github.com/rustls/rustls-platform-verifier), Copyright (c) the
+  rustls-platform-verifier authors, dual-licensed under MIT OR Apache License
+  2.0 (used under Apache License 2.0; full text at the top of this file).
 Category B SIL OFL-1.1 font binaries are excluded from the ASF source tree;
 when building convenience binaries with math rendering enabled, nsh-base packs
 the KaTeX fonts at build time from the external katex npm package (their SIL

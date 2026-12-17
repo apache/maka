@@ -17,8 +17,19 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, platform, signal, Text, untracked, View, type JSX } from 'nsh';
-import { ContextMenu, MenuItem, TextView } from 'nsh/base';
+import {
+  cleanup,
+  computed,
+  effect,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+} from 'nsh';
+import { ContextMenu, MenuItem } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
@@ -30,7 +41,7 @@ import { formatBotMessagePlainText } from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
-import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
+import { MessageTextView } from './LinkContextMenu';
 import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
 import { isValidMessageTimestamp } from './messageTimeCore';
@@ -61,8 +72,11 @@ import {
   IconButton,
   captionTextStyle,
   chatBodyTextStyle,
+  durations,
+  easeOut,
   floatingStyle,
   isTouchIdiom,
+  layered,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -91,6 +105,7 @@ export function BotReply(props: {
   worker?: { title: () => string; exists: () => boolean; open(): void };
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
+  highlighted?: () => boolean;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   onSubmitChoice?: BotChoiceSubmitHandler;
@@ -114,7 +129,18 @@ export function BotReply(props: {
   };
   return (
     <View
-      style={{ width: '100%', paddingVertical: props.metrics ? 0 : 8, gap: props.metrics ? 0 : 16 }}
+      class={
+        props.highlighted && !reduceMotion()
+          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+          : undefined
+      }
+      style={{
+        width: '100%',
+        paddingVertical: props.metrics ? 0 : 8,
+        gap: props.metrics ? 0 : 16,
+        borderRadius: radius(12),
+        backgroundColor: props.highlighted?.() ? layered(C.sheet, 'selected') : undefined,
+      }}
     >
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
@@ -246,7 +272,7 @@ export function BotReply(props: {
                                     })
                                   }
                                 >
-                                  <TextView
+                                  <MessageTextView
                                     ref={toc ? (node) => toc.onRef(node) : undefined}
                                     onHeadingsChange={
                                       toc ? (event) => toc.onHeadingsChange(event) : undefined
@@ -299,10 +325,8 @@ export function BotReply(props: {
                                     contentStyle={{ rowGap: 16 }}
                                     options={{ preserveLineBreaks: true }}
                                     labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
-                                    contextMenu={textViewLinkContextMenu({ selection })}
-                                    onContextMenuSelect={(event) =>
-                                      handleTextViewLinkContextMenuSelect(event, { selection })
-                                    }
+                                    sessionId={props.sessionId}
+                                    selection={selection}
                                     onScrollIntent={props.userScroll}
                                     onLinkPress={(event) => {
                                       const target = event.target;

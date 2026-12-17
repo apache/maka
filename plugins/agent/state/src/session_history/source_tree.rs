@@ -20,6 +20,7 @@ use super::*;
 mod address;
 mod data_source;
 pub(in crate::session_history) use data_source::CompactionDuration;
+pub(in crate::session_history) use queries::ProjectedToolAt;
 mod queries;
 use crate::store::invalid;
 use address::coordinate;
@@ -31,7 +32,7 @@ use maka_agent_facts::{
 pub(crate) use queries::TRANSCRIPT_CELL_SQL;
 #[cfg(test)]
 pub(crate) use queries::{FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL};
-use queries::{Latest, LivePositions, LiveToolPositions, RequestAt};
+use queries::{HasRunToolUpdate, Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
 
@@ -113,6 +114,33 @@ impl SourceTree {
         self.segments
             .iter()
             .map(|segment| (segment.path.as_slice(), &segment.source))
+    }
+    pub async fn has_run_tool_update(
+        &self,
+        run: RunId,
+        after: u64,
+        through: u64,
+    ) -> Result<bool, StoreError> {
+        let Some(HistoryDataSource::Live { history, cut }) = self
+            .segments
+            .iter()
+            .find(|segment| segment.path.is_empty())
+            .map(|segment| &segment.source)
+        else {
+            return Ok(false);
+        };
+        let bound = through.min(cut.through_sequence);
+        if after >= bound {
+            return Ok(false);
+        }
+        history
+            .query_hot(HasRunToolUpdate(
+                history.namespace.clone(),
+                run,
+                after,
+                bound,
+            ))
+            .await
     }
     pub async fn imported_tool_result(
         &self,

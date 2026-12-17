@@ -115,17 +115,11 @@ impl Tab {
 
             origin_proof: None,
             navigation_admission: None,
-            extension_claim: self.extension_claim.clone(),
-            extension_wire: self.extension_wire.clone(),
-            extension_host_operation: self.extension_host_operation.clone(),
-            extension_acquisition: self.extension_acquisition.clone(),
-            fixed_presentation: self.fixed_presentation.clone(),
             frame: self.frame.clone(),
             refs: HashMap::new(),
             ax: ax::Projection::default(),
 
             navigation: None,
-            cursor_world: None,
             cursor_epoch: self.cursor_epoch,
             cursor_owner: self.cursor_owner,
             cursor_host: self.cursor_host.clone(),
@@ -135,7 +129,7 @@ impl Tab {
             dialogs: None,
             downloads: None,
             filechoosers: None,
-            dialog_host: self.dialog_host.clone(),
+            upload_staging: Vec::new(),
 
             clipboard_store: self.clipboard_store.clone(),
             clipboard_authorization: self.clipboard_authorization.clone(),

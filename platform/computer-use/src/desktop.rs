@@ -190,26 +190,6 @@ impl Session {
             Err(failed("Browser is unavailable in this build"))
         }
     }
-    pub async fn adopt_browser_lease_child(
-        &mut self,
-        request: crate::BrowserLeaseChildRequest,
-        invocation: &InvocationContext<'_>,
-        cancel: &CancellationToken,
-        language: Language,
-    ) -> Result<Value, ToolError> {
-        #[cfg(feature = "native-desktop")]
-        {
-            return self
-                .browsers
-                .adopt_extension_popup(request, invocation, &self.cursor, cancel, language)
-                .await;
-        }
-        #[cfg(not(feature = "native-desktop"))]
-        {
-            let _ = (request, invocation, cancel, language);
-            Err(failed("Browser is unavailable in this build"))
-        }
-    }
     pub async fn desktop(
         &self,
         destination: Destination,

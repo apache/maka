@@ -21,7 +21,10 @@ import { cleanup, effect, keymap, platform, signal, View, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { ModelSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspaceViewInput } from '../../../../packages/plugin-sdk/src/workspace-view.js';
-import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
+import type {
+  ConversationSessionHandle,
+  RoomWorkspaceInput,
+} from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { RoomComposerPromptAction } from '../../../../products/maka/workbench/app/RoomComposer';
 import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { createRoomWorkspace } from '../../../../products/maka/workbench/app/RoomWorkspace';
@@ -52,11 +55,10 @@ import {
   StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
 
-export type RoomSidePaneHandle = {
-  leave(current?: () => boolean): Promise<boolean>;
-  flushDraft?(): Promise<boolean>;
-  refreshSession?(sessionId: string): Promise<void>;
-};
+export type RoomSidePaneHandle = Pick<
+  ConversationSessionHandle,
+  'leave' | 'flushDraft' | 'hasUnsavedDraft' | 'refreshSession'
+>;
 
 export type RoomSidePaneFactory = (options: {
   sessionId: () => string;
@@ -260,7 +262,9 @@ export function RoomView(props: {
       }
       await rooms.flush();
       if (side && !(await resources.confirmLeaveSession(side, valid))) return false;
-      return valid() && (room === null || resources.confirmLeaveSession(room, valid));
+      if (!valid() || (room !== null && !(await resources.confirmLeaveSession(room, valid))))
+        return false;
+      return valid() && (side === null || !sideHandle?.hasUnsavedDraft?.());
     },
     agentPane: () => ({
       sessionId: sideAgentId,

@@ -481,7 +481,6 @@ impl Link {
 
 pub(super) struct Controller {
     pub link: Link,
-    host: Arc<Mutex<Option<Arc<dyn crate::BrowserHostEffects>>>>,
     worker: tokio::task::JoinHandle<()>,
     lifecycle: ControllerLifecycle,
 }
@@ -497,7 +496,6 @@ fn route_event(
     children: &mut std::collections::HashMap<String, Option<String>>,
     socket: &super::Cdp,
     observed: &Dialogs,
-    capability: &Arc<Mutex<Option<Arc<dyn crate::BrowserHostEffects>>>>,
 ) {
     use serde_json::json;
     use std::collections::HashSet;
@@ -511,7 +509,7 @@ fn route_event(
     if event.method == "Target.attachedToTarget" && event.params["targetInfo"]["type"] == "iframe" {
         if let Some(session) = event.params["sessionId"].as_str() {
             children.insert(session.into(), event.session_id);
-            if let Some(host) = capability.lock().unwrap().as_ref() {
+            {
                 for (method, params) in [
                     (
                         "Target.setAutoAttach",
@@ -520,18 +518,10 @@ fn route_event(
                     ("Page.enable", json!({})),
                 ] {
                     let session = session.to_owned();
-                    let _ = socket.spawn_host_effect(
-                        host,
-                        move |socket| {
-                            Box::pin(async move {
-                                socket
-                                    .request_in(Some(&session), method, params)
-                                    .await
-                                    .map(|_| ())
-                            })
-                        },
-                        Box::new(|_| {}),
-                    );
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        let _ = socket.request_in(Some(&session), method, params).await;
+                    });
                 }
             }
         }
@@ -590,25 +580,17 @@ fn route_event(
         "Page.javascriptDialogClosed" => observed.observe(DialogEvent::Closed { target }),
         _ => return,
     };
-    if let Ok(Some(request)) = effect
-        && let Some(host) = capability.lock().unwrap().as_ref()
-    {
-        let _ = socket.spawn_host_effect(
-            host,
-            move |socket| {
-                Box::pin(async move {
-                    socket
-                        .request_in(
-                            request.target.session.as_deref(),
-                            "Page.handleJavaScriptDialog",
-                            json!({"accept":request.accept}),
-                        )
-                        .await
-                        .map(|_| ())
-                })
-            },
-            Box::new(|_| {}),
-        );
+    if let Ok(Some(request)) = effect {
+        let socket = socket.clone();
+        tokio::spawn(async move {
+            let _ = socket
+                .request_in(
+                    request.target.session.as_deref(),
+                    "Page.handleJavaScriptDialog",
+                    json!({"accept": request.accept}),
+                )
+                .await;
+        });
     }
 }
 
@@ -644,31 +626,20 @@ impl Controller {
         let events = socket.connection.subscribe();
         let state = Dialogs::default();
         let observed = state.clone();
-        let host: Arc<Mutex<Option<Arc<dyn crate::BrowserHostEffects>>>> = Arc::default();
-        let capability = host.clone();
         let (barriers, waiting) = tokio::sync::mpsc::unbounded_channel();
         let worker = tokio::spawn(async move {
             let mut children = HashMap::new();
             observe_events(events, waiting, |event| {
-                route_event(event, &mut children, &socket, &observed, &capability);
+                route_event(event, &mut children, &socket, &observed);
             })
             .await;
             let _ = observed.observe(DialogEvent::Disconnected);
         });
         Self {
             link: Link { state, barriers },
-            host,
             worker,
             lifecycle: ControllerLifecycle::Open,
         }
-    }
-
-    pub fn host_effects(&self, host: Option<Arc<dyn crate::BrowserHostEffects>>) {
-        *self.host.lock().unwrap() = if matches!(self.lifecycle, ControllerLifecycle::Open) {
-            host
-        } else {
-            None
-        };
     }
 
     fn begin_close(&mut self) {
@@ -677,7 +648,6 @@ impl Controller {
         }
         self.lifecycle = ControllerLifecycle::Closing { failure: None };
         // This lock also covers synchronous Host admission in route_event.
-        self.host_effects(None);
         let failure = self
             .link
             .state

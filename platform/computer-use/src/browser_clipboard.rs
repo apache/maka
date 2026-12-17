@@ -236,6 +236,7 @@ impl Store {
     pub(crate) async fn wait_available(&self) {
         drop(self.items.lock().await);
     }
+    #[allow(dead_code)]
     pub async fn clear(&self) {
         self.items.lock().await.clear();
     }

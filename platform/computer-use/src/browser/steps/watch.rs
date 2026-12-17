@@ -59,7 +59,19 @@ impl Watch {
         tab.request("DOM.enable", json!({})).await?;
         let frame = tab.main_frame().await?;
         let world = tab.browser_world(&frame).await?;
-        let view = Self::read(tab, world).await?;
+        let mut view = Self::read(tab, world).await?;
+        // Chromium suspends Input.dispatchMouseEvent on hidden background tabs;
+        // focus emulation wakes the compositor without stealing the user's active tab.
+        if view.hidden {
+            let _ = tab
+                .frame_request(
+                    None,
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({ "enabled": true }),
+                )
+                .await;
+            view = Self::read(tab, world).await?;
+        }
         Ok(Self {
             events,
             world,
@@ -67,6 +79,61 @@ impl Watch {
             stop: None,
             resized: false,
         })
+    }
+    /// After a final click, watch briefly (250ms) for a triggered navigation.
+    /// If none starts, return immediately; if navigation begins, wait up to 8s
+    /// for load completion while exiting immediately on JS dialogs or cancellation.
+    pub async fn wait_for_navigation(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<(), ToolError> {
+        const CLASSIFY: Duration = Duration::from_millis(250);
+        const LOAD_CAP: Duration = Duration::from_secs(8);
+        let mut navigating = false;
+        let classify_deadline = tokio::time::Instant::now() + CLASSIFY;
+        let load_deadline = tokio::time::Instant::now() + LOAD_CAP;
+        loop {
+            let deadline = if navigating {
+                load_deadline
+            } else {
+                classify_deadline
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                () = tokio::time::sleep_until(deadline) => return Ok(()),
+                event = self.events.recv() => {
+                    let Some(event) = event else {
+                        self.stop = Some("tab_closed");
+                        return Ok(());
+                    };
+                    match event.method.as_str() {
+                        "Page.javascriptDialogOpening" => {
+                            self.received(event);
+                            return Ok(());
+                        }
+                        "Page.frameStartedLoading" => {
+                            navigating = true;
+                        }
+                        "Page.frameNavigated" | "DOM.documentUpdated" => {
+                            navigating = true;
+                            self.received(event);
+                        }
+                        "Page.loadEventFired" | "Page.frameStoppedLoading" => {
+                            if navigating {
+                                return Ok(());
+                            }
+                        }
+                        _ => {
+                            self.received(event);
+                            if self.stop.is_some() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     async fn read(tab: &Tab, world: u64) -> Result<View, ToolError> {
         let value=cdp_value(tab.frame_observation(None,"Runtime.evaluate",json!({

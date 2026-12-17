@@ -26,7 +26,7 @@ use maka_agent_facts::executor::{BackendPreference, Effort, Selection, Settings}
 use maka_agent_ports::executor::Error as ExecutorError;
 
 impl Owner {
-    async fn native_choices(&self) -> Result<Vec<ModelChoice>, String> {
+    pub(super) async fn native_choices(&self) -> Result<Vec<ModelChoice>, String> {
         let snapshot = self
             .catalog
             .snapshot
@@ -63,8 +63,11 @@ impl Owner {
                     Err(_) => continue,
                 };
                 choices.push(ModelChoice {
+                    host_root_id: None,
+                    host_name: None,
                     aliases: Vec::new(),
                     selection: BackendPreference::Model {
+                        host_root_id: None,
                         service_tier: None,
                         connection_id: row.connection_id.clone(),
                         model_id: id.clone(),
@@ -81,7 +84,7 @@ impl Owner {
         }
         Ok(choices)
     }
-    async fn external_choices(
+    pub(super) async fn external_choices(
         &self,
         requested_runtime: Option<&str>,
         read: CatalogRead,
@@ -147,6 +150,8 @@ impl Owner {
                     (format!("ACP · {name}"), format!("{name} · default"))
                 };
                 choices.push(ModelChoice {
+                    host_root_id: None,
+                    host_name: None,
                     provider_id: None,
                     service_tiers: Vec::new(),
                     selection: external_selection(runtime_id, None, None),
@@ -178,6 +183,8 @@ impl Owner {
                     })?
                     .unwrap_or_default();
                 choices.push(ModelChoice {
+                    host_root_id: None,
+                    host_name: None,
                     provider_id: None,
                     service_tiers: Vec::new(),
                     selection: external_selection(runtime_id, Some(id), None),
@@ -287,6 +294,7 @@ impl Owner {
                 tracing::warn!(%error, "External model discovery unavailable; retaining native choices")
             }
         }
+        choices.extend(self.remote_choices(refresh, cancellation).await);
         let revision = hex::encode(Sha256::digest(
             serde_json::to_vec(&choices).map_err(|e| e.to_string())?,
         ));
@@ -299,7 +307,8 @@ impl Owner {
         let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
         choices.retain(|choice| {
             let haystack = format!(
-                "{} {} {}",
+                "{} {} {} {}",
+                choice.host_name.as_deref().unwrap_or(""),
                 choice.source_name,
                 choice.label,
                 serde_json::to_string(&choice.selection).expect("model identity")
@@ -341,6 +350,74 @@ impl Owner {
                         .any(|alias| same_model(alias, &input.backend))
             })
         };
+        if let Some(host_root_id) = input.backend.host_root_id() {
+            let Some(router) = self.remote_inference.router() else {
+                return Ok(ModelResult::Unavailable {
+                    message: "Remote host routing is unavailable".into(),
+                    temporary: true,
+                });
+            };
+            let peer = router
+                .peers()
+                .into_iter()
+                .find(|p| p.root_id == host_root_id);
+            let host_name = peer
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| host_root_id.chars().take(8).collect());
+            if peer.as_ref().is_none_or(|p| !p.online) {
+                return Ok(ModelResult::Unavailable {
+                    message: format!("Remote host '{host_name}' is offline"),
+                    temporary: true,
+                });
+            }
+            if let Some(cached) = self.remote_inference.cached_catalog_fresh(host_root_id) {
+                let all: Vec<ModelChoice> =
+                    cached.native.into_iter().chain(cached.external).collect();
+                if let Some(choice) = find_match(all) {
+                    return Ok(ModelResult::Ready {
+                        choice: Box::new(choice),
+                    });
+                }
+            }
+            let fetched = tokio::time::timeout(
+                Duration::from_secs(4),
+                crate::remote_inference::model::fetch_peer_catalog(
+                    &router,
+                    host_root_id,
+                    &host_name,
+                    true,
+                ),
+            )
+            .await;
+            return match fetched {
+                Ok(Ok(catalog)) => {
+                    self.remote_inference
+                        .store_catalog(host_root_id.to_owned(), catalog.clone());
+                    let all: Vec<ModelChoice> =
+                        catalog.native.into_iter().chain(catalog.external).collect();
+                    match find_match(all) {
+                        Some(choice) => Ok(ModelResult::Ready {
+                            choice: Box::new(choice),
+                        }),
+                        None => Ok(ModelResult::Unavailable {
+                            message: format!(
+                                "Selected model is no longer shared by remote host '{host_name}'"
+                            ),
+                            temporary: false,
+                        }),
+                    }
+                }
+                Ok(Err(error)) => Ok(ModelResult::Unavailable {
+                    message: format!("Remote host '{host_name}' is unavailable: {error}"),
+                    temporary: true,
+                }),
+                Err(_) => Ok(ModelResult::Unavailable {
+                    message: format!("Remote host '{host_name}' timed out"),
+                    temporary: true,
+                }),
+            };
+        }
         let (matched, discovery_failed) = match &input.backend {
             BackendPreference::Model { .. } => (find_match(self.native_choices().await?), false),
             BackendPreference::Executor { selection } if selection.executor == "external" => {
@@ -384,8 +461,71 @@ impl Owner {
             None if discovery_failed => Err("External agent model discovery failed".into()),
             None => Ok(ModelResult::Unavailable {
                 message: "Selected execution source or model is unavailable".into(),
+                temporary: false,
             }),
         }
+    }
+
+    async fn remote_choices(
+        &self,
+        refresh: bool,
+        cancellation: &CancellationToken,
+    ) -> Vec<ModelChoice> {
+        let Some(router) = self.remote_inference.router() else {
+            return Vec::new();
+        };
+        let peers = router.peers();
+        if peers.is_empty() {
+            return Vec::new();
+        }
+        if refresh {
+            let futs = peers.iter().filter(|p| p.online).map(|peer| {
+                let router = router.clone();
+                let root_id = peer.root_id.clone();
+                let name = peer.name.clone();
+                let cancel = cancellation.clone();
+                async move {
+                    let res = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return None,
+                        res = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            crate::remote_inference::model::fetch_peer_catalog(&router, &root_id, &name, true),
+                        ) => res,
+                    };
+                    match res {
+                        Ok(Ok(catalog)) => Some((root_id, catalog)),
+                        Ok(Err(error)) => {
+                            tracing::debug!(%root_id, %error, "Skipping peer model catalog");
+                            None
+                        }
+                        Err(_) => {
+                            tracing::debug!(%root_id, "Peer model catalog fetch timed out");
+                            None
+                        }
+                    }
+                }
+            });
+            for (root_id, catalog) in futures_util::future::join_all(futs)
+                .await
+                .into_iter()
+                .flatten()
+            {
+                self.remote_inference.store_catalog(root_id, catalog);
+            }
+        }
+        let cached = self.remote_inference.all_cached_catalogs();
+        let mut out = Vec::new();
+        for peer in &peers {
+            if !peer.online {
+                continue;
+            }
+            if let Some(entry) = cached.get(&peer.root_id) {
+                out.extend(entry.native.iter().cloned());
+                out.extend(entry.external.iter().cloned());
+            }
+        }
+        out
     }
 }
 fn external_selection(
@@ -395,6 +535,7 @@ fn external_selection(
 ) -> BackendPreference {
     BackendPreference::Executor {
         selection: Selection {
+            host_root_id: None,
             executor: "external".into(),
             settings: Settings {
                 runtime: Some(runtime.into()),
@@ -412,25 +553,28 @@ fn level(level: maka_agent_facts::execution::ThinkingLevel) -> String {
         .expect("thinking level string")
         .into()
 }
-fn same_model(a: &BackendPreference, b: &BackendPreference) -> bool {
+pub(super) fn same_model(a: &BackendPreference, b: &BackendPreference) -> bool {
     match (a, b) {
         (
             BackendPreference::Model {
+                host_root_id: ah,
                 connection_id: a,
                 model_id: am,
                 ..
             },
             BackendPreference::Model {
+                host_root_id: bh,
                 connection_id: b,
                 model_id: bm,
                 ..
             },
-        ) => a == b && am == bm,
+        ) => ah == bh && a == b && am == bm,
         (
             BackendPreference::Executor { selection: a },
             BackendPreference::Executor { selection: b },
         ) => {
-            a.executor == b.executor
+            a.host_root_id == b.host_root_id
+                && a.executor == b.executor
                 && a.settings.runtime == b.settings.runtime
                 && a.settings.model == b.settings.model
         }

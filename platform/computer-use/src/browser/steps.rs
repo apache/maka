@@ -28,6 +28,17 @@ use watch::Watch;
 use maka_workspace_api::computer::{
     BrowserInclude as Include, BrowserRequest as Request, BrowserStep as Step, Tabs, Target,
 };
+
+fn is_observation_independent(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::EvalJs { .. } | Step::Wait { .. } | Step::Observe { .. }
+    )
+}
+
+fn can_continue_after_context_change(request: &Request) -> bool {
+    request.observation.is_none() && request.steps.iter().all(is_observation_independent)
+}
 #[derive(Default)]
 struct Batch {
     executed: usize,
@@ -64,6 +75,12 @@ impl Batch {
         self.executed += 1;
         self.results.push(value);
     }
+    fn reset_context(&mut self) {
+        self.watch = None;
+        self.observation = None;
+        self.elements.clear();
+        self.frame = Value::Null;
+    }
     fn finish(self, target: Option<String>) -> Value {
         let next = self.executed + usize::from(self.unknown.is_some());
         json!({"target":target,"observation":self.observation,"executed":self.executed,
@@ -80,12 +97,6 @@ impl Browsers {
             .get(id)
             .ok_or_else(|| failed("Tab is not attached"))?;
         let identity = tab.identity()?;
-        let provider = tab.provider.clone();
-        self.ensure_provider_handoff(&provider, call.cancellation)
-            .await?;
-        if provider.extension().is_some() {
-            self.reconcile_extension_provider(&provider).await?;
-        }
         if let Some(dialog) = tab.active_dialog().await {
             self.host()
                 .await
@@ -95,13 +106,8 @@ impl Browsers {
             let tab = self.targets.get_mut(id).unwrap();
             // A modal blocks even Page.getFrameTree. Bind the fresh Host admission
             // to the existing dialog and never transfer it to a replacement page.
-            tab.prepare_origin_transport(
-                call.invocation,
-                call.cancellation,
-                call.language,
-                extension::ClaimIntent::Implicit,
-            )
-            .await?;
+            tab.prepare_origin_transport(call.invocation, call.cancellation, call.language)
+                .await?;
             let proof = tab
                 .origin_proof
                 .as_ref()
@@ -110,10 +116,7 @@ impl Browsers {
             call.invocation
                 .authorize_browser(access.clone(), call.cancellation)
                 .await?;
-            let services = call
-                .invocation
-                .prepare_browser_services(access, call.cancellation)
-                .await?;
+
             if tab
                 .active_dialog()
                 .await
@@ -121,16 +124,10 @@ impl Browsers {
             {
                 return Err(failed("JavaScript dialog changed during admission"));
             }
-            tab.attachment_settlement = services.settlement;
+            tab.attachment_settlement = call.invocation.operation_settlement();
             return Ok(tab);
         }
-        self.use_tab(
-            &identity,
-            call.invocation.turn(),
-            call.invocation.execution_correlation(),
-            call.cancellation,
-        )
-        .await?;
+        self.use_tab(&identity).await?;
         let tab = self.targets.get_mut(id).unwrap();
         tab.last_turn = call.invocation.turn().into();
         tab.last_execution = call.invocation.execution_correlation().clone();
@@ -148,35 +145,30 @@ impl Browsers {
         let discovered = provider::discover(&self.driver, self.owner).await;
         self.extension_providers = discovered.providers;
         self.extension_errors = discovered.errors;
-        if !matches!(
-            step,
-            Step::Tabs {
-                action: Tabs::List,
-                ..
-            }
-        ) && self
-            .acquire_handoff(
-                &BrowserOptions {
-                    id: None,
-                    url: None,
-                    extension_instance_id: None,
-                },
-                call.cancellation,
-            )
-            .await?
-        {
-            let discovered = provider::discover(&self.driver, self.owner).await;
-            self.extension_providers = discovered.providers;
-            self.extension_errors = discovered.errors;
-        }
         let bound = match step {
             Step::Tabs {
                 action: Tabs::List, ..
             } => {
                 let mut tabs = vec![];
+                let mut succeeded = 0usize;
+                let mut first_error = None;
                 for provider in self.providers(None)? {
-                    let (_, rows) = self.visible_inventory(&provider).await?;
-                    tabs.extend(rows.iter().map(|t| tab_info(&provider, t)));
+                    match self.visible_inventory(&provider).await {
+                        Ok((_, rows)) => {
+                            succeeded += 1;
+                            tabs.extend(rows.iter().map(|t| tab_info(&provider, t)));
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                if succeeded == 0 {
+                    if let Some(err) = first_error {
+                        return Err(err);
+                    }
                 }
                 return Ok(Value::Array(tabs));
             }
@@ -223,28 +215,28 @@ impl Browsers {
             unreachable!()
         };
         self.active_tab = Some(id);
-        Ok(json!({"tab":self.active_tab,"id":bound["id"]}))
+        Ok(json!({"target":self.active_tab,"id":bound["id"]}))
     }
 
-    async fn release_step_tab(&mut self, id: &str, call: BrowserCall<'_>) -> Result<(), ToolError> {
+    async fn release_step_tab(
+        &mut self,
+        id: &str,
+        _call: BrowserCall<'_>,
+    ) -> Result<(), ToolError> {
         let tab = self
             .targets
             .get(id)
             .ok_or_else(|| failed("Tab is not attached"))?;
         let identity = tab.identity()?;
-        self.use_tab(
-            &identity,
-            call.invocation.turn(),
-            call.invocation.execution_correlation(),
-            call.cancellation,
-        )
-        .await?;
+        self.use_tab(&identity).await?;
         self.targets.get_mut(id).unwrap().disconnect().await?;
         let host = self.host().await;
         let mut host = host.lock().await;
-        if host.tabs.get(&identity).is_some_and(|lease| {
-            lease.extension.is_none() && lease.origin == ownership::Origin::UserClaimed
-        }) {
+        if host
+            .tabs
+            .get(&identity)
+            .is_some_and(|lease| lease.origin == ownership::Origin::UserClaimed)
+        {
             host.tabs.remove(&identity);
         }
         self.targets.remove(id);
@@ -294,7 +286,7 @@ impl Browsers {
         call: BrowserCall<'_>,
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
-        if let Some(tab) = request.tab.take() {
+        if let Some(tab) = request.target.take() {
             if !self.targets.contains_key(&tab) {
                 return Err(failed("Tab is not attached"));
             }
@@ -335,12 +327,20 @@ impl Browsers {
                         batch.complete(result);
                         if !list {
                             observe = true;
+                            let switched = old != self.active_tab;
+                            if switched {
+                                batch.reset_context();
+                            }
+                            let should_stop = switched
+                                && !request.steps.is_empty()
+                                && !can_continue_after_context_change(&request);
                             if request.observe == Include::None
+                                && (request.steps.is_empty() || should_stop)
                                 && let Some(id) = self.active_tab.clone()
                             {
                                 Box::pin(self.step_page(&id, call)).await?;
                             }
-                            if old != self.active_tab {
+                            if should_stop {
                                 batch.stop = Some("tab_switched");
                             }
                         }
@@ -354,7 +354,12 @@ impl Browsers {
                         if let Step::Navigate { url } = step {
                             Box::pin(self.navigate(&id, url, call)).await?;
                             batch.complete(Value::Null);
-                            batch.stop = Some("frame_navigated");
+                            batch.reset_context();
+                            if !request.steps.is_empty()
+                                && !can_continue_after_context_change(&request)
+                            {
+                                batch.stop = Some("frame_navigated");
+                            }
                             return Ok(());
                         }
                         if batch.watch.is_none() {
@@ -412,9 +417,9 @@ impl Browsers {
                                             .cursor_host
                                             .lock()
                                             .await
-                                            .tabs
+                                            .owned_inputs
                                             .get(&tab.identity()?)
-                                            .and_then(|l| l.input.clone());
+                                            .cloned();
                                         if let Some(input) = pending {
                                             input.after_dialog().await?;
                                         }
@@ -438,12 +443,19 @@ impl Browsers {
                                 batch.stop = Some("document_updated");
                                 return Ok(());
                             }
+                            let require_prior = request.observation.is_some()
+                                || !is_observation_independent(&step)
+                                || !request.steps.iter().all(is_observation_independent);
                             if let Some(prior) = &tab.observation {
                                 if prior.document != document {
-                                    batch.stop = Some("document_updated");
-                                    return Ok(());
+                                    if require_prior {
+                                        batch.stop = Some("document_updated");
+                                        return Ok(());
+                                    }
+                                    tab.observation = None;
+                                } else if require_prior {
+                                    watch.view = prior.view.clone();
                                 }
-                                watch.view = prior.view.clone();
                             }
                             if let Some(ref expected) = request.observation
                                 && tab.observation.as_ref().map(|o| &o.id) != Some(expected)
@@ -772,5 +784,42 @@ mod tests {
         assert_eq!(reply["results"], json!(["saved"]));
         assert_eq!(reply["unknownStep"], 1);
         assert_eq!(reply["stop"]["nextStep"], 2);
+    }
+
+    #[test]
+    fn context_change_only_continues_into_observation_independent_steps() {
+        let eval_after: Request = serde_json::from_str(
+            r#"{"steps":[{"op":"wait","ms":50},{"op":"eval_js","script":"document.title"},{"op":"observe","include":"dom"}]}"#,
+        )
+        .unwrap();
+        assert!(can_continue_after_context_change(&eval_after));
+
+        let with_observation: Request = serde_json::from_str(
+            r#"{"observation":"obs-1","steps":[{"op":"eval_js","script":"1+1"}]}"#,
+        )
+        .unwrap();
+        assert!(!can_continue_after_context_change(&with_observation));
+
+        let click_later: Request = serde_json::from_str(
+            r#"{"steps":[{"op":"wait","ms":50},{"op":"click","target":[10,20]}]}"#,
+        )
+        .unwrap();
+        assert!(!can_continue_after_context_change(&click_later));
+    }
+
+    #[test]
+    fn reset_context_drops_prior_observation_but_keeps_step_results() {
+        let mut batch = Batch::default();
+        batch.complete(json!({"target": "tab-a"}));
+        batch.observation = Some("obs-a".into());
+        batch.elements = vec![json!({"id": "@1", "role": "button", "name": "Old"})];
+        batch.frame = json!({"width": 2, "height": 2});
+        batch.reset_context();
+        let reply = batch.finish(Some("tab-b".into()));
+        assert_eq!(reply["executed"], 1);
+        assert_eq!(reply["results"], json!([{"target": "tab-a"}]));
+        assert_eq!(reply["observation"], Value::Null);
+        assert_eq!(reply["elements"], json!([]));
+        assert_eq!(reply["frame"], Value::Null);
     }
 }

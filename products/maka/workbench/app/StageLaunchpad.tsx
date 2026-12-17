@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type {
   AgentFileEntry,
@@ -317,7 +317,7 @@ export function StageLaunchpad(props: {
             ? tr('Terminal')
             : item.instance.package?.id === 'maka.agent.workspace-files' &&
                 item.id === 'agent-terminals'
-              ? tr('Agent terminals')
+              ? tr('Agent commands')
               : item.declaration.kind === 'stage'
                 ? displayText(item.declaration.title)
                 : item.id;
@@ -336,16 +336,20 @@ export function StageLaunchpad(props: {
     }
     if (props.sessionId === null) return [];
     return [
-      {
-        id: 'terminal',
-        icon: 'terminal' as const,
-        label: tr('Terminal'),
-        action: props.openTerminals,
-      },
+      ...(platform.os === 'web'
+        ? []
+        : [
+            {
+              id: 'terminal',
+              icon: 'terminal' as const,
+              label: tr('Terminal'),
+              action: props.openTerminals,
+            },
+          ]),
       {
         id: 'agent-terminals',
         icon: 'app' as const,
-        label: tr('Agent terminals'),
+        label: tr('Agent commands'),
         action: props.openAgentTerminals,
       },
       {

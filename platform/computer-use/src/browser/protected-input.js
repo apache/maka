@@ -36,4 +36,4 @@
     terms.some((term) => text.includes(term)) ||
     text.split(/\W+/).some((word) => ['otp', '2fa', 'mfa', 'tel'].includes(word))
   );
-}
+};

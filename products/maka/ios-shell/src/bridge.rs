@@ -24,6 +24,7 @@ mod operation;
 #[cfg(target_os = "ios")]
 pub(crate) mod preview;
 mod preview_stream;
+pub(crate) mod refresh;
 #[cfg(any(target_os = "ios", test))]
 mod wav;
 
@@ -62,6 +63,7 @@ const UPLOAD_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
+    "ios.takeSessionHead",
     "ios.enrollServer",
     "ios.refreshServer",
     "ios.readMirror",
@@ -426,6 +428,8 @@ impl DirectorySync {
 
 #[derive(Default)]
 struct State {
+    refreshed: BTreeMap<String, refresh::Head>,
+    refresh_cursor: usize,
     generation: u64,
     pairing: Option<Attempt>,
     pending: Option<Pending>,
@@ -922,6 +926,7 @@ impl Bridge {
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: Value) -> Result<Value, String> {
         match name {
+            "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
                 if let Some(uri) = self.pending_uri.lock().expect("pairing URI lock").take() {

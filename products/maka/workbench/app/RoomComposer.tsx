@@ -132,6 +132,7 @@ export type RoomComposerPromptAction = {
 
 export type RoomComposerHandle = {
   flush(): Promise<void>;
+  hasUnsavedDraft(): boolean;
   reply(message: AgentRoomMessage): void;
   deliverPrompt(action: RoomComposerPromptAction): boolean;
 };
@@ -354,6 +355,7 @@ export function RoomComposer(props: {
 
   const handle: RoomComposerHandle = {
     flush,
+    hasUnsavedDraft: () => dirty || saving !== null,
     reply(message) {
       if (!ready()) return;
       replyTo.set(message.id);

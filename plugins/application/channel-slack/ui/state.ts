@@ -682,10 +682,17 @@ export function attachSlackSettingsNavigation<Element>(
   input: SettingsPageInput<Element> | undefined,
   store: Pick<SlackSettingsStore, 'isDirty' | 'resetForm' | 'busy' | 'editingAccountId'>,
   title: () => string,
+  options?: {
+    onReset?: () => void;
+    back?: () => boolean;
+  },
 ) {
   const discard = createSettingsDiscard(
     () => store.isDirty(),
-    () => store.resetForm(),
+    () => {
+      store.resetForm();
+      options?.onReset?.();
+    },
   );
   const navigation: SettingsPageNavigation<Element> = {
     title,
@@ -697,8 +704,10 @@ export function attachSlackSettingsNavigation<Element>(
       if (discard.back()) return false;
       if (store.editingAccountId()) {
         store.resetForm();
+        options?.onReset?.();
         return false;
       }
+      if (options?.back?.()) return false;
       return true;
     },
   };

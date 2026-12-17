@@ -79,7 +79,7 @@ function visibleDom(request, protectedInput) {
       )
         return [rect.left, rect.top, rect.right, rect.bottom];
   };
-  const text = (root) => {
+  const text = (root, skip) => {
     const words = [];
     const pending = [root];
     let count = 0;
@@ -91,7 +91,10 @@ function visibleDom(request, protectedInput) {
           words.push(word);
           count += word.length + 1;
         }
-      } else if (node.nodeType !== 1 || !omitted.has(name(node))) {
+      } else if (
+        node.nodeType !== 1 ||
+        (node !== skip && !omitted.has(name(node)) && !protectedInput(node))
+      ) {
         const children = [...(node.childNodes || []), ...(node.shadowRoot?.childNodes || [])];
         pending.push(...children.reverse());
       }
@@ -135,8 +138,10 @@ function visibleDom(request, protectedInput) {
           order: ordinal,
           element,
           rect: [
-            bounds[0] + element.clientLeft, bounds[1] + element.clientTop,
-            bounds[2] - element.clientLeft, bounds[3] - element.clientTop,
+            bounds[0] + element.clientLeft,
+            bounds[1] + element.clientTop,
+            bounds[2] - element.clientLeft,
+            bounds[3] - element.clientTop,
           ],
           size: [
             element.clientWidth > 0 ? element.clientWidth : bounds[2] - bounds[0],
@@ -146,9 +151,27 @@ function visibleDom(request, protectedInput) {
     }
     const rect = interactive(element) && rectangle(element);
     if (rect) {
-      const role = element.getAttribute('role') || (tag === 'a' ? 'link' : tag);
-      const description = element.getAttribute('aria-label') || (!protectedInput(element) && text(element)) ||
-        element.getAttribute('placeholder') || element.getAttribute('title') || element.getAttribute('alt') || '';
+      const inputType = tag === 'input' ? (element.getAttribute('type') || '').toLowerCase() : '';
+      const role =
+        element.getAttribute('role') ||
+        (tag === 'a' ? 'link' : inputType === 'file' ? 'file' : tag);
+      const labelText = () =>
+        element.labels?.length
+          ? space(Array.from(element.labels, (label) => text(label, element)).join(' ')).slice(
+              0,
+              160,
+            )
+          : '';
+      const description =
+        element.getAttribute('aria-label') ||
+        (tag !== 'button' && labelText()) ||
+        (!protectedInput(element) && text(element)) ||
+        labelText() ||
+        element.getAttribute('placeholder') ||
+        element.getAttribute('title') ||
+        element.getAttribute('alt') ||
+        (inputType === 'file' ? space(element.getAttribute('accept') || '') : '') ||
+        '';
       const length = role.length + description.length;
       if (characters + length > request.maxChars) full = true;
       else {
@@ -170,7 +193,6 @@ function visibleDom(request, protectedInput) {
           ],
         };
         if (document.activeElement === element) row.focused = true;
-        const inputType = tag === 'input' ? (element.getAttribute('type') || '').toLowerCase() : '';
         if (inputType === 'checkbox' || inputType === 'radio') {
           row.checked = Boolean(element.checked);
         } else if (element.hasAttribute('aria-checked')) {

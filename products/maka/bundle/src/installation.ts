@@ -113,7 +113,7 @@ export function installation(
     'computer',
     'browser',
     'Browser',
-    'List or attach browser tabs and interact via @id, [x, y] logical pixels (inspect rect is [x, y, w, h]), or eval_js (result in results[i]). Pass tab from reply.target. Steps run in order and stop on navigation. Inspect stop/unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
+    'List or attach browser tabs and interact via @id, [x, y] logical pixels (inspect rect is [x, y, w, h]), or eval_js (result in results[i]). Pass target from reply.target. Steps run in order and stop on navigation. Inspect stop/unknownStep before continuing. Frames appear automatically in exec unless observe is none.',
     'computer',
   );
   add('questions', 'ask', 'AskUserQuestion', 'Ask the user for decisions needed to continue.');

@@ -133,6 +133,7 @@ export interface ConversationSessionHandle {
   removeSessionReference?(sessionId: string): void;
   /** Flushes any unsaved draft in this pane without leaving its current conversation. */
   flushDraft?(): Promise<boolean>;
+  hasUnsavedDraft?(): boolean;
   /** Refreshes this pane if it currently displays `sessionId`. */
   refreshSession?(sessionId: string): Promise<void>;
 }

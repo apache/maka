@@ -707,9 +707,7 @@ function TimePartSelect(props: {
           focusVisibleStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
-          <Text style={{ ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text }}>
-            {props.value}
-          </Text>
+          <Text style={{ ...captionTextStyle, color: C.text }}>{props.value}</Text>
           <Icon name="down" color={C.muted} size={14} />
         </View>
       }
