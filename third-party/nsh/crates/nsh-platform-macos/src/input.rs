@@ -4370,13 +4370,57 @@ fn wheel_event(
 /// scroll either. Decided when a gesture begins (or per mouse wheel notch
 /// with nothing latched) and kept for the gesture's changes, end and
 /// momentum.
+/// Where a multiline input hands off a wheel or trackpad gesture that it does
+/// not consume itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelTarget {
+    /// An NSH scroll view inside this surface takes the gesture.
+    Surface,
+    /// An embedding native host view outside this surface takes the gesture.
+    EmbeddedHost,
+}
+
+fn should_forward_to_host(surface: &Surface, event: &NSEvent) -> bool {
+    // The root of the window the scroll came to: the app's own, or
+    // one of the windows it opened.
+    let root = event_root(surface);
+    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+        root.ns()
+            .convertPoint_fromView(event.locationInWindow(), None)
+    });
+    embedded(root.ns())
+        && !pick(&root, p.x as f32, p.y as f32).is_some_and(|hit| {
+            chain(&hit.view)
+                .into_iter()
+                .any(|v| v.kind() == ViewKind::Scroll && crate::scroll::movable(&v))
+        })
+}
+
+fn active_latch(input: &Input, horizontal: bool, time: f64) -> Option<NshView> {
+    match &*input.latch.borrow() {
+        Some((view, h, last))
+            if latch_holds(*h, *last, horizontal, time) && view.ns().window().is_some() =>
+        {
+            Some(view.clone())
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn forwards_scroll(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     let input = &surface.input;
     let phase = event.phase();
     let momentum = event.momentumPhase();
     let starts = if momentum.is_empty() {
         if phase.is_empty() {
-            input.latch.borrow().is_none()
+            let time = event_time(event);
+            let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
+            if active_latch(input, horizontal, time).is_some() {
+                input.forward_scroll.set(false);
+                return false;
+            }
+            input.latch.borrow_mut().take();
+            true
         } else {
             phase.intersects(NSEventPhase::MayBegin | NSEventPhase::Began)
         }
@@ -4384,19 +4428,7 @@ pub(crate) fn forwards_scroll(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         false
     };
     if starts {
-        // The root of the window the scroll came to: the app's own, or
-        // one of the windows it opened.
-        let root = event_root(surface);
-        let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
-            root.ns()
-                .convertPoint_fromView(event.locationInWindow(), None)
-        });
-        let forward = embedded(root.ns())
-            && !pick(&root, p.x as f32, p.y as f32).is_some_and(|hit| {
-                chain(&hit.view)
-                    .into_iter()
-                    .any(|v| v.kind() == ViewKind::Scroll && crate::scroll::movable(&v))
-            });
+        let forward = should_forward_to_host(surface, event);
         if forward {
             // Fingers on the trackpad stop what moves, as in
             // `gesture_event`: the momentum of an earlier flick here would
@@ -4427,13 +4459,60 @@ pub(crate) fn scrolling(surface: &Surface, event: &NSEvent) -> bool {
     let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
     input.wheel.borrow().is_some()
         || (input.momentum.borrow().is_some() && time - input.momentum_last.get() < TOUCHPAD_IDLE)
-        || input
-            .latch
-            .borrow()
-            .as_ref()
-            .is_some_and(|(view, h, last)| {
-                latch_holds(*h, *last, horizontal, time) && view.ns().window().is_some()
-            })
+        || active_latch(input, horizontal, time).is_some()
+}
+
+/// Resolves which external target (if any) can receive `event` at its pointer
+/// location when a multiline input does not consume it.
+pub(crate) fn wheel_target(surface: &Surface, event: &NSEvent) -> Option<WheelTarget> {
+    if should_forward_to_host(surface, event) {
+        return Some(WheelTarget::EmbeddedHost);
+    }
+    let root = event_root(surface);
+    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+        root.ns()
+            .convertPoint_fromView(event.locationInWindow(), None)
+    });
+    let (x, y) = (p.x as f32, p.y as f32);
+    let precise = event.hasPreciseScrollingDeltas();
+    let (mut dx, mut dy) = (
+        -event.scrollingDeltaX() as f32,
+        -event.scrollingDeltaY() as f32,
+    );
+    if !event.phase().is_empty() {
+        return gesture_target(surface, x, y, dx, dy).map(|_| WheelTarget::Surface);
+    }
+    if !precise {
+        dx *= WHEEL_LINE;
+        dy *= WHEEL_LINE;
+    }
+    scroll_target(surface, x, y, dx, dy).map(|_| WheelTarget::Surface)
+}
+
+/// Whether an outer horizontal scroll target (or embedding native host) can
+/// consume the horizontal component of `event`. Used so diagonal scrolls with
+/// `|dx| > |dy|` only leave a multiline editor when a real horizontal scroll
+/// container exists around it.
+pub(crate) fn has_horizontal_wheel_target(surface: &Surface, event: &NSEvent) -> bool {
+    if should_forward_to_host(surface, event) {
+        return true;
+    }
+    let root = event_root(surface);
+    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+        root.ns()
+            .convertPoint_fromView(event.locationInWindow(), None)
+    });
+    let (x, y) = (p.x as f32, p.y as f32);
+    let mut dx = -event.scrollingDeltaX() as f32;
+    if event.phase().is_empty() && !event.hasPreciseScrollingDeltas() {
+        dx *= WHEEL_LINE;
+    }
+    let target = if !event.phase().is_empty() {
+        gesture_target(surface, x, y, dx, 0.0)
+    } else {
+        scroll_target(surface, x, y, dx, 0.0)
+    };
+    target.is_some_and(|v| v.state().scroll.as_ref().is_some_and(|s| s.horizontal))
 }
 
 /// Hands `ns_event`, which reached a hosted AppKit view, into the surface's
@@ -4447,6 +4526,22 @@ pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
         event(surface, ns_event);
         surface.revisit_if_moved();
     });
+}
+
+/// Hands `ns_event` directly to the embedding native host view above `surface`,
+/// without creating an NSH `Wheel` on the surface.
+pub(crate) fn forward_scroll_to_host(surface: &Rc<Surface>, ns_event: &NSEvent, start: bool) {
+    if surface.input_paused.get() {
+        return;
+    }
+    if start {
+        end_momentum(surface);
+        surface.input.latch.borrow_mut().take();
+        surface.input.forward_scroll.set(true);
+    }
+    if let Some(host) = crate::view::superview(event_root(surface).ns()) {
+        host.scrollWheel(ns_event);
+    }
 }
 
 /// Begins a trackpad gesture on the surface at `ns_event` (a change of
@@ -4528,19 +4623,13 @@ fn wheel_step(surface: &Rc<Surface>, x: f32, y: f32, dx: f32, dy: f32, notched: 
     // under the pointer does not take it over, and the view reaching its
     // edge does not hand the rest to an outer one.
     let horizontal = dx.abs() > dy.abs();
-    let latched = match &*input.latch.borrow() {
-        Some((view, h, last))
-            if latch_holds(*h, *last, horizontal, time) && view.ns().window().is_some() =>
-        {
-            Some(view.clone())
-        }
-        _ => None,
-    };
+    let latched = active_latch(input, horizontal, time);
     let Some(view) = latched.or_else(|| scroll_target(surface, x, y, dx, dy)) else {
         input.latch.borrow_mut().take();
         return;
     };
     *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
+    input.forward_scroll.set(false);
     // Without a begin, the scroll module takes it as a mouse wheel: it
     // settles (and snaps) by itself once the steps stop.
     crate::scroll::wheel(surface, &view, dx, dy, notched, time);
