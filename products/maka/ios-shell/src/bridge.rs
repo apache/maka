@@ -64,6 +64,7 @@ const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
     "ios.takeSessionHead",
+    "ios.liveActivity",
     "ios.enrollServer",
     "ios.refreshServer",
     "ios.readMirror",
@@ -83,6 +84,31 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.subscribe",
     "ios.unsubscribe",
 ];
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum LiveActivity {
+    Update {
+        running: i32,
+        waiting: i32,
+        observed_at: f64,
+        partial: bool,
+    },
+    Reconcile,
+    Clear,
+}
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn maka_activity_update(running: i32, waiting: i32, observed_at: f64, partial: bool);
+    fn maka_activity_available() -> bool;
+    fn maka_activity_control(clear: bool);
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -852,6 +878,7 @@ impl Bridge {
                     "hostName": host.host_name(),
                     "platform": host.platform(),
                     "peerId": host.host_peer_id(),
+                    "pairingId": host.pairing_id(),
                     "endpoints": host.direct_endpoints(),
                     "relays": host.relays().iter().map(|relay| json!({
                         "url": relay.url, "quicPort": relay.quic_port,
@@ -860,13 +887,22 @@ impl Bridge {
                 })
             })
             .collect();
-        if let Some(directory) = state.directory() {
+        if let (Some(server), Some(directory)) = (&state.server, state.directory()) {
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
                 let status = connections.entry(root.to_owned()).or_insert_with(|| {
                     json!({"status": "offline", "autoReconnect": !state.reconnect_paused(root, host.peer_id.as_str())})
                 });
+                // A same-peer independent connection can outlive a directory refresh.
+                let binding = match state.connections.get(root) {
+                    Some(active) if active.authority != Authority::Server => None,
+                    _ => consent::Scope::notification_binding(
+                        server.connection.enrollment_id(),
+                        host,
+                    ),
+                };
                 hosts.push(json!({
+                    "serverBinding": binding,
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],
                 }));
@@ -919,10 +955,50 @@ impl Bridge {
             "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
+                #[cfg(target_os = "ios")]
+                {
+                    // SAFETY: The native helper reads the app bundle without retaining Rust pointers.
+                    let available =
+                        tokio::task::spawn_blocking(|| unsafe { maka_activity_available() })
+                            .await
+                            .map_err(error)?;
+                    snapshot["liveActivityAvailable"] = json!(available);
+                }
                 if let Some(uri) = self.pending_uri.lock().expect("pairing URI lock").take() {
                     snapshot["pendingPairUri"] = Value::String(uri);
                 }
                 Ok(snapshot)
+            }
+            "ios.liveActivity" => {
+                let action: LiveActivity = decode(data)?;
+                #[cfg(target_os = "ios")]
+                match action {
+                    LiveActivity::Update {
+                        running,
+                        waiting,
+                        observed_at,
+                        partial,
+                    } if running >= 0
+                        && waiting >= 0
+                        && observed_at.is_finite()
+                        && observed_at >= 0.0 =>
+                    {
+                        // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
+                        unsafe { maka_activity_update(running, waiting, observed_at, partial) };
+                    }
+                    LiveActivity::Update { .. } => {
+                        return Err("invalid Live Activity snapshot".into());
+                    }
+                    LiveActivity::Reconcile => unsafe { maka_activity_control(false) },
+                    LiveActivity::Clear => unsafe { maka_activity_control(true) },
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    let _ = action;
+                    return Err("Live Activities require iOS".into());
+                }
+                #[cfg(target_os = "ios")]
+                Ok(Value::Null)
             }
             "ios.beginPairing" => self.begin(decode(data)?).await,
             "ios.confirmPairing" => self

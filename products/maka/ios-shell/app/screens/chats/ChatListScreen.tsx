@@ -48,9 +48,9 @@ import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
+  hostById,
   directoryStatus,
   dismissRecoveryNotice,
-  hostById,
   hostListStatus,
   hostRecoveryNotice,
   hostStatusKind,
