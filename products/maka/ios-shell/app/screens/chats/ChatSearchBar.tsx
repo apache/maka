@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, keymap, signal, Text, token, untracked, View } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  type InputRef,
+  keymap,
+  signal,
+  Text,
+  token,
+  untracked,
+  View,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { createChatSearch, type SearchHit, type SearchRow } from '../../state/chatSearch';
@@ -37,6 +48,7 @@ export function matchLabel(hit: SearchHit | null, hasEarlier: boolean) {
 }
 
 export function ChatSearchBar(props: {
+  keysEnabled: boolean;
   rows: readonly SearchRow[];
   hasEarlier: boolean;
   busy: boolean;
@@ -76,7 +88,7 @@ export function ChatSearchBar(props: {
     });
     previous = index;
   });
-  const canMove = () => (props.hit?.total ?? 0) > 1;
+  const canMove = computed(() => (props.hit?.total ?? 0) > 1);
   const move = (step: -1 | 1) => {
     if (!canMove()) return;
     const next = search().move(step);
@@ -85,9 +97,17 @@ export function ChatSearchBar(props: {
     props.onMatch(next);
     props.onJump(next.index);
   };
-  cleanup(keymap.bind('escape', props.onClose, { when: 'always' }));
-  cleanup(keymap.bind('mod+g', () => move(1), { when: 'always' }));
-  cleanup(keymap.bind('mod+shift+g', () => move(-1), { when: 'always' }));
+  let field: InputRef | undefined;
+  const focused = signal(false);
+  effect(() => {
+    if (!props.keysEnabled) return;
+    const options = { when: focused() ? 'always' : 'notEditing' } as const;
+    cleanup(keymap.bind('mod+f', () => field?.focus(), options));
+    cleanup(keymap.bind('escape', props.onClose, options));
+    if (!canMove()) return;
+    cleanup(keymap.bind('mod+g', () => move(1), options));
+    cleanup(keymap.bind('mod+shift+g', () => move(-1), options));
+  });
 
   const count = () =>
     props.hit
@@ -139,7 +159,10 @@ export function ChatSearchBar(props: {
             </Button>
           </If>
           <Input
+            ref={(ref) => (field = ref)}
             autoFocus
+            onFocus={() => focused.set(true)}
+            onBlur={() => focused.set(false)}
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="search"

@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
+import {
+  cleanup,
+  effect,
+  platform,
+  reduceMotion,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+} from 'nsh';
 import { NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import { formatCount, tr } from '../../locale';
@@ -35,6 +46,7 @@ import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { listHostFiles, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { BannerNotice, EmptyState, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import { chatDrag, dragScope } from './chatDrag';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
   letter: string;
@@ -53,10 +65,12 @@ function statusBadgeProps(status: ParsedDiffFile['status']): {
   }
 }
 
+let nextDiffSource = 0;
+
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
   onBack: () => void;
-  onOpenDiff: (file: ParsedDiffFile) => void;
+  onOpenDiff: (file: ParsedDiffFile, zoomSource: string | undefined) => void;
   onQuotedBackToChat: () => void;
 }) {
   const rootId = props.item.rootId;
@@ -178,6 +192,7 @@ export function ProjectFilesScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={workspaceName ?? tr('Workspace')}
+      headerBackTitle={tr('Changes')}
       hidesBottomBarWhenPushed
       headerTransparent
       headerBackgroundOnScroll
@@ -303,6 +318,11 @@ export function ProjectFilesScreen(props: {
               <InsetGroup header={tr('Modified files')}>
                 <Each of={diffFiles()} key={(f) => f.path}>
                   {(file, index) => {
+                    const source = `diff-row-${nextDiffSource++}`;
+                    const zoomSource = () =>
+                      Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()
+                        ? source
+                        : undefined;
                     const b = () => statusBadgeProps(file().status);
                     const fileName = () => file().path.split('/').pop() || file().path;
                     const dirPart = () => {
@@ -311,6 +331,7 @@ export function ProjectFilesScreen(props: {
                     };
                     return (
                       <GroupRow
+                        sharedElement={zoomSource()}
                         leading={
                           <View
                             style={{
@@ -369,7 +390,7 @@ export function ProjectFilesScreen(props: {
                         accessibilityLabel={tr('Diff: {path}', { path: file().path })}
                         onPress={() => {
                           hapticSelection();
-                          props.onOpenDiff(file());
+                          props.onOpenDiff(file(), zoomSource());
                         }}
                       />
                     );
@@ -429,21 +450,32 @@ export function ProjectFilesScreen(props: {
                 <Each of={dirEntries()} key={(e) => e.path}>
                   {(entry, index) => {
                     const isFile = () => entry().kind !== 'directory';
+                    const drag = chatDrag(() => {
+                      const scope = dragScope(rootId, sessionId);
+                      if (scope && isFile() && canQuote && !limitReached())
+                        return {
+                          scope,
+                          key: 'file:' + entry().path,
+                          event: props.onQuotedBackToChat,
+                        };
+                    });
                     return (
-                      <GroupRow
-                        leading={
-                          <Icon
-                            name={isFile() ? 'file' : 'folder'}
-                            color={isFile() ? token('muted-foreground') : token('primary')}
-                            size={18}
-                          />
-                        }
-                        title={entry().name}
-                        chevron={!isFile()}
-                        divider={index() < dirEntries().length - 1}
-                        onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
-                        disabled={isFile() && canQuote && limitReached()}
-                      />
+                      <View ref={drag}>
+                        <GroupRow
+                          leading={
+                            <Icon
+                              name={isFile() ? 'file' : 'folder'}
+                              color={isFile() ? token('muted-foreground') : token('primary')}
+                              size={18}
+                            />
+                          }
+                          title={entry().name}
+                          chevron={!isFile()}
+                          divider={index() < dirEntries().length - 1}
+                          onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
+                          disabled={isFile() && canQuote && limitReached()}
+                        />
+                      </View>
                     );
                   }}
                 </Each>

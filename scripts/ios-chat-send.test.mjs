@@ -24,7 +24,7 @@ import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
 
-function fixture() {
+function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   let owner;
   let listener;
   let batching = 0;
@@ -114,6 +114,7 @@ function fixture() {
   };
   const sends = [];
   const queue = { revision: 0, entries: [] };
+  const history = { kind: 'ready', chunks: [], before: null, through: 0 };
   let recover;
   const bridge = {
     MutationNotSubmitted: class extends Error {},
@@ -124,10 +125,10 @@ function fixture() {
     onWatchAvailability() {},
     hostQuery: async (_endpoint, method) => {
       if (method === 'queue') return queue;
-      if (method === 'queueMessage') return { kind: 'missing', reason: 'unknown' };
-      if (method === 'history') return { kind: 'ready', chunks: [], before: null, through: 0 };
+      if (method === 'queueMessage') return { kind: 'missing', reason: await delivery() };
+      if (method === 'history') return history;
       if (method === 'observe')
-        return { session, run: { runId: 'run', backend: 'model' }, through: 0 };
+        return { session, run: idle ? null : { runId: 'run', backend: 'model' }, through: 0 };
       throw new Error(`Unexpected query ${method}`);
     },
     hostMutate(_endpoint, _method, input, options) {
@@ -166,6 +167,7 @@ function fixture() {
       draftAttachments: () => [],
       takeAttachmentSnapshot: () => [],
       consumeAttachments: noop,
+      mergeAttachments: (_, items) => items.length === 0,
     },
   };
   const code = transformSync(
@@ -188,7 +190,7 @@ function fixture() {
       },
     };
   }
-  return { ...mod.exports, open, sends, recover, queue };
+  return { ...mod.exports, open, sends, recover, queue, history, bridge };
 }
 
 test('the composer hides automated followups and holds without dropping user messages', async () => {
@@ -223,6 +225,76 @@ test('a prepared steer settles after leaving and reopening the chat', async () =
   assert.equal(await result, false);
   assert.equal(second.ctrl.pendingSends()[0].state, 'unknown');
   assert.equal(second.ctrl.pendingSends()[0].messageId, 'msg-1');
+});
+
+test('an uncertain message can be put back without overwriting a newer draft', async () => {
+  const f = fixture();
+  const { ctrl } = f.open();
+  f.setDraft('root', 'test-session', 'first');
+  const result = ctrl.sendMessage();
+  await setImmediate();
+  f.sends[0].reject(new Error('offline'));
+  await result;
+  const pending = ctrl.pendingSends()[0];
+  assert.equal(f.canRetryPendingSend(pending), false);
+  f.setDraft('root', 'test-session', 'new draft');
+  assert.equal(ctrl.editPendingSend(pending.id), true);
+  assert.equal(f.getDraft('root', 'test-session').input.text, 'new draft\n\nfirst');
+  assert.equal(ctrl.pendingSends().length, 0);
+  assert.equal(f.sends.length, 1);
+});
+
+test('a lost receipt is checked against the queue automatically without resubmitting', async () => {
+  const f = fixture({ delivery: () => 'cancelled' });
+  const ctrl = await loseReceipt(f);
+  assert.equal(ctrl.pendingSends()[0].state, 'failed');
+  assert.equal(f.sends.length, 1);
+});
+
+async function loseReceipt(f) {
+  const { ctrl } = f.open();
+  f.setDraft('root', 'test-session', 'first');
+  const result = ctrl.sendMessage();
+  await setImmediate();
+  f.sends[0].options.onProgress({ value: { kind: 'message_prepared', messageId: 'msg-1' } });
+  f.sends[0].reject(new Error('lost receipt'));
+  await result;
+  await setImmediate();
+  return ctrl;
+}
+
+test('a late inconclusive delivery check cannot undo a recovered queue receipt', async () => {
+  const check = Promise.withResolvers();
+  const f = fixture({ delivery: () => check.promise });
+  const ctrl = await loseReceipt(f);
+  f.recover({
+    rootId: 'root',
+    sessionId: 'test-session',
+    operationId: f.sends[0].options.operationId,
+    value: { kind: 'queued', messageId: 'msg-1', revision: 1 },
+  });
+  check.resolve('unknown');
+  await setImmediate();
+  assert.equal(ctrl.pendingSends()[0].state, 'queued');
+});
+
+test('retry preserves an offline operation but replaces a terminal rejection', async () => {
+  const f = fixture();
+  const ctrl = await loseReceipt(f);
+  const { id } = ctrl.pendingSends()[0];
+  for (const error of [new f.bridge.MutationNotSubmitted(), new f.bridge.MutationRejected()]) {
+    const retry = ctrl.retryPendingSend(id);
+    await setImmediate();
+    const call = f.sends.at(-1);
+    assert.equal(call.options.operationId, f.sends[0].options.operationId);
+    call.reject(error);
+    await retry;
+  }
+  const retry = ctrl.retryPendingSend(id);
+  await setImmediate();
+  assert.notEqual(f.sends[3].options.operationId, f.sends[0].options.operationId);
+  f.sends[3].resolve({ kind: 'queued', messageId: 'msg-2', revision: 1 });
+  await retry;
 });
 
 test('a later send does not replace an uncertain steer and retry reuses its operation', async () => {
@@ -262,6 +334,7 @@ test('a later send does not replace an uncertain steer and retry reuses its oper
     second.ctrl.pendingSends().find((send) => send.messageId === 'msg-1').state,
     'unknown',
   );
+  assert.equal(f.canRetryPendingSend(pending.find((send) => send.messageId === 'msg-1')), true);
   const retry = second.ctrl.retryPendingSend(pending.find((send) => send.messageId === 'msg-1').id);
   await setImmediate();
   const retried = f.sends[2];
@@ -305,4 +378,84 @@ test('a receipt received after leaving preserves the original queued message', a
   assert.equal(pending[0].messageId, 'msg-queue');
   assert.equal(pending[0].state, 'queued');
   assert.equal(pending[0].delivery, 'queue');
+});
+
+function userChunk(messageId, sequence) {
+  return {
+    importedTurn: null,
+    role: 'user',
+    field: 'body',
+    tool: null,
+    messageId,
+    position: { kind: 'live', sequence, itemIndex: 0, fact: `fact-${sequence}` },
+    order: { path: [sequence], itemIndex: 0 },
+    offset: 0,
+    totalBytes: 5,
+    text: 'Hello',
+  };
+}
+
+test('an accepted idle send stays pending until the matching history message arrives', async () => {
+  const f = fixture({ idle: true });
+  const { ctrl } = f.open();
+  f.setDraft('root', 'test-session', 'Hello');
+  const result = ctrl.sendMessage();
+  await setImmediate();
+  assert.equal(f.sends.length, 1);
+  const call = f.sends[0];
+  call.options.onProgress({ value: { kind: 'message_prepared', messageId: 'msg-idle' } });
+  assert.equal(ctrl.pendingSends()[0].state, 'sending');
+  call.resolve({ kind: 'started', messageId: 'msg-idle' });
+  assert.equal(await result, true);
+  await setImmediate();
+  assert.equal(ctrl.pendingSends()[0].state, 'started');
+  f.history.chunks = [userChunk('another', 1)];
+  f.history.through = 1;
+  await ctrl.refreshAll();
+  assert.equal(ctrl.pendingSends().length, 1);
+  f.history.chunks = [userChunk('msg-idle', 2)];
+  f.history.through = 2;
+  await ctrl.refreshAll();
+  assert.equal(ctrl.pendingSends().length, 0);
+  assert.equal(ctrl.chunks()[0].messageId, 'msg-idle');
+});
+
+test('history arriving before the receipt removes only its matching pending send', async () => {
+  const f = fixture({ idle: true });
+  const { ctrl } = f.open();
+  f.setDraft('root', 'test-session', 'Hello');
+  const result = ctrl.sendMessage();
+  await setImmediate();
+  const call = f.sends[0];
+  call.options.onProgress({ value: { kind: 'message_prepared', messageId: 'msg-early' } });
+  f.history.chunks = [userChunk('msg-early', 1)];
+  f.history.through = 1;
+  await ctrl.refreshAll();
+  assert.equal(ctrl.pendingSends().length, 0);
+  assert.equal(ctrl.chunks()[0].messageId, 'msg-early');
+  call.resolve({ kind: 'started', messageId: 'msg-early' });
+  assert.equal(await result, true);
+  await setImmediate();
+  assert.equal(ctrl.pendingSends().length, 0);
+  assert.equal(ctrl.chunks().filter((chunk) => chunk.messageId === 'msg-early').length, 1);
+});
+
+test('history that arrives before message preparation is revealed once identity is known', async () => {
+  const f = fixture({ idle: true });
+  const { ctrl } = f.open();
+  f.setDraft('root', 'test-session', 'Hello');
+  const result = ctrl.sendMessage();
+  await setImmediate();
+  const call = f.sends[0];
+  f.history.chunks = [userChunk('msg-late-id', 1)];
+  f.history.through = 1;
+  await ctrl.refreshAll();
+  assert.equal(ctrl.pendingSends().length, 1);
+  assert.equal(ctrl.chunks().length, 0);
+  call.options.onProgress({ value: { kind: 'message_prepared', messageId: 'msg-late-id' } });
+  assert.equal(ctrl.pendingSends().length, 0);
+  assert.equal(ctrl.chunks()[0].messageId, 'msg-late-id');
+  call.resolve({ kind: 'started', messageId: 'msg-late-id' });
+  assert.equal(await result, true);
+  assert.equal(ctrl.pendingSends().length, 0);
 });
