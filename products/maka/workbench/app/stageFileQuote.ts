@@ -227,7 +227,13 @@ export function docxTextMap(
 ) {
   const offset = title ? title.length + 2 : 0;
   const parts = title ? [title, '\n\n'] : [];
-  const rows: { index: number; start: number; end: number; exact: boolean; table: boolean }[] = [];
+  const rows: {
+    index: number;
+    start: number;
+    end: number;
+    mapping: 'unknown' | 'copyOnly' | 'highlight';
+    table: boolean;
+  }[] = [];
   let cursor = offset;
   for (const [index, block] of blocks.entries()) {
     if (cursor > offset) {
@@ -250,9 +256,16 @@ export function docxTextMap(
           return cells.length === block.head.length && cells.every(Boolean);
         }));
     const end = cursor + paragraph.length;
-    const exact = markableBlock && !unreliableCopyOffset.test(paragraph);
+    // NSH terminal headings flatten inline styles, including search matches, to plain text.
+    const mapping =
+      !markableBlock || unreliableCopyOffset.test(paragraph)
+        ? 'unknown'
+        : terminal && block.type === 'heading'
+          ? 'copyOnly'
+          : 'highlight';
     // NSH terminal lists skip rules, while searchMatches still counts their separators.
-    if (!terminal || block.type !== 'rule') rows.push({ index, start: cursor, end, exact, table });
+    if (!terminal || block.type !== 'rule')
+      rows.push({ index, start: cursor, end, mapping, table });
     cursor = end;
   }
   return {
@@ -300,7 +313,7 @@ export function docxQuoteRanges(
   // Shift-selection can retain both endpoints while losing the text between.
   const position = (end: TextSelectionEndpoint) => {
     const row = rows[Number(end.key)];
-    return row?.exact && end.offset >= 0 && row.start + end.offset <= row.end
+    return row && row.mapping !== 'unknown' && end.offset >= 0 && row.start + end.offset <= row.end
       ? row.start + end.offset
       : undefined;
   };
@@ -353,7 +366,7 @@ export function docxQuoteRanges(
     let afterTable = false;
     for (const row of rows) {
       if (row.start > start + 1) break;
-      if (!row.exact) return none;
+      if (row.mapping === 'unknown') return none;
       if (afterTable || (row.table && row.start > 0 && start >= plain.indexOf('\t', row.start)))
         start++;
       afterTable = row.table;
@@ -362,7 +375,8 @@ export function docxQuoteRanges(
     if ((!rows.length && end > titleLength) || plain.slice(start, end) !== text) return none;
   }
   if (!map.exactTitle && (!anchor || !focus)) return none;
-  if (rows.some((row) => !row.exact && row.start < end && row.end > start)) return none;
+  if (rows.some((row) => row.mapping !== 'highlight' && row.start < end && row.end > start))
+    return none;
   return {
     title: start < titleLength ? [{ start, end: Math.min(end, titleLength) }] : [],
     body: end > offset ? [{ start: Math.max(start - offset, 0), end: end - offset }] : [],

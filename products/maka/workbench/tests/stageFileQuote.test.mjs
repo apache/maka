@@ -572,6 +572,40 @@ test('DOCX only trusts an unlocated multiline copy in its visible window', () =>
   assert.equal(docxQuoteRanges(mixed, { ...across, firstBlock: 1 }), null);
 });
 
+test('DOCX keeps the excerpt but hides partial terminal highlights across headings', () => {
+  const lines = ['Terms', 'Renewal', 'Client must pay'];
+  const blocks = lines.map((text, i) => ({
+    ...(i === 1 ? { type: 'heading', level: 2 } : { type: 'paragraph' }),
+    content: [{ type: 'text', text }],
+  }));
+  const end = { key: '2', offset: lines[2].length };
+  const length = lines.join('\n\n').length;
+  for (const terminal of [false, true]) {
+    const map = docxTextMap('', lines, blocks, terminal);
+    for (const i of [0, 1, 2]) {
+      const start = { key: String(i), offset: 0 };
+      const text = lines.slice(i).join('\n\n');
+      for (const [anchor, focus] of [
+        [start, end],
+        [end, start],
+      ]) {
+        assert.deepEqual(docxQuoteRanges(map, { text, anchor, focus }), {
+          title: [],
+          body: terminal && i < 2 ? [] : [{ start: length - text.length, end: length }],
+        });
+      }
+    }
+    assert.equal(
+      docxQuoteRanges(map, {
+        text: 'Terms\n\nClient must pay',
+        anchor: { key: '0', offset: 0 },
+        focus: end,
+      }),
+      null,
+    );
+  }
+});
+
 test('DOCX does not partially highlight amounts skipped by the text renderer', () => {
   const text = 'Pay 250 USD';
   const name = { type: 'text', text: 'Pay ' };
