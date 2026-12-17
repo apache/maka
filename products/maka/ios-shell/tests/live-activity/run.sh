@@ -69,7 +69,8 @@ target=arm64-apple-ios16.1-simulator
 native=../../live-activity
 for locale in en zh-Hans zh-Hant; do cp -R "$native/$locale.lproj" "$extension/"; done
 xcrun --sdk iphonesimulator swiftc -sdk "$sdk" -target "$target" -module-name MakaLiveActivity \
-  -parse-as-library -application-extension "$native/Activity.swift" "$native/Widget.swift" -o "$extension/MakaLiveWidget"
+  -parse-as-library -application-extension -Xlinker -e -Xlinker _NSExtensionMain \
+  "$native/Activity.swift" "$native/Widget.swift" -o "$extension/MakaLiveWidget"
 case "$mode" in
   --scenario) entry=ManagerScenario.swift ;;
   --no-extension) entry=NoExtensionScenario.swift ;;
