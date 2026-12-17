@@ -122,7 +122,7 @@ function durationLabel(seconds: number) {
   return Math.floor(time / 60) + ':' + String(time % 60).padStart(2, '0');
 }
 
-let nextThumbnail = 0;
+let nextPreviewSource = 0;
 
 function AttachmentRow(props: {
   item: DraftAttachment;
@@ -131,11 +131,7 @@ function AttachmentRow(props: {
   sheet?: boolean;
 }) {
   const item = () => props.item;
-  const thumbnail = 'draft-image-' + ++nextThumbnail;
-  const zoomSource = () =>
-    !props.sheet && item().local && isPreviewableImage(item().info.mimeType)
-      ? thumbnail
-      : undefined;
+  const source = 'draft-attachment-' + ++nextPreviewSource;
   const label = () => item().info.name;
   const size = () => (item().info.bytes ? sizeLabel(item().info.bytes) : '');
   const detail = () => status(item());
@@ -178,6 +174,7 @@ function AttachmentRow(props: {
     paddingHorizontal: 4,
   } as const;
   const canPreview = () => item().local !== undefined || item().kind === 'ready';
+  const zoomSource = () => (!props.sheet && canPreview() ? source : undefined);
   const summaryStyle = {
     flex: 1,
     minWidth: 0,
@@ -192,9 +189,12 @@ function AttachmentRow(props: {
         else={<AttachmentGlyph mimeType={item().info.mimeType} failed={item().kind === 'failed'} />}
       >
         {(url) => (
-          <View style={{ width: 48, height: 44, borderRadius: 8, overflow: 'hidden' }}>
+          <View
+            sharedElement={item().video ? zoomSource() : undefined}
+            style={{ width: 48, height: 44, borderRadius: 8, overflow: 'hidden' }}
+          >
             <Image
-              sharedElement={zoomSource()}
+              sharedElement={item().video ? undefined : zoomSource()}
               src={url()}
               style={{ width: 48, height: 44, objectFit: item().video ? 'cover' : 'contain' }}
             />
@@ -240,6 +240,7 @@ function AttachmentRow(props: {
   return (
     <View
       testID="chat-draft-attachment"
+      sharedElement={preview() ? undefined : zoomSource()}
       style={{
         ...glassSurfaceStyle(16),
         width: props.sheet ? '100%' : 292,
@@ -367,7 +368,7 @@ export function AttachmentStrip(props: {
 }
 
 export type OnAttachmentPreview = {
-  open(info: AttachmentInfo, source: AgentAttachmentImageSource): void;
+  open(info: AttachmentInfo, source: AgentAttachmentImageSource, zoomSource?: string): void;
   duration(source: AgentAttachmentImageSource): Promise<number | undefined> | undefined;
 };
 
@@ -385,6 +386,7 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
   items: readonly T[];
   source: (item: T, index: number) => AgentAttachmentImageSource | undefined;
   onPreview: OnAttachmentPreview;
+  sheet?: boolean;
 }) {
   return (
     <If when={props.items.length}>
@@ -397,7 +399,8 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
                 {(location) => (
                   <AttachmentChip
                     item={item()}
-                    onPress={() => props.onPreview.open(item(), location())}
+                    sheet={props.sheet}
+                    onPress={(source) => props.onPreview.open(item(), location(), source)}
                     duration={() => props.onPreview.duration(location())}
                   />
                 )}
@@ -413,10 +416,12 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
 export function UploadedAttachments(props: {
   items: readonly ReadyAttachment[];
   onPreview: OnAttachmentPreview;
+  sheet?: boolean;
 }) {
   return (
     <HistoryAttachments
       items={props.items}
+      sheet={props.sheet}
       source={(item) => ({ kind: 'uploaded', id: item.id })}
       onPreview={props.onPreview}
     />
@@ -425,9 +430,12 @@ export function UploadedAttachments(props: {
 
 function AttachmentChip(props: {
   item: AttachmentInfo;
-  onPress?: () => void;
+  sheet?: boolean;
+  onPress?: (source?: string) => void;
   duration?: () => Promise<number | undefined> | undefined;
 }) {
+  const source = 'chat-attachment-' + ++nextPreviewSource;
+  const zoomSource = () => (props.sheet ? undefined : source);
   const duration = resource(
     () => (isVideo(props.item.mimeType) ? props.duration?.() : undefined),
     (read) => read,
@@ -486,22 +494,31 @@ function AttachmentChip(props: {
         </View>
       }
     >
-      <Button
-        testID="chat-history-attachment"
-        accessibilityLabel={tr('Preview {name}', { name: props.item.name })}
-        accessibilityHint={detail()}
-        onPress={() => props.onPress?.()}
-        activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+      <View
+        sharedElement={zoomSource()}
         style={{
-          ...chipStyle,
-          minHeight: 44,
-          minWidth: 44,
-          backgroundColor: token('glass-action-bg'),
+          alignSelf: chipStyle.alignSelf,
+          maxWidth: chipStyle.maxWidth,
+          borderRadius: chipStyle.borderRadius,
         }}
       >
-        {content()}
-        <Icon name="chevronRight" size={13} color={token('glass-accent')} />
-      </Button>
+        <Button
+          testID="chat-history-attachment"
+          accessibilityLabel={tr('Preview {name}', { name: props.item.name })}
+          accessibilityHint={detail()}
+          onPress={() => props.onPress?.(zoomSource())}
+          activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+          style={{
+            ...chipStyle,
+            minHeight: 44,
+            minWidth: 44,
+            backgroundColor: token('glass-action-bg'),
+          }}
+        >
+          {content()}
+          <Icon name="chevronRight" size={13} color={token('glass-accent')} />
+        </Button>
+      </View>
     </If>
   );
 }

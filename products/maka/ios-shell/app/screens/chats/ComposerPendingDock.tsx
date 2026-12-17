@@ -364,6 +364,7 @@ export function ComposerPendingDock(props: {
                       motionKey={motionKey()}
                     />
                     <UploadedAttachments
+                      sheet={props.inSheet}
                       items={send().draft.attachments}
                       onPreview={props.onPreview}
                     />

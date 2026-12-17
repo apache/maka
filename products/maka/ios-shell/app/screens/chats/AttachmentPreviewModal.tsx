@@ -63,9 +63,8 @@ type PreviewProps = {
 };
 
 function zoomSource(preview: AttachmentPreview) {
-  const state = preview.state();
-  return state?.kind === 'ready' && !reduceMotion() && Number.parseInt(platform.version, 10) >= 18
-    ? state.request.zoomSource
+  return !reduceMotion() && Number.parseInt(platform.version, 10) >= 18
+    ? preview.state()?.request.zoomSource
     : undefined;
 }
 
