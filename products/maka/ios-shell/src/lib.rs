@@ -29,6 +29,8 @@ mod launch;
 mod media;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
+#[cfg(target_os = "ios")]
+mod symbols;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, HostChannel, Limits, Policy};
 
@@ -118,6 +120,7 @@ pub fn run() {
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
         bridge::preview::register(components);
+        symbols::register(components);
         scanner::register(components);
         catalog_search::register(components);
         components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
