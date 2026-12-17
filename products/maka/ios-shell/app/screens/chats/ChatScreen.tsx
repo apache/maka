@@ -2525,6 +2525,13 @@ export function ChatScreen(
     }
     if (id === 'select-messages') return startSelecting();
     closeSearch();
+    if (id.startsWith('child:')) {
+      const child = childrenCatalog.sessions()?.find((s) => s.id === id.slice('child:'.length));
+      if (familyAvailable() && child?.activity === 'working') {
+        props.onFamily!({ kind: 'session', session: child }, familySource);
+      }
+      return;
+    }
     switch (id) {
       case 'files':
         return openFiles();
@@ -2744,10 +2751,12 @@ export function ChatScreen(
       const children = supportsFamily() && !childrenCatalog.error() && childrenCatalog.sessions();
       if (children && children.length) {
         let waiting = 0;
+        const running: AgentSession[] = [];
         for (const child of children) {
           if (child.activity === 'waiting') waiting++;
-          if (child.activity === 'working') working++;
+          if (child.activity === 'working') running.push(child);
         }
+        working = running.length;
         items.push({
           id: 'family',
           zoomSource: familySource,
@@ -2760,6 +2769,14 @@ export function ChatScreen(
               .filter(Boolean)
               .join(' · ') || children[0].title,
         });
+        for (const [index, child] of running.entries()) {
+          items.push({
+            id: `child:${child.id}`,
+            zoomSource: familySource,
+            title: tr('Running') + ' · ' + formatCount(index + 1) + '/' + formatCount(working),
+            detail: child.title,
+          });
+        }
       }
       const sides = canBranch() && !sideCatalog.error() && sideCatalog.sessions();
       if (sides && sides.length) {
@@ -2771,6 +2788,12 @@ export function ChatScreen(
         });
       }
       return { items, working };
+    });
+    effect(() => {
+      const id = selectedPin();
+      if (id?.startsWith('child:') && !contextPins().items.some((pin) => pin.id === id)) {
+        selectedPin.set('family');
+      }
     });
     const folded = signal(false);
     const pillHeight = signal(26);

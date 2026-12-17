@@ -36,7 +36,7 @@ import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
 
 export type ContextPin = {
-  id: 'goal' | 'family' | 'sides';
+  id: 'goal' | 'family' | 'sides' | `child:${string}`;
   title: string;
   detail: string;
   zoomSource?: string;
@@ -61,11 +61,18 @@ export function ChatContext(props: {
 }) {
   const height = () => contextPageHeight(props.folded);
   const multiple = () => props.pins.length > 1;
-  const page = () =>
-    Math.max(
-      0,
-      props.pins.findIndex((pin) => pin.id === props.selected),
-    );
+  const page = () => {
+    const index = props.pins.findIndex((pin) => pin.id === props.selected);
+    if (index >= 0) return index;
+    return props.selected?.startsWith('child:')
+      ? Math.max(
+          0,
+          props.pins.findIndex((pin) => pin.id === 'family'),
+        )
+      : 0;
+  };
+  const needsCount = (id: ContextPin['id']) => id === 'goal' || id === 'sides';
+  const thumbHeight = () => Math.max(3, (height() - 16) / props.pins.length);
   let pages: ScrollRef | undefined;
   const select = (index: number) => {
     const pin = props.pins[index];
@@ -95,18 +102,25 @@ export function ChatContext(props: {
         paddingRight: multiple() ? 0 : 14,
       }}
     >
-      <View accessibilityElementsHidden style={{ height: height() - 16, width: 3, gap: 2 }}>
-        <Each of={props.pins} key={(pin) => pin.id}>
-          {(_, index) => (
-            <View
-              style={{
-                flex: 1,
-                borderRadius: 2,
-                backgroundColor: token(page() === index() ? 'glass-accent' : 'glass-slider-track'),
-              }}
-            />
-          )}
-        </Each>
+      <View
+        accessibilityElementsHidden
+        style={{
+          height: height() - 16,
+          width: 3,
+          borderRadius: 2,
+          backgroundColor: token('glass-slider-track'),
+        }}
+      >
+        <View
+          style={{
+            height: thumbHeight(),
+            marginTop: multiple()
+              ? ((height() - 16 - thumbHeight()) * page()) / (props.pins.length - 1)
+              : 0,
+            borderRadius: 2,
+            backgroundColor: token('glass-accent'),
+          }}
+        />
       </View>
       <Each of={[layout()]} key={(key) => key}>
         {() => {
@@ -139,7 +153,7 @@ export function ChatContext(props: {
                     accessibilityLabel={[
                       pin().title,
                       pin().detail,
-                      ...(pin().id !== 'family' && props.working
+                      ...(needsCount(pin().id) && props.working
                         ? [tr('Subagents'), tr('{count} running', { count: props.working })]
                         : []),
                       ...(props.status && props.status !== hostStatusText(props.rootId)
@@ -180,7 +194,9 @@ export function ChatContext(props: {
                           minWidth: 0,
                         }}
                       >
-                        {props.status ?? (props.folded ? pin().detail : props.subtitle)}
+                        {props.folded && pin().id.startsWith('child:')
+                          ? pin().detail
+                          : (props.status ?? (props.folded ? pin().detail : props.subtitle))}
                       </Text>
                     </View>
                     <If when={!props.folded}>
@@ -203,13 +219,16 @@ export function ChatContext(props: {
           );
         }}
       </Each>
-      <If when={props.working > 0 && props.pins[page()]?.id !== 'family'}>
+      <If when={props.working > 0 && needsCount(props.pins[page()]?.id)}>
         <RunningChildren count={props.working} active={props.active} />
       </If>
       <If when={multiple()}>
         <MenuButton
           accessibilityLabel={tr('Context')}
-          items={props.pins.map((pin) => ({ id: pin.id, label: pin.title }))}
+          items={props.pins.map((pin) => ({
+            id: pin.id,
+            label: pin.id.startsWith('child:') ? pin.title + ' · ' + pin.detail : pin.title,
+          }))}
           onSelect={({ id }) => open(id)}
         >
           <View
