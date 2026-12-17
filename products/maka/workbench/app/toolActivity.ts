@@ -168,6 +168,7 @@ export function toolActivitySummary(
 
 export type RunningToolCall = {
   dispatched?: boolean;
+  pending?: boolean;
   origin?: string;
   ancestorToolUseIds?: readonly string[];
   title?: DisplayText | null;
@@ -185,15 +186,19 @@ export function runningToolActivityTitle(
     activityTitle(call: RunningToolCall): string;
   },
 ): string {
-  const phase = tool.phase === 'preparing' && !call?.dispatched ? labels.preparing : labels.running;
-  // Code Mode child calls supersede the outer exec wrapper's title.
-  const nested =
+  const isChild =
     call?.origin === 'code_mode' && Boolean(call.ancestorToolUseIds?.includes(tool.toolUseId));
+  // A settled Code Mode child must not impersonate the still-running parent exec call.
+  const effectiveCall = isChild && call?.pending !== true ? undefined : call;
+  const phase =
+    tool.phase === 'preparing' && !effectiveCall?.dispatched ? labels.preparing : labels.running;
+  // Active Code Mode child calls supersede the outer exec wrapper's title.
+  const nested = isChild && effectiveCall !== undefined;
   const title =
     !nested && tool.title
       ? labels.displayText(tool.title)
-      : call?.title || call?.presentation
-        ? labels.activityTitle(call)
+      : effectiveCall?.title || effectiveCall?.presentation
+        ? labels.activityTitle(effectiveCall)
         : tool.title
           ? labels.displayText(tool.title)
           : tool.source === 'native'

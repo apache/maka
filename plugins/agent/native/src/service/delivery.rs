@@ -150,6 +150,64 @@ pub(super) fn recorded_settlement(
 
 pub(super) type DispatchedTool = (String, Option<maka_agent_facts::display::Text>);
 
+pub(super) async fn dispatched_tool(
+    history: &maka_agent_state::session_history::SessionHistory,
+    cut: &maka_agent_state::session_history::HistoryCut,
+    run: RunId,
+    tool: &ToolKey,
+) -> Result<Option<DispatchedTool>, String> {
+    if let Some(state) = history
+        .projected_tool_at(cut, run, tool.clone())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let title = state
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.display().title.as_deref())
+            .map(|title| maka_agent_facts::display::Text::plain(title.to_owned()));
+        return Ok(Some((state.call.name, title)));
+    }
+    // Run advanced past `cut` concurrently; read only this tool's indexed facts within `cut`.
+    let use_id = tool_id(run, tool);
+    let mut after = 0;
+    let mut name = None;
+    let mut title = None;
+    loop {
+        let page = history
+            .tool_page(cut, &use_id, after, 32)
+            .await
+            .map_err(|e| e.to_string())?;
+        for item in page.items {
+            match item.recorded.fact {
+                Fact::ModelObserved {
+                    attempt,
+                    part: ModelPart::ToolCall { call },
+                    ..
+                } if attempt == tool.attempt && call.id == tool.call => {
+                    name = Some(call.name);
+                }
+                Fact::ToolDecided {
+                    tool: decided,
+                    decision,
+                } if decided == *tool => {
+                    title = decision
+                        .display()
+                        .title
+                        .as_deref()
+                        .map(|text| maka_agent_facts::display::Text::plain(text.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        match page.next {
+            Some(next) => after = next,
+            None => break,
+        }
+    }
+    Ok(name.map(|name| (name, title)))
+}
+
 pub(super) fn project(
     item: &HistoryItem,
     turn_id: String,
@@ -392,7 +450,6 @@ pub(super) async fn watch(
                     .map_err(|e| e.to_string())?;
                 preview.committed(&page.items);
                 let mut events: Vec<Delivery> = Vec::with_capacity(page.items.len());
-                let mut views = std::collections::HashMap::new();
                 for item in page.items {
                     let run = item.recorded.run;
                     let turn_id = match events.last() {
@@ -422,27 +479,7 @@ pub(super) async fn watch(
                         None
                     };
                     let dispatched = if let Fact::ToolAdmitted { tool } = &item.recorded.fact {
-                        let view = match views.entry(run) {
-                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                                history
-                                    .view_at(&cut, run)
-                                    .await
-                                    .map_err(|e| e.to_string())?,
-                            ),
-                        };
-                        view.tools
-                            .get(&maka_agent_state::fold::tool_key(tool))
-                            .map(|state| {
-                                let title = state
-                                    .decision
-                                    .as_ref()
-                                    .and_then(|decision| decision.display().title.as_deref())
-                                    .map(|title| {
-                                        maka_agent_facts::display::Text::plain(title.to_owned())
-                                    });
-                                (state.call.name.clone(), title)
-                            })
+                        dispatched_tool(&history, &cut, run, tool).await?
                     } else {
                         None
                     };

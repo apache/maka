@@ -208,34 +208,77 @@ export function groupLatestToolPresentation(
   return undefined;
 }
 
+function isActiveCodeModeChild(
+  tool: Pick<ToolActivity, 'toolUseId'>,
+  call: NonNullable<NonNullable<Row['tool']>['call']>,
+  hasResult = false,
+): boolean {
+  return (
+    call.origin === 'code_mode' &&
+    call.pending === true &&
+    !hasResult &&
+    call.ancestorToolUseIds.includes(tool.toolUseId)
+  );
+}
+
 export function canonicalCallForTool(
   tool: Pick<ToolActivity, 'toolUseId'>,
   groups: readonly ProcessGroup[],
-  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+  row: (id: string) => Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'> | undefined,
 ) {
   for (let g = groups.length - 1; g >= 0; g -= 1) {
     const group = groups[g];
+    const workRow = group.workRowId ? row(group.workRowId) : undefined;
+    const work = workRow?.work;
+    const workCall = work?.lastCall;
+    const workMatch =
+      workCall && (work.lastToolUseId === tool.toolUseId || isActiveCodeModeChild(tool, workCall))
+        ? workCall
+        : undefined;
+
+    let stepMatch:
+      | {
+          call: NonNullable<NonNullable<Row['tool']>['call']>;
+          row: Pick<Row, 'tool' | 'work' | 'position' | 'metadataThrough'>;
+        }
+      | undefined;
     const rowIds = group.rowIds;
     for (let i = rowIds.length - 1; i >= 0; i -= 1) {
-      const candidate = row(rowIds[i])?.tool;
+      const stepRow = row(rowIds[i]);
+      const candidate = stepRow?.tool;
+      if (!candidate?.call) continue;
+      if (candidate.toolUseId === tool.toolUseId) {
+        stepMatch = { call: candidate.call, row: stepRow };
+        break;
+      }
+      if (!isActiveCodeModeChild(tool, candidate.call, Boolean(candidate.result))) continue;
+      // Ignore cached persisted step rows older than the WorkGroup summary or already
+      // superseded by a settled `work.lastCall` for the same child.
       if (
-        candidate?.call &&
-        (candidate.toolUseId === tool.toolUseId ||
-          (candidate.call.origin === 'code_mode' &&
-            candidate.call.ancestorToolUseIds.includes(tool.toolUseId)))
+        stepRow.position !== undefined &&
+        workRow &&
+        ((workRow.metadataThrough != null &&
+          stepRow.metadataThrough != null &&
+          stepRow.metadataThrough < workRow.metadataThrough) ||
+          (work?.lastToolUseId === candidate.toolUseId && !workCall?.pending))
       )
-        return candidate.call;
+        continue;
+      stepMatch = { call: candidate.call, row: stepRow };
+      break;
     }
-    // Folded groups hold no step rows until expanded; fall back to the WorkGroup
-    // summary only when its latest call matches this tool or a Code Mode child of it.
-    const work = group.workRowId ? row(group.workRowId)?.work : undefined;
-    const lastCall = work?.lastCall;
-    if (
-      lastCall &&
-      (work.lastToolUseId === tool.toolUseId ||
-        lastCall.ancestorToolUseIds.includes(tool.toolUseId))
-    )
-      return lastCall;
+
+    if (workMatch && stepMatch) {
+      if (
+        stepMatch.row.position === undefined ||
+        (stepMatch.row.metadataThrough != null &&
+          workRow?.metadataThrough != null &&
+          stepMatch.row.metadataThrough > workRow.metadataThrough)
+      )
+        return stepMatch.call;
+      return workMatch;
+    }
+    if (workMatch) return workMatch;
+    if (stepMatch) return stepMatch.call;
   }
   return undefined;
 }

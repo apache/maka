@@ -829,6 +829,14 @@ async fn group(
     }
     Ok(summarize(members))
 }
+/// Monotonic display/admission bitmask for an unfinished tool call at `WorkGroup.end`.
+pub(super) fn tool_end_state(tool: &wire::Tool) -> u64 {
+    let Some(call) = &tool.call else {
+        return 0;
+    };
+    let has_display = call.title.is_some() || call.presentation.is_some();
+    u64::from(has_display) | (u64::from(call.dispatched) << 1)
+}
 pub(super) fn thought_tail(body: &TextBody) -> Option<String> {
     const LAST_THOUGHT_TAIL_BYTES: usize = 3072;
     let total = body.len_bytes();
@@ -981,15 +989,20 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             })
         })
         .flatten();
-    let end_offset =
-        if unfinished && end.tool.is_none() && end.field == wire::HistoryField::Thinking {
+    let end_offset = if unfinished {
+        if let Some(tool) = &end.tool {
+            tool_end_state(tool)
+        } else if end.field == wire::HistoryField::Thinking {
             match &end_member.row.body {
                 projection::Body::Text(body) => body.len_bytes() as u64,
                 _ => 0,
             }
         } else {
             0
-        };
+        }
+    } else {
+        0
+    };
     let work = wire::WorkGroup {
         end: wire::Cursor {
             field: end.field,

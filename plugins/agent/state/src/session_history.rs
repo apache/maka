@@ -501,6 +501,20 @@ impl SessionHistory {
         })
         .await
     }
+    pub async fn projected_tool_at(
+        &self,
+        cut: &HistoryCut,
+        run: RunId,
+        tool: ToolKey,
+    ) -> Result<Option<crate::fold::Tool>, StoreError> {
+        self.query_hot(source_tree::ProjectedToolAt(
+            self.namespace.clone(),
+            cut.clone(),
+            run,
+            tool,
+        ))
+        .await
+    }
     pub async fn tool_call(
         &self,
         cut: &HistoryCut,

@@ -236,3 +236,210 @@ test('updateToolActivity switches preparing native tool to running with title on
     'Running tool · Run cargo test',
   );
 });
+
+test('settled Code Mode child B does not impersonate running child A in folded or expanded views', () => {
+  const execActivity = nativeActivity({
+    toolUseId: 'tu-exec',
+    name: 'exec',
+    phase: 'running',
+    title: { kind: 'plain', text: 'Run script' },
+  });
+  const settledChildB = {
+    name: 'Read',
+    origin: 'code_mode',
+    ancestorToolUseIds: ['tu-exec'],
+    presentation: 'maka.workspace.Files@1/Read',
+    title: { kind: 'plain', text: 'Read README.md' },
+    pending: false,
+    dispatched: true,
+    position: { kind: 'live', sequence: 6, fact: 'f-6', itemIndex: 0 },
+  };
+  const runningChildA = {
+    name: 'Shell',
+    origin: 'code_mode',
+    ancestorToolUseIds: ['tu-exec'],
+    presentation: 'maka.workspace.Shell@1/Shell',
+    title: { kind: 'plain', text: 'Long cargo build' },
+    pending: true,
+    dispatched: true,
+    position: { kind: 'live', sequence: 4, fact: 'f-4', itemIndex: 0 },
+  };
+
+  // Folded: work.lastCall is settled B, so B must not be returned as the running tool.
+  const folded = projectProcessGroups({
+    rows: [
+      workRow({
+        firstToolUseId: 'tu-exec',
+        lastToolUseId: 'tu-child-b',
+        lastCall: settledChildB,
+      }),
+    ],
+    toolActivity: [execActivity],
+    activeTurnId: 'turn-1',
+  });
+  const foldedGroup = folded.entries.find((entry) => entry.kind === 'process');
+  assert.ok(foldedGroup);
+  const foldedCall = canonicalCallForTool(execActivity, [foldedGroup], (id) =>
+    folded.rowsById.get(id),
+  );
+  assert.equal(foldedCall, undefined);
+  assert.equal(
+    runningToolActivityTitle(execActivity, foldedCall, labels),
+    'Running tool · Run script',
+  );
+
+  // Direct call to runningToolActivityTitle with a settled child also refuses to impersonate B.
+  assert.equal(
+    runningToolActivityTitle(execActivity, settledChildB, labels),
+    'Running tool · Run script',
+  );
+
+  // Expanded: step rows hold both running A and settled B -> must pick active A, not settled B.
+  const expanded = projectProcessGroups({
+    rows: [
+      workRow(
+        {
+          firstToolUseId: 'tu-exec',
+          lastToolUseId: 'tu-child-b',
+          lastCall: settledChildB,
+        },
+        { metadataThrough: 20 },
+      ),
+      {
+        key: 'row-a',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 4,
+        metadataThrough: 20,
+        position: runningChildA.position,
+        order: { path: [4], itemIndex: 0 },
+        tool: { toolUseId: 'tu-child-a', call: runningChildA },
+      },
+      {
+        key: 'row-b',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 6,
+        metadataThrough: 20,
+        position: settledChildB.position,
+        order: { path: [6], itemIndex: 0 },
+        tool: {
+          toolUseId: 'tu-child-b',
+          call: settledChildB,
+          result: { isError: false, settlement: 'returned', position: settledChildB.position },
+        },
+      },
+    ],
+    toolActivity: [execActivity],
+    activeTurnId: 'turn-1',
+  });
+  const expandedGroup = expanded.entries.find((entry) => entry.kind === 'process');
+  assert.ok(expandedGroup);
+  const expandedCall = canonicalCallForTool(execActivity, [expandedGroup], (id) =>
+    expanded.rowsById.get(id),
+  );
+  assert.equal(expandedCall?.title?.text, 'Long cargo build');
+  assert.equal(
+    runningToolActivityTitle(execActivity, expandedCall, labels),
+    'Running tool · Long cargo build',
+  );
+});
+
+test('re-folded group prefers newer WorkGroup summary C over stale cached step row B', () => {
+  const execActivity = nativeActivity({
+    toolUseId: 'tu-exec',
+    name: 'exec',
+    phase: 'running',
+  });
+  const staleChildB = {
+    name: 'Shell',
+    origin: 'code_mode',
+    ancestorToolUseIds: ['tu-exec'],
+    presentation: 'maka.workspace.Shell@1/Shell',
+    title: { kind: 'plain', text: 'Old step B' },
+    pending: true,
+    dispatched: true,
+    position: { kind: 'live', sequence: 4, fact: 'f-4', itemIndex: 0 },
+  };
+  const freshChildC = {
+    name: 'Shell',
+    origin: 'code_mode',
+    ancestorToolUseIds: ['tu-exec'],
+    presentation: 'maka.workspace.Shell@1/Shell',
+    title: { kind: 'plain', text: 'New step C' },
+    pending: true,
+    dispatched: true,
+    position: { kind: 'live', sequence: 8, fact: 'f-8', itemIndex: 0 },
+  };
+
+  // Expanded at cut 10 (cached row B still marked pending), then folded while follow() advanced work to cut 20 (C).
+  const projected = projectProcessGroups({
+    rows: [
+      workRow(
+        {
+          firstToolUseId: 'tu-exec',
+          lastToolUseId: 'tu-child-c',
+          lastCall: freshChildC,
+        },
+        { metadataThrough: 20 },
+      ),
+      {
+        key: 'row-b',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 4,
+        metadataThrough: 10,
+        position: staleChildB.position,
+        order: { path: [4], itemIndex: 0 },
+        tool: { toolUseId: 'tu-child-b', call: staleChildB },
+      },
+    ],
+    toolActivity: [execActivity],
+    activeTurnId: 'turn-1',
+  });
+  const group = projected.entries.find((entry) => entry.kind === 'process');
+  assert.ok(group);
+  const call = canonicalCallForTool(execActivity, [group], (id) => projected.rowsById.get(id));
+  assert.equal(call?.title?.text, 'New step C');
+  assert.equal(runningToolActivityTitle(execActivity, call, labels), 'Running tool · New step C');
+
+  // If B settled after re-folding and no new child started, stale cached B must not be returned either.
+  const settledOnly = projectProcessGroups({
+    rows: [
+      workRow(
+        {
+          firstToolUseId: 'tu-exec',
+          lastToolUseId: 'tu-child-b',
+          lastCall: { ...staleChildB, pending: false },
+        },
+        { metadataThrough: 20 },
+      ),
+      {
+        key: 'row-b',
+        field: 'tool',
+        role: 'tool_call',
+        text: '',
+        turnId: 'turn-1',
+        sequence: 4,
+        metadataThrough: 10,
+        position: staleChildB.position,
+        order: { path: [4], itemIndex: 0 },
+        tool: { toolUseId: 'tu-child-b', call: staleChildB },
+      },
+    ],
+    toolActivity: [execActivity],
+    activeTurnId: 'turn-1',
+  });
+  const settledGroup = settledOnly.entries.find((entry) => entry.kind === 'process');
+  assert.ok(settledGroup);
+  const settledCall = canonicalCallForTool(execActivity, [settledGroup], (id) =>
+    settledOnly.rowsById.get(id),
+  );
+  assert.equal(settledCall, undefined);
+});

@@ -607,7 +607,14 @@ async fn tree_window(
                 .is_some_and(|timing| timing.finished.is_none())
         {
             let mut resummarize = false;
-            if selected.row.chunk.tool.is_none()
+            if let Some(tool) = &selected.row.chunk.tool
+                && source::tool_end_state(tool) > anchor.offset
+            {
+                // Tool display or admission advanced after this WorkGroup cursor was issued;
+                // re-summarize so `work.lastCall` and `work.end.offset` catch up.
+                shape = source::Shape::Groups { cursor: false };
+                resummarize = true;
+            } else if selected.row.chunk.tool.is_none()
                 && selected.row.chunk.field == wire::HistoryField::Thinking
                 && let projection::Body::Text(body) = &selected.row.body
             {
@@ -2176,6 +2183,339 @@ mod readable_context_tail_tests {
         assert_eq!(
             last_call2.title.as_deref(),
             Some(&maka_agent_facts::display::Text::plain("List workspace"))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_after_resummarizes_workgroup_across_split_child_display_and_admission_commits() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            cells::{CellEvent, CellId, CellOwner},
+            composition::{CompositionSurface, RequestComposition},
+            context::ModelPurpose,
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, RequestSpec, SCHEMA_VERSION, StepId,
+                ToolDecision, ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, Head, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let dummy = fx.dummy.reference().clone();
+        let (run, head0) = fx.admit_message_with_head("run split child").await;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt,
+            call: "call-exec-split".into(),
+        };
+        let link = AgentStepLink { run, step, attempt };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let req = ContentBlob::json(&RequestSpec {
+            schema_version: SCHEMA_VERSION,
+            step,
+            composition: RequestComposition {
+                surface: surface.reference().clone(),
+                dynamic_context: Vec::new(),
+                tool_catalog_digest: dummy.digest.clone(),
+                provider_options: None,
+                max_output_tokens: None,
+            },
+            summary_repair_of: None,
+            compaction_recovery: None,
+            source_capture: dummy.clone(),
+            source_digest: dummy.digest.clone(),
+            effective_source_digest: dummy.digest.clone(),
+            provenance: dummy.clone(),
+            tool_contracts: None,
+            projection: None,
+            adjudications: Vec::new(),
+            steering: Vec::new(),
+            request: dummy.clone(),
+            protocol: "maka.agent.native.model/v1".into(),
+            protocol_version: 1,
+            recovery_contract: dummy.clone(),
+            request_contents: vec![dummy.clone()],
+            accounting: ModelEvidence {
+                binding: ModelBinding {
+                    connection_id: "c1".into(),
+                    connection_slug: "test".into(),
+                    model: "test".into(),
+                },
+                model_id: "test".into(),
+                purpose: ModelPurpose::Main,
+                quote: None,
+            },
+        })
+        .unwrap();
+        let claim = fx.store.claim(run).await.unwrap();
+
+        // Transaction 1: exec admitted + ChildPrepared only (no display or admission yet).
+        fx.store
+            .append(
+                &claim,
+                head0,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step,
+                            request: req.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(300),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared { attempt, step },
+                        UnixMillis(301),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(302),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({})" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(303),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(304),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Run script".into()),
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(305),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(306),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(307),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: dummy.clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(308),
+                    ),
+                ],
+                vec![surface, req],
+            )
+            .await
+            .unwrap();
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
+        let wire::Page::Ready {
+            chunks: chunks1, ..
+        } = tree_window(
+            &tree1,
+            Some(cut1.through_sequence),
+            wire::Position::Tail,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let work1 = chunks1
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("initial WorkGroup at ChildPrepared");
+        assert_eq!(work1.end.offset, 0);
+        assert_eq!(work1.last_call.as_ref().unwrap().title, None);
+        assert!(!work1.last_call.as_ref().unwrap().dispatched);
+
+        // Transaction 2: ChildDisplayRecorded + ChildAdmitted arrive separately.
+        let view1 = fx.history.view_at(&cut1, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view1),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("Run cargo test".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(309),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(310),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Incremental Chat -> After follow from work1.end must re-summarize with the new title.
+        let cut2 = fx.history.capture().await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let wire::Page::Ready {
+            chunks: chunks2, ..
+        } = tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::After {
+                cursor: work1.end.clone(),
+            },
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let work2 = chunks2
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize WorkGroup on ChildDisplayRecorded/ChildAdmitted");
+        assert_eq!(work2.end.offset, 3);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_op}"));
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("updated nested Shell call");
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Run cargo test"))
+        );
+
+        // Following again from work2.end at the same cut returns no duplicate chunk.
+        let wire::Page::Ready {
+            chunks: chunks3, ..
+        } = tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert!(chunks3.is_empty());
+
+        // Also verify delivery::dispatched_tool uses the O(1) projected fast path at cut1 and
+        // stays cut-consistent via indexed tool_page when the Run advances past cut1.
+        let expected_dispatched = Some((
+            "exec".into(),
+            Some(maka_agent_facts::display::Text::plain("Run script")),
+        ));
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut1, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut1, run, exec_key.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "run advanced past cut1 so projected_tool_at must fall back to tool_page"
+        );
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut2, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut2, run, exec_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "at latest cut2 projected_tool_at hits the O(1) fast path"
         );
     }
 }

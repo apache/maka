@@ -586,11 +586,11 @@ impl Query for ReportedModelAt {
     }
 }
 
-pub(super) struct ProjectedToolAt(
-    pub(super) HistoryNamespace,
-    pub(super) HistoryCut,
-    pub(super) RunId,
-    pub(super) ToolKey,
+pub(in crate::session_history) struct ProjectedToolAt(
+    pub(in crate::session_history) HistoryNamespace,
+    pub(in crate::session_history) HistoryCut,
+    pub(in crate::session_history) RunId,
+    pub(in crate::session_history) ToolKey,
 );
 impl Query for ProjectedToolAt {
     type Output = Option<crate::fold::Tool>;
