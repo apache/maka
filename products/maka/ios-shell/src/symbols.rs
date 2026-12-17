@@ -21,13 +21,13 @@ use std::rc::Rc;
 
 use nsh_platform_ios::{Components, NativeComponent};
 use objc2::{MainThreadMarker, rc::Retained};
-use objc2_foundation::NSString;
 use objc2_ui_kit::UIView;
 use serde_json::Value;
 
 unsafe extern "C" {
     fn maka_symbol_new() -> *mut UIView;
-    fn maka_symbol_set(view: &UIView, name: &NSString);
+    fn maka_symbol_set(view: &UIView, disclosure: bool, active: bool);
+    fn maka_symbol_tint(view: &UIView, rgba: u32);
 }
 
 struct Symbol(Retained<UIView>);
@@ -37,10 +37,28 @@ impl NativeComponent for Symbol {
         &self.0
     }
 
-    fn set_prop(&mut self, _: &str, value: Option<&Value>) {
-        if let Some(Value::String(name)) = value {
-            // SAFETY: this is the MakaSymbol created below; NSH updates it on main.
-            unsafe { maka_symbol_set(&self.0, &NSString::from_str(name)) };
+    fn set_prop(&mut self, name: &str, value: Option<&Value>) {
+        let Some(Value::String(value)) = value else {
+            return;
+        };
+        // SAFETY: NSH updates the retained MakaSymbol created below on main.
+        match name {
+            "symbol" => {
+                let (disclosure, active) = match value.as_str() {
+                    "copy" => (false, false),
+                    "copied" => (false, true),
+                    "collapsed" => (true, false),
+                    "expanded" => (true, true),
+                    _ => return,
+                };
+                unsafe { maka_symbol_set(&self.0, disclosure, active) };
+            }
+            "tint" => {
+                if let Some(color) = nsh_core::Color::parse(value) {
+                    unsafe { maka_symbol_tint(&self.0, color.0) };
+                }
+            }
+            _ => {}
         }
     }
 }
