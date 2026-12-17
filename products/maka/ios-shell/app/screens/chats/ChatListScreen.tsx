@@ -19,6 +19,7 @@
 
 import {
   type AnimatedValue,
+  type GestureResponderEvent,
   cleanup,
   createAnimatedValue,
   fontScale,
@@ -121,6 +122,8 @@ import { createChatProjects, type ProjectDisclosure } from '../../state/chatProj
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { adjacentChatKey, selectableChats, type Selection } from './chatListSelection';
 import { recentMessages, type PreviewMessage } from './chatPreview';
+import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
+import { selectionStroke } from './selectionStroke';
 import {
   ChatListSelectionBar,
   type ChatSelection,
@@ -376,9 +379,105 @@ function ChatPreview(props: { item: ScopedSession; held: boolean }) {
   );
 }
 
+const rowMinHeight = 70;
+
+function rowGestures(
+  selection: ChatSelection,
+  visible: () => Iterable<ScopedSession>,
+  begin: (keys: string[]) => void,
+) {
+  const refs = new Map<string, ViewRef>();
+  const mode = signal<'starting' | 'extending' | null>(null);
+  const rows = rowReveal();
+  // Keep the measured header, cards and row widths until the stroke ends.
+  const editingLayout = computed(() => selection.editing() && mode() !== 'starting');
+  // A pointer press can trail the last touch; assistive activation has clickCount zero.
+  let suppressPress = false;
+  let firstDown: number | undefined;
+  let stroke: ReturnType<typeof selectionStroke>;
+  const cancelStroke = () => {
+    stroke = undefined;
+    mode.set(null);
+  };
+  const reset = () => {
+    cancelStroke();
+    suppressPress = false;
+    firstDown = undefined;
+    rows.dismiss();
+  };
+  const apply = () => {
+    const keys = stroke?.crossed();
+    if (!keys?.length || selection.busy()) return;
+    if (!selection.editing()) return begin(keys);
+    for (const key of keys) {
+      if (selection.selectable(key) && !selection.checked(key)) selection.toggle(key);
+    }
+  };
+  return {
+    refs,
+    ...rows,
+    editingLayout,
+    multi: () => mode() !== null,
+    resetGestures: reset,
+    cancelStroke,
+    suppressPress: (clicks: number) => clicks > 0 && suppressPress,
+    capture(key: string, { touches, timestamp, changedTouches }: GestureResponderEvent) {
+      if (touches.length === 1) {
+        firstDown = timestamp;
+        suppressPress = false;
+        cancelStroke();
+        return false;
+      }
+      suppressPress = true;
+      rows.dismiss();
+      // A second finger resting on an existing scroll or held preview is not a stroke.
+      if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
+        return false;
+      firstDown = undefined;
+      const size = windowSize();
+      const next = selectionStroke(touches, size.width);
+      if (!next || selection.busy()) return false;
+      // Bound measurement to the possible viewport, even for a deep catalog.
+      const radius = Math.ceil(size.height / rowMinHeight) + 1;
+      const keys: string[] = [];
+      let at = -1;
+      for (const item of visible()) {
+        if (item.key === key) at = keys.length;
+        keys.push(item.key);
+        if (at >= 0 && keys.length > at + radius) break;
+      }
+      if (at < 0) return false;
+      mode.set(selection.editing() ? 'extending' : 'starting');
+      stroke = next;
+      const nearby = keys.slice(Math.max(0, at - radius));
+      void Promise.all(
+        nearby.map(async (key) => {
+          const frame = await refs.get(key)?.measure();
+          return (
+            frame && {
+              key,
+              top: frame.pagePosition.y,
+              bottom: frame.pagePosition.y + frame.bounds.size.height,
+            }
+          );
+        }),
+      ).then((frames) => {
+        if (stroke !== next) return;
+        next.layout(frames.filter((frame) => !!frame));
+        apply();
+      });
+      return true;
+    },
+    move({ touches }: GestureResponderEvent) {
+      stroke?.move(touches);
+      apply();
+    },
+  };
+}
+
 function SessionRow(props: {
   highlighted: () => string | undefined;
-  selection: ChatSelection;
+  selection: ChatSelection & ReturnType<typeof rowGestures>;
   item: ScopedSession;
   divider: boolean;
   onOpen: (item: ScopedSession) => void;
@@ -440,7 +539,8 @@ function SessionRow(props: {
   });
 
   const selectAction = (id: string) => {
-    if (selection.editing() || selection.busy()) return;
+    selection.dismiss();
+    if (selection.editing() || selection.busy() || selection.multi()) return;
     if (id === 'pin') void togglePinSession(props.item);
     else if (id === 'rename') props.onRequestRename(props.item);
     else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
@@ -463,7 +563,45 @@ function SessionRow(props: {
   }
 
   const held = signal(false);
-  const menuDisabled = () => selection.editing() || selection.busy();
+  // null: closed; zero: under the finger or returning; signed width: revealed.
+  const reveal = signal<number | null>(null);
+  const sliding = () => reveal() !== null;
+  let previousSide = 0;
+  const offset = createAnimatedValue(0);
+  const translation = computed(() => {
+    const range = [-2 * actionWidth, s().archived ? 0 : actionWidth];
+    return offset.interpolate({ inputRange: range, outputRange: range, extrapolate: 'clamp' });
+  });
+  const panDisabled = () => selection.editingLayout() || selection.busy();
+  const menuDisabled = () => panDisabled() || selection.multi() || sliding();
+  const settle = (target: number, velocity = 0) => {
+    reveal.set(target);
+    if (reduceMotion()) {
+      offset.set(target);
+      if (!target) reveal.set(null);
+      return;
+    }
+    void offset
+      .spring(target, {
+        velocity: Math.max(-600, Math.min(600, velocity)),
+        stiffness: 400,
+        damping: 40,
+      })
+      .then(({ finished }) => {
+        if (finished && !target) reveal.set(null);
+      });
+  };
+  const hide = () => settle(0);
+  const actionStyle = {
+    width: actionWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  } as const;
+  const key = props.item.key;
+  cleanup(() => {
+    selection.refs.delete(key);
+    selection.forget(hide);
+  });
   const rowTrigger = (
     <View
       role="button"
@@ -484,11 +622,11 @@ function SessionRow(props: {
         selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
       }
       onAccessibilityAction={({ actionName }) => selectAction(actionName)}
-      onTouchStart={() => held.set(true)}
+      onTouchStart={({ touches }) => held.set(touches.length === 1)}
       onTouchEnd={() => held.set(false)}
       onTouchCancel={() => held.set(false)}
-      onPress={() => {
-        if (disabled()) return;
+      onPress={({ clickCount }) => {
+        if (disabled() || selection.suppressPress(clickCount) || selection.dismiss()) return;
         if (selection.editing()) selection.toggle(props.item.key);
         else props.onOpen(props.item);
       }}
@@ -498,7 +636,7 @@ function SessionRow(props: {
           : 'active:bg-row-pressed transition-colors duration-150 motion-reduce:transition-none'
       }
       style={{
-        minHeight: 70,
+        minHeight: rowMinHeight,
         paddingHorizontal: 16,
         paddingVertical: 12,
         flexDirection: 'row',
@@ -506,7 +644,7 @@ function SessionRow(props: {
         gap: 12,
       }}
     >
-      <If when={selection.editing()}>
+      <If when={selection.editingLayout()}>
         <View
           accessibilityElementsHidden
           style={{ width: 24, height: 24, alignItems: 'center', justifyContent: 'center' }}
@@ -617,10 +755,16 @@ function SessionRow(props: {
         </View>
       </View>
 
-      <If when={!selection.editing()}>
+      <If when={!selection.editingLayout()}>
         <Icon
-          name="chevronRight"
-          color={hovered() && !selection.busy() ? 'transparent' : token('tertiary-foreground')}
+          name={checked() ? 'check' : 'chevronRight'}
+          color={
+            checked()
+              ? token('primary')
+              : hovered() && !menuDisabled()
+                ? 'transparent'
+                : token('tertiary-foreground')
+          }
           size={16}
           strokeWidth={2.1}
         />
@@ -634,17 +778,125 @@ function SessionRow(props: {
       onMouseEnter={iPad ? () => hovered.set(true) : undefined}
       onMouseLeave={iPad ? () => hovered.set(false) : undefined}
     >
-      <ContextMenu
-        disabled={menuDisabled()}
-        preview={<ChatPreview item={props.item} held={held() && !menuDisabled()} />}
-        onPreviewPress={() => {
-          if (!menuDisabled()) props.onOpen(props.item);
+      <View
+        ref={(ref) => selection.refs.set(key, ref)}
+        class="overflow-hidden"
+        onStartShouldSetResponderCapture={(event) => selection.capture(key, event)}
+        onResponderGrant={() => true}
+        onResponderMove={selection.move}
+        onResponderStart={({ touches }) => {
+          if (touches.length !== 2) selection.cancelStroke();
         }}
-        title={s().title}
-        items={actions()}
-        onSelect={({ id }) => selectAction(id)}
-        trigger={rowTrigger}
-      />
+        onResponderEnd={selection.cancelStroke}
+        onResponderReject={selection.cancelStroke}
+        onResponderTerminate={selection.cancelStroke}
+        onResponderTerminationRequest={() => false}
+      >
+        <If when={sliding()}>
+          <If when={!s().archived}>
+            <Button
+              disabled={(reveal() ?? 0) <= 0}
+              activeStyle={{ opacity: 0.65 }}
+              disabledStyle={{ opacity: 1 }}
+              accessibilityElementsHidden={(reveal() ?? 0) <= 0}
+              accessibilityLabel={s().pinned ? tr('Unpin') : tr('Pin')}
+              onPress={() => selectAction('pin')}
+              style={{
+                ...actionStyle,
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                bottom: 0,
+                backgroundColor: token('warning-tint'),
+              }}
+            >
+              <Icon name="pin" size={20} color={token('warning-ink')} />
+            </Button>
+          </If>
+          <View
+            accessibilityElementsHidden={(reveal() ?? 0) >= 0}
+            class="absolute right-0 top-0 bottom-0 flex-row"
+          >
+            <MenuButton
+              disabled={(reveal() ?? 0) >= 0}
+              accessibilityLabel={tr('More') + ' · ' + s().title}
+              items={actions()}
+              onSelect={({ id }) => selectAction(id)}
+              style={{ ...actionStyle, backgroundColor: token('surface-muted') }}
+            >
+              <Icon name="more" size={20} color={token('foreground')} />
+            </MenuButton>
+            <Button
+              disabled={(reveal() ?? 0) >= 0}
+              activeStyle={{ opacity: 0.65 }}
+              disabledStyle={{ opacity: 1 }}
+              accessibilityLabel={s().archived ? tr('Restore') : tr('Archive')}
+              onPress={() => selectAction(archiveId())}
+              style={{ ...actionStyle, backgroundColor: token('glass-accent') }}
+            >
+              <Icon
+                name={s().archived ? 'restore' : 'archive'}
+                size={20}
+                color={token('glass-primary-fg')}
+              />
+            </Button>
+          </View>
+        </If>
+        <View
+          style={{ pointerEvents: 'box-none' }}
+          pan={panDisabled() ? undefined : { x: offset }}
+          panActivation={{
+            activeOffsetX: 12,
+            failOffsetY: 8,
+            swipeX: { min: -2 * actionWidth, max: s().archived ? 0 : actionWidth, inset: 24 },
+          }}
+          onPanStart={
+            panDisabled()
+              ? undefined
+              : () => {
+                  held.set(false);
+                  previousSide = reveal() ?? 0;
+                  selection.reveal(hide);
+                  reveal.set(0);
+                }
+          }
+          onPanEnd={
+            panDisabled()
+              ? undefined
+              : ({ cancelled, value, velocity }) => {
+                  if (reveal() !== 0) return;
+                  const x = value!.x!;
+                  const target = cancelled ? 0 : revealOffset(x, s().archived);
+                  if (!target) selection.forget(hide);
+                  if (x === 0) {
+                    reveal.set(null);
+                    return;
+                  }
+                  if (target && previousSide !== target) hapticSelection();
+                  settle(target, velocity.x);
+                }
+          }
+        >
+          <View
+            style={{
+              backgroundColor: token('surface'),
+              transform: [{ translateX: translation() }],
+            }}
+          >
+            <ContextMenu
+              disabled={menuDisabled()}
+              preview={<ChatPreview item={props.item} held={held() && !menuDisabled()} />}
+              onPreviewPress={() => {
+                if (!menuDisabled()) props.onOpen(props.item);
+              }}
+              title={s().title}
+              items={actions()}
+              onSelect={({ id }) => selectAction(id)}
+              trigger={rowTrigger}
+            />
+          </View>
+        </View>
+      </View>
       <If when={highlighted()}>
         <View
           style={{
@@ -662,7 +914,7 @@ function SessionRow(props: {
         />
       </If>
       {/* Keep the native menu anchor alive when the pointer moves into its popup. */}
-      <If when={hovered() !== undefined && !selection.editing() && !selection.busy()}>
+      <If when={hovered() !== undefined && !menuDisabled()}>
         <MenuButton
           accessibilityLabel={tr('More') + ' · ' + s().title}
           accessibilityElementsHidden={!hovered()}
@@ -705,7 +957,7 @@ function projectPreview(items: readonly ScopedSession[], project?: ProjectDisclo
 
 function SessionSection(props: {
   highlighted: () => string | undefined;
-  selection: ChatSelection;
+  selection: ChatSelection & ReturnType<typeof rowGestures>;
   title: string;
   items: readonly ScopedSession[];
   project?: ProjectDisclosure;
@@ -729,7 +981,10 @@ function SessionSection(props: {
               hiddenUnread() ? `${props.title} · ${tr('Has unread chats')}` : props.title
             }
             accessibilityState={{ expanded: !closed() }}
-            onPress={() => state().toggleGroup()}
+            onPress={() => {
+              props.selection.dismiss();
+              state().toggleGroup();
+            }}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
@@ -785,7 +1040,10 @@ function SessionSection(props: {
                 <Button
                   accessibilityLabel={`${action()} · ${props.title}`}
                   accessibilityState={{ expanded: expanded() }}
-                  onPress={() => state().togglePreview()}
+                  onPress={() => {
+                    props.selection.dismiss();
+                    state().togglePreview();
+                  }}
                   style={{
                     minHeight: spacing.rowMinHeight,
                     paddingHorizontal: 16,
@@ -896,7 +1154,9 @@ export function ChatListScreen(props: {
   const barHeight = signal(spacing.rowMinHeight + 8);
   const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
   const bottomPadding = () =>
-    selection.editing() ? selectionBarBottom() + barHeight() + spacing.pageX : props.bottomPadding;
+    selection.editingLayout()
+      ? selectionBarBottom() + barHeight() + spacing.pageX
+      : props.bottomPadding;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -960,14 +1220,20 @@ export function ChatListScreen(props: {
     );
     return selectableChats(visibleRows(), generations, showingArchivedSessions(), limit);
   };
-  const selection = createChatSelection(
+  const batch = createChatSelection(
     props.selectedChats,
     choices,
     props.active,
     () => selectionEpoch,
   );
+  const begin = (keys?: string[]) => {
+    if (batch.begin(keys)) selectionEpoch++;
+  };
+  const selection = { ...batch, ...rowGestures(batch, visibleRows, begin) };
+  cleanup(selection.resetGestures);
   effect(() => {
     catalogScope();
+    selection.resetGestures();
     props.active();
     selectionEpoch++;
     selection.reset();
@@ -986,10 +1252,12 @@ export function ChatListScreen(props: {
       if (inputModality() === 'pointer') clearHighlight();
     });
     const move = (step: -1 | 1) => {
+      selection.dismiss();
       highlighted.set(adjacentChatKey(visibleRows(), highlighted(), step));
     };
     const focusSearch = () => {
       clearHighlight();
+      selection.dismiss();
       search?.command('focusSearch');
     };
     effect(() => {
@@ -1013,11 +1281,16 @@ export function ChatListScreen(props: {
       clearHighlight();
     });
   }
+  const compose = () => {
+    selection.dismiss();
+    newChatOpen.set(true);
+  };
   const beginSelection = () => {
-    if (selection.begin()) selectionEpoch++;
+    selection.dismiss();
+    begin();
   };
   const title = () =>
-    selection.editing()
+    selection.editingLayout()
       ? tr('{count} selected', { count: formatCount(selection.count()) })
       : showingArchivedSessions()
         ? tr('Archived')
@@ -1034,6 +1307,7 @@ export function ChatListScreen(props: {
     scopedHosts().filter((host) => host.mirrored && !activeHostInfo(host.rootId)),
   );
   const openBot = async (rootId: string, hostName: string) => {
+    selection.dismiss();
     try {
       props.onOpenSession(await openHostBot(rootId, hostName));
     } catch (cause) {
@@ -1135,7 +1409,7 @@ export function ChatListScreen(props: {
   };
 
   const headerLeftItems = computed(() =>
-    selection.editing()
+    selection.editingLayout()
       ? [
           {
             key: 'select-all',
@@ -1155,7 +1429,7 @@ export function ChatListScreen(props: {
         ],
   );
   const headerRightItems = computed(() => {
-    if (selection.editing())
+    if (selection.editingLayout())
       return [
         {
           key: 'done',
@@ -1172,8 +1446,11 @@ export function ChatListScreen(props: {
         symbol: 'square.and.pencil',
         label: tr('New Chat'),
         onPress: () => {
-          if (canCompose()) newChatOpen.set(true);
-          else openAddComputerFlow();
+          if (canCompose()) compose();
+          else {
+            selection.dismiss();
+            openAddComputerFlow();
+          }
         },
       },
       {
@@ -1194,7 +1471,10 @@ export function ChatListScreen(props: {
           },
           {
             label: tr('Add Computer…'),
-            onSelect: openAddComputerFlow,
+            onSelect: () => {
+              selection.dismiss();
+              openAddComputerFlow();
+            },
           },
         ],
       },
@@ -1205,7 +1485,7 @@ export function ChatListScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={title()}
-      headerLargeTitle={!selection.editing()}
+      headerLargeTitle={!selection.editingLayout()}
       headerTransparent
       headerBackgroundOnScroll
       headerShadowVisible={false}
@@ -1216,10 +1496,10 @@ export function ChatListScreen(props: {
       header={
         <ScreenHeader
           title={title()}
-          large={!selection.editing()}
+          large={!selection.editingLayout()}
           trailing={
             <View style={{ flexDirection: 'row' }}>
-              <If when={selection.editing()}>
+              <If when={selection.editingLayout()}>
                 <ActionButton
                   variant="quiet"
                   compact
@@ -1237,7 +1517,7 @@ export function ChatListScreen(props: {
                   onPress={selection.done}
                 />
               </If>
-              <If when={!selection.editing() && selection.canBegin()}>
+              <If when={!selection.editingLayout() && selection.canBegin()}>
                 <ActionButton
                   variant="quiet"
                   compact
@@ -1246,11 +1526,11 @@ export function ChatListScreen(props: {
                   onPress={beginSelection}
                 />
               </If>
-              <If when={!selection.editing() && canCompose()}>
+              <If when={!selection.editingLayout() && canCompose()}>
                 <View
                   role="button"
                   accessibilityLabel={tr('New Chat')}
-                  onPress={() => newChatOpen.set(true)}
+                  onPress={compose}
                   style={{
                     minHeight: 44,
                     minWidth: 44,
@@ -1287,6 +1567,7 @@ export function ChatListScreen(props: {
           style={{ flex: 1 }}
           onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
           onScrollDragStart={() => {
+            selection.dismiss();
             pagingDrag = canLoadMoreSessions() ? pagingScope() : undefined;
           }}
           onScroll={({ offset, delta, size, contentSize }) => {
@@ -1340,6 +1621,7 @@ export function ChatListScreen(props: {
             selected={category()}
             counts={sections().counts}
             onSelect={(next) => {
+              selection.dismiss();
               hapticSelection(category(), next);
               category.set(next);
             }}
@@ -1350,13 +1632,16 @@ export function ChatListScreen(props: {
             <ScopePills
               items={scopeItems()}
               selectedId={selectedScopeRootId() ?? ''}
-              onSelect={(id) => selectScope(id || null)}
+              onSelect={(id) => {
+                selection.dismiss();
+                selectScope(id || null);
+              }}
             />
           </If>
 
           <If
             when={
-              !selection.editing() &&
+              !selection.editingLayout() &&
               !projects.selected() &&
               !showingArchivedSessions() &&
               scopedBots().length > 0 &&
@@ -1484,7 +1769,7 @@ export function ChatListScreen(props: {
             </If>
           </If>
 
-          <If when={!selection.editing() && serverConfigured()}>
+          <If when={!selection.editingLayout() && serverConfigured()}>
             <View
               style={{
                 marginHorizontal: spacing.pageX,
@@ -1648,7 +1933,7 @@ export function ChatListScreen(props: {
                   projects.selected()
                     ? () => projects.choose(null)
                     : canCreateFromEmpty()
-                      ? () => newChatOpen.set(true)
+                      ? compose
                       : undefined
                 }
               />
@@ -1716,13 +2001,16 @@ export function ChatListScreen(props: {
               <ActionButton
                 variant="quiet"
                 title={tr('Load more chats')}
-                onPress={() => void loadMoreSessions()}
+                onPress={() => {
+                  selection.dismiss();
+                  void loadMoreSessions();
+                }}
               />
             </View>
           </If>
         </Scroll>
 
-        <If when={selection.editing()}>
+        <If when={selection.editingLayout()}>
           <ChatListSelectionBar
             selection={selection}
             archived={showingArchivedSessions()}
