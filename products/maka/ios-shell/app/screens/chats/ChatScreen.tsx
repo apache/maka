@@ -1283,7 +1283,7 @@ export function ChatScreen(
     const list = sideList();
     return list?.kind === 'anchor' ? (sideAtAnchor().get(list.key) ?? []) : sideCatalog.sessions();
   };
-  const openSide = (sideSession: AgentSession, zoomSource = sidesSource) => {
+  const openSide = (sideSession: AgentSession, zoomSource?: string) => {
     if (!props.active()) return;
     const list = sideList();
     sideList.set(null);
@@ -2726,6 +2726,17 @@ export function ChatScreen(
       }
       return items;
     });
+    const contextPage = () =>
+      Math.max(
+        0,
+        contextPins().findIndex((pin) => pin.id === selectedPin()),
+      );
+    const contextSource = (id: ContextPin['id']) => {
+      if (!showContext() || dropHint()) return;
+      const pin = contextPins()[contextPage()];
+      return pin?.id === id ? pin.zoomSource : undefined;
+    };
+    const openContextSide = (session: AgentSession) => openSide(session, contextSource('sides'));
     const folded = signal(false);
     const pillHeight = signal(26);
     const contextHeight = () =>
@@ -3913,7 +3924,7 @@ export function ChatScreen(
                   subtitle={subtitleLine()}
                   status={foldedStatus()}
                   rootId={rootId}
-                  selected={selectedPin()}
+                  page={contextPage()}
                   onSelect={(id) => selectedPin.set(id)}
                   onOpen={selectNavigationAction}
                 />
@@ -4464,12 +4475,12 @@ export function ChatScreen(
             session={session()}
             childrenCatalog={childrenCatalog}
             sides={canBranch() ? sideCatalog : undefined}
-            onOpenSide={openSide}
+            onOpenSide={openContextSide}
             onOpen={(target) => {
               // The picker row disappears with its sheet. Only children have a card on this page.
               const child =
                 target.kind === 'session' && target.session.parentSessionId === sessionId;
-              props.onFamily!(target, child ? familySource : undefined);
+              props.onFamily!(target, child ? contextSource('family') : undefined);
             }}
             onClose={() => familyOpen.set(false)}
           />
@@ -4485,7 +4496,7 @@ export function ChatScreen(
             sessions={sideRows()}
             error={sideCatalog.error()}
             onClose={() => sideList.set(null)}
-            onOpen={sideDraft ? undefined : openSide}
+            onOpen={sideDraft ? undefined : openContextSide}
           />
         </If>
 
