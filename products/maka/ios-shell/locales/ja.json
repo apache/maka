@@ -956,5 +956,10 @@
   "No available projects": "利用できるプロジェクトはありません",
   "Maka Bot can’t be edited in bulk.": "Maka Bot は一括編集できません。",
   "Already in this project: {count}": "このプロジェクトにあるチャット：{count}件",
-  "The project directory is unavailable.": "プロジェクトのディレクトリを利用できません。"
+  "The project directory is unavailable.": "プロジェクトのディレクトリを利用できません。",
+  "Notifications are off in Settings.": "「設定」で通知がオフになっています。",
+  "Notifications": "通知",
+  "Turn completed": "ターン完了",
+  "Turn failed": "ターン失敗",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka がバックグラウンドで動作しているときや接続が切れているときは、通知が届かないことがあります。"
 }

@@ -49,12 +49,15 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
+| Catalog search | UIKit reveals stacked search on pull and owns focus, dismissal and Reduce Motion. Reflect computer and project filters as non-copyable tokens; change scope with the existing controls. Keep mirror search explicit and separate. |
 | Chat search | Replace the context pill in place, focus the field and use native keyboard dismissal. Keep one row visible above the keyboard by hiding the dock in place when needed. Update the count and row outline without animation. Scroll to a selected result natively, instantly under Reduce Motion; keep the reading position as history arrives. |
 | Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
 | Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
 | Quote return and latest controls | Shift the return button toward the unbadged arrow with the normal ease-out timing; place it immediately under Reduce Motion. Reserve a separate row below the floating computer preview. |
+| Feedback symbols | Replace copy and remote download glyphs with a check on success (iOS 17+). Rotate chat disclosure chevrons in place. Set the final state immediately on mount and under Reduce Motion. |
 | Code blocks | Present the reader full screen with a fade, immediately under Reduce Motion. Keep wrap, line numbers and copy feedback in place; the editor owns scrolling. |
 | Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |
 | Inline requests | Preserve the focused request across reorder. On replacement, keep actions disabled through handoff, including under Reduce Motion. Update the position and result in place; never animate a decision into the next button. |
 | Selection and receipts | Tick only a changed user selection or settled page, never frame updates, sheet motion or scroll offsets. Acknowledge a current send once. Feedback is optional and independent of Reduce Motion. |
 | Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
+| Notification categories and authorization | Native switches, system prompt and Settings transition follow iOS motion preferences. Keep rows fixed during saves; show the Settings action in place on denial. |

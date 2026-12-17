@@ -19,6 +19,8 @@
 
 mod attachments;
 pub mod bridge;
+#[cfg(target_os = "ios")]
+mod catalog_search;
 #[cfg(not(target_os = "ios"))]
 mod dictation_unavailable;
 mod identity;
@@ -27,6 +29,8 @@ mod launch;
 mod media;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
+#[cfg(target_os = "ios")]
+mod symbols;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, HostChannel, Limits, Policy};
 
@@ -39,6 +43,8 @@ pub fn ios_bundle() -> Bundle {
     caps.share = true;
     caps.speech = true;
     caps.status_bar = true;
+    caps.notifications = true;
+    caps.application = true;
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
     open_url.schemes.push("https".into());
     caps.open_url = Some(open_url);
@@ -114,7 +120,9 @@ pub fn run() {
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
         bridge::preview::register(components);
+        symbols::register(components);
         scanner::register(components);
+        catalog_search::register(components);
         components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
         nsh_system_controls::__nsh_native_components_ios(components);
     });

@@ -133,6 +133,17 @@ test('an extracted tree audits every file and repairs leave a clean result', (t)
   assert.equal(repaired.covered, 7);
 });
 
+test('Apple strings files require a block-comment ASF header', (t) => {
+  const root = tree(t, {
+    'en.lproj/Localizable.strings': block + '\n"hello" = "Hello";\n',
+    'zh.lproj/Localizable.strings': '"hello" = "你好";\n',
+  });
+  const report = auditTree({ root });
+  assert.equal(report.covered, 2);
+  assert.deepEqual(report.missing, ['zh.lproj/Localizable.strings']);
+  assert.deepEqual(report.unclassified, []);
+});
+
 test('checkout enumeration includes new source files and omits deleted index entries', (t) => {
   const root = tree(t, { 'removed.rs': block, 'kept.rs': block });
   const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });

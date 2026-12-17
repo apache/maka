@@ -24,7 +24,9 @@ import {
   fontScale,
   computed,
   effect,
+  nativeComponent,
   platform,
+  untracked,
   reduceMotion,
   type Bounds,
   type ScrollRef,
@@ -46,6 +48,7 @@ import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
+  hostById,
   directoryStatus,
   dismissRecoveryNotice,
   hostListStatus,
@@ -737,6 +740,14 @@ function SessionSection(props: {
   );
 }
 
+const CatalogSearch = nativeComponent<
+  { initialQuery: string; placeholder: string; host: string; project: string },
+  { query: { value: string } }
+>('MakaCatalogSearch', {
+  props: ['initialQuery', 'placeholder', 'host', 'project'],
+  events: ['query'],
+});
+
 export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
@@ -758,6 +769,12 @@ export function ChatListScreen(props: {
   let catalog: ScrollRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
+  // Echoing each keystroke back through the bridge would overwrite marked text.
+  const initialQuery = untracked(sessionSearchQuery);
+  const searchHost = () => {
+    const id = selectedScopeRootId();
+    return id ? (hostById(id)?.hostName ?? '') : '';
+  };
   const listScope = computed(() =>
     JSON.stringify([
       selectedScopeRootId(),
@@ -1142,6 +1159,16 @@ export function ChatListScreen(props: {
       }
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+        <If when={platform.os === 'ios'}>
+          <CatalogSearch
+            style={{ position: 'absolute', width: 0, height: 0 }}
+            initialQuery={initialQuery}
+            placeholder={tr('Search chats or projects')}
+            host={searchHost()}
+            project={projects.selected()?.name ?? ''}
+            onQuery={({ value }) => setSessionSearchQuery(value)}
+          />
+        </If>
         <Scroll
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
@@ -1191,11 +1218,13 @@ export function ChatListScreen(props: {
             paddingBottom: bottomPadding(),
           }}
         >
-          <SearchField
-            value={sessionSearchQuery()}
-            placeholder={tr('Search chats or projects')}
-            onChange={setSessionSearchQuery}
-          />
+          <If when={platform.os !== 'ios'}>
+            <SearchField
+              value={sessionSearchQuery()}
+              placeholder={tr('Search chats or projects')}
+              onChange={setSessionSearchQuery}
+            />
+          </If>
 
           <ChatTabs
             scroll={catalogOffset}
