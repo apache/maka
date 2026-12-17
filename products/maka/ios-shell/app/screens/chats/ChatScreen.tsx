@@ -1113,23 +1113,23 @@ export function ChatScreen(
     }
   }
   const openRemotePreview: OnAttachmentPreview = {
-    open(info, source) {
+    open(info, source, zoomSource) {
       if (
         isPreviewableImage(info.mimeType) &&
         (source.kind === 'history' || source.kind === 'room')
       ) {
         const image = conversationImage(source, attachmentRows());
-        if (image) openPreview(image);
+        if (image) openPreview({ ...image, zoomSource });
       } else {
-        openPreview({ info, location: { kind: 'remote', source } });
+        openPreview({ info, zoomSource, location: { kind: 'remote', source } });
       }
     },
     duration: attachmentPreview.duration,
   };
   const openDraftPreview = (item: DraftAttachment, zoomSource?: string) => {
-    const draft = { info: item.info, draftKey: item.key };
+    const draft = { info: item.info, draftKey: item.key, zoomSource };
     if (item.local) {
-      openPreview({ ...draft, zoomSource, location: { kind: 'local', url: item.local.url } });
+      openPreview({ ...draft, location: { kind: 'local', url: item.local.url } });
     } else if (item.kind === 'ready') {
       openPreview({
         ...draft,
