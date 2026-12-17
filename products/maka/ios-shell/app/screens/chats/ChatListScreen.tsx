@@ -46,7 +46,8 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { AlertDialog, ContextMenu, Input, MenuButton, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import { MenuButton } from 'nsh/base';
+import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
 import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
