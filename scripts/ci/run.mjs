@@ -642,6 +642,7 @@ export function executor(
       );
       // The headless Host uses the signed updater and CUA's scripting runtime.
       const runtimeParents = new Map([
+        ['nsh-package', 'nsh-updater'],
         ['quickjs-jit', 'cua-driver-core'],
         ['quickjs-jit-core', 'quickjs-jit'],
         ['quickjs-jit-sys', 'quickjs-jit-core'],
