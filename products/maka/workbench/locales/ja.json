@@ -466,7 +466,6 @@
   "Child conversations": "子会話",
   "Child decision approved": "子セッションの決定を承認しました",
   "Child decision denied": "子セッションの決定を拒否しました",
-  "Choose Model": "モデルを選択",
   "Choose Yes or No.": "「はい」または「いいえ」を選択してください。",
   "Choose a DeepSeek connection in dictation settings.": "音声入力設定で DeepSeek 接続を選択してください。",
   "Choose a conversation to change sandbox settings.": "サンドボックス設定を変更するには会話を選択してください。",
@@ -1872,7 +1871,6 @@
   "Menu bar icon": "メニューバーアイコン",
   "Merged": "マージ済み",
   "Merged into model requests. Use null to clear.": "モデルリクエストにマージされます。クリアするには null を指定してください。",
-  "Mermaid Diagram": "Mermaid 図表",
   "Mermaid diagram": "Mermaid 図",
   "Memory": "メモリ",
   "Message": "メッセージ",
@@ -4751,5 +4749,9 @@
   "Inspector sections": "インスペクターセクション",
   "Filter assets by type": "種類でアセットを絞り込み",
   "Attachment {number}": "添付ファイル {number}",
-  "Original message is not yet loaded.": "元のメッセージはまだ読み込まれていません。"
+  "Original message is not yet loaded.": "元のメッセージはまだ読み込まれていません。",
+  "Extra high": "超高",
+  "Max": "最大",
+  "Minimal": "最小",
+  "Ultra": "極大"
 }

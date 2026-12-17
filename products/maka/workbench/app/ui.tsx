@@ -408,7 +408,12 @@ export const inputTextStyle = {
   fontSize: isTouchIdiom() ? 16 : fontSizes.body,
   lineHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 22 : 20,
 };
-export const captionTextStyle = { fontSize: fontSizes.secondary, lineHeight: 16 };
+export const captionTextStyle = {
+  fontSize: fontSizes.secondary,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+};
+/** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
+export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
@@ -424,7 +429,7 @@ export const controlStyle = () =>
   ({
     minHeight: isTouchIdiom() ? 36 : 32,
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
     borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
   }) as const;
@@ -706,7 +711,7 @@ export const floatingStyle = () => ({
 export const menuRowStyle = () => ({
   minHeight: 32,
   paddingHorizontal: 8,
-  paddingVertical: 8,
+  paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
   borderRadius: radius(8),
   flexDirection: 'row' as const,
   alignItems: 'center' as const,
@@ -715,7 +720,10 @@ export const menuRowStyle = () => ({
 });
 /** Hover and keyboard focus look alike in a menu: one row is current. */
 export const menuRowHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
-export const menuDetailTextStyle = { fontSize: fontSizes.small, lineHeight: 16 };
+export const menuDetailTextStyle = {
+  fontSize: fontSizes.small,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+};
 export const menuLabelStyle = () => ({
   ...sectionHeaderTextStyle(),
   paddingHorizontal: 8,
@@ -1413,7 +1421,7 @@ export function Header(props: {
                 minWidth: 0,
                 flexShrink: 1,
               },
-              { numberOfLines: 1 },
+              singleLineText,
             ]}
           >
             {workspaceName()}
@@ -1447,7 +1455,7 @@ export function Header(props: {
                 minWidth: 0,
                 flexShrink: 1,
               },
-              { numberOfLines: 1 },
+              singleLineText,
             ]}
           >
             {props.role!.name}

@@ -466,7 +466,6 @@
   "Child conversations": "하위 대화",
   "Child decision approved": "하위 세션 결정 승인됨",
   "Child decision denied": "하위 세션 결정 거부됨",
-  "Choose Model": "모델 선택",
   "Choose Yes or No.": "예 또는 아니요를 선택하세요.",
   "Choose a DeepSeek connection in dictation settings.": "받아쓰기 설정에서 DeepSeek 연결을 선택하세요.",
   "Choose a conversation to change sandbox settings.": "샌드박스 설정을 변경할 대화를 선택하세요.",
@@ -1872,7 +1871,6 @@
   "Menu bar icon": "메뉴 막대 아이콘",
   "Merged": "병합됨",
   "Merged into model requests. Use null to clear.": "모델 요청에 병합됩니다. 지우려면 null을 입력하세요.",
-  "Mermaid Diagram": "Mermaid 다이어그램",
   "Mermaid diagram": "Mermaid 다이어그램",
   "Memory": "메모리",
   "Message": "메시지",
@@ -4751,5 +4749,9 @@
   "Inspector sections": "인스펙터 섹션",
   "Filter assets by type": "유형별 자산 필터링",
   "Attachment {number}": "첨부 파일 {number}",
-  "Original message is not yet loaded.": "원본 메시지를 아직 불러오지 않았습니다."
+  "Original message is not yet loaded.": "원본 메시지를 아직 불러오지 않았습니다.",
+  "Extra high": "매우 높음",
+  "Max": "최대",
+  "Minimal": "최소",
+  "Ultra": "초고도"
 }

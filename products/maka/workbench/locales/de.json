@@ -466,7 +466,6 @@
   "Child conversations": "Untergeordnete Unterhaltungen",
   "Child decision approved": "Untergeordnete Entscheidung genehmigt",
   "Child decision denied": "Untergeordnete Entscheidung abgelehnt",
-  "Choose Model": "Modell wählen",
   "Choose Yes or No.": "Wählen Sie Ja oder Nein.",
   "Choose a DeepSeek connection in dictation settings.": "Wählen Sie in den Diktateinstellungen eine DeepSeek-Verbindung.",
   "Choose a conversation to change sandbox settings.": "Wählen Sie eine Unterhaltung, um die Sandbox-Einstellungen zu ändern.",
@@ -1872,7 +1871,6 @@
   "Menu bar icon": "Menüleisten-Symbol",
   "Merged": "Zusammengeführt",
   "Merged into model requests. Use null to clear.": "Wird in Modellanfragen zusammengeführt. Mit null leeren.",
-  "Mermaid Diagram": "Mermaid-Diagramm",
   "Mermaid diagram": "Mermaid-Diagramm",
   "Memory": "Gedächtnis",
   "Message": "Nachricht",
@@ -4751,5 +4749,9 @@
   "Inspector sections": "Inspektor-Bereiche",
   "Filter assets by type": "Ressourcen nach Typ filtern",
   "Attachment {number}": "Anhang {number}",
-  "Original message is not yet loaded.": "Die ursprüngliche Nachricht wurde noch nicht geladen."
+  "Original message is not yet loaded.": "Die ursprüngliche Nachricht wurde noch nicht geladen.",
+  "Extra high": "Sehr hoch",
+  "Max": "Maximal",
+  "Minimal": "Minimal",
+  "Ultra": "Ultra"
 }

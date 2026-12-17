@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, platform, type JSX } from 'nsh';
+import { Text, View, platform, signal, type JSX } from 'nsh';
 import {
   resolveLocalizedPresentation,
   storagePluginView,
@@ -303,6 +303,7 @@ function parseDays(raw: string): number | null {
 
 function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
   const owner = props.owner;
+  const showLifecycle = signal(false);
   const data = () => owner.overview()!;
   const isPendingCategory = (id: StorageCategoryId) =>
     data().details.dbstatPending && (id === 'search_memory' || id === 'system');
@@ -342,7 +343,7 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
           <View style={{ gap: 2, minWidth: 0, flex: 1 }}>
             <Text
               style={{
-                fontSize: terminal ? fontSizes.heading : 24,
+                fontSize: terminal ? fontSizes.heading : fontSizes.display,
                 fontWeight: fontWeights.semibold,
                 color: C.text,
               }}
@@ -512,77 +513,105 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
       </SettingsSection>
 
       {/* Cold session archive & stale execution-trace retention */}
-      <SettingsSection title={tr('Cold archive & retention')}>
-        <SettingsSelect
-          label={tr('Cold archive after')}
-          description={tr('Losslessly compress inactive sessions; auto-restores on open')}
-          value={encodeDays(owner.lifecyclePolicy().coldArchiveAfterDays)}
-          choices={daysChoices(
-            COLD_ARCHIVE_DAY_PRESETS,
-            owner.lifecyclePolicy().coldArchiveAfterDays,
-          )}
-          disabled={owner.busy() || owner.lifecycleLoading()}
-          change={(v) => owner.updateLifecyclePolicy({ coldArchiveAfterDays: parseDays(v) })}
-        />
-        <SettingsSelect
-          label={tr('Prune stale traces after')}
-          description={tr(
-            'Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory',
-          )}
-          value={encodeDays(owner.lifecyclePolicy().pruneStaleTracesAfterDays)}
-          choices={daysChoices(
-            PRUNE_TRACE_DAY_PRESETS,
-            owner.lifecyclePolicy().pruneStaleTracesAfterDays,
-          )}
-          disabled={owner.busy() || owner.lifecycleLoading()}
-          change={(v) => owner.updateLifecyclePolicy({ pruneStaleTracesAfterDays: parseDays(v) })}
-        />
-        <SettingsSwitch
-          label={tr('Archive explicitly archived sessions')}
-          description={tr('Include archived sessions regardless of inactivity age')}
-          checked={owner.lifecyclePolicy().archiveExplicitlyArchived}
-          disabled={owner.busy() || owner.lifecycleLoading()}
-          onPress={() =>
-            owner.updateLifecyclePolicy({
-              archiveExplicitlyArchived: !owner.lifecyclePolicy().archiveExplicitlyArchived,
-            })
-          }
-        />
-        <SettingsRow
-          line
-          label={tr('Run lifecycle sweep')}
-          description={(() => {
-            if (
-              !owner.lifecycleLoaded() ||
-              owner.lifecycleLoading() ||
-              owner.lifecyclePreviewing()
-            ) {
-              return tr('Checking…');
-            }
-            const p = owner.lifecyclePreview();
-            if (!p || p.items === 0) {
-              return tr('No sessions currently eligible');
-            }
-            return tr('{count} sessions ready (~{size} reclaimable)', {
-              count: p.items,
-              size: formatStorageBytes(p.bytes),
-            });
-          })()}
-          trailing={
-            <SettingsButton
-              label={owner.cleaning() ? tr('Cleaning…') : tr('Run now')}
-              tone="primary"
-              disabled={
-                owner.busy() ||
-                !owner.lifecycleLoaded() ||
-                owner.lifecycleLoading() ||
-                owner.lifecyclePreviewing() ||
-                (owner.lifecyclePreview()?.items ?? 0) === 0
+      <SettingsSection
+        title={tr('Cold archive & retention')}
+        trailing={
+          <SettingsButton
+            label={showLifecycle() ? tr('Hide') : tr('Show')}
+            tone="quiet"
+            onPress={() => showLifecycle.set(!showLifecycle())}
+          />
+        }
+      >
+        <If
+          when={showLifecycle()}
+          else={
+            <SettingsRow
+              label={tr('Cold archive after')}
+              description={
+                !owner.lifecycleLoaded() || owner.lifecycleLoading()
+                  ? tr('Checking…')
+                  : (daysChoices(
+                      COLD_ARCHIVE_DAY_PRESETS,
+                      owner.lifecyclePolicy().coldArchiveAfterDays,
+                    ).find(
+                      (c) => c.value === encodeDays(owner.lifecyclePolicy().coldArchiveAfterDays),
+                    )?.title ?? '')
               }
-              onPress={owner.runLifecycleNow}
             />
           }
-        />
+        >
+          <SettingsSelect
+            label={tr('Cold archive after')}
+            description={tr('Losslessly compress inactive sessions; auto-restores on open')}
+            value={encodeDays(owner.lifecyclePolicy().coldArchiveAfterDays)}
+            choices={daysChoices(
+              COLD_ARCHIVE_DAY_PRESETS,
+              owner.lifecyclePolicy().coldArchiveAfterDays,
+            )}
+            disabled={owner.busy() || owner.lifecycleLoading()}
+            change={(v) => owner.updateLifecyclePolicy({ coldArchiveAfterDays: parseDays(v) })}
+          />
+          <SettingsSelect
+            label={tr('Prune stale traces after')}
+            description={tr(
+              'Trim intermediate tool and cell traces on old archives; keeps messages, search, and memory',
+            )}
+            value={encodeDays(owner.lifecyclePolicy().pruneStaleTracesAfterDays)}
+            choices={daysChoices(
+              PRUNE_TRACE_DAY_PRESETS,
+              owner.lifecyclePolicy().pruneStaleTracesAfterDays,
+            )}
+            disabled={owner.busy() || owner.lifecycleLoading()}
+            change={(v) => owner.updateLifecyclePolicy({ pruneStaleTracesAfterDays: parseDays(v) })}
+          />
+          <SettingsSwitch
+            label={tr('Archive explicitly archived sessions')}
+            description={tr('Include archived sessions regardless of inactivity age')}
+            checked={owner.lifecyclePolicy().archiveExplicitlyArchived}
+            disabled={owner.busy() || owner.lifecycleLoading()}
+            onPress={() =>
+              owner.updateLifecyclePolicy({
+                archiveExplicitlyArchived: !owner.lifecyclePolicy().archiveExplicitlyArchived,
+              })
+            }
+          />
+          <SettingsRow
+            line
+            label={tr('Run lifecycle sweep')}
+            description={(() => {
+              if (
+                !owner.lifecycleLoaded() ||
+                owner.lifecycleLoading() ||
+                owner.lifecyclePreviewing()
+              ) {
+                return tr('Checking…');
+              }
+              const p = owner.lifecyclePreview();
+              if (!p || p.items === 0) {
+                return tr('No sessions currently eligible');
+              }
+              return tr('{count} sessions ready (~{size} reclaimable)', {
+                count: p.items,
+                size: formatStorageBytes(p.bytes),
+              });
+            })()}
+            trailing={
+              <SettingsButton
+                label={owner.cleaning() ? tr('Cleaning…') : tr('Run now')}
+                tone="primary"
+                disabled={
+                  owner.busy() ||
+                  !owner.lifecycleLoaded() ||
+                  owner.lifecycleLoading() ||
+                  owner.lifecyclePreviewing() ||
+                  (owner.lifecyclePreview()?.items ?? 0) === 0
+                }
+                onPress={owner.runLifecycleNow}
+              />
+            }
+          />
+        </If>
       </SettingsSection>
     </SettingsBody>
   );

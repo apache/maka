@@ -17,11 +17,7 @@
  * under the License.
  */
 
-import {
-  SUPPORTED_LOCALES,
-  createI18n,
-  resolveLocale,
-} from '../../../../packages/plugin-sdk/src/index.js';
+import { createChannelTranslator, type ChannelTranslator } from '../../../shared/channelI18n';
 import de from '../locales/de.json';
 import en from '../locales/en.json';
 import es from '../locales/es.json';
@@ -36,8 +32,9 @@ import zhHK from '../locales/zh-HK.json';
 import zhTW from '../locales/zh-TW.json';
 
 export type DiscordMessageKey = keyof typeof en;
+export type DiscordTranslator = ChannelTranslator<DiscordMessageKey>;
 
-const catalog = createI18n<DiscordMessageKey>({
+const catalogs = {
   en,
   'zh-CN': zhCN,
   'zh-TW': zhTW,
@@ -50,26 +47,8 @@ const catalog = createI18n<DiscordMessageKey>({
   'pt-BR': ptBR,
   ru,
   it,
-});
-
-export interface DiscordTranslator {
-  (key: DiscordMessageKey, params?: Record<string, string | number>): string;
-  keywords(key: DiscordMessageKey): string[];
-}
+};
 
 export function createDiscordTranslator(getLocale: () => string): DiscordTranslator {
-  const fn = ((key: DiscordMessageKey, params?: Record<string, string | number>): string => {
-    const tag = resolveLocale(getLocale(), null);
-    return catalog.t(tag, key, params);
-  }) as DiscordTranslator;
-
-  fn.keywords = (key: DiscordMessageKey): string[] => {
-    const set = new Set<string>();
-    for (const locale of SUPPORTED_LOCALES) {
-      set.add(catalog.t(locale.tag, key));
-    }
-    return [...set];
-  };
-
-  return fn;
+  return createChannelTranslator<DiscordMessageKey>(catalogs, getLocale);
 }

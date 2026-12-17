@@ -175,7 +175,7 @@ export function SidebarUpdateButton() {
             </Text>
           </If>
         </View>
-        <Text style={{ ...captionTextStyle, lineHeight: 18, color: C.secondary }}>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>
           {tr(
             'Update {version} is ready. Maka Host will restart to apply it; active runs resume automatically.',
             { version: version() },
@@ -226,7 +226,7 @@ export function SidebarUpdateButton() {
           </View>
         </If>
         <If when={!!appUpdater.snapshot()?.error}>
-          <Text style={{ ...captionTextStyle, lineHeight: 18, color: C.danger }}>
+          <Text style={{ ...captionTextStyle, color: C.danger }}>
             {appUpdater.snapshot()?.error ?? ''}
           </Text>
         </If>

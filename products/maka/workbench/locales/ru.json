@@ -466,7 +466,6 @@
   "Child conversations": "Дочерние диалоги",
   "Child decision approved": "Решение дочерней сессии одобрено",
   "Child decision denied": "Решение дочерней сессии отклонено",
-  "Choose Model": "Выбрать модель",
   "Choose Yes or No.": "Выберите «Да» или «Нет».",
   "Choose a DeepSeek connection in dictation settings.": "Выберите подключение DeepSeek в настройках диктовки.",
   "Choose a conversation to change sandbox settings.": "Выберите диалог, чтобы изменить настройки песочницы.",
@@ -1872,7 +1871,6 @@
   "Menu bar icon": "Значок в строке меню",
   "Merged": "Слито",
   "Merged into model requests. Use null to clear.": "Объединяется с запросами модели. Укажите null для очистки.",
-  "Mermaid Diagram": "Диаграмма Mermaid",
   "Mermaid diagram": "Диаграмма Mermaid",
   "Memory": "Память",
   "Message": "Сообщение",
@@ -4751,5 +4749,9 @@
   "Inspector sections": "Разделы инспектора",
   "Filter assets by type": "Фильтровать ресурсы по типу",
   "Attachment {number}": "Вложение {number}",
-  "Original message is not yet loaded.": "Исходное сообщение ещё не загружено."
+  "Original message is not yet loaded.": "Исходное сообщение ещё не загружено.",
+  "Extra high": "Очень высокий",
+  "Max": "Максимум",
+  "Minimal": "Минимальный",
+  "Ultra": "Ультра"
 }

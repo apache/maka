@@ -148,14 +148,39 @@ export function unsupportedThinkingLevel(
   return level !== null && !choice.thinkingLevels.includes(level) ? level : null;
 }
 
+export function effortLabel(level: string): string {
+  switch (level) {
+    case 'off':
+      return tr('Off');
+    case 'minimal':
+      return tr('Minimal');
+    case 'low':
+      return tr('Low');
+    case 'medium':
+      return tr('Medium');
+    case 'high':
+      return tr('High');
+    case 'xhigh':
+      return tr('Extra high');
+    case 'max':
+      return tr('Max');
+    case 'ultra':
+      return tr('Ultra');
+    default:
+      return level;
+  }
+}
+
 export function effortCaption(backend: BackendIdentity, details: ModelDetails): string {
   const choice =
     details.kind === 'ready' && selectionForChoice(backend, details.choice) ? details.choice : null;
   const level = thinkingLevel(choice ? selectionForChoice(backend, choice) : backend);
-  if (level === null) return choice?.defaultThinkingLevel ?? '';
+  if (level === null)
+    return choice?.defaultThinkingLevel ? effortLabel(choice.defaultThinkingLevel) : '';
+  const label = effortLabel(level);
   return choice && !choice.thinkingLevels.includes(level)
-    ? tr('{level} · Unavailable', { level })
-    : level;
+    ? tr('{level} · Unavailable', { level: label })
+    : label;
 }
 
 export const effectiveThinkingLevel = (
