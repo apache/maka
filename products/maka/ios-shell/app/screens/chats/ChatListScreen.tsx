@@ -43,7 +43,7 @@ import {
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
-import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
+import { hasAgentEndpoint, type AgentHistoryPage, type OperationRecovery } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
@@ -90,6 +90,7 @@ import {
   readRoom,
   previewGeneration,
   readPreview,
+  type RoomMember,
   type ScopedSession,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -292,39 +293,65 @@ async function confirmDelete(title: string, computer: string) {
   return action === 'delete';
 }
 
-function ChatPreview(props: { item: ScopedSession; held: boolean }) {
-  const snapshot = signal<{ generation: number; messages: PreviewMessage[] } | undefined>(
-    undefined,
-  );
+function previewSender(message: PreviewMessage) {
+  const sender = message.sender;
+  if (typeof sender !== 'string') return sender.name;
+  if (sender === 'You') return tr('You');
+  if (sender === 'Agent') return tr('Agent');
+  return 'Maka';
+}
+
+function ChatPreview(props: {
+  item: ScopedSession;
+  visible: boolean;
+  members: readonly RoomMember[];
+  showComputer: boolean;
+  onUpdate: () => void;
+  onDispose: () => void;
+}) {
+  const snapshot = signal<{ generation: number; page: AgentHistoryPage } | undefined>(undefined);
+  cleanup(() => props.onDispose());
   const generation = computed(() => previewGeneration(props.item));
-  // UIKit can cancel the touch as it takes the picture. Keep the completed
-  // snapshot until the slot is released, but never reuse it on a new hold.
-  const messages = () => {
+  const messages = computed(() => {
     const value = snapshot();
-    return value && value.generation === generation() ? value.messages : [];
-  };
+    return value && value.generation === generation()
+      ? recentMessages(value.page, props.members)
+      : [];
+  });
   effect(() => {
-    if (!props.held) return;
+    if (!props.visible || !snapshot() || generation() === undefined) return;
+    messages();
+    untracked(() => props.onUpdate());
+  });
+  effect(() => {
+    if (!props.visible) return;
     snapshot.set(undefined);
     const current = generation();
     if (current === undefined) return;
-    // NSH mounts the preview on touch-down, even for a tap or scroll.
     let cancelled = false;
-    const timer = setTimeout(async () => {
-      try {
-        const page = await readPreview(props.item, current);
-        if (!cancelled) snapshot.set({ generation: current, messages: recentMessages(page) });
-      } catch (cause) {
+    void readPreview(props.item, current)
+      .then((page) => {
+        if (!cancelled && previewGeneration(props.item) === current) {
+          snapshot.set({ generation: current, page });
+        }
+      })
+      .catch((cause) => {
         if (!cancelled) console.warn('Chat preview unavailable', cause);
-      }
-    }, 120);
+      });
     return () => {
       cancelled = true;
-      clearTimeout(timer);
     };
   });
   return (
-    <View class="w-80 gap-3 p-4" style={{ backgroundColor: token('surface') }}>
+    <View
+      class="gap-3 p-4"
+      style={{
+        width: Math.min(320, windowSize().width - 32),
+        maxHeight: windowSize().height * 0.45,
+        overflow: 'hidden',
+        backgroundColor: token('surface'),
+      }}
+    >
       <View class="gap-1">
         <Text
           style={{
@@ -336,22 +363,35 @@ function ChatPreview(props: { item: ScopedSession; held: boolean }) {
         >
           {props.item.session.title}
         </Text>
-        <Text
-          style={{
-            ...type.footnote,
-            color: token('muted-foreground'),
-            numberOfLines: 1,
-            textOverflow: 'ellipsis',
-          }}
-        >
-          {props.item.hostName}
-        </Text>
+        <If when={props.showComputer}>
+          <Text
+            style={{
+              ...type.footnote,
+              color: token('muted-foreground'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.item.hostName}
+          </Text>
+        </If>
       </View>
+      <If when={messages().length > 0}>
+        <View style={{ height: 1, backgroundColor: token('separator') }} />
+      </If>
       <Each of={messages()} key={(message) => message.id}>
         {(message) => (
-          <View class="gap-1">
+          <View
+            class="gap-1"
+            style={{
+              padding: 8,
+              borderRadius: 8,
+              backgroundColor:
+                message().sender === 'You' ? token('user-bubble-tint') : 'transparent',
+            }}
+          >
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-              {tr(message().sender)}
+              {previewSender(message())}
             </Text>
             <Text
               style={{
@@ -388,21 +428,25 @@ function SessionRow(props: {
   const attribution = () =>
     [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
 
-  const memberSummary = signal('');
+  const members = signal<RoomMember[]>([]);
+  const memberSummary = () =>
+    members()
+      .map((member) => member.title)
+      .join(', ');
   const roomId = computed(() => (s().kind === 'room' ? s().id : null));
   const rootId = computed(() => props.item.rootId);
   const generation = computed(() => activeHostInfo(rootId())?.generation);
   effect(() => {
     const id = roomId();
-    memberSummary.set('');
+    members.set([]);
     if (!id || generation() === undefined) return;
     let cancelled = false;
     cleanup(() => {
       cancelled = true;
     });
     void readRoom(rootId(), id)
-      .then(({ members }) => {
-        if (!cancelled) memberSummary.set(members.map((member) => member.title).join(', '));
+      .then(({ members: value }) => {
+        if (!cancelled) members.set(value);
       })
       .catch((cause) => {
         if (!cancelled) console.warn('Room members unavailable', cause);
@@ -446,7 +490,8 @@ function SessionRow(props: {
     return null;
   };
 
-  const held = signal(false);
+  const previewVisible = signal(false);
+  const previewRevision = signal(0);
   const menuDisabled = () => selection.editing() || selection.busy();
   const rowTrigger = (
     <View
@@ -465,9 +510,6 @@ function SessionRow(props: {
         selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
       }
       onAccessibilityAction={({ actionName }) => selectAction(actionName)}
-      onTouchStart={() => held.set(true)}
-      onTouchEnd={() => held.set(false)}
-      onTouchCancel={() => held.set(false)}
       onPress={() => {
         if (disabled()) return;
         if (selection.editing()) selection.toggle(props.item.key);
@@ -613,7 +655,21 @@ function SessionRow(props: {
     <View>
       <ContextMenu
         disabled={menuDisabled()}
-        preview={<ChatPreview item={props.item} held={held() && !menuDisabled()} />}
+        preview={
+          previewGeneration(props.item) === undefined ? undefined : (
+            <ChatPreview
+              item={props.item}
+              visible={previewVisible() && !menuDisabled()}
+              members={members()}
+              showComputer={showComputer()}
+              onUpdate={() => previewRevision.update((value) => value + 1)}
+              onDispose={() => previewVisible.set(false)}
+            />
+          )
+        }
+        previewRevision={previewRevision()}
+        onPreviewShow={() => previewVisible.set(true)}
+        onPreviewHide={() => previewVisible.set(false)}
         onPreviewPress={() => {
           if (!menuDisabled()) props.onOpen(props.item);
         }}
