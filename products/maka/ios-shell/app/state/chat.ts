@@ -2325,10 +2325,16 @@ export function createConversationController(
       let preparedMessageId = pending?.messageId;
       if (!keep({ ...send, state: 'sending', attempt, messageId: preparedMessageId })) return false;
       const settle = (next: ComposerSend) => {
-        const original = composerSends().find((item) => item.id === send.id);
-        if (original?.state !== 'sending' || original.generation !== generation) return false;
-        updateSends((sends) => sends.map((item) => (item === original ? next : item)));
-        return true;
+        let updated = false;
+        updateSends((sends) => {
+          const index = sends.findIndex(
+            (item) => item.id === send.id && item.state === 'sending' && item.attempt === attempt,
+          );
+          if (index < 0) return sends;
+          updated = true;
+          return sends.with(index, next);
+        });
+        return updated;
       };
       let result: AgentSendResult;
       try {
