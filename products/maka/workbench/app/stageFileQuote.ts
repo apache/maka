@@ -40,7 +40,7 @@ export type ExtractedFileSelection = {
   readonly endLine: number;
 };
 
-const MAX_QUOTE_UTF8_BYTES = 4000;
+export const MAX_QUOTE_UTF8_BYTES = 4000;
 
 function dedentBlock(raw: string): string {
   const lines = raw.split('\n');
@@ -198,13 +198,31 @@ function quoteString(value: string): string {
   return JSON.stringify(value).replaceAll('[', '\\u005b');
 }
 
-export function buildDocxQuote(source: string, text: string): QuoteRef | null {
-  if (text.length > MAX_QUOTE_UTF8_BYTES || !text.trim()) return null;
-  if (new TextEncoder().encode(text).length > MAX_QUOTE_UTF8_BYTES) return null;
+export function validExcerpt(text: string): boolean {
+  return (
+    text.length <= MAX_QUOTE_UTF8_BYTES &&
+    !!text.trim() &&
+    new TextEncoder().encode(text).length <= MAX_QUOTE_UTF8_BYTES
+  );
+}
+
+function excerptLabel(source: string, suffix: string): string {
   const file = source.replace(/[\r\n]+/g, ' ');
-  const extension = file.match(/\.docx$/i)?.[0] ?? '';
+  const extension = file.match(/\.(?:docx|pdf)$/i)?.[0] ?? '';
   const stem = file.slice(0, file.length - extension.length);
-  return { label: clampUtf8(stem, 64 - extension.length) + extension, text };
+  return (
+    clampUtf8(stem, 64 - extension.length - new TextEncoder().encode(suffix).length) +
+    extension +
+    suffix
+  );
+}
+
+export function buildDocxQuote(source: string, text: string): QuoteRef | null {
+  return validExcerpt(text) ? { label: excerptLabel(source, ''), text } : null;
+}
+
+export function buildPdfQuote(source: string, pageLabel: string, text: string): QuoteRef {
+  return { label: excerptLabel(source, ' · ' + pageLabel), text };
 }
 
 // NSH searchMatches counts inline code and other non-text runs but leaves them unmarked.

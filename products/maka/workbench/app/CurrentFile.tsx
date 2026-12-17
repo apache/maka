@@ -343,7 +343,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     if (!alive || !active || stale()) return false;
     if (file.kind === 'text') {
       if (file.version !== version || saving()) return false;
-    } else if (file.kind === 'docx') {
+    } else if (file.kind === 'docx' || file.kind === 'pdf') {
       if (file.version !== version) return false;
     } else if (file.kind !== 'spreadsheet' || file.preview.version !== version) return false;
     const diskText = file.kind === 'text' && !isAttachment;
@@ -385,7 +385,13 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     try {
       while (ownsWatch(watch) && !stale()) {
         const file = state();
-        if (file.kind !== 'spreadsheet' && file.kind !== 'text' && file.kind !== 'docx') break;
+        if (
+          file.kind !== 'spreadsheet' &&
+          file.kind !== 'text' &&
+          file.kind !== 'docx' &&
+          file.kind !== 'pdf'
+        )
+          break;
         const changes = watch.changes;
         try {
           await verifySelection(
@@ -556,8 +562,11 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         }
         revision.set(revision() + 1);
         buffer.set(null);
-        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        const changed = watch !== null && watch.changes !== changes;
+        const verify = result.kind === 'pdf' && platform.idiom !== 'terminal';
+        stale.set(result.kind === 'changed' || (changed && !verify));
         state.set(result);
+        if (changed && verify) void checkSelectionChange(watch);
         return;
       }
       const opened: FileSubscription = await host.readFile({
@@ -659,6 +668,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
               if (
                 isSpreadsheet ||
                 (isDocx && state().kind === 'docx') ||
+                (isPdf && platform.idiom !== 'terminal' && state().kind === 'pdf') ||
                 (isCsv && state().kind === 'text')
               )
                 void checkSelectionChange(watch);
@@ -718,7 +728,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     target,
     readOnly,
     externalPath,
-    selectionQuestion: isSpreadsheet || isCsv || isDocx ? createSelectionQuestion() : undefined,
+    selectionQuestion:
+      isSpreadsheet || isCsv || isDocx || isPdf ? createSelectionQuestion() : undefined,
     verifySelection,
     anchor,
     ...diskFileActions(host, platform.idiom, target.sessionId, target.path),
@@ -822,14 +833,16 @@ export function CurrentFile(props: {
     question,
     delivery: props.selectionAsk,
     get source() {
-      if (model.state().kind === 'docx') return basenameLabel(model.target.title);
+      if (model.state().kind === 'docx' || model.state().kind === 'pdf')
+        return basenameLabel(model.target.title);
       return selectionQuoteSource(model.target, tr('Attachment'));
     },
     verify: model.verifySelection,
     current: () => {
       const state = model.state();
       if (model.stale()) return false;
-      if (state.kind === 'spreadsheet' || state.kind === 'docx') return true;
+      if (state.kind === 'spreadsheet' || state.kind === 'docx' || state.kind === 'pdf')
+        return true;
       const buffer = model.buffer();
       return state.kind === 'text' && (!buffer || buffer.version === state.version);
     },
@@ -1033,7 +1046,10 @@ export function CurrentFile(props: {
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
       {question ? (
-        <SelectionQuestionGuard question={question} docx={isDocxFileName(model.target.title)} />
+        <SelectionQuestionGuard
+          question={question}
+          textSelection={isDocxFileName(model.target.title) || isPdfFileName(model.target.title)}
+        />
       ) : undefined}
       <If when={nonTextTopBar()}>
         <View
@@ -1247,11 +1263,12 @@ export function CurrentFile(props: {
           if (snapshot.kind === 'pdf')
             return (
               <PdfViewer
+                ask={selection!}
                 model={model}
                 pdf={() => value() as PdfFileView}
                 askButton={
                   <If when={askEnabled()}>
-                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                    <AskFileAction fileLabel hasSelection={false} onPress={askWholeFile} />
                   </If>
                 }
               />

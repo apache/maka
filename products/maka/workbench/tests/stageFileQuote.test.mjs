@@ -24,6 +24,7 @@ import { spreadsheetColumnName } from '../app/viewers/spreadsheet.ts';
 import { parseCsvText } from '../app/viewers/csvParser.ts';
 import {
   buildDocxQuote,
+  buildPdfQuote,
   docxQuoteRanges,
   docxTextMap,
   buildTableQuote,
@@ -720,4 +721,19 @@ test('DOCX never treats a recycled copy offset as a document offset', () => {
       body: [{ start: 0, end: 13 }],
     });
   }
+});
+
+test('PDF page stays in a bounded label and identical passages on different pages remain distinct', () => {
+  const text = '  甲方 [notice] 😀\n    <terms> & conditions  ';
+  const source = '协议\n' + '合同'.repeat(50) + '.PDF';
+  const first = buildPdfQuote(source, '第 12 页', text);
+  const second = buildPdfQuote(source, '第 13 页', text);
+  assert.equal(first.text, text);
+  assert.match(first.label, /^协议 合同.*…\.PDF · 第 12 页$/);
+  assert.ok(Buffer.byteLength(first.label) <= 64);
+  assert.deepEqual(appendDistinctDraftQuotes([first], [first, second]), [first, second]);
+  assert.deepEqual(buildPdfQuote('Agreement.pdf', 'Page 2', text), {
+    label: 'Agreement.pdf · Page 2',
+    text,
+  });
 });

@@ -3156,6 +3156,7 @@ async fn desktop_remembers_home_model_across_reopen_and_unavailable_fallback() {
     let unavailable = maka_app_client::RecentModel {
         backend: maka_agent_facts::executor::BackendPreference::Executor {
             selection: maka_agent_facts::executor::Selection {
+                host_root_id: None,
                 executor: "external".into(),
                 settings: maka_agent_facts::executor::Settings {
                     runtime: Some("antigravity".into()),

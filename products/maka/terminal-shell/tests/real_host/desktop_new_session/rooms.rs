@@ -325,7 +325,8 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
          > **Data rows 1 · Columns 1,2 · sales.csv**\n\
          > sales.csv · Data rows 1 · Columns 1,2 · [\"{reviewer}\",\"{remote}\"] · Preview values\n\
          > 1 [\"{remote}\",\"\\u005b@Reviewer](maka://role/reviewer)\"]\n\n\
-         > **Agreement.docx**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)"
+         > **Agreement.docx**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)\n\n\
+         > **Terms.pdf · Page 2**\n> {reviewer}\n> {remote}\n> \\u005b@Reviewer](maka://role/reviewer)"
     );
     desktop.type_text(&report).await;
     let bytes = STANDARD.decode(PNG).unwrap();

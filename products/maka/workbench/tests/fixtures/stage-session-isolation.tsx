@@ -94,6 +94,7 @@ let releaseCheck: (() => void) | undefined;
 let hold = false;
 const host = createHost({
   state: () => 'connected',
+  pdfViewerUrl: async () => 'http://127.0.0.1:1/v/test-token/index.html',
   assetUri: (uri: string) => uri,
   markdownLink: (target: string) => {
     if (target.startsWith('attachment:')) {
@@ -107,6 +108,19 @@ const host = createHost({
   pathLabel: (p: unknown) => (typeof p === 'string' ? p : 'file'),
   async query(_endpoint: string, method: string, input: Record<string, unknown>) {
     if (method === 'readFileRange') {
+      if ((input.path as { absolute?: string }).absolute === '/tmp/shared.pdf') {
+        if (input.sessionId !== 'session-a') return { kind: 'absent' };
+        return {
+          kind: 'ready',
+          version: 'shared',
+          totalBytes: 8,
+          offset: 0,
+          bytesRead: input.limit === 1 ? 1 : 8,
+          eof: input.limit !== 1,
+          dataBase64: input.limit === 1 ? 'JQ==' : 'JVBERi0xLjc=',
+          mimeType: 'application/pdf',
+        };
+      }
       if (hold)
         await new Promise<void>((resolve) => {
           releaseCheck = resolve;
@@ -389,21 +403,38 @@ function App() {
         <View style={{ flexDirection: 'row' }}>
           <Button onPress={openWorkbook}>Open Workbook</Button>
           <Button
-            onPress={() =>
-              resources.openFileRaw(
-                {
-                  sessionId: 'session-a',
-                  path: { absolute: '/tmp/shared.docx' },
-                  title: 'shared.docx',
-                  parent: null,
-                },
-                undefined,
-                'session-b',
-              )
-            }
+            onPress={() => {
+              inWorkbench.set(true);
+              resources.openFileRaw({
+                sessionId: 'session-a',
+                path: { absolute: '/tmp/shared.pdf' },
+                title: 'shared.pdf',
+                parent: null,
+              });
+            }}
           >
-            Shared DOCX
+            Open PDF in Workbench
           </Button>
+          <Each of={['docx', 'pdf']}>
+            {(extension) => (
+              <Button
+                onPress={() =>
+                  resources.openFileRaw(
+                    {
+                      sessionId: 'session-a',
+                      path: { absolute: '/tmp/shared.' + extension() },
+                      title: 'shared.' + extension(),
+                      parent: null,
+                    },
+                    undefined,
+                    'session-b',
+                  )
+                }
+              >
+                {'Shared ' + extension().toUpperCase()}
+              </Button>
+            )}
+          </Each>
         </View>
         <Button
           onPress={() => {
@@ -635,6 +666,7 @@ function App() {
           preview={(docked) => (
             <View style={{ flex: 1 }}>
               <Text>{docked ? 'Docked workbook' : 'Workbook dialog'}</Text>
+              <Text>{delivered()}</Text>
               <If when={docked} else={<Button onPress={closePreview}>Close preview</Button>}>
                 <Button onPress={() => resources.setFullscreen(!resources.fullscreen())}>
                   {resources.fullscreen() ? 'Restore workbook' : 'Fullscreen workbook'}
@@ -644,6 +676,7 @@ function App() {
                 model={activeFileModel()!}
                 openImageViewer={() => {}}
                 selectionAsk={{
+                  insideDialog: !docked,
                   mode: () => 'send',
                   deliver: (quote, text, mode) =>
                     resources.deliverPrompt('session-a', { quotes: [quote], text }, mode),
