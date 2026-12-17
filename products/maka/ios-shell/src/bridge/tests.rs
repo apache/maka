@@ -26,6 +26,14 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use uuid::Uuid;
 
+#[test]
+fn not_executed_is_a_terminal_rejection() {
+    assert!(matches!(
+        MutationFailure::from(RemoteClientError::MutationNotExecuted),
+        MutationFailure::Rejected(_)
+    ));
+}
+
 fn message(error: MutationFailure) -> String {
     match error {
         MutationFailure::NotSubmitted(detail)

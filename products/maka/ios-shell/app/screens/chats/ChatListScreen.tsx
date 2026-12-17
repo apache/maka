@@ -41,16 +41,14 @@ import {
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
-import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
+import { hasAgentEndpoint } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
   directoryStatus,
-  dismissRecoveryNotice,
   hasOfflineMirror,
   hostListStatus,
-  hostRecoveryNotice,
   hostStatusKind,
   hostStatusText,
   joinedServer,
@@ -91,7 +89,6 @@ import {
 import { spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
-  BannerNotice,
   Button,
   EmptyState,
   glassSurfaceStyle,
@@ -881,19 +878,6 @@ export function ChatListScreen(props: {
     });
   };
 
-  const recoveryBannerText = (rec: OperationRecovery) => {
-    if (rec.error) return tr('Could not recover operations');
-    return rec.pending > 0
-      ? tr(
-          'Recovered {settled, plural, one {# result} other {# results}}. {pending, plural, one {# operation is} other {# operations are}} still unconfirmed. No automatic retry.',
-          { settled: rec.settled, pending: rec.pending },
-        )
-      : tr(
-          'Recovered {settled, plural, one {# result} other {# results}}. Check the synced conversation.',
-          { settled: rec.settled },
-        );
-  };
-
   const openRename = (item: ScopedSession) => {
     renameValue.set(item.session.title);
     renamingItem.set(item);
@@ -1298,22 +1282,6 @@ export function ChatListScreen(props: {
               !pullRefreshing() && (scopedSessionLoad().hasItems || scopedHosts().length > 1)
             }
           />
-
-          <Each of={scopedHosts()} key={(host) => host.rootId}>
-            {(host) => (
-              <If when={hostRecoveryNotice(host().rootId)}>
-                {(notice) => (
-                  <BannerNotice
-                    tone={notice().error || notice().pending > 0 ? 'warning' : 'info'}
-                    title={recoveryBannerText(notice())}
-                    source={scopedHosts().length > 1 ? host().hostName : undefined}
-                    detail={notice().error}
-                    onDismiss={() => dismissRecoveryNotice(host().rootId)}
-                  />
-                )}
-              </If>
-            )}
-          </Each>
 
           <SessionSection
             selection={selection}

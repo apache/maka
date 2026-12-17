@@ -29,6 +29,7 @@ import {
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
 import { createTextCopy } from '../../copyText';
+import { sendTransition } from './sendMotion';
 import { roomDeliveryNotices, roomReply, roomText, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -219,6 +220,7 @@ export function PinnedBanner(props: { pins: AgentRoomMessage[]; onJump: (id: str
 
 export function RoomTranscriptItem(props: {
   onLink: (url: string) => void;
+  motionKey?: string;
   message: AgentRoomMessage;
   members: ReadonlyMap<string, RoomMember>;
   details: MessageDetailsAction;
@@ -363,6 +365,8 @@ export function RoomTranscriptItem(props: {
               onSelect={select}
               trigger={
                 <View
+                  sharedBounds={sender() ? undefined : props.motionKey}
+                  sharedTransition={sendTransition}
                   style={
                     sender()
                       ? { width: '100%' }
