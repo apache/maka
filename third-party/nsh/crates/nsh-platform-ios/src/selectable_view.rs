@@ -414,6 +414,12 @@ pub(crate) struct AreaIvars {
 }
 
 define_class!(
+    #[unsafe(super(UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    pub(crate) struct SelectionHandle;
+);
+
+define_class!(
     /// The selection of one area: its model, gestures, handles and menu,
     /// and the responder its Copy and Select All go to.
     #[unsafe(super(UIView, UIResponder, NSObject))]
@@ -1487,7 +1493,12 @@ impl AreaResponder {
             let new = || {
                 UIView::initWithFrame(UIView::alloc(mtm), CGRect::new(CGPoint::ZERO, CGSize::ZERO))
             };
-            let (view, stem, knob) = (new(), new(), new());
+            let handle = SelectionHandle::alloc(mtm).set_ivars(());
+            // SAFETY: UIView's designated initializer.
+            let handle: Retained<SelectionHandle> = unsafe {
+                msg_send![super(handle), initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO)]
+            };
+            let (view, stem, knob) = (Retained::into_super(handle), new(), new());
             stem.setUserInteractionEnabled(false);
             knob.setUserInteractionEnabled(false);
             knob.layer().setCornerRadius(KNOB / 2.0);

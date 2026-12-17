@@ -190,6 +190,7 @@ import {
   HistoryQuotes,
   QuoteReturnButton,
   MessageBody,
+  createReplyActions,
   ReplyActions,
   type ReplyOutline,
 } from './ChatQuotes';
@@ -198,6 +199,7 @@ import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
+import { SwipeReply } from './SwipeReply';
 import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
@@ -926,6 +928,7 @@ export function ChatScreen(
   };
   const roomDisabled = () => !hostOnline() || ctrl.roomBusy() || session().archived;
   const startReply = (message: AgentRoomMessage) => {
+    closeSearch();
     ctrl.replyTo(message);
     inputRef?.focus();
   };
@@ -1190,9 +1193,10 @@ export function ChatScreen(
     if (combined) reference.sourceMessageId = undefined;
     return { sourceKey: row.key, reference, anchor };
   };
-  const quoteMessage = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
-    if (ctrl.isRoom() || !appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]))
-      return false;
+  const appendQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) =>
+    !ctrl.isRoom() && appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]);
+  const quoteMessage = (...args: Parameters<typeof appendQuote>) => {
+    if (!appendQuote(...args)) return false;
     hapticSelection();
     return true;
   };
@@ -2171,6 +2175,14 @@ export function ChatScreen(
       );
     });
     const select = () => startSelecting(props.turn);
+    const hasReply = () =>
+      props.turn.bodies.length > 0 && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
+    const actions = createReplyActions(
+      () => props.turn,
+      fullReply,
+      quoteLimitReached,
+      () => liveFence() !== undefined,
+    );
     return (
       <View style={{ flexDirection: 'row' }}>
         <If when={selection.active() ? candidate() : undefined}>
@@ -2185,16 +2197,27 @@ export function ChatScreen(
           )}
         </If>
         <View style={{ flex: 1, minWidth: 0 }}>
-          <AgentMessage
-            turn={props.turn}
-            share={share()}
-            onSelectMessages={canSelect() && candidate() ? select : undefined}
-          />
+          <SwipeReply
+            disabled={selection.active()}
+            at={(props.turn.bodies.at(-1)?.first ?? props.turn.first).timestamp}
+            canReply={(props.turn.role === 'user' || hasReply()) && actions.canQuote()}
+            onReply={() => actions.quoteReply(appendQuote)}
+          >
+            <AgentMessage
+              actions={actions}
+              hasReply={hasReply()}
+              turn={props.turn}
+              share={share()}
+              onSelectMessages={canSelect() && candidate() ? select : undefined}
+            />
+          </SwipeReply>
         </View>
       </View>
     );
   };
   const AgentMessage = (props: {
+    actions: ReturnType<typeof createReplyActions>;
+    hasReply: boolean;
     turn: DisplayTurn;
     share?: ReplyShare;
     onSelectMessages?: () => void;
@@ -2208,8 +2231,7 @@ export function ChatScreen(
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
-    const hasReply = () =>
-      props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
+
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -2230,7 +2252,7 @@ export function ChatScreen(
             style={{ width: '100%', gap: 4 }}
           >
             <If
-              when={!selection.active() && hasReply()}
+              when={!selection.active() && props.hasReply}
               else={
                 <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
                   <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
@@ -2242,12 +2264,7 @@ export function ChatScreen(
                 onSelectMessages={props.onSelectMessages}
                 share={props.share}
                 bodies={props.turn.bodies}
-                loadBodies={
-                  props.turn.folded
-                    ? () => fullReply(props.turn.folded!, props.turn.bodies)
-                    : undefined
-                }
-                limitReached={quoteLimitReached()}
+                actions={props.actions}
                 onQuote={quoteMessage}
                 fork={canFork() ? forkReply(props.turn.bodies) : undefined}
                 onAskSide={askAboutReply(props.turn.bodies)}
@@ -3736,27 +3753,35 @@ export function ChatScreen(
                           />
                         </View>
                       </If>
-                      <RoomTranscriptItem
-                        motionKey={sendMotionKey(rootId, sessionId, row().key)}
-                        onLink={onLink}
-                        message={(row() as RoomTranscriptRow).message}
-                        details={detailsAction(row().key)}
-                        members={transcriptMembers()}
-                        pinned={
-                          ctrl.roomState()
-                            ? pinIds().has(row().key)
-                            : !!(row() as RoomTranscriptRow).message.pinned
+                      <SwipeReply
+                        at={(row() as RoomTranscriptRow).message.at}
+                        canReply={
+                          !roomDisabled() && (row() as RoomTranscriptRow).message.deletedAt == null
                         }
-                        disabled={roomDisabled()}
-                        reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
-                        replyName={replyName}
-                        onJump={(id) => void jumpTo(id)}
-                        onReply={startReply}
-                        change={(action) => void ctrl.changeRoom(action)}
-                        onPreview={openRemotePreview}
-                        expanded={expandedUserMessages().has(row().key)}
-                        onToggle={() => toggleUserMessage(row().key)}
-                      />
+                        onReply={() => startReply((row() as RoomTranscriptRow).message)}
+                      >
+                        <RoomTranscriptItem
+                          onLink={onLink}
+                          motionKey={sendMotionKey(rootId, sessionId, row().key)}
+                          details={detailsAction(row().key)}
+                          message={(row() as RoomTranscriptRow).message}
+                          members={transcriptMembers()}
+                          pinned={
+                            ctrl.roomState()
+                              ? pinIds().has(row().key)
+                              : !!(row() as RoomTranscriptRow).message.pinned
+                          }
+                          disabled={roomDisabled()}
+                          reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                          replyName={replyName}
+                          onJump={(id) => void jumpTo(id)}
+                          onReply={startReply}
+                          change={(action) => void ctrl.changeRoom(action)}
+                          onPreview={openRemotePreview}
+                          expanded={expandedUserMessages().has(row().key)}
+                          onToggle={() => toggleUserMessage(row().key)}
+                        />
+                      </SwipeReply>
                     </View>
                   </If>
                   <MessageCaption row={row()} />
