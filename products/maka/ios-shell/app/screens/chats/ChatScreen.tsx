@@ -820,6 +820,10 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
+  const backTitle = () => {
+    if (pending) return tr('Side Question');
+    return side() ? tr('Side Question · {title}', { title: session().title }) : session().title;
+  };
   const sessionTitle = () => {
     if (pending) {
       const source = pending.request.source;
@@ -828,9 +832,7 @@ export function ChatScreen(
         ? tr('Side Question · {title}', { title: source.preview })
         : tr('Side Question');
     }
-    return side() && !showContext()
-      ? tr('Side Question · {title}', { title: session().title })
-      : session().title;
+    return side() && showContext() ? session().title : backTitle();
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const subtitleLine = () => {
@@ -2678,6 +2680,7 @@ export function ChatScreen(
     <NavPage
       style={{ flex: 1 }}
       title={headerTitle()}
+      headerBackTitle={backTitle()}
       headerTitle={
         !dropHint() && fitsTitleStatus() && titleStatus() ? (
           <View
