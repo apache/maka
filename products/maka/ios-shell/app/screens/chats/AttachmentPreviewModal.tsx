@@ -42,8 +42,8 @@ import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { DownloadSymbol } from '../../ui/FeedbackSymbol';
+import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 
 function previewGlass(interactive = false) {
