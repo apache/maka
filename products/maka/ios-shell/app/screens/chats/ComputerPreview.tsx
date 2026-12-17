@@ -28,7 +28,7 @@ import {
   token,
   View,
 } from 'nsh';
-import { MenuButton, type MenuButtonItem } from 'nsh/base';
+import { Dialog, MenuButton, type MenuButtonItem } from 'nsh/base';
 import type { ComputerStageSnapshot } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { watchHost } from '../../bridge';
 import { tr } from '../../locale';
@@ -46,6 +46,7 @@ import {
 type Size = { width: number; height: number };
 type Preview = { run: RunTarget; close(): void };
 type Source = Omit<RunTarget, 'runId'> & {
+  viewerId: number;
   stageId: string;
   bindingId: string;
   targetId: string;
@@ -57,7 +58,12 @@ const LiveFrame = nativeComponent<{ source: Source }, { ready: {}; stale: {}; un
   { props: ['source'], events: ['ready', 'stale', 'unavailable'] },
 );
 
+const FrameMirror = nativeComponent<{ viewerId: number }, {}>('MakaComputerMirror', {
+  props: ['viewerId'],
+});
+
 let watchId = 0;
+let viewerId = 0;
 
 export function ComputerPreview(props: Preview) {
   const space = signal<Size | null>(null);
@@ -115,6 +121,7 @@ function Stage(props: Preview & { space: Size }) {
   }
   cleanup(stop);
 
+  const large = signal(false);
   const menu = computed((): MenuButtonItem[] => {
     const current = live();
     if (!current) return [];
@@ -130,12 +137,21 @@ function Stage(props: Preview & { space: Size }) {
         ? [{ id: 'pin:' + targetKey(target), label: tr('Pin'), icon: 'pin' }]
         : []),
       ...(mode !== 'follow' ? [{ id: 'follow', label: tr('Follow agent'), icon: 'play' }] : []),
+      {
+        id: 'resize',
+        label: large() ? tr('Show less') : tr('Show more'),
+        icon: large() ? 'arrow.down.right.and.arrow.up.left' : 'arrow.up.left.and.arrow.down.right',
+      },
       { id: 'hide', label: tr('Hide computer preview'), icon: 'eye.slash' },
     ];
   });
   const select = (id: string) => {
     const current = live();
     if (!current) return;
+    if (id === 'resize') {
+      large.update((v) => !v);
+      return;
+    }
     if (id === 'hide') return props.close();
     const next = selectPreviewTarget(current, id);
     if (!next) return;
@@ -143,7 +159,6 @@ function Stage(props: Preview & { space: Size }) {
     hapticSelection();
   };
 
-  const large = signal(false);
   const corner = signal({ right: true, bottom: false });
   const x = createAnimatedValue(0);
   const y = createAnimatedValue(0);
@@ -208,6 +223,7 @@ function Stage(props: Preview & { space: Size }) {
         {(item) => {
           const { stage, target } = item();
           const source = {
+            viewerId: ++viewerId,
             rootId,
             generation,
             sessionId,
@@ -216,7 +232,7 @@ function Stage(props: Preview & { space: Size }) {
             targetId: target.id,
             revision: target.revision,
           };
-          return <Viewer source={source} large={large()} resize={() => large.update((v) => !v)} />;
+          return <Viewer source={source} />;
         }}
       </Each>
       <If when={!live()}>
@@ -310,63 +326,114 @@ function Loading() {
   );
 }
 
-function Viewer(props: { source: Source; large: boolean; resize(): void }) {
+function Viewer(props: { source: Source }) {
+  const open = signal(false);
+  const zoomSource = 'computer-frame:' + props.source.viewerId;
   const status = signal<'waiting' | 'ready' | 'unavailable'>('waiting');
   let current = true;
   cleanup(() => {
     current = false;
   });
   return (
-    <Button
-      accessibilityLabel={
-        tr('Computer preview') + ' · ' + (props.large ? tr('Show less') : tr('Show more'))
-      }
-      disabled={status() !== 'ready'}
-      onPress={props.resize}
-      style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}
-    >
-      <LiveFrame
-        source={props.source}
-        style={{
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          bottom: 0,
-          right: 0,
-          pointerEvents: 'none',
-        }}
-        onReady={() => {
-          if (current) status.set('ready');
-        }}
-        onStale={() => {
-          if (current) status.set('waiting');
-        }}
-        onUnavailable={() => {
-          if (current) status.set('unavailable');
-        }}
-      />
-      <If when={status() !== 'ready'}>
-        <If
-          when={status() === 'unavailable'}
-          else={
-            <View style={{ paddingHorizontal: 44, maxWidth: '100%' }}>
-              <Loading />
-            </View>
-          }
+    <View sharedElement={zoomSource} style={{ flex: 1 }}>
+      <Button
+        accessibilityLabel={tr('View computer preview full screen')}
+        disabled={status() !== 'ready'}
+        onPress={() => open.set(true)}
+        style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}
+      >
+        <LiveFrame
+          source={props.source}
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            bottom: 0,
+            right: 0,
+            pointerEvents: 'none',
+          }}
+          onReady={() => {
+            if (current) status.set('ready');
+          }}
+          onStale={() => {
+            if (current) status.set('waiting');
+          }}
+          onUnavailable={() => {
+            if (!current) return;
+            open.set(false);
+            status.set('unavailable');
+          }}
+        />
+        <If when={status() !== 'ready'}>
+          <If
+            when={status() === 'unavailable'}
+            else={
+              <View style={{ paddingHorizontal: 44, maxWidth: '100%' }}>
+                <Loading />
+              </View>
+            }
+          >
+            <Text
+              style={{
+                ...type.footnote,
+                color: token('foreground'),
+                paddingHorizontal: 44,
+                numberOfLines: 2,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {tr('Unavailable')}
+            </Text>
+          </If>
+        </If>
+      </Button>
+      <If when={open()}>
+        <Dialog
+          presentation="fullScreen"
+          ios={{ zoomTransition: zoomSource }}
+          animation={reduceMotion() ? 'none' : 'fade'}
+          closeOnSwipe
+          closeOnEscape
+          accessibilityLabel={tr('Computer preview')}
+          statusBar={{ foreground: 'light' }}
+          onOpenChange={({ open: visible }) => open.set(visible)}
+          style={{ flex: 1, backgroundColor: token('image-viewer-bg') }}
         >
-          <Text
+          <FrameMirror
+            viewerId={props.source.viewerId}
+            style={{ flex: 1, pointerEvents: 'none' }}
+          />
+          <If when={status() === 'waiting'}>
+            <View style={{ position: 'absolute', top: '50%', alignSelf: 'center' }}>
+              <Text style={{ ...type.footnote, color: token('image-viewer-muted') }}>
+                {tr('Loading…')}
+              </Text>
+            </View>
+          </If>
+          <View
             style={{
-              ...type.footnote,
-              color: token('foreground'),
-              paddingHorizontal: 44,
-              numberOfLines: 2,
-              textOverflow: 'ellipsis',
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              paddingTop: 'calc(env(safe-area-inset-top) + 8px)',
+              paddingRight: 'calc(env(safe-area-inset-right) + 12px)',
             }}
           >
-            {tr('Unavailable')}
-          </Text>
-        </If>
+            <Button
+              accessibilityLabel={tr('Close')}
+              onPress={() => open.set(false)}
+              activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+              style={{
+                ...control,
+                borderRadius: spacing.rowMinHeight / 2,
+                backgroundColor: token('image-viewer-glass'),
+              }}
+            >
+              <Icon name="close" size={19} color={token('image-viewer-foreground')} />
+            </Button>
+          </View>
+        </Dialog>
       </If>
-    </Button>
+    </View>
   );
 }

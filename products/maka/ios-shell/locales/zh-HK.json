@@ -1,4 +1,6 @@
 {
+  "Show message details": "顯示訊息詳情",
+  "Hide message details": "隱藏訊息詳情",
   "Can’t reach Maka Server": "暫時無法連接至 Maka Server",
   "Access key ID": "存取密鑰 ID",
   "Add to queue": "加入隊列",
@@ -8,6 +10,7 @@
   "Bypass list": "代理例外清單",
   "Check connection": "檢查連接",
   "Composer actions": "編輯欄操作",
+  "View computer preview full screen": "全螢幕查看電腦預覽",
   "Computer name is too long.": "電腦名稱太長。",
   "No accounts": "暫無帳戶",
   "Pairing request": "配對請求",
@@ -28,7 +31,6 @@
   "Connection failed": "連接失敗",
   "Connection is unavailable": "無法連接",
   "Connection timed out": "連接超時",
-  "Could not confirm whether the message was sent. Check the conversation or queue before retrying.": "無法確認訊息是否已傳送，重試前請先查看對話記錄或隊列。",
   "Could not refresh the goal.": "無法重新載入目標。",
   "Could not save the proxy password.": "無法儲存代理密碼。",
   "Could not sync chats": "無法同步對話",

@@ -363,7 +363,7 @@ impl Bridge {
                     .is_some_and(|endpoints| endpoints.iter().any(|endpoint| endpoint == RECEIPTS))
             {
                 let calls = self.fleet.remote_calls(root).map_err(error)?;
-                self.start_reconciliation(root.clone(), active.id, active.retired.clone(), calls);
+                self.start_reconciliation(root.clone(), active.retired.clone(), calls);
             }
         }
         let value = match result {
@@ -396,48 +396,31 @@ impl Bridge {
     pub(super) fn start_reconciliation(
         self: &Arc<Self>,
         root_id: RootId,
-        generation: u64,
         retired: CancellationToken,
         calls: RemoteCallHandle,
     ) {
         let bridge = self.clone();
-        self.tasks.spawn_on(retired.run_until_cancelled_owned(async move {
-            let result = bridge.reconcile_operations(&root_id, &calls).await;
-            let state = bridge.state.lock().await;
-            let Some(active) = state.current(root_id.as_str(), generation) else {
-                return;
-            };
-            match result {
-                Ok(Some((settled, pending))) => bridge.emit("ios.operationRecovery", json!({
-                    "rootId": root_id, "session": active.info["session"],
-                    "settled": settled, "pending": pending,
-                })),
-                Ok(None) => {}
-                Err(cause) => {
+        self.tasks.spawn_on(
+            retired.run_until_cancelled_owned(async move {
+                if let Err(cause) = bridge.reconcile_operations(&root_id, &calls).await {
                     log::warn!("recover remote Host operations for Root {root_id}: {cause}");
-                    bridge.emit("ios.operationRecovery", json!({
-                        "rootId": root_id, "session": active.info["session"], "error": cause.to_string(),
-                        "settled": 0, "pending": 0,
-                    }));
                 }
-            }
-        }), &self.runtime);
+            }),
+            &self.runtime,
+        );
     }
 
     async fn reconcile_operations(
         &self,
         root_id: &RootId,
         calls: &RemoteCallHandle,
-    ) -> Result<Option<(usize, usize)>, RemoteClientError> {
+    ) -> Result<(), RemoteClientError> {
         let journal = &self.operations.journal;
         let unresolved = journal.unresolved(root_id).await?;
-        let mut attempted = false;
-        let mut settled = 0;
         for operation in unresolved {
             let Some(_claim) = self.operations.claim(operation.op_id) else {
                 continue;
             };
-            attempted = true;
             let result = self
                 .fleet
                 .reconcile_remote(
@@ -447,44 +430,43 @@ impl Bridge {
                     operation.scope == MUTATION_SCOPE && operation.reference_json.is_some(),
                 )
                 .await;
-            let terminal = journal
-                .get(operation.op_id)
-                .await?
-                .is_some_and(|operation| {
-                    matches!(
-                        operation.state,
-                        OperationState::Settled | OperationState::Failed
-                    )
+            if operation.endpoint == "agent"
+                && operation.method == "send"
+                && journal
+                    .get(operation.op_id)
+                    .await?
+                    .is_some_and(|operation| {
+                        matches!(
+                            operation.state,
+                            OperationState::Settled | OperationState::Failed
+                        )
+                    })
+            {
+                let input: Value = serde_json::from_str(&operation.payload_json)?;
+                let mut receipt = json!({
+                    "rootId": root_id,
+                    "sessionId": input["sessionId"],
+                    "operationId": operation.op_id,
                 });
-            if terminal {
-                settled += 1;
-                if operation.endpoint == "agent" && operation.method == "send" {
-                    let input: Value = serde_json::from_str(&operation.payload_json)?;
-                    let mut receipt = json!({
-                        "rootId": root_id,
-                        "sessionId": input["sessionId"],
-                        "operationId": operation.op_id,
-                    });
-                    let outcome = match &result {
-                        Err(RemoteClientError::MutationCleanup { result, .. }) => result.as_ref(),
-                        result => result,
-                    };
-                    match outcome {
-                        Ok(value) => {
-                            receipt["value"] = value.clone();
-                            self.emit("ios.recoveredSend", receipt);
-                        }
-                        Err(RemoteClientError::HostRejected(reason)) => {
-                            receipt["rejected"] = json!(reason);
-                            self.emit("ios.recoveredSend", receipt);
-                        }
-                        Err(RemoteClientError::MutationNotExecuted) => {
-                            receipt["rejected"] =
-                                json!(RemoteClientError::MutationNotExecuted.to_string());
-                            self.emit("ios.recoveredSend", receipt);
-                        }
-                        Err(_) => {}
+                let outcome = match &result {
+                    Err(RemoteClientError::MutationCleanup { result, .. }) => result.as_ref(),
+                    result => result,
+                };
+                match outcome {
+                    Ok(value) => {
+                        receipt["value"] = value.clone();
+                        self.emit("ios.recoveredSend", receipt);
                     }
+                    Err(RemoteClientError::HostRejected(reason)) => {
+                        receipt["rejected"] = json!(reason);
+                        self.emit("ios.recoveredSend", receipt);
+                    }
+                    Err(RemoteClientError::MutationNotExecuted) => {
+                        receipt["rejected"] =
+                            json!(RemoteClientError::MutationNotExecuted.to_string());
+                        self.emit("ios.recoveredSend", receipt);
+                    }
+                    Err(_) => {}
                 }
             }
             if let Err(cause) = result {
@@ -494,11 +476,7 @@ impl Bridge {
                 );
             }
         }
-        if attempted {
-            Ok(Some((settled, journal.unresolved(root_id).await?.len())))
-        } else {
-            Ok(None)
-        }
+        Ok(())
     }
 }
 

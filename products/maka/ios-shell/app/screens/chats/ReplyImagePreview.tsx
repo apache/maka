@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, Image, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { cleanup, Clipboard, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
@@ -26,11 +26,18 @@ import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
 import { SheetHeader } from '../../ui/SheetHeader';
+import { chatDrag } from './chatDrag';
 import { ImageTooLarge, renderReplyImage, replyImageWidth } from './replyImage';
+import { PreviewImage } from './PreviewImage';
 
-export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close(): void }) {
+export function ReplyImagePreview(props: {
+  rows: readonly HistoryRow[];
+  zoomSource: string;
+  close(): void;
+}) {
   const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
   const width = signal(0);
+  const zoomed = signal(false);
   const phase = signal<'loading' | 'ready' | 'copying' | 'sharing' | 'shareFailed'>('loading');
   let alive = true;
   cleanup(() => {
@@ -71,6 +78,10 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
   void render();
 
   const ready = () => alive && (phase() === 'ready' || phase() === 'shareFailed');
+  const drag = chatDrag(() => {
+    const current = image();
+    if (current && ready()) return { image: current.url };
+  });
   const share = async () => {
     const current = image();
     if (!current || !ready()) return;
@@ -100,6 +111,8 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
   return (
     <Dialog
       presentation="fullScreen"
+      ios={{ zoomTransition: reduceMotion() ? undefined : props.zoomSource }}
+      closeOnSwipe={!zoomed()}
       animation={reduceMotion() ? 'none' : 'fade'}
       accessibilityLabel={tr('Image preview')}
       onOpenChange={({ open }) => {
@@ -134,8 +147,15 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
             }
           >
             {(preview) => (
-              <Scroll style={{ flex: 1 }} minimumZoomScale={1} maximumZoomScale={4} centerContent>
-                <Image
+              <Scroll
+                style={{ flex: 1 }}
+                minimumZoomScale={1}
+                maximumZoomScale={4}
+                onScroll={({ zoomScale }) => zoomed.set(zoomScale > 1.01)}
+                centerContent
+              >
+                <PreviewImage
+                  ref={drag}
                   src={preview().url}
                   accessibilityLabel={preview().accessible}
                   style={{

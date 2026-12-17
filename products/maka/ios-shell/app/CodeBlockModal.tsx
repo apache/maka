@@ -30,6 +30,7 @@ import {
   View,
 } from 'nsh';
 import {
+  ContextMenu,
   Dialog,
   Editor,
   TextView,
@@ -76,6 +77,15 @@ function codeAction({ id, code, zoomSource }: TextViewCodeActionEvent) {
       if (result) showToast(tr(result));
     });
   }
+}
+
+export function ChatMarkdown(props: TextViewProps) {
+  const menu = {
+    openTextLink: true,
+    title: tr('Open link'),
+    items: [{ id: 'open', label: tr('Open link'), icon: 'arrow.up.forward.square' }],
+  };
+  return <ContextMenu {...menu} trigger={<Markdown {...props} />} />;
 }
 
 export function Markdown(props: TextViewProps) {

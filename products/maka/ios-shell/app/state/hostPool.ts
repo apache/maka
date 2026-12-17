@@ -44,7 +44,6 @@ import {
   onHostState,
   onHostPath,
   type PathSummary,
-  onOperationRecovery,
   removeHost,
   renameHost,
   setDictation,
@@ -53,7 +52,6 @@ import {
   type HostConnectionState,
   type HostStateSnapshot,
   type InvalidName,
-  type OperationRecovery,
   type ParsedTicketInfo,
   type SavedHostItem,
 } from '../bridge';
@@ -97,7 +95,6 @@ export const currentDeepLink = () => deepLinkRequest();
 export const clearDeepLink = () => deepLinkRequest.set(null);
 
 // Inline notices & transient feedback toast.
-const recoveryNotices = signal(new Map<string, OperationRecovery>());
 const toastMessage = signal<string | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -148,16 +145,17 @@ export function activeHostInfo(rootId: string): ActiveHostInfo | null {
   return state.status === 'connected' ? state.connection : null;
 }
 
-export function hostRecoveryNotice(rootId: string): OperationRecovery | undefined {
-  const notice = recoveryNotices().get(rootId);
-  if (notice?.session === activeHostInfo(rootId)?.session) return notice;
-}
-
 export function manualHostConnection(rootId: string) {
   const state = hostConnectionState(rootId);
   return (state.status === 'offline' || state.status === 'error') && state.autoReconnect === false
     ? state
     : null;
+}
+
+export function hasOfflineMirror(host: SavedHostItem | undefined) {
+  if (!host?.mirrored) return false;
+  const { status } = hostConnectionState(host.rootId);
+  return status === 'offline' || status === 'error';
 }
 
 export function hostListStatus(hosts: SavedHostItem[]) {
@@ -167,7 +165,8 @@ export function hostListStatus(hosts: SavedHostItem[]) {
   for (const { rootId, mirrored } of hosts) {
     const retry = reconnects().get(rootId);
     const state = hostConnectionState(rootId);
-    if (retry?.kind === 'manual' && state.status === 'connecting') return 'connecting';
+    if ((mirrored || retry?.kind === 'manual') && state.status === 'connecting')
+      return 'connecting';
     if (mirrored || state.status === 'error') continue;
     if (retry?.kind === 'scheduled' && reconnectAvailable()) return 'connecting';
     if (retry?.kind === 'dialing' && retry.error === undefined) return 'connecting';
@@ -291,14 +290,6 @@ export function dismissToast() {
   toastMessage.set(null);
 }
 
-export function dismissRecoveryNotice(rootId: string) {
-  recoveryNotices.update((previous) => {
-    const next = new Map(previous);
-    next.delete(rootId);
-    return next;
-  });
-}
-
 export function selectScope(scope: string | null) {
   hapticSelection(selectedScope(), scope);
   selectedScope.set(scope);
@@ -350,9 +341,6 @@ function applySnapshot(next: HostStateSnapshot) {
     const roots = new Set(next.hosts.map(({ rootId }) => rootId));
     const scope = selectedScope();
     if (scope !== null && !roots.has(scope)) selectedScope.set(null);
-    for (const rootId of recoveryNotices().keys()) {
-      if (!roots.has(rootId)) dismissRecoveryNotice(rootId);
-    }
     syncReconnect(prev === null);
   });
 
@@ -377,10 +365,28 @@ function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined 
     };
 }
 
-export function openChatLink(url: string, rootId: string) {
+export function openChatLink(url: string, rootId: string, preview: (path: string) => void) {
   const link = sessionLink(url, rootId);
-  if (link) deepLinkRequest.set(link);
-  else if (!/^maka:/i.test(url)) void openUrl(url);
+  if (link) return deepLinkRequest.set(link);
+  if (/^maka:/i.test(url)) return;
+  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return void openUrl(url);
+  const target = url.split(/[?#]/, 1)[0]!;
+  if (!target) return;
+  let path: string;
+  try {
+    path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
+  } catch (cause) {
+    if (!(cause instanceof URIError)) throw cause;
+    return showToast(tr('Invalid file'));
+  }
+  if (
+    !path ||
+    /[\\\0]/.test(path) ||
+    path.split('/').some((part) => !part || part === '..' || part === '.')
+  )
+    return showToast(tr('Invalid file'));
+  preview(path);
 }
 
 export function handleIncomingUrl(url: string) {
@@ -844,11 +850,6 @@ export function startHostPool() {
   onHostPath(({ rootId, generation, pathSummary }) => {
     if (activeHostInfo(rootId)?.generation === generation)
       paths.update((previous) => ({ ...previous, [rootId]: { generation, pathSummary } }));
-  });
-
-  onOperationRecovery((status) => {
-    // Recovery can arrive before the connection snapshot returned by the connect call.
-    recoveryNotices.update((previous) => new Map(previous).set(status.rootId, status));
   });
 
   UrlScheme.on('open', ({ url }) => {
