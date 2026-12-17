@@ -92,7 +92,8 @@ impl Directory {
             let relative =
                 gix::path::from_bstring(path.bytes().map_err(|_| error("files_invalid_path"))?)
                     .map_err(|_| error("files_invalid_path"))?;
-            if !policy.access(&self.root_path().join(relative)).can_read() {
+            let joined = crate::scoped::join_preserving_components(self.root_path(), &relative);
+            if !policy_access(policy, &joined).can_read() {
                 return Err(error("files_private"));
             }
         }
@@ -234,14 +235,17 @@ impl Directory {
         if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
             return Err(error("files_private"));
         }
-        let canonical = dunce::canonicalize(&absolute)?;
-        // On case-insensitive filesystems the leaf spelling may change.
-        // Check the resolved entry against the same access boundaries.
-        if canonical.parent() != Some(target.path.as_path())
+        let canonical = canonicalize_anchor(&absolute)?;
+        // On case-insensitive filesystems the leaf spelling may change, and on Windows
+        // crossing MAX_PATH can introduce a `\\?\` prefix on `canonical` while `target.path`
+        // remains non-verbatim. Check the resolved entry against the same access boundaries.
+        if !canonical
+            .parent()
+            .is_some_and(|parent_path| crate::scoped::same_path_spelling(parent_path, &target.path))
             || canonical
                 .file_name()
                 .is_none_or(|name| parent.excluded_child(&target.path, name))
-            || policy.is_some_and(|p| !p.access(&canonical).can_read())
+            || policy.is_some_and(|p| !policy_access(p, &canonical).can_read())
         {
             return Err(error("files_private"));
         }
@@ -317,7 +321,8 @@ impl Directory {
         };
         let target = parent.anchors.last().expect("file parent");
         if policy.is_some_and(|p| {
-            !p.access(&target.path.join(&name)).can_write() || !p.access(&target.path).can_write()
+            let child = crate::scoped::join_preserving_components(&target.path, Path::new(&name));
+            !policy_access(p, &child).can_write() || !policy_access(p, &target.path).can_write()
         }) {
             return Err(error("files_read_only"));
         }
@@ -482,5 +487,161 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_noncanonical_casing_long_paths_and_excluded_dirs_respect_policy() {
+        use crate::path::FileReadPath;
+        use maka_sandbox::filesystem::{Access, Policy, Rule};
+
+        let temp = tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let workspace = root.join("ws");
+        let private = root.join("private");
+        let control = workspace.join(".maka-control");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(workspace.join("src\\main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(control.join("secret.txt"), "hidden\n").unwrap();
+
+        let (workspace, identity) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &workspace, &identity, &private, &control, None, None, &cancel,
+        )
+        .unwrap();
+
+        let policy_root = maka_sandbox::policy_path_from_resolved(&workspace)
+            .unwrap()
+            .into_owned();
+        let policy = Policy {
+            default: Access::Deny,
+            rules: vec![Rule::subtree(&policy_root, Access::Write)],
+            deny_globs: vec![],
+        }
+        .compile()
+        .unwrap();
+
+        // 1. Differently-cased excluded control directory must never resolve as Workspace.
+        let excluded_link = dir
+            .resolve_link(b".MAKA-CONTROL/secret.txt".to_vec(), None)
+            .unwrap();
+        assert!(
+            matches!(excluded_link, FileReadPath::External { .. }),
+            "differently-cased control path should be excluded, got {excluded_link:?}"
+        );
+
+        // 2. Non-canonical casing link (SRC/main.rs for src/main.rs) reads, reveals, and saves.
+        let link = dir.resolve_link(b"SRC/main.rs".to_vec(), None).unwrap();
+        let ws_path = match link {
+            FileReadPath::Workspace(p) => p,
+            other => panic!("expected Workspace path, got {other:?}"),
+        };
+        let captured = dir
+            .read_permitted_file(&ws_path, None, Some(&policy), false, &cancel)
+            .unwrap();
+        let version = match captured {
+            FileCapture::Ready(snap) => {
+                assert_eq!(snap.data, b"fn main() {}\n");
+                snap.version
+            }
+            other => panic!("expected Ready snapshot, got {other:?}"),
+        };
+        let revealed = dir.reveal_target(&ws_path, Some(&policy), &cancel).unwrap();
+        assert!(crate::scoped::same_path_spelling(
+            &revealed,
+            &workspace.join("src\\main.rs")
+        ));
+        let saved = dir
+            .save_text(
+                &ws_path,
+                &version,
+                "fn main() { /* ok */ }\n",
+                Some(&policy),
+                &cancel,
+            )
+            .unwrap();
+        assert!(saved.is_some());
+
+        // 3. Long path > 260 chars (dunce::canonicalize keeps `\\?\`) reads, reveals, and saves
+        //    under compiled policy, including when parent <= 256 chars and file > 256 chars.
+        let mut long_rel = PathBuf::new();
+        while policy_root.join(&long_rel).as_os_str().len() < 220 {
+            long_rel.push("segment_0123456789_abcdef");
+        }
+        let boundary_dir = policy_root.join(&long_rel);
+        assert!(boundary_dir.as_os_str().len() <= 256);
+        let boundary_file_name = "long_boundary_crossing_file_name_0123456789_0123456789.txt";
+        let boundary_file = boundary_dir.join(boundary_file_name);
+        assert!(boundary_file.as_os_str().len() > 260);
+        std::fs::create_dir_all(&boundary_dir).unwrap();
+        let verbatim_boundary_file = PathBuf::from(format!(r"\\?\{}", boundary_file.display()));
+        std::fs::write(&verbatim_boundary_file, "boundary\n").unwrap();
+
+        let boundary_ws = WorkspacePath::from_path(&long_rel.join(boundary_file_name)).unwrap();
+        let boundary_read = dir
+            .read_permitted_file(&boundary_ws, None, Some(&policy), false, &cancel)
+            .unwrap();
+        let boundary_version = match boundary_read {
+            FileCapture::Ready(snap) => {
+                assert_eq!(snap.data, b"boundary\n");
+                snap.version
+            }
+            other => panic!("expected Ready for boundary long file, got {other:?}"),
+        };
+        let boundary_revealed = dir
+            .reveal_target(&boundary_ws, Some(&policy), &cancel)
+            .unwrap();
+        assert!(crate::scoped::same_path_spelling(
+            &boundary_revealed,
+            &boundary_file
+        ));
+        assert!(
+            dir.save_text(
+                &boundary_ws,
+                &boundary_version,
+                "boundary updated\n",
+                Some(&policy),
+                &cancel,
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // Also test a directory anchor itself > 260 chars.
+        let deeper_rel = long_rel.join("deep_dir_0123456789_0123456789_0123456789");
+        let deeper_dir = policy_root.join(&deeper_rel);
+        assert!(deeper_dir.as_os_str().len() > 260);
+        let verbatim_deeper_dir = PathBuf::from(format!(r"\\?\{}", deeper_dir.display()));
+        std::fs::create_dir_all(&verbatim_deeper_dir).unwrap();
+        std::fs::write(verbatim_deeper_dir.join("note.txt"), "deep\n").unwrap();
+        let deeper_ws = WorkspacePath::from_path(&deeper_rel.join("note.txt")).unwrap();
+        let deeper_read = dir
+            .read_permitted_file(&deeper_ws, None, Some(&policy), false, &cancel)
+            .unwrap();
+        let deeper_version = match deeper_read {
+            FileCapture::Ready(snap) => {
+                assert_eq!(snap.data, b"deep\n");
+                snap.version
+            }
+            other => panic!("expected Ready for deep long file, got {other:?}"),
+        };
+        assert!(
+            dir.reveal_target(&deeper_ws, Some(&policy), &cancel)
+                .is_ok()
+        );
+        assert!(
+            dir.save_text(
+                &deeper_ws,
+                &deeper_version,
+                "deep updated\n",
+                Some(&policy),
+                &cancel,
+            )
+            .unwrap()
+            .is_some()
+        );
     }
 }
