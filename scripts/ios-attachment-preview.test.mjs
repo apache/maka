@@ -307,6 +307,30 @@ test('rows and a tap share one verified paged read across recycling', async (t) 
   ]);
 });
 
+test('menu reads only verified local bytes and drops stale actions on reconnect', async (t) => {
+  const { preview, mount, reads, transition } = chat(t, 12);
+  const source = { kind: 'uploaded', id: 'doc' };
+  const info = { name: 'shot.png', bytes: 12, mimeType: 'image/png' };
+  assert.equal(preview.cachedUrl(info, source), undefined);
+  assert.deepEqual(reads, []);
+  await preview.open({ location: { kind: 'remote', source }, info });
+  const url = preview.state().url;
+  preview.close();
+  assert.equal(preview.cachedUrl(info, source), url);
+  assert.equal(preview.cachedUrl({ ...info, bytes: 13 }, source), undefined);
+  const row = mount('art');
+  await setImmediate();
+  const image = row.image().url;
+  assert.equal(preview.cachedReplyImage('art', image).blob.size, 12);
+  assert.equal(preview.cachedReplyImage('art', url), undefined);
+  assert.equal(preview.state(), null);
+  assert.equal(reads.length, 2);
+  transition(row, false);
+  assert.equal(preview.cachedReplyImage('art', image), undefined);
+  assert.equal(preview.cachedUrl(info, source), undefined);
+  row.unmount();
+});
+
 test('a full cache defers a mounted row until the last owner releases the bytes', async (t) => {
   const { preview, mount, reads } = chat(t, 25 * 1024 * 1024);
   const first = mount('first');

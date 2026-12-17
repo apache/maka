@@ -45,7 +45,7 @@ import {
 } from 'nsh';
 import { Input, MenuButton, NavPage, TextView, type MenuButtonItem } from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
-import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
+import { codeBlockOpen, ChatMarkdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
 import {
   hostQuery,
@@ -1124,6 +1124,7 @@ export function ChatScreen(
         openPreview({ info, zoomSource, location: { kind: 'remote', source } });
       }
     },
+    cachedUrl: attachmentPreview.cachedUrl,
     duration: attachmentPreview.duration,
   };
   const openDraftPreview = (item: DraftAttachment, zoomSource?: string) => {
@@ -1145,7 +1146,7 @@ export function ChatScreen(
       attachmentPreview.close();
     }
   });
-  const imageDraftAction = () => {
+  const imageDraftAction = (image = attachmentPreview.replyImage()) => {
     if (
       !attachments ||
       !composerAvailable() ||
@@ -1154,7 +1155,6 @@ export function ChatScreen(
       ctrl.sending()
     )
       return;
-    const image = attachmentPreview.replyImage();
     if (!image) return;
     return {
       issue: attachments.replyImageIssue(image),
@@ -2127,6 +2127,10 @@ export function ChatScreen(
         }
         onLink={onLink}
         row={props.row}
+        imageActions={(id, url) => {
+          const image = attachmentPreview.cachedReplyImage(id, url);
+          if (image) return { name: image.name, draft: imageDraftAction(image) };
+        }}
         details={detailsAction(props.row.key)}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
@@ -3697,7 +3701,7 @@ export function ChatScreen(
                     }}
                   />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <Markdown
+                    <ChatMarkdown
                       markdown={ctrl.livePreview().body}
                       options={{
                         streaming: true,
