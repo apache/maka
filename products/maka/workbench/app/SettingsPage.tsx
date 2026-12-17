@@ -515,7 +515,6 @@ export function SettingsLede(props: { children: string }) {
     <Text
       style={{
         ...captionTextStyle,
-        lineHeight: terminal ? 16 : 20,
         color: C.muted,
         paddingHorizontal: inset,
       }}
@@ -592,7 +591,6 @@ export function SettingsSection(props: {
               <Text
                 style={{
                   ...captionTextStyle,
-                  lineHeight: terminal ? 16 : 18,
                   color: C.muted,
                 }}
               >
@@ -982,7 +980,7 @@ export function SettingsSelect(props: {
             {props.preview}
             <Text
               style={[
-                { ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text, minWidth: 0 },
+                { ...captionTextStyle, color: C.text, minWidth: 0 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -993,7 +991,6 @@ export function SettingsSelect(props: {
                 style={[
                   {
                     ...captionTextStyle,
-                    lineHeight: 20,
                     color: C.muted,
                     flexShrink: 1,
                     minWidth: 0,

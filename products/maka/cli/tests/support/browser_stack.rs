@@ -133,6 +133,9 @@ impl Peer {
                     }
                     "document.readyState" => json!({"result":{"type":"string","value":"complete"}}),
                     "window.devicePixelRatio" => json!({"result":{"type":"number","value":1}}),
+                    expr if expr.contains("document.title") => {
+                        json!({"result":{"type":"string","value":self.marker}})
+                    }
                     expression
                         if expression.contains(
                             "Object.getOwnPropertyDescriptor(Window.prototype, 'origin')",
@@ -391,7 +394,7 @@ fn nested_browser(peer: &Peer, input: &Value) -> TurnPlan {
         assert!(inventory.contains(name));
     }
     if peer.model_requests == 1 {
-        let open = json!({"steps":[{"op":"open","url":format!("{}/fixture",peer.origin)}],"observe":"both"});
+        let open = json!({"steps":[{"op":"open","url":format!("{}/fixture",peer.origin)},{"op":"eval_js","script":"document.title"}],"observe":"both"});
         TurnPlan::new()
             .with_response_id("browser-stack")
             .push_tool_call(
@@ -411,7 +414,14 @@ fn nested_browser(peer: &Peer, input: &Value) -> TurnPlan {
             .iter()
             .find(|m| m["role"] == "tool" && m["tool_call_id"] == "nested_browser")
             .unwrap();
-        check_report(&frame_result(&result["content"]), &peer.marker);
+        let report = frame_result(&result["content"]);
+        assert_eq!(report["error"], Value::Null, "{report}");
+        assert_eq!(report["executed"], 2, "{report}");
+        assert_eq!(report["stop"], Value::Null, "{report}");
+        assert_eq!(report["results"][1], peer.marker, "{report}");
+        assert_eq!(report["elements"][0]["name"], peer.marker, "{report}");
+        assert_eq!(report["elements"][0]["role"], "button");
+        assert_eq!(report["frame"]["image"]["mimeType"], "image/jpeg");
         let images = model_images(messages);
         assert_eq!(
             images.len(),
@@ -608,7 +618,7 @@ fn frame_result(content: &Value) -> Value {
 fn check_report(report: &Value, marker: &str) {
     assert_eq!(report["error"], Value::Null, "{report}");
     assert_eq!(report["executed"], 1, "{report}");
-    assert_eq!(report["stop"]["reason"], "tab_switched");
+    assert_eq!(report["stop"], Value::Null, "{report}");
     assert_eq!(report["elements"][0]["name"], marker, "{report}");
     assert_eq!(report["elements"][0]["role"], "button");
     assert_eq!(report["frame"]["image"]["mimeType"], "image/jpeg");

@@ -1710,6 +1710,10 @@ pub struct History {
     pub view: maka_agent_ports::session::history::HistoryView,
     #[serde(default)]
     pub thought: Option<Cursor>,
+    /// Sequence fence at which the caller's tail WorkGroup was last summarized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub work_through: Option<u64>,
 }
 pub use maka_agent_ports::session::history::Position as HistoryPosition;
 pub use maka_agent_ports::session::history::Prompt as HistoryPrompt;

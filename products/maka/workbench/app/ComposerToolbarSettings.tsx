@@ -241,12 +241,12 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
                           style={[
                             {
                               fontSize: fontSizes.caption,
-                              lineHeight: 14,
+                              lineHeight: 16,
                               color: overSpacer() ? C.accentText : C.muted,
                               flexShrink: 1,
                               minWidth: 0,
                             },
-                            { numberOfLines: 1 },
+                            { numberOfLines: 1, textOverflow: 'ellipsis' },
                           ]}
                         >
                           {tr('Spacer')}
@@ -337,7 +337,10 @@ export function ComposerToolbarSettings(props: { scrollTick?: () => number } = {
             }}
           >
             <Text
-              style={[{ ...menuDetailTextStyle, color: C.muted, flex: 1 }, { numberOfLines: 1 }]}
+              style={[
+                { ...menuDetailTextStyle, color: C.muted, flex: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
             >
               {selectionNote()}
             </Text>

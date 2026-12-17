@@ -18,10 +18,18 @@
  */
 
 function target(child) {
-  if (!this.isConnected || this.closest('[inert], [aria-disabled="true"], [aria-hidden="true"]') ||
-      this.matches(':disabled')) return null;
+  if (
+    !this.isConnected ||
+    this.closest('[inert], [aria-disabled="true"], [aria-hidden="true"]') ||
+    this.matches(':disabled')
+  )
+    return null;
   const style = getComputedStyle(this);
-  if (style.pointerEvents === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0)
+  if (
+    style.pointerEvents === 'none' ||
+    style.visibility !== 'visible' ||
+    Number(style.opacity) === 0
+  )
     return null;
   for (const rect of this.getClientRects()) {
     const left = Math.max(0, rect.left);

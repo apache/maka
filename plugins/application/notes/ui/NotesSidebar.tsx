@@ -37,6 +37,7 @@ import {
   radius,
   stateLayer,
   textTooltip,
+  fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
 import type { OutlineHeading } from './markdownCodec';
 import {
@@ -63,6 +64,12 @@ export interface NotesDocListProps {
   workspaceDocs: () => readonly WorkspaceMarkdownFile[];
   isPersonalSelected: (id: string) => boolean;
   isWorkspaceSelected: (label: string) => boolean;
+  todayDate?: () => string;
+  isTodaySelected?: () => boolean;
+  isTasksSelected?: () => boolean;
+  openTaskCount?: () => number;
+  onOpenToday?: () => void;
+  onOpenTasks?: () => void;
   onCreateNew: (folder?: string) => void;
   onCreateFolder?: (path: string) => Promise<void> | void;
   onDeleteFolder?: (path: string) => Promise<void> | void;
@@ -143,7 +150,7 @@ export function formatNoteStatusLabel(status: string): string {
   }
 }
 
-function formatPriorityLabel(priority: string): string {
+export function formatPriorityLabel(priority: string): string {
   const lower = priority.toLowerCase();
   if (lower === 'low') return tr('Low');
   if (lower === 'medium') return tr('Medium');
@@ -530,6 +537,106 @@ export function NotesDocList(props: NotesDocListProps) {
           };
         }}
       />
+      <If when={Boolean(props.onOpenToday || props.onOpenTasks)}>
+        <View style={{ gap: 2 }}>
+          {(
+            [
+              props.onOpenToday
+                ? {
+                    icon: 'note' as const,
+                    label: tr('Today'),
+                    ariaLabel: tr("Open today's note"),
+                    selected: () => Boolean(props.isTodaySelected?.()),
+                    onPress: () => props.onOpenToday?.(),
+                    trailingText: () => props.todayDate?.().slice(5) ?? '',
+                    pill: false,
+                  }
+                : null,
+              props.onOpenTasks
+                ? {
+                    icon: 'statusSuccess' as const,
+                    label: tr('Tasks'),
+                    ariaLabel: tr('Tasks'),
+                    selected: () => Boolean(props.isTasksSelected?.()),
+                    onPress: () => props.onOpenTasks?.(),
+                    trailingText: () => {
+                      const count = props.openTaskCount?.() ?? 0;
+                      return count > 0 ? String(count) : '';
+                    },
+                    pill: true,
+                  }
+                : null,
+            ] as const
+          )
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+            .map((item) => (
+              <Button
+                accessibilityLabel={item.ariaLabel}
+                onPress={item.onPress}
+                style={{
+                  minHeight: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  backgroundColor: item.selected() ? stateLayer('selected') : 'transparent',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+              >
+                <Icon
+                  name={item.icon}
+                  size={13}
+                  color={item.selected() ? C.accentText : C.secondary}
+                />
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      color: item.selected() ? C.accentText : C.text,
+                      fontWeight: item.selected() ? fontWeights.medium : fontWeights.regular,
+                      flex: 1,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {item.label}
+                </Text>
+                <If when={item.trailingText().length > 0}>
+                  <If
+                    when={item.pill}
+                    else={
+                      <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
+                        {item.trailingText()}
+                      </Text>
+                    }
+                  >
+                    <View
+                      style={{
+                        minWidth: 18,
+                        height: 16,
+                        paddingHorizontal: 5,
+                        borderRadius: radius(999),
+                        backgroundColor: item.selected() ? stateLayer('selected') : C.card,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          fontSize: 10,
+                          color: item.selected() ? C.accentText : C.secondary,
+                        }}
+                      >
+                        {item.trailingText()}
+                      </Text>
+                    </View>
+                  </If>
+                </If>
+              </Button>
+            ))}
+        </View>
+      </If>
       <View
         style={{
           flexDirection: 'row',
@@ -673,7 +780,7 @@ export function NotesDocList(props: NotesDocListProps) {
             >
               <If when={facets().statuses.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Status')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -704,7 +811,13 @@ export function NotesDocList(props: NotesDocListProps) {
                             >
                               {formatNoteStatusLabel(opt().value)}
                             </Text>
-                            <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                            <Text
+                              style={{
+                                fontSize: fontSizes.caption,
+                                lineHeight: 16,
+                                color: C.muted,
+                              }}
+                            >
                               {opt().count}
                             </Text>
                           </Button>
@@ -717,7 +830,7 @@ export function NotesDocList(props: NotesDocListProps) {
 
               <If when={facets().priorities.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Priority')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -748,7 +861,13 @@ export function NotesDocList(props: NotesDocListProps) {
                             >
                               {formatPriorityLabel(opt().value)}
                             </Text>
-                            <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                            <Text
+                              style={{
+                                fontSize: fontSizes.caption,
+                                lineHeight: 16,
+                                color: C.muted,
+                              }}
+                            >
                               {opt().count}
                             </Text>
                           </Button>
@@ -761,7 +880,7 @@ export function NotesDocList(props: NotesDocListProps) {
 
               <If when={facets().tags.length > 0}>
                 <View style={{ gap: 4 }}>
-                  <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     {tr('Tags')}
                   </Text>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
@@ -1200,8 +1319,8 @@ export function NotesDocList(props: NotesDocListProps) {
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  fontSize: 10,
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
                                   color: C.secondary,
                                   flexShrink: 0,
                                 },
@@ -1215,8 +1334,8 @@ export function NotesDocList(props: NotesDocListProps) {
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  fontSize: 10,
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
                                   color: rowMeta().isHighPriority ? C.accentText : C.muted,
                                   fontWeight: rowMeta().isHighPriority
                                     ? fontWeights.medium
@@ -1233,8 +1352,8 @@ export function NotesDocList(props: NotesDocListProps) {
                             <Text
                               style={[
                                 {
-                                  ...captionTextStyle,
-                                  fontSize: 10,
+                                  fontSize: fontSizes.caption,
+                                  lineHeight: 16,
                                   color: C.muted,
                                   flex: 1,
                                   minWidth: 0,
@@ -1475,6 +1594,12 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
           folders={props.folders}
           workspaceDocs={props.workspaceDocs}
           isPersonalSelected={props.isPersonalSelected}
+          todayDate={props.todayDate}
+          isTodaySelected={props.isTodaySelected}
+          isTasksSelected={props.isTasksSelected}
+          openTaskCount={props.openTaskCount}
+          onOpenToday={props.onOpenToday}
+          onOpenTasks={props.onOpenTasks}
           scrollViewport={scrollViewport}
           scrollTick={scrollTick}
           isWorkspaceSelected={props.isWorkspaceSelected}

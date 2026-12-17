@@ -370,6 +370,7 @@ pub(crate) struct Owner {
     workers: TaskTracker,
     cleanup_workers: TaskTracker,
     producers: TaskTracker,
+    retirements_in_flight: lifecycle::RetirementSlots,
     lsp_pool: maka_fs_tools::symbols::LspPool,
     github: github::GitHubHub,
     producer_gate: Arc<Mutex<()>>,
@@ -518,6 +519,10 @@ impl Owner {
                     .data_writer()
                     .map_err(|e| e.to_string())?,
             )
+            .map_err(|e| e.to_string())?;
+        durable
+            .capture_host_start()
+            .await
             .map_err(|e| e.to_string())?;
         let root = persistence
             .store()
@@ -879,6 +884,7 @@ impl Owner {
             workers,
             cleanup_workers: TaskTracker::new(),
             producers,
+            retirements_in_flight: lifecycle::RetirementSlots::default(),
             lsp_pool: maka_fs_tools::symbols::LspPool::new(),
             github: github::GitHubHub::default(),
             producer_gate: Arc::default(),

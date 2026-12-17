@@ -115,6 +115,12 @@ pub(crate) async fn read(
             .validate(input.through, input.include_thinking)
             .map_err(|e| e.to_string())?;
     }
+    if let Some(work_through) = input.work_through {
+        const MAX: u64 = 9_007_199_254_740_991;
+        if work_through > MAX || input.through.is_some_and(|through| work_through > through) {
+            return Err("invalid execution request: invalid history read".into());
+        }
+    }
     authorize(owner, scope, &input.session_id).await?;
     let state = scoped_state(owner, scope)?;
     let rooms = state.rooms(owner.run_owner());
@@ -331,6 +337,7 @@ async fn window(
         Some(cut.through_sequence),
         input.position.clone(),
         input.thought.as_ref(),
+        input.work_through,
         input.include_thinking,
         input.view,
         &scope.cancellation,
@@ -363,7 +370,17 @@ pub async fn snapshot_page(
     let tree = maka_agent_state::session_history::source_tree::SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| error.to_string())?;
-    tree_window(&tree, through, position, None, include_thinking, view, stop).await
+    tree_window(
+        &tree,
+        through,
+        position,
+        None,
+        None,
+        include_thinking,
+        view,
+        stop,
+    )
+    .await
 }
 
 pub async fn stream_snapshot_text_chunks<E: From<String>>(
@@ -462,11 +479,16 @@ pub async fn stream_snapshot_text_chunks<E: From<String>>(
     }
     Ok(())
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, and cancellation"
+)]
 async fn tree_window(
     tree: &maka_agent_state::session_history::source_tree::SourceTree,
     through: Option<u64>,
     position: wire::Position,
     thought: Option<&wire::Cursor>,
+    work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
     stop: &tokio_util::sync::CancellationToken,
@@ -607,7 +629,22 @@ async fn tree_window(
                 .is_some_and(|timing| timing.finished.is_none())
         {
             let mut resummarize = false;
-            if selected.row.chunk.tool.is_none()
+            if let Some(work_through) = work_through
+                && let Some(cut_sequence) = through
+                && work_through < cut_sequence
+                && let maka_agent_state::session_history::source_tree::SourceItem::Canonical(item) =
+                    &selected.item
+                && !cache.is_executor_run(item.recorded.run)
+                && tree
+                    .has_run_tool_update(item.recorded.run, work_through, cut_sequence)
+                    .await
+                    .map_err(|error| error.to_string())?
+            {
+                // Tool metadata or admission updated in (work_through, cut_sequence] without adding
+                // a visible row after `work.end`; re-summarize the unfinished tail WorkGroup.
+                shape = source::Shape::Groups { cursor: false };
+                resummarize = true;
+            } else if selected.row.chunk.tool.is_none()
                 && selected.row.chunk.field == wire::HistoryField::Thinking
                 && let projection::Body::Text(body) = &selected.row.body
             {
@@ -1665,6 +1702,13 @@ mod readable_context_tail_tests {
                 .unwrap();
             run
         }
+
+        async fn admit_message_with_head(&mut self, text: &str) -> (RunId, maka_agent_state::Head) {
+            let run = self.admit_message(text, None).await;
+            let cut = self.history.capture().await.unwrap();
+            let view = self.history.view_at(&cut, run).await.unwrap();
+            (run, maka_agent_state::Head::from(&view))
+        }
     }
 
     #[tokio::test]
@@ -1782,5 +1826,886 @@ mod readable_context_tail_tests {
         assert!(tail2.text.starts_with(&header));
         assert!(tail2.text.ends_with(ENTRY_BODY_TRUNCATED_SUFFIX));
         assert!(tail2.text.len() <= budget);
+    }
+
+    #[tokio::test]
+    async fn chat_workgroup_populates_last_tool_use_id_for_direct_and_code_mode_calls() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            cells::{CellEvent, CellId, CellOwner},
+            composition::{CompositionSurface, RequestComposition},
+            context::ModelPurpose,
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, RequestSpec, SCHEMA_VERSION, StepId,
+                ToolDecision, ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let dummy_ref = fx.dummy.reference().clone();
+        let make_req = |step: StepId| {
+            let dummy = dummy_ref.clone();
+            ContentBlob::json(&RequestSpec {
+                schema_version: SCHEMA_VERSION,
+                step,
+                composition: RequestComposition {
+                    surface: surface.reference().clone(),
+                    dynamic_context: Vec::new(),
+                    tool_catalog_digest: dummy.digest.clone(),
+                    provider_options: None,
+                    max_output_tokens: None,
+                },
+                summary_repair_of: None,
+                compaction_recovery: None,
+                source_capture: dummy.clone(),
+                source_digest: dummy.digest.clone(),
+                effective_source_digest: dummy.digest.clone(),
+                provenance: dummy.clone(),
+                tool_contracts: None,
+                projection: None,
+                adjudications: Vec::new(),
+                steering: Vec::new(),
+                request: dummy.clone(),
+                protocol: "maka.agent.native.model/v1".into(),
+                protocol_version: 1,
+                recovery_contract: dummy.clone(),
+                request_contents: vec![dummy],
+                accounting: ModelEvidence {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "c1".into(),
+                        connection_slug: "test".into(),
+                        model: "test".into(),
+                    },
+                    model_id: "test".into(),
+                    purpose: ModelPurpose::Main,
+                    quote: None,
+                },
+            })
+            .unwrap()
+        };
+
+        // Case 1: direct Shell call admitted in a folded Chat WorkGroup.
+        let (run1, head1) = fx.admit_message_with_head("run tests").await;
+        let step1 = StepId::new();
+        let attempt1 = ModelAttemptId::new();
+        let shell_key = ToolKey {
+            attempt: attempt1,
+            call: "call-shell".into(),
+        };
+        let req1 = make_req(step1);
+        let claim1 = fx.store.claim(run1).await.unwrap();
+        fx.store
+            .append(
+                &claim1,
+                head1,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step1,
+                            request: req1.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(100),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt1,
+                            step: step1,
+                        },
+                        UnixMillis(101),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt1,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(102),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt1,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: shell_key.call.clone(),
+                                    name: "Shell".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "command": "git status" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(103),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt1,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(104),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: shell_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Check git status".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(105),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: shell_key.clone(),
+                        },
+                        UnixMillis(106),
+                    ),
+                ],
+                vec![surface.clone(), req1],
+            )
+            .await
+            .unwrap();
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
+        let page1 = tree_window(
+            &tree1,
+            Some(cut1.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_shell_id = delivery::tool_id(run1, &shell_key);
+        let wire::Page::Ready {
+            chunks: chunks1, ..
+        } = page1;
+        let work1 = chunks1
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("direct Shell WorkGroup");
+        assert_eq!(
+            work1.first_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        assert_eq!(
+            work1.last_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        let last_call1 = work1.last_call.as_ref().expect("direct Shell last_call");
+        assert!(last_call1.dispatched);
+        assert_eq!(
+            last_call1.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Check git status"))
+        );
+
+        // Case 2: Code Mode exec invoking nested Shell child inside a folded Chat WorkGroup.
+        let (run2, head2) = fx.admit_message_with_head("run via exec").await;
+        let step2 = StepId::new();
+        let attempt2 = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt: attempt2,
+            call: "call-exec".into(),
+        };
+        let link = AgentStepLink {
+            run: run2,
+            step: step2,
+            attempt: attempt2,
+        };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let req2 = make_req(step2);
+        let claim2 = fx.store.claim(run2).await.unwrap();
+        fx.store
+            .append(
+                &claim2,
+                head2,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step2,
+                            request: req2.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(200),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt2,
+                            step: step2,
+                        },
+                        UnixMillis(201),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt2,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(202),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt2,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({ command: 'ls' })" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(203),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt2,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(204),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: None,
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(205),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(206),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(207),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: fx.dummy.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(208),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("List workspace".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(209),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(210),
+                    ),
+                ],
+                vec![surface, req2],
+            )
+            .await
+            .unwrap();
+
+        let cut2 = fx.history.capture().await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let page2 = tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_exec_id = delivery::tool_id(run2, &exec_key);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run2, &format!("cell:{cell}:{child_op}"));
+        let wire::Page::Ready {
+            chunks: chunks2, ..
+        } = page2;
+        let work2 = chunks2
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Code Mode WorkGroup");
+        assert_eq!(
+            work2.first_tool_use_id.as_deref(),
+            Some(expected_exec_id.as_str())
+        );
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("nested Shell last_call");
+        assert_eq!(last_call2.origin, wire::ToolCallOrigin::CodeMode);
+        assert_eq!(last_call2.ancestor_tool_use_ids, vec![expected_exec_id]);
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("List workspace"))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_after_resummarizes_workgroup_across_split_child_display_and_admission_commits() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            cells::{CellEvent, CellId, CellOwner},
+            composition::{CompositionSurface, RequestComposition},
+            context::ModelPurpose,
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, RequestSpec, SCHEMA_VERSION, StepId,
+                ToolDecision, ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, Head, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let dummy = fx.dummy.reference().clone();
+        let (run, head0) = fx.admit_message_with_head("run split child").await;
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt,
+            call: "call-exec-split".into(),
+        };
+        let link = AgentStepLink { run, step, attempt };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let req = ContentBlob::json(&RequestSpec {
+            schema_version: SCHEMA_VERSION,
+            step,
+            composition: RequestComposition {
+                surface: surface.reference().clone(),
+                dynamic_context: Vec::new(),
+                tool_catalog_digest: dummy.digest.clone(),
+                provider_options: None,
+                max_output_tokens: None,
+            },
+            summary_repair_of: None,
+            compaction_recovery: None,
+            source_capture: dummy.clone(),
+            source_digest: dummy.digest.clone(),
+            effective_source_digest: dummy.digest.clone(),
+            provenance: dummy.clone(),
+            tool_contracts: None,
+            projection: None,
+            adjudications: Vec::new(),
+            steering: Vec::new(),
+            request: dummy.clone(),
+            protocol: "maka.agent.native.model/v1".into(),
+            protocol_version: 1,
+            recovery_contract: dummy.clone(),
+            request_contents: vec![dummy.clone()],
+            accounting: ModelEvidence {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "c1".into(),
+                    connection_slug: "test".into(),
+                    model: "test".into(),
+                },
+                model_id: "test".into(),
+                purpose: ModelPurpose::Main,
+                quote: None,
+            },
+        })
+        .unwrap();
+        let claim = fx.store.claim(run).await.unwrap();
+
+        // Transaction 1: exec admitted + ChildPrepared only (no display or admission yet).
+        fx.store
+            .append(
+                &claim,
+                head0,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step,
+                            request: req.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(300),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared { attempt, step },
+                        UnixMillis(301),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(302),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({})" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(303),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(304),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Run script".into()),
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(305),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(306),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(307),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: dummy.clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(308),
+                    ),
+                ],
+                vec![surface, req],
+            )
+            .await
+            .unwrap();
+
+        async fn chat_chunks(
+            history: &SessionHistory,
+            cut: &HistoryCut,
+            position: wire::Position,
+            work_through: Option<u64>,
+            stop: &CancellationToken,
+        ) -> Vec<wire::Chunk> {
+            let tree = SourceTree::live(history, cut).await.unwrap();
+            let wire::Page::Ready { chunks, .. } = Box::pin(tree_window(
+                &tree,
+                Some(cut.through_sequence),
+                position,
+                None,
+                work_through,
+                true,
+                wire::HistoryView::Chat,
+                stop,
+            ))
+            .await
+            .unwrap();
+            chunks
+        }
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let chunks1 = chat_chunks(&fx.history, &cut1, wire::Position::Tail, None, &stop).await;
+        let work1 = chunks1
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("initial WorkGroup at ChildPrepared");
+        assert_eq!(work1.end.offset, 0);
+        assert_eq!(work1.last_call.as_ref().unwrap().title, None);
+        assert!(!work1.last_call.as_ref().unwrap().dispatched);
+
+        // Transaction 2: ChildDisplayRecorded + ChildAdmitted arrive separately.
+        let view1 = fx.history.view_at(&cut1, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view1),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("Run cargo test".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(309),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(310),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Incremental Chat -> After follow from work1.end must re-summarize with the new title
+        // while keeping work.end.offset == 0 (UTF-8 byte offset invariant).
+        let cut2 = fx.history.capture().await.unwrap();
+        let chunks2 = chat_chunks(
+            &fx.history,
+            &cut2,
+            wire::Position::After {
+                cursor: work1.end.clone(),
+            },
+            Some(cut1.through_sequence),
+            &stop,
+        )
+        .await;
+        let work2 = chunks2
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize WorkGroup on ChildDisplayRecorded/ChildAdmitted");
+        assert_eq!(work2.end.offset, 0);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_op}"));
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("updated nested Shell call");
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Run cargo test"))
+        );
+
+        // Following again at the same cut (work_through == cut2) is idempotent and returns empty.
+        let chunks3 = chat_chunks(
+            &fx.history,
+            &cut2,
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            Some(cut2.through_sequence),
+            &stop,
+        )
+        .await;
+        assert!(chunks3.is_empty());
+
+        // Also verify delivery::dispatched_tool uses the O(1) projected fast path at cut1 and
+        // stays cut-consistent via indexed tool_page when the Run advances past cut1.
+        let expected_dispatched = Some((
+            "exec".into(),
+            Some(maka_agent_facts::display::Text::plain("Run script")),
+        ));
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut1, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut1, run, exec_key.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "run advanced past cut1 so projected_tool_at must fall back to tool_page"
+        );
+        assert_eq!(
+            delivery::dispatched_tool(&fx.history, &cut2, run, &exec_key)
+                .await
+                .unwrap(),
+            expected_dispatched
+        );
+        assert!(
+            fx.history
+                .projected_tool_at(&cut2, run, exec_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "at latest cut2 projected_tool_at hits the O(1) fast path"
+        );
+
+        // Parallel non-tail update: child B prepared (no title) -> sibling A returns (taking
+        // work.end onto A's tool_result row) -> child B gets ChildDisplayRecorded + ChildAdmitted.
+        let child_b = uuid::Uuid::new_v4();
+        let view2 = fx.history.view_at(&cut2, run).await.unwrap();
+        let child_return = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: maka_agent_facts::cells::StoredCellReturn::Inline(
+                maka_agent_facts::cells::CellReturnedResult {
+                    output: maka_agent_facts::tool_output::ToolOutput::Text("ok".into()),
+                    projection: Some(maka_agent_facts::tool_output::DurableToolProjection::Text {
+                        text: "ok".into(),
+                    }),
+                    is_error: false,
+                },
+            ),
+        })
+        .unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view2),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_b,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: dummy.clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(311),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::LocalChildReturned {
+                                cell,
+                                operation: child_op,
+                                result: child_return.reference().clone(),
+                                is_error: false,
+                                settlement: maka_agent_facts::tool_call::ToolSettlement::Returned,
+                            },
+                        },
+                        UnixMillis(312),
+                    ),
+                ],
+                vec![child_return],
+            )
+            .await
+            .unwrap();
+
+        let cut3 = fx.history.capture().await.unwrap();
+        let chunks_before_b = chat_chunks(
+            &fx.history,
+            &cut3,
+            wire::Position::After {
+                cursor: work2.end.clone(),
+            },
+            Some(cut2.through_sequence),
+            &stop,
+        )
+        .await;
+        let work3 = chunks_before_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("WorkGroup after B prepared and A returned");
+        assert_eq!(work3.end.offset, 0);
+        let expected_child_b_id =
+            maka_agent_facts::tool_call::tool_use_id(run, &format!("cell:{cell}:{child_b}"));
+        assert_eq!(
+            work3.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        assert_eq!(work3.last_call.as_ref().unwrap().title, None);
+        assert!(!work3.last_call.as_ref().unwrap().dispatched);
+
+        // Now B receives display + admission while work3.end sits on A's tool_result row.
+        let view3 = fx.history.view_at(&cut3, run).await.unwrap();
+        fx.store
+            .append(
+                &claim,
+                Head::from(&view3),
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_b,
+                                display: ToolDisplay {
+                                    title: Some("Build bundle".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(313),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_b,
+                            },
+                        },
+                        UnixMillis(314),
+                    ),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let cut4 = fx.history.capture().await.unwrap();
+        let chunks_after_b = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work3.end.clone(),
+            },
+            Some(cut3.through_sequence),
+            &stop,
+        )
+        .await;
+        let work4 = chunks_after_b
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Chat After must re-summarize non-tail child B when work.end is A's result");
+        assert_eq!(work4.end.offset, 0);
+        assert_eq!(
+            work4.last_tool_use_id.as_deref(),
+            Some(expected_child_b_id.as_str())
+        );
+        let last_call4 = work4.last_call.as_ref().expect("updated child B call");
+        assert!(last_call4.dispatched);
+        assert!(last_call4.pending);
+        assert_eq!(
+            last_call4.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Build bundle"))
+        );
+
+        // Same-cut follow is idempotent and yields no duplicate chunk.
+        let chunks_idempotent = chat_chunks(
+            &fx.history,
+            &cut4,
+            wire::Position::After {
+                cursor: work4.end.clone(),
+            },
+            Some(cut4.through_sequence),
+            &stop,
+        )
+        .await;
+        assert!(chunks_idempotent.is_empty());
     }
 }

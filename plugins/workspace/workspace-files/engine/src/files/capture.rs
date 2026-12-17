@@ -253,7 +253,7 @@ impl Directory {
         })
     }
 
-    fn workspace_file_version(
+    pub(super) fn workspace_file_version(
         &self,
         directory: &Self,
         path: &WorkspacePath,
@@ -495,7 +495,10 @@ fn cap_file_kind(meta: &Metadata) -> FileKind {
     }
 }
 
-fn external_file_version(canonical_path: &Path, meta: &std::fs::Metadata) -> io::Result<String> {
+pub(super) fn external_file_version(
+    canonical_path: &Path,
+    meta: &std::fs::Metadata,
+) -> io::Result<String> {
     #[cfg(unix)]
     let file_id = Some((
         std::os::unix::fs::MetadataExt::dev(meta),
@@ -606,6 +609,50 @@ mod tests {
         )
         .unwrap();
         (workspace, dir)
+    }
+
+    #[test]
+    fn text_captures_bind_the_range_version_to_the_captured_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (workspace, dir) = open_test_dir(&temp);
+        let cancel = AtomicBool::new(false);
+        let path = WorkspacePath::from_bytes(b"sales.csv").unwrap();
+        let file = workspace.join("sales.csv");
+        let body = "Name,Value\nOne,1\n";
+        fs::write(&file, body).unwrap();
+        let check = |text, range| {
+            let (FileCapture::Ready(text), FileRangeCapture::Ready(range)) = (text, range) else {
+                panic!("expected text and range captures");
+            };
+            assert_eq!(text.digest, content_digest(body.as_bytes()));
+            assert_eq!(
+                text.version,
+                content_digest(format!("{}{}", range.version, text.digest).as_bytes())
+            );
+            text.version
+        };
+        let version = check(
+            dir.read_file(&path, None, &cancel).unwrap(),
+            dir.read_permitted_file_range(&path, 0, 1, None, None, &cancel)
+                .unwrap(),
+        );
+        check(
+            Directory::read_external_file(&file, None, false, &cancel).unwrap(),
+            Directory::read_external_file_range(&file, 0, 1, None, &cancel).unwrap(),
+        );
+        let saved = dir
+            .save_text(&path, &version, body, None, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_ne!(version, saved);
+        assert_eq!(
+            saved,
+            check(
+                dir.read_file(&path, None, &cancel).unwrap(),
+                dir.read_permitted_file_range(&path, 0, 1, None, None, &cancel)
+                    .unwrap(),
+            )
+        );
     }
 
     #[test]

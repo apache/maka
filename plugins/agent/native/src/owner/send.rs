@@ -775,7 +775,9 @@ impl Owner {
                 }));
             }
         }
-        if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+        if let Some(view) = &latest
+            && self.followup_blocked(view).await?
+        {
             return Ok(PreparedSend::Returned(SendResult::Rejected {
                 session_id: id,
                 reason: SendRejection::OriginalOperationUnsettled,
@@ -953,7 +955,9 @@ impl Owner {
                     }));
                 }
             }
-            if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+            if let Some(view) = &latest
+                && self.followup_blocked(view).await?
+            {
                 return Ok(PreparedSend::Returned(SendResult::Rejected {
                     session_id: id,
                     reason: SendRejection::OriginalOperationUnsettled,

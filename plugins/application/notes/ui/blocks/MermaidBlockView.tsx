@@ -99,7 +99,7 @@ export function createMermaidBlockView(callbacks?: MermaidBlockCallbacks) {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <Icon name="children" size={12} color={C.accentText} />
             <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
-              {tr('Mermaid Diagram')}
+              {tr('Mermaid diagram')}
             </Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>

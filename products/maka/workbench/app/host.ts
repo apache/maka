@@ -314,6 +314,7 @@ export function createHost(application: UiHost) {
           ).exportMessageImage(mode, suggestedTitle, html)
       : undefined,
     markdownSource,
+    markdownLink: (target: string) => nativeHost.markdownLink(target),
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
       nativeHost.revealWorkspaceFile(sessionId, path),
     openWorkspaceFile:
@@ -539,6 +540,7 @@ const HOST_CONTEXT = Symbol.for('maka.hostContext');
 const sharedHost = globalThis as { [HOST_CONTEXT]?: ReturnType<typeof context<Host | null>> };
 const hostContext = (sharedHost[HOST_CONTEXT] ??= context<Host | null>(null));
 export const HostProvider = hostContext.Provider;
+export const useOptionalHost = hostContext;
 export function useHost(): Host {
   const host = hostContext();
   if (host === null) throw new Error('A bound application Host must be provided.');

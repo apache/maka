@@ -30,7 +30,7 @@ import {
   untracked,
   View,
 } from 'nsh';
-import { DataTable, type DataTableColumn, type DataTableRange } from 'nsh/base';
+import type { DataTableColumn, DataTableRange } from 'nsh/base';
 import type { Output } from '../host';
 import { InlineCallout } from '../Feedback';
 import { Icon } from '../Icon';
@@ -43,7 +43,6 @@ import {
   C,
   captionTextStyle,
   controlStyle,
-  fontSizes,
   fontWeights,
   lineWidth,
   quietFocusStyle,
@@ -51,8 +50,8 @@ import {
   selectedRowStyle,
   textTooltip,
 } from '../ui';
-import { dataTableStyles } from './CsvTableView';
-import { createWorkbookAsk, type WorkbookAsk } from './WorkbookAsk';
+import { PreviewTable } from './PreviewTable';
+import { createTableAsk, type TableAsk } from './TableAsk';
 import {
   computeShortPageFollowUpOffset,
   computeSpreadsheetFetchOffset,
@@ -123,12 +122,16 @@ export function SpreadsheetView(props: {
   onRefresh: () => void;
   onOpenInDefaultApp?: () => void;
   actions?: JSX.Element;
-  ask: WorkbookAsk;
+  ask: TableAsk;
 }) {
   const terminal = platform.idiom === 'terminal';
   let lastInitial = untracked(props.initial);
   const frozen = untracked(props.ask.question.snapshot)?.page;
-  const active = signal(frozen?.version === lastInitial.version ? frozen : lastInitial);
+  const active = signal(
+    frozen && 'activeSheet' in frozen && frozen.version === lastInitial.version
+      ? frozen
+      : lastInitial,
+  );
   const loadingKind = signal<'none' | 'sheet' | 'rows'>('none');
   const pendingSheet = signal<string | null>(null);
   const pageError = signal<{ message: string; retry(): void } | null>(null);
@@ -171,8 +174,7 @@ export function SpreadsheetView(props: {
   };
   rememberPage(lastInitial);
   if (untracked(active) !== lastInitial) rememberPage(untracked(active));
-  const ask = createWorkbookAsk({
-    ask: props.ask,
+  const ask = createTableAsk(props.ask, {
     active,
     pages: () => pageCache.values(),
     loading: () => loadingKind() !== 'none',
@@ -621,69 +623,16 @@ export function SpreadsheetView(props: {
           </View>
         }
       >
-        <View
-          style={{ flex: 1, minHeight: 0 }}
-          onLayout={({ bounds }) => ask.resize(bounds.size.width, bounds.size.height)}
-        >
-          <View
-            style={{ flex: 1, minHeight: 0 }}
-            onWheel={ask.dock}
-            onTouchStartCapture={ask.beginPointer}
-            onTouchCancelCapture={ask.cancelPointer}
-            onTouchEndCapture={ask.endPointer}
-            onMouseUp={(event) => {
-              if (event.button === 'left') ask.release(event.position);
-            }}
-          >
-            <Each of={[sheetKey(active().version, active().activeSheet)]} key={(key) => key}>
-              {() => (
-                <DataTable
-                  ref={ask.bind}
-                  cellClasses={ask.classes()}
-                  onColumnMove={({ order }) => ask.move(order)}
-                  onColumnResize={() => {
-                    ask.cancelPointer();
-                    ask.dock();
-                  }}
-                  onRowPress={ask.cellPress}
-                  onSelectionChange={({ selection }) => ask.select(selection)}
-                  onRowActivate={ask.open}
-                  columns={columns()}
-                  data={active().rows}
-                  dataStart={active().rowOffset}
-                  rowCount={active().totalRows}
-                  onVisibleRowsChange={({ range }) => {
-                    ask.dock();
-                    handleVisibleRowsChange(range);
-                  }}
-                  rowHeight={terminal ? undefined : 28}
-                  headerHeight={terminal ? undefined : 30}
-                  fontSize={fontSizes.secondary}
-                  stripe={!terminal}
-                  rowHeader
-                  rowSelectable
-                  columnSelectable
-                  cellSelectable
-                  cellRangeSelectable
-                  resizableColumns
-                  movableColumns
-                  loopSelection={false}
-                  accessibilityLabel={tr('Spreadsheet table')}
-                  styles={dataTableStyles()}
-                  style={{ flex: 1, minHeight: 0 }}
-                  empty={
-                    <View style={{ padding: 16, alignItems: 'center', justifyContent: 'center' }}>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
-                        {tr('No data rows')}
-                      </Text>
-                    </View>
-                  }
-                />
-              )}
-            </Each>
-          </View>
-          {ask.overlay()}
-        </View>
+        <PreviewTable
+          ask={ask}
+          identity={() => sheetKey(active().version, active().activeSheet)}
+          columns={columns}
+          rows={() => active().rows}
+          offset={() => active().rowOffset}
+          total={() => active().totalRows}
+          onVisibleRowsChange={handleVisibleRowsChange}
+          label={tr('Spreadsheet table')}
+        />
       </If>
 
       <View

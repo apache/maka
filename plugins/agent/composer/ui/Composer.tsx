@@ -1564,7 +1564,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           <Text
             style={[
               { color: C.muted, fontSize: fontSizes.small, paddingTop: 4 },
-              { numberOfLines: 1 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {props.session()?.metrics()}

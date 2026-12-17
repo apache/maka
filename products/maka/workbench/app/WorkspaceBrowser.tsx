@@ -2840,12 +2840,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               style={[
                                 {
                                   ...menuDetailTextStyle,
-                                  lineHeight: 15,
                                   color: group().headerComputer!.offline ? C.warning : C.muted,
                                   flex: 1,
                                   minWidth: 0,
                                 },
-                                { numberOfLines: 1 },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
                               ]}
                             >
                               {group().headerComputer!.name}

@@ -540,6 +540,18 @@ impl ToolCatalog {
         self.entries.contains_key(name)
     }
 
+    pub fn nested_prepared_definition(
+        &self,
+        name: &str,
+        semantics: ToolSemantics,
+    ) -> Option<&ToolDefinition> {
+        let entry = self.entries.get(name)?;
+        (entry.nesting == ToolNesting::Nestable
+            && entry.semantics == semantics
+            && matches!(entry.handler, crate::ToolHandler::Prepared(_)))
+        .then_some(&entry.definition)
+    }
+
     pub fn is_prepared_by(&self, name: &str, preparer: &Arc<dyn crate::ToolPreparer>) -> bool {
         self.entries.get(name).is_some_and(|entry| {
             entry.definition.provider.is_none()

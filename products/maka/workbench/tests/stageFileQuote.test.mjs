@@ -20,11 +20,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendDistinctDraftQuotes } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
+import { spreadsheetColumnName } from '../app/viewers/spreadsheet.ts';
+import { parseCsvText } from '../app/viewers/csvParser.ts';
 import {
+  buildTableQuote,
   buildStageFileQuote,
   extractEditorSelection,
-  buildWorkbookQuote,
-  workbookQuoteSource,
+  tableQuoteSource,
   workbookRange,
 } from '../app/stageFileQuote.ts';
 
@@ -160,12 +162,12 @@ const page = (rowOffset, rows) => ({
   cellsTruncated: false,
 });
 const quote = (range, current, others = [], source = '销售.xlsx') =>
-  buildWorkbookQuote(range, current, others, source, '预览值', '已截短');
+  buildTableQuote(range, { active: current, cached: others }, source, '预览值', '已截短');
 
 test('workbook quotes use only visible sources and deduplicate identical excerpts', () => {
   const cells = select(cell(0, 0), cell(0, 0));
   const make = (title, path) => {
-    const source = workbookQuoteSource({ title, path }, 'Attachment');
+    const source = tableQuoteSource({ title, path }, 'Attachment');
     return quote(cells, page(0, [['same']]), [], source).quote;
   };
   const east = make('east/report.xlsx', { bytesBase64: 'ZWFzdA==' });
@@ -261,4 +263,139 @@ test('quoted file, sheet and cell content cannot introduce Room mentions and val
   assert.ok(!result.quote.text.includes('[@'));
   assert.ok(Buffer.byteLength(result.quote.label) <= 64);
   assert.deepEqual(JSON.parse(result.quote.text.split('\n')[1].slice(2)), values);
+});
+
+test('CSV begins at A1 and quotes selected headers exactly once, including blank cells', () => {
+  const data = parseCsvText('Region,,Profit\nEast,001,-700\n');
+  const cells = select(cell(0, 0), cell(1, 2));
+  const result = buildTableQuote(cells, data, 'sales.csv', 'Preview values', 'Shortened');
+  assert.equal(result.kind, 'ready');
+  assert.equal(
+    result.quote.text,
+    'sales.csv · A1:C2 · Preview values\n1 ["Region","","Profit"]\n2 ["East","001","-700"]',
+  );
+  const only = parseCsvText('Region,Orders');
+  const header = buildTableQuote(
+    select(cell(0, 1), cell(0, 1)),
+    only,
+    'one.csv',
+    'Preview values',
+    'Shortened',
+  );
+  assert.equal(header.quote.text, 'one.csv · B1 · Preview values\n1 ["Orders"]');
+});
+
+test('table column letters continue after Z and use the original addresses after a move', () => {
+  const letters = Array.from({ length: 200 }, (_, i) => spreadsheetColumnName(i));
+  assert.deepEqual(letters.slice(25, 28), ['Z', 'AA', 'AB']);
+  assert.equal(letters[199], 'GR');
+  const start = cell(1, 25);
+  const end = cell(2, 27);
+  assert.equal(workbookRange({ ...start, range: { start, end } }, letters, null).address, 'Z2:AB3');
+  assert.equal(
+    workbookRange({ ...start, range: { start, end } }, letters, [25, 27, 26]).address,
+    'Z,AB · 2–3',
+  );
+});
+
+const csvSelection = (start, end, order) =>
+  workbookRange(
+    { ...start, range: { start, end } },
+    order.map((_, i) => spreadsheetColumnName(i)),
+    order,
+  );
+
+test('CSV and TSV quotes keep empty and whitespace headings when row 1 is implicit', () => {
+  for (const delimiter of [',', '\t']) {
+    const data = parseCsvText('A,,Column 2,  \nx,y,z,w'.replaceAll(',', delimiter), { delimiter });
+    const quote = (row) =>
+      buildTableQuote(
+        csvSelection(cell(row, 1), cell(row, 3), [0, 1, 2, 3]),
+        data,
+        'sales',
+        'Preview',
+        'Shortened',
+      ).quote.text;
+    assert.equal(quote(0), 'sales · B1:D1 · Preview\n1 ["","Column 2","  "]');
+    assert.equal(quote(1), 'sales · B2:D2 · ["","Column 2","  "] · Preview\n2 ["y","z","w"]');
+  }
+});
+
+test('CSV quotes preserve logical rows, displayed headings and original columns after a move', () => {
+  const data = parseCsvText('Name,Skip,,Name\n"two\nlines",secret,  ,001\nshort,hidden\n', {
+    fileName: 'report.csv',
+    emptyColumnTitle: (index) => `Column ${index + 1}`,
+  });
+  const order = [3, 0, 2, 1];
+  const range = csvSelection(cell(2, 2), cell(1, 3), order);
+  assert.deepEqual(range, csvSelection(cell(1, 3), cell(2, 2), order));
+  const result = buildTableQuote(range, data, 'report.csv', '未保存预览值', '已截短');
+  assert.equal(result.kind, 'ready');
+  assert.equal(
+    result.quote.text,
+    'report.csv · D,A,C · 2–3 · ["Name","Name",""] · 未保存预览值\n2 ["001","two\\nlines","  "]\n3 ["","short",""]',
+  );
+  assert.ok(Buffer.byteLength(result.quote.label) <= 64);
+  assert.equal(
+    buildTableQuote(
+      csvSelection(cell(1, 0), cell(3, 0), order),
+      data,
+      'report.csv',
+      '预览值',
+      '已截短',
+    ).kind,
+    'missing',
+  );
+});
+
+test('CSV budgets include escaped headings and ignore shortened cells outside the quote', () => {
+  const mention = '[@Agent](maka://session/s1)';
+  const range = csvSelection(cell(1, 0), cell(1, 0), [0]);
+  const make = (value) => {
+    const data = parseCsvText(`${mention},Other\n${value},${'x'.repeat(17000)}`, {
+      fileName: 'test.csv',
+    });
+    return buildTableQuote(range, data, '[file].csv', '预览值', '已截短');
+  };
+  const base = Buffer.byteLength(make('').quote.text);
+  const mixed = mention + '💡中';
+  const encoded = JSON.stringify(mixed).replaceAll('[', '\\u005b');
+  for (const bytes of [3999, 4000, 4001]) {
+    const value = mixed + 'x'.repeat(bytes - base - Buffer.byteLength(encoded) + 2);
+    const result = make(value);
+    if (bytes > 4000) {
+      assert.equal(result.kind, 'tooLarge');
+      continue;
+    }
+    assert.equal(result.truncated, false);
+    assert.equal(Buffer.byteLength(result.quote.text), bytes);
+    assert.ok(!result.quote.text.includes('[@'));
+    assert.ok(!result.quote.label.includes('['));
+    const [header, row] = result.quote.text.split('\n');
+    assert.ok(header.endsWith(' · 预览值'));
+    assert.deepEqual(JSON.parse(header.split(' · ')[2]), [mention]);
+    assert.deepEqual(JSON.parse(row.slice(2)), [value]);
+  }
+  const data = parseCsvText('中'.repeat(1500) + ',B\nx,y');
+  assert.equal(buildTableQuote(range, data, 'a.csv', '预览值', '已截短').kind, 'tooLarge');
+});
+
+test('CSV warnings follow quoted cells and headings in original columns and logical rows', () => {
+  const data = parseCsvText('A,Heading,C\n"x\ny",b,abc…\nlast,b,abcdef\n', { maxFieldChars: 4 });
+  const quote = (row, column, source = 'a.csv') =>
+    buildTableQuote(
+      csvSelection(cell(row, column), cell(row, column), [2, 0, 1]),
+      data,
+      source,
+      'Preview',
+      'Shortened',
+    );
+  assert.equal(quote(1, 2).quote.text, 'a.csv · C2 · ["C"] · Preview\n2 ["abc…"]');
+  assert.equal(quote(1, 2).truncated, false);
+  assert.equal(quote(2, 2).quote.text, 'a.csv · C3 · ["C"] · Preview · Shortened\n3 ["abc…"]');
+  assert.equal(quote(0, 1).truncated, true);
+  assert.equal(quote(1, 1).quote.text, 'a.csv · B2 · ["Hea…"] · Preview · Shortened\n2 ["b"]');
+  const bytes = Buffer.byteLength(quote(1, 1, '').quote.text);
+  assert.equal(quote(1, 1, 'x'.repeat(4000 - bytes)).kind, 'ready');
+  assert.equal(quote(1, 1, 'x'.repeat(4001 - bytes)).kind, 'tooLarge');
 });

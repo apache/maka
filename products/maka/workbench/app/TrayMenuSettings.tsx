@@ -74,6 +74,8 @@ function knownQuickToolLabel(key: string): string {
       return tr('Clipboard history');
     case 'quick-notes-ui/tool/notes':
       return tr('Notes');
+    case 'quick-notes-ui/todos/todos':
+      return tr('Tasks');
     case 'calculator-ui/tool/calc':
       return tr('Calculator');
     case 'quick-library-ui/links/links':

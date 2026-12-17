@@ -17,7 +17,6 @@
  * under the License.
  */
 
-
 function hit(point) {
   let el = point ? document.elementFromPoint(...point) : document.activeElement;
   while (el?.shadowRoot) {
@@ -28,9 +27,21 @@ function hit(point) {
   const node = el?.closest('button,input,textarea,select,a,[role],[contenteditable]') || el;
   if (!node) return null;
   const role = node.getAttribute('role') || node.localName;
-  const secure = node.matches('input[type=password],[autocomplete=current-password],[autocomplete=new-password],[autocomplete=one-time-code]');
-  const label = node.getAttribute('aria-label') || node.title ||
-    (node.matches('button,[role=button],[role=menuitem]') ? node.textContent :
-     node.matches('input[type=submit],input[type=button]') ? node.value : '');
-  return {role, name: secure ? '' : label.trim(), secure, anchor: [window.screenX + window.outerWidth / 2, window.screenY + window.outerHeight / 2]};
+  const secure = node.matches(
+    'input[type=password],[autocomplete=current-password],[autocomplete=new-password],[autocomplete=one-time-code]',
+  );
+  const label =
+    node.getAttribute('aria-label') ||
+    node.title ||
+    (node.matches('button,[role=button],[role=menuitem]')
+      ? node.textContent
+      : node.matches('input[type=submit],input[type=button]')
+        ? node.value
+        : '');
+  return {
+    role,
+    name: secure ? '' : label.trim(),
+    secure,
+    anchor: [window.screenX + window.outerWidth / 2, window.screenY + window.outerHeight / 2],
+  };
 }

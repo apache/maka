@@ -343,7 +343,7 @@ export function Toaster(props: {
             flexShrink: 0,
           }}
         >
-          <Text style={{ fontSize: fontSizes.caption, lineHeight: 14, color: C.muted }}>
+          <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
             +{hiddenCount()}
           </Text>
         </View>
