@@ -1,4 +1,6 @@
 {
+  "Show details for this message": "Показать сведения о сообщении",
+  "Hide details for this message": "Скрыть сведения о сообщении",
   "Show message details": "Показать сведения о сообщениях",
   "Hide message details": "Скрыть сведения о сообщениях",
   "{count} input tokens": "Входных токенов: {count}",

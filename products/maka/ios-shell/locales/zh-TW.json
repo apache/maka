@@ -1,4 +1,6 @@
 {
+  "Show details for this message": "顯示此訊息的詳細資訊",
+  "Hide details for this message": "隱藏此訊息的詳細資訊",
   "Show message details": "顯示訊息詳細資訊",
   "Hide message details": "隱藏訊息詳細資訊",
   "{count} input tokens": "輸入 {count} tokens",
@@ -679,7 +681,7 @@
   "Update": "更新",
   "Updating goal…": "正在更新目標…",
   "Usage": "用量",
-  "Resets {time}": "重設時間： {time}",
+  "Resets {time}": "{time} 重設",
   "Usage & Details": "用量與詳情",
   "Usage credential": "用量憑證",
   "Usage is incomplete. To resume now, remove the limit.": "用量不完整。若要立即繼續，請移除上限。",

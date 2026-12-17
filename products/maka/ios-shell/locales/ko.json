@@ -1,4 +1,6 @@
 {
+  "Show details for this message": "이 메시지의 세부 정보 보기",
+  "Hide details for this message": "이 메시지의 세부 정보 가리기",
   "Show message details": "메시지 세부 정보 보기",
   "Hide message details": "메시지 세부 정보 가리기",
   "{count} input tokens": "입력 토큰 {count}개",

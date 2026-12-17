@@ -53,7 +53,6 @@ import {
   type AgentObservation,
   type AgentRoomMessage,
   type AgentSession,
-  type HistoryRowAddress,
 } from '../../bridge';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
@@ -79,7 +78,6 @@ import {
   getDraft,
   historyAddressKey,
   historyQuote,
-  historyTurnKey,
   quoteLimit,
   removeDraftLink,
   removeDraftQuote,
@@ -160,8 +158,16 @@ import {
 } from './RoomMessage';
 import { TurnTocSheet } from './TurnTocSheet';
 import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
+import {
+  groupHistoryTurns,
+  detailsKey,
+  detailsVisible,
+  messageDetails,
+  type DisplayTurn,
+  type RoomTranscriptRow,
+} from '../../state/historyTurns';
 import { chatUsage } from './chatUsage';
-import { ChatDetails, contextRatio, UsageButton } from './ChatDetails';
+import { ChatDetails, contextRatio, usagePillWidth, UsageButton } from './ChatDetails';
 import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
 import { ComputerPreview } from './ComputerPreview';
@@ -218,57 +224,21 @@ type ActivityEntry =
 type ActivityBody = { kind: 'body'; key: string; row: HistoryRow; projected: boolean };
 type ActivitySummary = { thoughts: number; tools: number };
 
-interface DisplayTurn {
-  kind: 'agent';
-  key: string;
-  role: 'user' | 'assistant';
-  first: AgentHistoryChunk;
-  timing?: AgentHistoryChunk['timing'];
-  activityKey: string;
-  activity: HistoryRow[];
-  bodies: HistoryRow[];
-  folded?: AgentHistoryChunk;
-  groups: AgentHistoryChunk[];
-  quotes?: AgentHistoryChunk['quotes'];
-  attachments?: {
-    items: NonNullable<AgentHistoryChunk['attachments']>;
-    position: HistoryRowAddress;
-  };
-  goalObjective?: string;
-}
-
-interface RoomTranscriptRow {
-  kind: 'room';
-  key: string;
-  message: AgentRoomMessage;
-}
-
 function messageAlignment(row: DisplayTurn | RoomTranscriptRow) {
   const mine = row.kind === 'room' ? row.message.author.kind === 'human' : row.role === 'user';
   return mine ? 'right' : 'left';
 }
 
-function messageDetails(row: DisplayTurn | RoomTranscriptRow, body?: HistoryRow) {
+function messageCaption(row: DisplayTurn | RoomTranscriptRow, body?: HistoryRow) {
   const locale = currentLocale();
   const time = (at?: number | null) =>
     at == null ? '' : formatMessageTime(at, Date.now(), { locale });
   if (row.kind === 'room') return time(row.message.at);
   if (row.role === 'user') return time(row.first.timestamp);
 
-  const last = body?.first ?? row.bodies.at(-1)?.first ?? row.first;
-  const { replyInfo, model } = last;
-  const timing = body ? undefined : row.timing;
-  const name =
-    replyInfo?.modelId ??
-    (model?.kind === 'native' ? (model.reportedModelId ?? model.requestedModelId) : model?.modelId);
-  const elapsed =
-    replyInfo?.durationMs ??
-    (timing?.finished ? timing.finished.at - timing.startedAt : timing?.executorUsage?.durationMs);
-  const usage = replyInfo?.usage ?? timing?.modelTokens ?? timing?.executorUsage?.tokens;
-  const cache = timing?.promptCache;
-  const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
+  const { timestamp, name, elapsed, usage, rate } = messageDetails(row, body);
   const summary = [
-    time(last.timestamp),
+    time(timestamp),
     name,
     elapsed != null && elapsed >= 0 ? formatDuration(elapsed, 'milliseconds') : '',
   ];
@@ -399,68 +369,6 @@ function historyActivitySummary(turn: DisplayTurn): ActivitySummary | undefined 
     counts.tools += work!.tools;
   }
   if (counts.thoughts || counts.tools || hasHiddenWork) return counts;
-}
-
-function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] {
-  const turns: DisplayTurn[] = [];
-  let lastTurn: string | null = null;
-  let previous: DisplayTurn | undefined;
-  for (const row of assembleHistoryRows(chunks)) {
-    const ch = row.first;
-    if (ch.role === 'user' && !ch.work) {
-      const origin = row.first.origin;
-      const goal = origin?.kind === 'goal' ? origin : null;
-      if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
-        turns.push({
-          kind: 'agent',
-          key: row.key,
-          role: 'user',
-          first: ch,
-          activityKey: row.key,
-          activity: [],
-          groups: [],
-          bodies: !goal && row.text ? [row] : [],
-          quotes: goal ? undefined : ch.quotes,
-          goalObjective: goal?.objective,
-          attachments:
-            !goal && ch.attachments?.length
-              ? { items: ch.attachments, position: ch.position }
-              : undefined,
-        });
-      }
-      continue;
-    }
-
-    let target = turns.at(-1);
-    const turn = historyTurnKey(ch);
-    if (target?.role !== 'assistant' || lastTurn !== turn) {
-      // A steer splits a turn into segments, but usage belongs to the whole turn.
-      if (previous && turn !== null && lastTurn === turn) previous.timing = undefined;
-      target = {
-        kind: 'agent',
-        key: row.key,
-        role: 'assistant',
-        first: ch,
-        timing: ch.timing,
-        activityKey: row.key,
-        activity: [],
-        bodies: [],
-        groups: [],
-      };
-      turns.push(target);
-      previous = target;
-    }
-    lastTurn = turn;
-    if (ch.foldedWork) target.folded ??= ch;
-    if (ch.work) target.groups.push(ch);
-    else if (!ch.tool && ch.field !== 'thinking') {
-      if (row.text) target.bodies.push(row);
-    } else target.activity.push(row);
-    // Use a surviving message as the list key even when older tools are
-    // prepended to this group.
-    if (target.bodies.length) target.key = target.bodies.at(-1)!.key;
-  }
-  return turns;
 }
 
 type ActivityRead = {
@@ -764,9 +672,11 @@ export function ChatScreen(
   const followLatest = signal(!ctrl.isRoom());
   const showMessageDetails = signal(false);
   const detailOverride = signal<string | null>(null);
-  const detailsVisible = (key: string) => showMessageDetails() !== (detailOverride() === key);
+  const showsDetails = (key: string) => detailsVisible(showMessageDetails(), detailOverride(), key);
   const detailsAction = (key: string) => ({
-    label: detailsVisible(key) ? tr('Hide message details') : tr('Show message details'),
+    label: showsDetails(key)
+      ? tr('Hide details for this message')
+      : tr('Show details for this message'),
     onSelect: () => detailOverride.update((current) => (current === key ? null : key)),
   });
   const searching = signal(false);
@@ -821,7 +731,7 @@ export function ChatScreen(
     return savedHosts().length > 1 ? hostName() + ' · ' + workspace : workspace;
   };
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
-  const turns = computed(() => groupHistoryTurns(ctrl.chunks()));
+  const turns = computed(() => groupHistoryTurns(assembleHistoryRows(ctrl.chunks())));
   const hasMoreBefore = ctrl.hasMoreBefore;
   const transcript = computed<readonly (DisplayTurn | RoomTranscriptRow)[]>(() =>
     ctrl.isRoom()
@@ -2017,8 +1927,8 @@ export function ChatScreen(
   const MessageCaption = (props: { row: DisplayTurn | RoomTranscriptRow; body?: HistoryRow }) => (
     <If
       when={
-        !selection.active() && detailsVisible(props.body?.key ?? props.row.key)
-          ? messageDetails(props.row, props.body)
+        !selection.active() && showsDetails(props.body?.key ?? props.row.key)
+          ? messageCaption(props.row, props.body)
           : ''
       }
     >
@@ -2060,7 +1970,7 @@ export function ChatScreen(
         }
         onLink={onLink}
         row={props.row}
-        details={detailsAction(props.row.key)}
+        details={detailsAction(detailsKey(props.turn, props.row))}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
         share={props.share}
@@ -2070,7 +1980,7 @@ export function ChatScreen(
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
-      <If when={props.row.key !== props.turn.key}>
+      <If when={detailsKey(props.turn, props.row) !== props.turn.key}>
         <MessageCaption row={props.turn} body={props.row} />
       </If>
       <If
@@ -2968,18 +2878,24 @@ export function ChatScreen(
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
     const accessoryPadding = (inset: number) => Math.max(4, inset);
+    // Reserve the gap between Changes and Dismiss, plus one slot for More.
+    const shortcutBudget = () =>
+      windowSize().width -
+      accessoryPadding(insets().left) -
+      accessoryPadding(insets().right) -
+      8 -
+      (canPickThinking() ? 4 : 3) * 44;
     const usageWidth = () => {
       if (!mainDraft() || !hostOnline()) return 0;
-      if (usageWindow()) return Math.round(58 * Math.max(1, Math.min(1.5, fontScale())));
+      if (usageWindow())
+        return Math.min(
+          usagePillWidth(fontScale()),
+          Math.max(usagePillWidth(1), shortcutBudget() - 44),
+        );
       const metrics = contextMetrics();
       return metrics && contextRatio(metrics) != null ? 44 : 0;
     };
-    const shortcutSlots = () => {
-      const width =
-        windowSize().width - accessoryPadding(insets().left) - accessoryPadding(insets().right);
-      const fixed = canPickThinking() ? 4 : 3;
-      return Math.floor((width - usageWidth()) / 44) - fixed;
-    };
+    const shortcutSlots = () => Math.floor((shortcutBudget() - usageWidth()) / 44);
     const iconOnlyAccessory = () =>
       narrow() || fontScale() >= 2 || windowSize().width - left() - right() < 320;
     const suggestionHeight = () =>
@@ -4541,13 +4457,15 @@ export function ChatScreen(
         </If>
         <If when={detailsOpen() && props.active() && !ctrl.isRoom()}>
           <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(false)}>
-            <Scroll testID="chat-details-scroll" style={{ flex: 1 }}>
+            <Scroll
+              contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+              testID="chat-details-scroll"
+              style={{ flex: 1 }}
+            >
               <ChatDetails
                 usage={usage()}
                 title={session().title}
-                metrics={
-                  ctrl.observation() ? contextMetrics() : (ctrl.lastObservation()?.metrics ?? null)
-                }
+                metrics={ctrl.observation()?.metrics ?? ctrl.lastObservation()?.metrics ?? null}
                 cached={!ctrl.observation() && !!ctrl.lastObservation()}
               />
             </Scroll>

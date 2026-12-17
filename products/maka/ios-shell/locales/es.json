@@ -1,4 +1,6 @@
 {
+  "Show details for this message": "Mostrar detalles del mensaje",
+  "Hide details for this message": "Ocultar detalles del mensaje",
   "Show message details": "Mostrar detalles de los mensajes",
   "Hide message details": "Ocultar detalles de los mensajes",
   "{count} input tokens": "{count} tokens de entrada",
