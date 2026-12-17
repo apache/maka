@@ -34,6 +34,7 @@ import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
+import type { MessageDetailsAction } from './ChatQuotes';
 import { UserMessageBody } from './UserMessageBody';
 
 const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
@@ -220,6 +221,7 @@ export function RoomTranscriptItem(props: {
   onLink: (url: string) => void;
   message: AgentRoomMessage;
   members: ReadonlyMap<string, RoomMember>;
+  details: MessageDetailsAction;
   pinned: boolean;
   disabled: boolean;
   reply?: RoomReply;
@@ -264,6 +266,7 @@ export function RoomTranscriptItem(props: {
       disabled: props.disabled,
     },
     { id: 'copy', label: tr('Copy'), icon: 'doc.on.doc', disabled: !props.message.content.text },
+    { id: 'details', label: props.details.label, icon: 'info.circle' },
     ...quickReactions.map((emoji) => ({
       id: emoji,
       label: emoji,
@@ -273,6 +276,7 @@ export function RoomTranscriptItem(props: {
   ]);
   const copy = createTextCopy();
   const select = ({ id }: { id: string }) => {
+    if (id === 'details') return props.details.onSelect();
     if (id === 'copy') {
       void copy(props.message.content.text, tr('Copied'));
       return;

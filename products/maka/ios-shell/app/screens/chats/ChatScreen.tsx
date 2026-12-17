@@ -43,7 +43,7 @@ import {
   type ViewRef,
   untracked,
 } from 'nsh';
-import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
+import { Input, MenuButton, NavPage, TextView, type MenuButtonItem } from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
@@ -53,12 +53,13 @@ import {
   type AgentObservation,
   type AgentRoomMessage,
   type AgentSession,
-  type HistoryRowAddress,
 } from '../../bridge';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
+import { formatDuration } from '../../../../workbench/app/duration';
+import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
@@ -77,7 +78,6 @@ import {
   getDraft,
   historyAddressKey,
   historyQuote,
-  historyTurnKey,
   quoteLimit,
   removeDraftLink,
   removeDraftQuote,
@@ -157,7 +157,17 @@ import {
   RoomTranscriptItem,
 } from './RoomMessage';
 import { TurnTocSheet } from './TurnTocSheet';
-import { ChatDetails } from './ChatDetails';
+import { summarizeComposerUsage } from '../../../../workbench/app/composerUsageSummary';
+import {
+  groupHistoryTurns,
+  detailsKey,
+  detailsVisible,
+  messageDetails,
+  type DisplayTurn,
+  type RoomTranscriptRow,
+} from '../../state/historyTurns';
+import { chatUsage } from './chatUsage';
+import { ChatDetails, contextRatio, usagePillWidth, UsageButton } from './ChatDetails';
 import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
 import { ComputerPreview } from './ComputerPreview';
@@ -189,7 +199,7 @@ import {
   ReplyActions,
   type ReplyOutline,
 } from './ChatQuotes';
-import { ChatSheet } from './ChatSheet';
+import { ChatSheet, ConversationSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
@@ -214,27 +224,44 @@ type ActivityEntry =
 type ActivityBody = { kind: 'body'; key: string; row: HistoryRow; projected: boolean };
 type ActivitySummary = { thoughts: number; tools: number };
 
-interface DisplayTurn {
-  kind: 'agent';
-  key: string;
-  role: 'user' | 'assistant';
-  activityKey: string;
-  activity: HistoryRow[];
-  bodies: HistoryRow[];
-  folded?: AgentHistoryChunk;
-  groups: AgentHistoryChunk[];
-  quotes?: AgentHistoryChunk['quotes'];
-  attachments?: {
-    items: NonNullable<AgentHistoryChunk['attachments']>;
-    position: HistoryRowAddress;
-  };
-  goalObjective?: string;
+function messageAlignment(row: DisplayTurn | RoomTranscriptRow) {
+  const mine = row.kind === 'room' ? row.message.author.kind === 'human' : row.role === 'user';
+  return mine ? 'right' : 'left';
 }
 
-interface RoomTranscriptRow {
-  kind: 'room';
-  key: string;
-  message: AgentRoomMessage;
+function messageCaption(row: DisplayTurn | RoomTranscriptRow, body?: HistoryRow) {
+  const locale = currentLocale();
+  const time = (at?: number | null) =>
+    at == null ? '' : formatMessageTime(at, Date.now(), { locale });
+  if (row.kind === 'room') return time(row.message.at);
+  if (row.role === 'user') return time(row.first.timestamp);
+
+  const { timestamp, name, elapsed, usage, rate } = messageDetails(row, body);
+  const summary = [
+    time(timestamp),
+    name,
+    elapsed != null && elapsed >= 0 ? formatDuration(elapsed, 'milliseconds') : '',
+  ];
+  const counts = [
+    usage?.input_tokens == null
+      ? ''
+      : tr('{count} input tokens', { count: formatCount(usage.input_tokens) }),
+    usage?.output_tokens == null
+      ? ''
+      : tr('{count} output tokens', { count: formatCount(usage.output_tokens) }),
+    rate == null
+      ? ''
+      : tr('Cache hit {rate}', {
+          rate: new Intl.NumberFormat(locale, {
+            style: 'percent',
+            maximumFractionDigits: 1,
+          }).format(rate),
+        }),
+  ];
+  return [summary, counts]
+    .map((parts) => parts.filter(Boolean).join(' · '))
+    .filter(Boolean)
+    .join('\n');
 }
 
 function isToolCall({ first }: HistoryRow) {
@@ -342,62 +369,6 @@ function historyActivitySummary(turn: DisplayTurn): ActivitySummary | undefined 
     counts.tools += work!.tools;
   }
   if (counts.thoughts || counts.tools || hasHiddenWork) return counts;
-}
-
-function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] {
-  const turns: DisplayTurn[] = [];
-  let lastTurn: string | null = null;
-  for (const row of assembleHistoryRows(chunks)) {
-    const ch = row.first;
-    if (ch.role === 'user' && !ch.work) {
-      const origin = row.first.origin;
-      const goal = origin?.kind === 'goal' ? origin : null;
-      if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
-        turns.push({
-          kind: 'agent',
-          key: row.key,
-          role: 'user',
-          activityKey: row.key,
-          activity: [],
-          groups: [],
-          bodies: !goal && row.text ? [row] : [],
-          quotes: goal ? undefined : ch.quotes,
-          goalObjective: goal?.objective,
-          attachments:
-            !goal && ch.attachments?.length
-              ? { items: ch.attachments, position: ch.position }
-              : undefined,
-        });
-      }
-      continue;
-    }
-
-    let target = turns.at(-1);
-    const turn = historyTurnKey(ch);
-    if (target?.role !== 'assistant' || lastTurn !== turn) {
-      target = {
-        kind: 'agent',
-        key: row.key,
-        role: 'assistant',
-        // A steer can split one Host turn into independently expandable segments.
-        activityKey: row.key,
-        activity: [],
-        bodies: [],
-        groups: [],
-      };
-      turns.push(target);
-    }
-    lastTurn = turn;
-    if (ch.foldedWork) target.folded ??= ch;
-    if (ch.work) target.groups.push(ch);
-    else if (!ch.tool && ch.field !== 'thinking') {
-      if (row.text) target.bodies.push(row);
-    } else target.activity.push(row);
-    // Use a surviving message as the list key even when older tools are
-    // prepended to this group.
-    if (target.bodies.length) target.key = target.bodies.at(-1)!.key;
-  }
-  return turns;
 }
 
 type ActivityRead = {
@@ -699,6 +670,15 @@ export function ChatScreen(
     composerSheet.set('pending');
   };
   const followLatest = signal(!ctrl.isRoom());
+  const showMessageDetails = signal(false);
+  const detailOverride = signal<string | null>(null);
+  const showsDetails = (key: string) => detailsVisible(showMessageDetails(), detailOverride(), key);
+  const detailsAction = (key: string) => ({
+    label: showsDetails(key)
+      ? tr('Hide details for this message')
+      : tr('Show details for this message'),
+    onSelect: () => detailOverride.update((current) => (current === key ? null : key)),
+  });
   const searching = signal(false);
   const searchHeight = signal(0);
   const searchHit = signal<SearchHit | null>(null);
@@ -751,7 +731,7 @@ export function ChatScreen(
     return savedHosts().length > 1 ? hostName() + ' · ' + workspace : workspace;
   };
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
-  const turns = computed(() => groupHistoryTurns(ctrl.chunks()));
+  const turns = computed(() => groupHistoryTurns(assembleHistoryRows(ctrl.chunks())));
   const hasMoreBefore = ctrl.hasMoreBefore;
   const transcript = computed<readonly (DisplayTurn | RoomTranscriptRow)[]>(() =>
     ctrl.isRoom()
@@ -1303,6 +1283,31 @@ export function ChatScreen(
         : (selected?.selection.settings.model ?? selected?.selection.executor ?? tr('Default')))
     );
   };
+  const usage = chatUsage(
+    rootId,
+    () => props.active() && !ctrl.isRoom() && hostOnline() && lifecycle() === 'active',
+    backend,
+  );
+  const usageWindow = computed(() => {
+    const reading = usage();
+    if (!reading) return null;
+    const summary = summarizeComposerUsage(reading.limits, undefined, currentModelLabel());
+    return summary?.kind === 'window' ? summary.limit : null;
+  });
+  const contextMetrics = computed(() => {
+    const selected = backend();
+    const metrics = ctrl.observation()?.metrics;
+    if (!metrics || !selected) return null;
+    if (selected.kind === 'model') {
+      return selected.connectionId === metrics.connectionId && selected.modelId === metrics.modelId
+        ? metrics
+        : null;
+    }
+    return !metrics.connectionId &&
+      (!selected.selection.settings.model || selected.selection.settings.model === metrics.modelId)
+      ? metrics
+      : null;
+  });
   const modelMenuItems = (): MenuButtonItem[] =>
     ctrl.models().map((model) => ({
       id: backendKey(model.selection),
@@ -1483,6 +1488,7 @@ export function ChatScreen(
     if (!props.active()) return;
     closeSearch();
     closeThinking();
+    inputRef?.blur();
     detailsOpen.set(true);
     if (!ctrl.isRoom()) void ctrl.refreshDetails();
   };
@@ -1918,7 +1924,30 @@ export function ChatScreen(
     inputRef?.setSelection(range.start, range.end);
     inputRef?.insertText(formatInlineMention(roomMemberId(member), member.title));
   };
+  const MessageCaption = (props: { row: DisplayTurn | RoomTranscriptRow; body?: HistoryRow }) => (
+    <If
+      when={
+        !selection.active() && showsDetails(props.body?.key ?? props.row.key)
+          ? messageCaption(props.row, props.body)
+          : ''
+      }
+    >
+      {(details) => (
+        <Text
+          style={{
+            ...type.caption,
+            color: token('muted-foreground'),
+            marginTop: 4,
+            textAlign: messageAlignment(props.row),
+          }}
+        >
+          {details()}
+        </Text>
+      )}
+    </If>
+  );
   const AssistantBody = (props: {
+    turn: DisplayTurn;
     row: HistoryRow;
     projected: boolean;
     share?: ReplyShare;
@@ -1941,6 +1970,7 @@ export function ChatScreen(
         }
         onLink={onLink}
         row={props.row}
+        details={detailsAction(detailsKey(props.turn, props.row))}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
         share={props.share}
@@ -1950,6 +1980,9 @@ export function ChatScreen(
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
+      <If when={detailsKey(props.turn, props.row) !== props.turn.key}>
+        <MessageCaption row={props.turn} body={props.row} />
+      </If>
       <If
         when={
           props.projected && canBranch() && props.row.first.position
@@ -2106,6 +2139,7 @@ export function ChatScreen(
               }
             >
               <ReplyActions
+                details={detailsAction(props.turn.key)}
                 onSelectMessages={props.onSelectMessages}
                 share={props.share}
                 bodies={props.turn.bodies}
@@ -2130,12 +2164,13 @@ export function ChatScreen(
                 onRetry: () => retryActivity(props.turn.activityKey),
               }}
               renderBody={(entry) => (
-                <AssistantBody row={entry().row} projected={entry().projected} />
+                <AssistantBody turn={props.turn} row={entry().row} projected={entry().projected} />
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
               {(row) => (
                 <AssistantBody
+                  turn={props.turn}
                   row={row()}
                   projected
                   share={props.share}
@@ -2170,6 +2205,7 @@ export function ChatScreen(
                 <MessageBody
                   onLink={onLink}
                   row={row()}
+                  details={detailsAction(props.turn.key)}
                   selecting={selection.active()}
                   onSelectMessages={props.onSelectMessages}
                   limitReached={quoteLimitReached()}
@@ -2279,6 +2315,11 @@ export function ChatScreen(
               { id: 'turns', label: tr('Turns'), icon: 'list.bullet' },
               { id: 'usage', label: tr('Usage & Details'), icon: 'chart.bar' },
             ]),
+        {
+          id: 'message-details',
+          label: showMessageDetails() ? tr('Hide message details') : tr('Show message details'),
+          icon: 'info.circle',
+        },
         { id: 'refresh', label: tr('Refresh'), icon: 'arrow.clockwise' },
         ...(actions ? [actions.stop] : []),
       ];
@@ -2323,6 +2364,10 @@ export function ChatScreen(
         return;
       case 'usage':
         return openDetails();
+      case 'message-details':
+        detailOverride.set(null);
+        showMessageDetails.update((value) => !value);
+        return;
       case 'move-group':
         if (canMove()) {
           inputRef?.blur();
@@ -2833,12 +2878,24 @@ export function ChatScreen(
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
     const accessoryPadding = (inset: number) => Math.max(4, inset);
-    const showCommandShortcut = () => {
-      const width =
-        windowSize().width - accessoryPadding(insets().left) - accessoryPadding(insets().right);
-      const buttons = canPickThinking() ? 8 : 7;
-      return width >= buttons * 44 + 4;
+    // Reserve the gap between Changes and Dismiss, plus one slot for More.
+    const shortcutBudget = () =>
+      windowSize().width -
+      accessoryPadding(insets().left) -
+      accessoryPadding(insets().right) -
+      8 -
+      (canPickThinking() ? 4 : 3) * 44;
+    const usageWidth = () => {
+      if (!mainDraft() || !hostOnline()) return 0;
+      if (usageWindow())
+        return Math.min(
+          usagePillWidth(fontScale()),
+          Math.max(usagePillWidth(1), shortcutBudget() - 44),
+        );
+      const metrics = contextMetrics();
+      return metrics && contextRatio(metrics) != null ? 44 : 0;
     };
+    const shortcutSlots = () => Math.floor((shortcutBudget() - usageWidth()) / 44);
     const iconOnlyAccessory = () =>
       narrow() || fontScale() >= 2 || windowSize().width - left() - right() < 320;
     const suggestionHeight = () =>
@@ -3246,87 +3303,6 @@ export function ChatScreen(
       );
     }
 
-    function ComposerSheet(props: {
-      title: string;
-      scrollId: string;
-      onClose: () => void;
-      editing?: boolean;
-      details?: boolean;
-      children: JSX.Element;
-    }) {
-      return (
-        <Sheet
-          open
-          accessibilityLabel={props.title}
-          detents={props.details ? ['large'] : undefined}
-          closeOnSwipe={!props.editing}
-          closeOnBackdropPress={!props.editing}
-          closeOnEscape={!props.editing}
-          onOpenChange={({ open }) => {
-            if (!open) props.onClose();
-          }}
-          popupStyle={{
-            backgroundColor: token('grouped-bg'),
-            paddingTop: 8,
-            paddingBottom: 8 + (props.details && !keyboardHeight() ? insets().bottom : 0),
-            paddingLeft: left(),
-            paddingRight: right(),
-            // Sheet clears the keyboard inset for its children. Bound the
-            // scrolling viewport using the owning page's keyboard frame.
-            bottom: keyboardHeight() || undefined,
-            maxHeight: Math.max(
-              0,
-              windowSize().height -
-                insets().top -
-                (props.details ? keyboardHeight() : bottomInset()),
-            ),
-          }}
-        >
-          <If when={props.details || !props.editing}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'flex-end',
-                gap: 8,
-                flexShrink: 0,
-              }}
-            >
-              <If when={props.details}>
-                <Text
-                  style={{
-                    ...type.headline,
-                    flex: 1,
-                    minWidth: 0,
-                    numberOfLines: 2,
-                    marginLeft: spacing.pageX,
-                    color: token('foreground'),
-                  }}
-                >
-                  {props.title}
-                </Text>
-              </If>
-              <ActionButton
-                title={tr('Done')}
-                variant="glassQuiet"
-                compact
-                minHeight={spacing.rowMinHeight}
-                disabled={props.editing}
-                onPress={props.onClose}
-              />
-            </View>
-          </If>
-          <Scroll
-            testID={props.scrollId}
-            style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}
-            keyboardShouldPersistTaps="handled"
-          >
-            {props.children}
-          </Scroll>
-        </Sheet>
-      );
-    }
-
     return (
       <View
         nativeID={drop?.listening() ? 'maka-chat-drop' : undefined}
@@ -3706,6 +3682,7 @@ export function ChatScreen(
                       <RoomTranscriptItem
                         onLink={onLink}
                         message={(row() as RoomTranscriptRow).message}
+                        details={detailsAction(row().key)}
                         members={transcriptMembers()}
                         pinned={
                           ctrl.roomState()
@@ -3724,6 +3701,7 @@ export function ChatScreen(
                       />
                     </View>
                   </If>
+                  <MessageCaption row={row()} />
                 </View>
               )}
             </Each>
@@ -4190,6 +4168,15 @@ export function ChatScreen(
                 </MenuButton>
               </If>
 
+              <If when={usageWidth() > 0}>
+                <UsageButton
+                  width={usageWidth()}
+                  limit={usageWindow()}
+                  metrics={contextMetrics()}
+                  onPress={openDetails}
+                />
+              </If>
+
               <If when={canPickThinking()}>
                 <View
                   role="button"
@@ -4241,10 +4228,57 @@ export function ChatScreen(
                     ...glassSurfaceStyle(22),
                   }}
                 >
-                  {shortcut(tr('Add a reference'), '@')}
-                  {shortcut(tr('Skills'), '$')}
-                  <If when={showCommandShortcut()}>{shortcut(tr('Commands'), '/')}</If>
-                  {shortcut(tr('Recent messages'))}
+                  <If
+                    when={shortcutSlots() >= 3}
+                    else={
+                      <MenuButton
+                        accessibilityLabel={tr('More')}
+                        style={{ width: 44, height: 44 }}
+                        items={[
+                          {
+                            id: '@',
+                            label: tr('Add a reference'),
+                            disabled: !suggestions.canTrigger(),
+                          },
+                          {
+                            id: '$',
+                            label: tr('Skills'),
+                            disabled: !suggestions.canTrigger(),
+                          },
+                          {
+                            id: '/',
+                            label: tr('Commands'),
+                            disabled: !suggestions.canTrigger(),
+                          },
+                          {
+                            id: 'history',
+                            label: tr('Recent messages'),
+                            disabled: !suggestions.canRecall() || !history().length,
+                          },
+                        ]}
+                        onSelect={({ id }) => {
+                          if (id === '@' || id === '$' || id === '/') suggestions.trigger(id);
+                          else suggestions.history();
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: 44,
+                            height: 44,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <Icon name="more" size={19} color={token('glass-foreground')} />
+                        </View>
+                      </MenuButton>
+                    }
+                  >
+                    {shortcut(tr('Add a reference'), '@')}
+                    {shortcut(tr('Skills'), '$')}
+                    <If when={shortcutSlots() >= 4}>{shortcut(tr('Commands'), '/')}</If>
+                    {shortcut(tr('Recent messages'))}
+                  </If>
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -4422,18 +4456,20 @@ export function ChatScreen(
           />
         </If>
         <If when={detailsOpen() && props.active() && !ctrl.isRoom()}>
-          <ComposerSheet
-            details
-            title={tr('Usage & Details')}
-            scrollId="chat-details-scroll"
-            onClose={() => detailsOpen.set(false)}
-          >
-            <ChatDetails
-              title={session().title}
-              metrics={ctrl.lastObservation()?.metrics ?? null}
-              cached={!ctrl.observation() && !!ctrl.lastObservation()}
-            />
-          </ComposerSheet>
+          <ConversationSheet title={tr('Usage & Details')} onClose={() => detailsOpen.set(false)}>
+            <Scroll
+              contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+              testID="chat-details-scroll"
+              style={{ flex: 1 }}
+            >
+              <ChatDetails
+                usage={usage()}
+                title={session().title}
+                metrics={ctrl.observation()?.metrics ?? ctrl.lastObservation()?.metrics ?? null}
+                cached={!ctrl.observation() && !!ctrl.lastObservation()}
+              />
+            </Scroll>
+          </ConversationSheet>
         </If>
 
         <If when={picker() !== null}>

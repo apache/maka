@@ -1,0 +1,147 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { AgentHistoryChunk, AgentRoomMessage, HistoryRowAddress } from '../bridge';
+import type { HistoryRow } from './chat';
+
+export interface DisplayTurn {
+  kind: 'agent';
+  key: string;
+  role: 'user' | 'assistant';
+  first: AgentHistoryChunk;
+  timing?: AgentHistoryChunk['timing'];
+  activityKey: string;
+  activity: HistoryRow[];
+  bodies: HistoryRow[];
+  folded?: AgentHistoryChunk;
+  groups: AgentHistoryChunk[];
+  quotes?: AgentHistoryChunk['quotes'];
+  attachments?: {
+    items: NonNullable<AgentHistoryChunk['attachments']>;
+    position: HistoryRowAddress;
+  };
+  goalObjective?: string;
+}
+
+export interface RoomTranscriptRow {
+  kind: 'room';
+  key: string;
+  message: AgentRoomMessage;
+}
+
+export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
+  const position = chunk.position;
+  const id = position.kind === 'imported' ? chunk.importedTurn : chunk.turnId;
+  if (id == null) return null;
+  return JSON.stringify(
+    position.kind === 'live' ? ['live', id] : [position.kind, position.path, position.snapshot, id],
+  );
+}
+
+export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
+  const turns: DisplayTurn[] = [];
+  let lastTurn: string | null = null;
+  let previous: DisplayTurn | undefined;
+  for (const row of rows) {
+    const ch = row.first;
+    if (ch.role === 'user' && !ch.work) {
+      const origin = row.first.origin;
+      const goal = origin?.kind === 'goal' ? origin : null;
+      if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
+        turns.push({
+          kind: 'agent',
+          key: row.key,
+          role: 'user',
+          first: ch,
+          activityKey: row.key,
+          activity: [],
+          groups: [],
+          bodies: !goal && row.text ? [row] : [],
+          quotes: goal ? undefined : ch.quotes,
+          goalObjective: goal?.objective,
+          attachments:
+            !goal && ch.attachments?.length
+              ? { items: ch.attachments, position: ch.position }
+              : undefined,
+        });
+      }
+      continue;
+    }
+
+    let target = turns.at(-1);
+    const turn = historyTurnKey(ch);
+    if (target?.role !== 'assistant' || lastTurn !== turn) {
+      // A steer splits a turn into segments, but usage belongs to the whole turn.
+      if (previous && turn !== null && lastTurn === turn) previous.timing = undefined;
+      target = {
+        kind: 'agent',
+        key: row.key,
+        role: 'assistant',
+        first: ch,
+        timing: ch.timing,
+        activityKey: row.key,
+        activity: [],
+        bodies: [],
+        groups: [],
+      };
+      turns.push(target);
+      previous = target;
+    }
+    lastTurn = turn;
+    if (ch.foldedWork) target.folded ??= ch;
+    if (ch.work) target.groups.push(ch);
+    else if (!ch.tool && ch.field !== 'thinking') {
+      if (row.text) target.bodies.push(row);
+    } else target.activity.push(row);
+    // Use a surviving message as the list key even when older tools are
+    // prepended to this group.
+    if (target.bodies.length) target.key = target.bodies.at(-1)!.key;
+  }
+  return turns;
+}
+
+function replyBody(turn: DisplayTurn) {
+  return turn.bodies.findLast((row) => !row.first.sourceCitation) ?? turn.bodies.at(-1);
+}
+
+export function detailsKey(turn: DisplayTurn, body: HistoryRow) {
+  return body.key === replyBody(turn)?.key ? turn.key : body.key;
+}
+
+export function detailsVisible(showAll: boolean, override: string | null, key: string) {
+  return showAll !== (override === key);
+}
+
+export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
+  const last = body?.first ?? replyBody(row)?.first ?? row.first;
+  const { replyInfo, model } = last;
+  const timing = body ? undefined : row.timing;
+  const name =
+    replyInfo?.modelId ??
+    (model?.kind === 'native' ? (model.reportedModelId ?? model.requestedModelId) : model?.modelId);
+  const elapsed =
+    replyInfo?.durationMs ??
+    (timing?.finished && timing.finished.at >= timing.startedAt
+      ? timing.finished.at - timing.startedAt
+      : timing?.executorUsage?.durationMs);
+  const usage = replyInfo?.usage ?? timing?.modelTokens ?? timing?.executorUsage?.tokens;
+  const cache = timing?.promptCache;
+  const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
+  return { timestamp: last.timestamp, name, elapsed, usage, rate };
+}
