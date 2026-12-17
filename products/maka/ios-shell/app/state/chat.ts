@@ -1020,7 +1020,6 @@ export function sendPreview(draft: DraftContent) {
     trimHostWhitespace(draft.input.text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
-    draft.attachments[0]?.name ||
     ''
   );
 }

@@ -685,13 +685,18 @@ function UserBubble(props: {
   return (
     <View
       onLayout={({ bounds }) => props.onHeight?.(bounds.size.height)}
-      style={{ alignItems: 'flex-end' }}
+      style={{
+        width: '84%',
+        alignSelf: 'flex-end',
+        flexDirection: 'row',
+        justifyContent: 'flex-end',
+      }}
     >
       <View
         sharedBounds={props.motionKey}
         sharedTransition={sendTransition}
         style={{
-          maxWidth: '84%',
+          flexShrink: 1,
           paddingHorizontal: 14,
           paddingVertical: 10,
           borderRadius: 18,
@@ -3364,6 +3369,7 @@ export function ChatScreen(
         editor={queueEditor}
         inSheet={inSheet}
         showQueue={hasQueueDock() && (inSheet || inlineQueue())}
+        onOpenPending={() => composerSheet.set('pending')}
         compactDelivery={!inSheet && (compact() || !!keyboardFrame().height)}
         expanded={queueExpanded()}
         onExpandedChange={queueExpanded.set}
