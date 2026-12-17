@@ -146,7 +146,7 @@ import {
   roomMemberId,
   roomMentionAt,
 } from '../../../../workbench/app/roomMessage';
-import { roomReply, roomText, type RoomReply } from '../../state/roomDraft';
+import { roomReply, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember } from '../../state/sessions';
 import { RoomInfoSheet } from './RoomInfoSheet';
 import {
@@ -1265,11 +1265,13 @@ export function ChatScreen(
   // Three lines on a short screen leave the attachment strip and the last reply visible.
   const inputLimit = () => Math.max(composerInputHeight(), availableHeight() < 320 ? 72 : 116);
   const transcriptReserve = () => 112 + (hasLivePreview() ? 44 : 0);
+  const deliveryReserve = () =>
+    keyboardFrame().height ? pendingDockLimits.compactDelivery : pendingDockLimits.delivery;
   const dockReserve = () =>
     sideDraft
       ? 0
       : (hasQueueDock() ? pendingDockLimits.queue : 0) +
-        (hasDeliveryDock() ? pendingDockLimits.delivery : 0);
+        (hasDeliveryDock() ? deliveryReserve() : 0);
   // Decide which controls fit independently of the draft and the dock's expanded state.
   const compact = computed(
     () =>
@@ -2575,7 +2577,6 @@ export function ChatScreen(
       clearSections();
     });
     const queueCount = () => ctrl.queuedMessages().length;
-    const hasPendingDock = () => !sideDraft && (hasQueueDock() || hasDeliveryDock());
     const pendingDockLabel = () =>
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
     const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
@@ -2878,11 +2879,18 @@ export function ChatScreen(
         </If>
       </Button>
     );
-    const inlineDock = () => composerSheet() !== 'pending' && (!compact() || !!queueEditor());
+    const inlineQueue = () => !compact() || !!queueEditor();
+    const inlineDock = () =>
+      !sideDraft &&
+      composerSheet() !== 'pending' &&
+      (hasDeliveryDock() || (inlineQueue() && hasQueueDock()));
     const inputMaxHeight = () => {
       if (!compact()) return inputLimit();
       const remaining =
-        availableHeight() - transcriptReserve() - (inlineDock() ? dockReserve() : 0);
+        availableHeight() -
+        transcriptReserve() -
+        (inlineDock() && hasDeliveryDock() ? pendingDockLimits.compactDelivery : 0) -
+        (inlineDock() && queueEditor() ? pendingDockLimits.queue : 0);
       return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
     };
     effect(() => {
@@ -2953,7 +2961,7 @@ export function ChatScreen(
             ]
           : []),
         ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
-        ...(hasPendingDock() && !inlineDock()
+        ...(!sideDraft && hasQueueDock() && !inlineQueue()
           ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
           : []),
         ...(showLatest() ? [{ id: 'latest', label: latestLabel(), icon: 'arrow.down' }] : []),
@@ -3212,6 +3220,8 @@ export function ChatScreen(
         sessionId={sessionId}
         editor={queueEditor}
         inSheet={inSheet}
+        showQueue={hasQueueDock() && (inSheet || inlineQueue())}
+        compactDelivery={!inSheet && (compact() || !!keyboardFrame().height)}
         expanded={queueExpanded()}
         onExpandedChange={queueExpanded.set}
         running={isRunning()}
@@ -3921,9 +3931,7 @@ export function ChatScreen(
               insert={editComposer}
             />
           </If>
-          <If when={inlineDock() && hasPendingDock() && !suggestions.visible()}>
-            {pendingDock(false)}
-          </If>
+          <If when={inlineDock() && !suggestions.visible()}>{pendingDock(false)}</If>
           <If when={attachments && !compact() && attachmentCount() && !suggestions.visible()}>
             <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} />
           </If>

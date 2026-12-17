@@ -19,6 +19,7 @@
 
 import { trimHostWhitespace } from '../../hostText';
 import {
+  computed,
   createMotion,
   LayoutAnimation,
   reduceMotion,
@@ -37,6 +38,7 @@ import {
   sendPreview,
   type createConversationController,
 } from '../../state/chat';
+import { roomText } from '../../state/roomDraft';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
@@ -53,7 +55,7 @@ export type QueueEdit = {
   latest?: QueuedMessage;
 };
 
-export const pendingDockLimits = { delivery: 152, queue: 220 } as const;
+export const pendingDockLimits = { delivery: 152, compactDelivery: 56, queue: 220 } as const;
 
 const actions = { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } as const;
 const preview = { ...type.footnote, numberOfLines: 1, textOverflow: 'ellipsis' } as const;
@@ -105,6 +107,7 @@ function PendingBubble(props: {
   accessibilityLabel: string;
   items: MenuButtonItem[];
   onSelect: (event: { id: string }) => void;
+  compact: boolean;
   problem?: boolean;
   uncertain?: boolean;
   motionKey?: string;
@@ -131,7 +134,16 @@ function PendingBubble(props: {
                 paddingVertical: 10,
               }}
             >
-              <Text style={{ ...type.body, color: token('foreground') }}>{props.text}</Text>
+              <Text
+                style={{
+                  ...type.body,
+                  color: token('foreground'),
+                  numberOfLines: props.compact ? 1 : undefined,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {props.text}
+              </Text>
             </View>
           }
         />
@@ -195,6 +207,8 @@ export function ComposerPendingDock(props: {
   sessionId: string;
   editor: ReturnType<typeof signal<QueueEdit | null>>;
   inSheet: boolean;
+  showQueue: boolean;
+  compactDelivery: boolean;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   running: boolean;
@@ -258,15 +272,7 @@ export function ComposerPendingDock(props: {
   };
 
   return (
-    <If
-      when={
-        ctrl.pendingSends().length ||
-        ctrl.steeringMessages().length ||
-        ctrl.queuedMessages().length ||
-        editing() ||
-        ctrl.queueError()
-      }
-    >
+    <If when={ctrl.pendingSends().length || ctrl.steeringMessages().length || props.showQueue}>
       <View
         testID="composer-pending-dock"
         style={{ paddingBottom: 6, gap: 6, pointerEvents: 'box-none' }}
@@ -274,12 +280,17 @@ export function ComposerPendingDock(props: {
         <If when={ctrl.pendingSends().length || ctrl.steeringMessages().length}>
           <DockRegion
             inSheet={props.inSheet}
-            inlineLimit={pendingDockLimits.delivery}
+            inlineLimit={
+              props.compactDelivery ? pendingDockLimits.compactDelivery : pendingDockLimits.delivery
+            }
             contentStyle={{ gap: 5 }}
           >
             <Each of={ctrl.pendingSends()} key={(send) => send.id}>
               {(send) => {
-                const text = () => sendPreview(send().draft);
+                const text = computed(() => {
+                  const preview = sendPreview(send().draft);
+                  return ctrl.isRoom() ? roomText(preview) : preview;
+                });
                 const failed = () => send().state === 'failed';
                 const uncertain = () => send().state === 'unknown';
                 const motionKey = () => {
@@ -336,6 +347,7 @@ export function ComposerPendingDock(props: {
                 return (
                   <View style={{ gap: 4 }}>
                     <PendingBubble
+                      compact={props.compactDelivery}
                       text={text()}
                       accessibilityLabel={text() + ' · ' + detail()}
                       items={items()}
@@ -355,6 +367,7 @@ export function ComposerPendingDock(props: {
             <Each of={ctrl.steeringMessages()} key={(entry) => entry.messageId}>
               {(entry) => (
                 <PendingBubble
+                  compact={props.compactDelivery}
                   text={entry().preview}
                   accessibilityLabel={entry().preview + ' · ' + tr('Steer · Waiting for next step')}
                   items={[
@@ -372,7 +385,7 @@ export function ComposerPendingDock(props: {
           </DockRegion>
         </If>
 
-        <If when={ctrl.queuedMessages().length || editing() || ctrl.queueError()}>
+        <If when={props.showQueue}>
           <View
             style={{
               ...dockSurface(),
