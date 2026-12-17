@@ -20,13 +20,18 @@
 import {
   type AnimatedValue,
   type GestureResponderEvent,
-  type ViewRef,
   cleanup,
   createAnimatedValue,
   fontScale,
   computed,
   effect,
+  inputModality,
+  keymap,
+  nativeComponent,
+  type NativeComponentRef,
+  type ViewRef,
   platform,
+  untracked,
   reduceMotion,
   type Bounds,
   type ScrollRef,
@@ -42,12 +47,14 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { AlertDialog, ContextMenu, MenuButton, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import { MenuButton } from 'nsh/base';
+import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
 import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
+  hostById,
   directoryStatus,
   dismissRecoveryNotice,
   hostListStatus,
@@ -113,9 +120,9 @@ import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
+import { adjacentChatKey, selectableChats, type Selection } from './chatListSelection';
 import { recentMessages, type PreviewMessage } from './chatPreview';
 import { actionWidth, revealOffset, selectionStroke } from './chatRowGestures';
-import { selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
   type ChatSelection,
@@ -292,6 +299,7 @@ async function confirmDelete(title: string, computer: string) {
   return action === 'delete';
 }
 
+const iPad = platform.os === 'ios' && platform.idiom === 'pad';
 function ChatPreview(props: { item: ScopedSession; held: boolean }) {
   const snapshot = signal<{ generation: number; messages: PreviewMessage[] } | undefined>(
     undefined,
@@ -472,6 +480,7 @@ function rowGestures(
 }
 
 function SessionRow(props: {
+  highlighted: () => string | undefined;
   selection: ChatSelection & ReturnType<typeof rowGestures>;
   item: ScopedSession;
   divider: boolean;
@@ -548,6 +557,15 @@ function SessionRow(props: {
     return null;
   };
 
+  const highlighted = computed(() => props.highlighted() === props.item.key);
+  const hovered = signal<boolean | undefined>(undefined);
+  let row: ViewRef | undefined;
+  if (iPad) {
+    effect(() => {
+      if (highlighted()) row?.reveal({ vertical: 'nearest', animated: false });
+    });
+  }
+
   const held = signal(false);
   // null: closed; zero: under the finger or returning; signed width: revealed.
   const reveal = signal<number | null>(null);
@@ -587,7 +605,10 @@ function SessionRow(props: {
       ]
         .filter(Boolean)
         .join(', ')}
-      accessibilityState={{ selected: checked(), disabled: disabled() }}
+      accessibilityState={{
+        selected: checked() || highlighted(),
+        disabled: disabled(),
+      }}
       accessibilityActions={
         selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
       }
@@ -733,7 +754,7 @@ function SessionRow(props: {
       <If when={!selection.editing()}>
         <Icon
           name="chevronRight"
-          color={token('tertiary-foreground')}
+          color={hovered() && !menuDisabled() ? 'transparent' : token('tertiary-foreground')}
           size={16}
           strokeWidth={2.1}
         />
@@ -742,7 +763,11 @@ function SessionRow(props: {
   );
 
   return (
-    <View>
+    <View
+      ref={(ref) => (row = ref)}
+      onMouseEnter={iPad ? () => hovered.set(true) : undefined}
+      onMouseLeave={iPad ? () => hovered.set(false) : undefined}
+    >
       <View
         ref={(ref) => selection.refs.set(key, ref)}
         class="overflow-hidden"
@@ -865,6 +890,48 @@ function SessionRow(props: {
           />
         </View>
       </View>
+      <If when={highlighted()}>
+        <View
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            start: 0,
+            end: 0,
+            borderRadius: spacing.controlRadius,
+            borderWidth: 2,
+            borderColor: token('primary'),
+            backgroundColor: token('primary-tint'),
+            pointerEvents: 'none',
+          }}
+        />
+      </If>
+      {/* Keep the native menu anchor alive when the pointer moves into its popup. */}
+      <If when={hovered() !== undefined && !menuDisabled()}>
+        <MenuButton
+          accessibilityLabel={tr('More') + ' · ' + s().title}
+          accessibilityElementsHidden={!hovered()}
+          title={s().title}
+          items={actions()}
+          onSelect={({ id }) => selectAction(id)}
+          style={{
+            position: 'absolute',
+            end: 2,
+            top: '50%',
+            marginTop: -22,
+            width: 44,
+            height: 44,
+            alignItems: 'center',
+            justifyContent: 'center',
+            borderRadius: spacing.pillRadius,
+            opacity: hovered() ? 1 : 0,
+            pointerEvents: hovered() ? 'auto' : 'none',
+          }}
+          activeStyle={{ backgroundColor: token('row-pressed') }}
+        >
+          <Icon name="more" color={token('primary')} size={20} />
+        </MenuButton>
+      </If>
       <If when={props.divider}>
         <GroupDivider inset={16} />
       </If>
@@ -882,6 +949,7 @@ function projectPreview(items: readonly ScopedSession[], project?: ProjectDisclo
 }
 
 function SessionSection(props: {
+  highlighted: () => string | undefined;
   selection: ChatSelection & ReturnType<typeof rowGestures>;
   title: string;
   items: readonly ScopedSession[];
@@ -946,6 +1014,7 @@ function SessionSection(props: {
           <Each of={visible()} key={(item) => item.key}>
             {(item, index) => (
               <SessionRow
+                highlighted={props.highlighted}
                 selection={props.selection}
                 item={item()}
                 divider={index() < visible().length - 1}
@@ -983,6 +1052,14 @@ function SessionSection(props: {
   );
 }
 
+const CatalogSearch = nativeComponent<
+  { initialQuery: string; placeholder: string; host: string; project: string },
+  { query: { value: string } }
+>('MakaCatalogSearch', {
+  props: ['initialQuery', 'placeholder', 'host', 'project'],
+  events: ['query'],
+});
+
 export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
@@ -1004,6 +1081,12 @@ export function ChatListScreen(props: {
   let catalog: ScrollRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
+  // Echoing each keystroke back through the bridge would overwrite marked text.
+  const initialQuery = untracked(sessionSearchQuery);
+  const searchHost = () => {
+    const id = selectedScopeRootId();
+    return id ? (hostById(id)?.hostName ?? '') : '';
+  };
   const listScope = computed(() =>
     JSON.stringify([
       selectedScopeRootId(),
@@ -1140,6 +1223,48 @@ export function ChatListScreen(props: {
     selectionEpoch++;
     selection.reset();
   });
+  let search: NativeComponentRef | undefined;
+  const highlighted = signal<string | undefined>(undefined);
+  const clearHighlight = () => highlighted.set(undefined);
+  if (iPad) {
+    const enabled = () =>
+      props.active() &&
+      !newChatOpen() &&
+      !renamingItem() &&
+      !selection.editing() &&
+      !selection.busy();
+    effect(() => {
+      if (inputModality() === 'pointer') clearHighlight();
+    });
+    const move = (step: -1 | 1) => {
+      selection.dismiss();
+      highlighted.set(adjacentChatKey(visibleRows(), highlighted(), step));
+    };
+    const focusSearch = () => {
+      clearHighlight();
+      search?.command('focusSearch');
+    };
+    effect(() => {
+      catalogScope();
+      clearHighlight();
+      if (!enabled()) return;
+      const arrows = { when: 'notEditing', repeat: true } as const;
+      cleanup(keymap.bind('up', () => move(-1), arrows));
+      cleanup(keymap.bind('down', () => move(1), arrows));
+      cleanup(keymap.bind('mod+f', focusSearch, { when: 'notEditing' }));
+    });
+    effect(() => {
+      const key = highlighted();
+      if (!key || !enabled()) return;
+      for (const item of visibleRows()) {
+        if (item.key !== key) continue;
+        cleanup(keymap.bind('enter', () => openRow(item), { when: 'notEditing' }));
+        cleanup(keymap.bind('escape', clearHighlight, { when: 'notEditing' }));
+        return;
+      }
+      clearHighlight();
+    });
+  }
   const beginSelection = () => {
     selection.dismiss();
     begin();
@@ -1395,6 +1520,17 @@ export function ChatListScreen(props: {
       }
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+        <If when={platform.os === 'ios'}>
+          <CatalogSearch
+            ref={(ref) => (search = ref)}
+            style={{ position: 'absolute', width: 0, height: 0 }}
+            initialQuery={initialQuery}
+            placeholder={tr('Search chats or projects')}
+            host={searchHost()}
+            project={projects.selected()?.name ?? ''}
+            onQuery={({ value }) => setSessionSearchQuery(value)}
+          />
+        </If>
         <Scroll
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
@@ -1445,11 +1581,13 @@ export function ChatListScreen(props: {
             paddingBottom: bottomPadding(),
           }}
         >
-          <SearchField
-            value={sessionSearchQuery()}
-            placeholder={tr('Search chats or projects')}
-            onChange={setSessionSearchQuery}
-          />
+          <If when={platform.os !== 'ios'}>
+            <SearchField
+              value={sessionSearchQuery()}
+              placeholder={tr('Search chats or projects')}
+              onChange={setSessionSearchQuery}
+            />
+          </If>
 
           <ChatTabs
             scroll={catalogOffset}
@@ -1661,6 +1799,7 @@ export function ChatListScreen(props: {
           </Each>
 
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
             title={tr('Needs Attention')}
             items={sections().attention}
@@ -1668,6 +1807,7 @@ export function ChatListScreen(props: {
             onRequestRename={openRename}
           />
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
             title={tr('Running')}
             items={sections().working}
@@ -1675,6 +1815,7 @@ export function ChatListScreen(props: {
             onRequestRename={openRename}
           />
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
             title={tr('Pinned')}
             items={sections().pinned}
@@ -1684,6 +1825,7 @@ export function ChatListScreen(props: {
           <Each of={sections().projects} key={(section) => section.group.key}>
             {(section) => (
               <SessionSection
+                highlighted={highlighted}
                 selection={selection}
                 title={projects.title(section().group)}
                 items={section().items}
@@ -1694,6 +1836,7 @@ export function ChatListScreen(props: {
             )}
           </Each>
           <SessionSection
+            highlighted={highlighted}
             selection={selection}
             title={
               projects.grouped()

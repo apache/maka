@@ -1,0 +1,93 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements. See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership. The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import ActivityKit
+import Foundation
+
+@available(iOS 16.1, *)
+struct MakaActivity: ActivityAttributes {
+    var startedAt = Date()
+    static let freshness: TimeInterval = 300
+
+    struct ContentState: Codable, Hashable {
+        var running: Int
+        var waiting: Int
+        var observedAt: Date
+        var finished: Bool
+    }
+}
+
+@available(iOS 16.1, *)
+enum MiniValue: Equatable {
+    case finished, stale, running(Int), waiting(Int)
+
+    init(state: MakaActivity.ContentState, fresh: Bool) {
+        if state.finished { self = .finished }
+        else if !fresh { self = .stale }
+        else if state.waiting > 0 { self = .waiting(state.waiting) }
+        else { self = .running(state.running) }
+    }
+}
+
+@available(iOS 16.1, *)
+enum ActivityMessage: Identifiable, Equatable {
+    case running(Int), waiting(Int), finished, stale, staleWaiting
+
+    enum Kind { case running, waiting, finished, stale, staleWaiting }
+
+    var id: Kind {
+        switch self {
+        case .running: .running
+        case .waiting: .waiting
+        case .finished: .finished
+        case .stale: .stale
+        case .staleWaiting: .staleWaiting
+        }
+    }
+
+    var count: Int? {
+        switch self {
+        case .running(let count), .waiting(let count): count
+        case .finished, .stale, .staleWaiting: nil
+        }
+    }
+
+    var localizationKey: String {
+        switch self {
+        case .running(1): "%lld session is running"
+        case .running: "%lld sessions are running"
+        case .waiting(1): "%lld session is waiting"
+        case .waiting: "%lld sessions are waiting"
+        case .finished: "No active sessions"
+        case .stale: "Activity expired"
+        case .staleWaiting: "Attention was needed at last sync"
+        }
+    }
+}
+
+@available(iOS 16.1, *)
+func activityMessages(state: MakaActivity.ContentState, stale: Bool, historicalWaiting: Bool) -> [ActivityMessage] {
+    if state.finished { return [.finished] }
+    if historicalWaiting { return [.staleWaiting] }
+    if stale { return [.stale] }
+    var messages: [ActivityMessage] = []
+    if state.waiting > 0 { messages.append(.waiting(state.waiting)) }
+    if state.running > 0 { messages.append(.running(state.running)) }
+    return messages.isEmpty ? [.finished] : messages
+}
