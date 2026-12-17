@@ -116,7 +116,8 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetPromptTemplates { value } => prompt_templates(value),
         RuntimePolicyMutation::SetImageGeneration { value } => image_generation(value),
         RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
-        RuntimePolicyMutation::SetPersonalization { .. }
+        RuntimePolicyMutation::SetRemoteModelSharing { .. }
+        | RuntimePolicyMutation::SetPersonalization { .. }
         | RuntimePolicyMutation::PatchAgentSettings { .. }
         | RuntimePolicyMutation::SetMemory { .. }
         | RuntimePolicyMutation::SetWorkspaceInstructions { .. }
@@ -126,10 +127,19 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
 }
 fn image_generation(value: &ImageGenerationPolicy) -> Result<(), String> {
     if let ImageGenerationPolicy::Target {
+        host_root_id,
         connection_id,
         model_id,
     } = value
     {
+        if let Some(root_id) = host_root_id {
+            text(root_id).map_err(|e| e.to_string())?;
+            if root_id.is_empty() || root_id.trim() != root_id {
+                return Err(
+                    "imageGeneration hostRootId requires non-empty trimmed identifier".into(),
+                );
+            }
+        }
         text(connection_id).map_err(|e| e.to_string())?;
         text(model_id).map_err(|e| e.to_string())?;
         if connection_id.is_empty()

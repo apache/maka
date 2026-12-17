@@ -1,6 +1,5 @@
 {
   "account.addButton": "新增機械人",
-  "account.chatScopeDescription": "私訊預設可用。可選擇是否同時回應群組中的 @機械人 訊息。",
   "account.chatScopeGroupMentions": "私訊與群組 @機械人",
   "account.clientSecretKeepPlaceholder": "留空以保留 Vault 中已儲存的密鑰",
   "account.defaultLabel": "釘釘機械人",
@@ -11,10 +10,8 @@
   "error.loadFailed": "無法載入釘釘帳戶清單。",
   "error.removeFailed": "無法移除此帳戶。",
   "error.saveFailed": "無法儲存帳戶變更。",
-  "page.lede": "透過 Stream 模式直連釘釘機械人，無需公開回呼網址。Client Secret 會加密儲存在 Vault 中，未知發送者需經審批後才能投遞訊息。",
   "pairing.approveButton": "批准",
   "pairing.approvedBadge": "已批准",
-  "pairing.emptyReviewed": "尚未有已批准或已拒絕的發送者。",
   "search.accounts": "釘釘帳戶",
   "search.form": "釘釘機械人設定",
   "section.accounts": "已設定的機械人",

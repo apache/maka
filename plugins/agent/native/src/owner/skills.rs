@@ -139,20 +139,23 @@ impl Owner {
         };
         let editing = match input.backend {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
                 thinking_level,
             } => {
-                match crate::model::candidate_editing_tools(
+                match crate::model::candidate_editing_tools_with_router(
                     &self.configuration,
                     &self.catalog,
                     maka_agent_facts::configuration::ModelSelection {
+                        host_root_id,
                         connection_id,
                         model_id,
                         service_tier,
                     },
                     thinking_level,
+                    self.root_router.as_ref(),
                 )
                 .await
                 {

@@ -49,6 +49,7 @@ pub(super) struct Authority {
     // Only the admitted preview worker can install its actual request lifetime.
     effect: Option<CancellationToken>,
     network: maka_sandbox::Network,
+    pub(super) floor: maka_sandbox::Sandbox,
 }
 impl Authority {
     pub(super) async fn new(
@@ -63,6 +64,7 @@ impl Authority {
             access,
             effect: None,
             network: browser_access::ceiling(call.scope.sandbox_floor()),
+            floor: call.scope.sandbox_floor().clone(),
         })
     }
     fn check_open(&self, cancellation: &CancellationToken) -> Result<(), ToolError> {
@@ -106,9 +108,11 @@ impl PreviewAuthority for Authority {
                     }
                     if let Some(origin) = browser.origin()? {
                         browser_access::network_allowed(&this.network, &origin)?;
-                        this.access
-                            .granted(&super::browser_access::target(origin))
-                            .await?;
+                        if !access::full_access(configuration.permissions.access, &this.floor) {
+                            this.access
+                                .granted(&super::browser_access::target(origin))
+                                .await?;
+                        }
                     }
                 }
             }

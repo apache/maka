@@ -133,6 +133,22 @@ impl Endpoint {
         tools: tools::Tools,
         directory: PathBuf,
     ) -> Result<Arc<Bridge>, Error> {
+        self.bind_backend(tools::ToolBackend::Local(tools), directory)
+    }
+
+    pub fn bind_remote(
+        self: &Arc<Self>,
+        proxy: tools::RemoteToolProxy,
+        directory: PathBuf,
+    ) -> Result<Arc<Bridge>, Error> {
+        self.bind_backend(tools::ToolBackend::Remote(proxy), directory)
+    }
+
+    fn bind_backend(
+        self: &Arc<Self>,
+        tools: tools::ToolBackend,
+        directory: PathBuf,
+    ) -> Result<Arc<Bridge>, Error> {
         let definitions = tools.definitions();
         let mut state = self.state.lock().expect("MCP endpoint lock poisoned");
         if state.retired || self.server_stop.is_cancelled() {
@@ -282,7 +298,7 @@ impl Drop for RequestGuard {
     }
 }
 pub(super) struct Bridge {
-    tools: tools::Tools,
+    tools: tools::ToolBackend,
     endpoint: Weak<Endpoint>,
     catalog: Vec<Value>,
     state: Mutex<Admission>,
@@ -339,7 +355,7 @@ impl Bridge {
         &self.catalog
     }
     pub fn history_delivery(&self) -> history::HistoryDelivery {
-        history::HistoryDelivery::for_tools(&self.tools)
+        self.tools.history_delivery()
     }
     pub fn claude(&self) -> Value {
         serde_json::json!({"mcpServers":{"maka":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}", self.token)}}}})

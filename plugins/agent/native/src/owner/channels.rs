@@ -710,6 +710,7 @@ impl Owner {
         {
             return Ok(Some(BackendPreference::model(
                 ModelSelection {
+                    host_root_id: None,
                     service_tier: None,
                     connection_id: target.connection_id.clone(),
                     model_id: target.model_id.clone(),
@@ -724,6 +725,7 @@ impl Owner {
             if let Some(model_id) = row.enabled_model_ids.first() {
                 return Ok(Some(BackendPreference::model(
                     ModelSelection {
+                        host_root_id: None,
                         service_tier: None,
                         connection_id: row.connection_id.clone(),
                         model_id: model_id.clone(),
@@ -3473,6 +3475,7 @@ mod tests {
                 .expect("select launch");
             let backend = serde_json::to_value(BackendPreference::model(
                 ModelSelection {
+                    host_root_id: None,
                     service_tier: None,
                     connection_id,
                     model_id: TEST_MODEL.into(),
@@ -7086,10 +7089,12 @@ mod tests {
                         sandbox: maka_sandbox::Sandbox::Disabled,
                         approval: maka_sandbox::Approval::Never,
                     },
+                    host_capabilities: Default::default(),
                     network_approval_ceiling: None,
                     filesystem_approval_ceiling: None,
                     backend: BackendSpec::Model {
                         binding: ModelBinding {
+                            host_root_id: None,
                             connection_id,
                             connection_slug: "channel-fixture".into(),
                             model: TEST_MODEL.into(),

@@ -760,6 +760,7 @@ export function createConversationUi(
           return;
         }
         if (
+          !result.temporary &&
           pending()?.rememberedModel &&
           selected() === null &&
           !pendingSending() &&
@@ -820,7 +821,7 @@ export function createConversationUi(
   } | null = null;
   cleanup(() => {
     alive = false;
-    pendingReveal?.reject(new UiError('Conversation navigation was cancelled.'));
+    pendingReveal?.resolve();
     pendingReveal = null;
   });
   const report = (reason: unknown) => {
@@ -3669,6 +3670,7 @@ export function createConversationUi(
       const stripped = stripSessionReference(draft, sessionId);
       if (stripped !== draft) owner.changeDraft(stripped);
     },
+    hasUnsavedDraft: () => handle()?.hasUnsavedDraft() ?? false,
     async flushDraft() {
       const owner = handle();
       return owner ? owner.flushDraft() : true;

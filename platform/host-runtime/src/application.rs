@@ -38,7 +38,8 @@ pub use completion::{HandlerError, HandlerResult, HandlerValue};
 pub use context::Context;
 pub use native_context::{
     DynamicImportsSnapshot, NativeContext, NativePersistence, NativeRequest, NativeServices,
-    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, SelectedNativeMethod,
+    PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, RootStream, RootStreamHandler,
+    RootStreamIo, RootStreamPeer, RootStreamRegistration, RootStreamRegistry, SelectedNativeMethod,
     SettlingTarget,
 };
 pub use resource_ingress::{
@@ -227,6 +228,7 @@ type Factory =
 pub struct NativeRegistry {
     factories: BTreeMap<String, Factory>,
     root_router: Option<Arc<dyn RootRouter>>,
+    root_streams: Option<Arc<RootStreamRegistry>>,
 }
 impl NativeRegistry {
     /// Installs an embedding-owned route to already authenticated Host peers.

@@ -129,6 +129,7 @@ mod tests {
         const VALID_CONNECTION_ID: &str = "0194f3a8-7c1d-7a00-8b2e-111111111111";
         let mut settings = MessagePredictionSettings {
             fallback_model: Some(ModelSelection {
+                host_root_id: None,
                 connection_id: VALID_CONNECTION_ID.into(),
                 model_id: "gpt-4.1-mini".into(),
                 service_tier: Some("default".into()),
@@ -138,6 +139,7 @@ mod tests {
         assert!(settings.validate().is_ok());
 
         settings.fallback_model = Some(ModelSelection {
+            host_root_id: None,
             connection_id: "conn-1".into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: None,
@@ -145,6 +147,7 @@ mod tests {
         assert!(settings.validate().is_err());
 
         settings.fallback_model = Some(ModelSelection {
+            host_root_id: None,
             connection_id: VALID_CONNECTION_ID.into(),
             model_id: String::new(),
             service_tier: None,
@@ -152,6 +155,7 @@ mod tests {
         assert!(settings.validate().is_err());
 
         settings.fallback_model = Some(ModelSelection {
+            host_root_id: None,
             connection_id: VALID_CONNECTION_ID.into(),
             model_id: " gpt-4.1-mini ".into(),
             service_tier: None,
@@ -159,6 +163,7 @@ mod tests {
         assert!(settings.validate().is_err());
 
         settings.fallback_model = Some(ModelSelection {
+            host_root_id: None,
             connection_id: VALID_CONNECTION_ID.into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: Some(" ".into()),

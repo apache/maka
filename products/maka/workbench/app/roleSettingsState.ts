@@ -420,7 +420,10 @@ export function createRoleSettings(
         return;
       }
       modelPage.set(result);
-      models.set([...(restart ? [] : models()), ...result.choices]);
+      models.set([
+        ...(restart ? [] : models()),
+        ...result.choices.filter((choice) => !choice.hostRootId),
+      ]);
     } catch (error) {
       if (alive && read === modelRead) operations.report(error);
     } finally {

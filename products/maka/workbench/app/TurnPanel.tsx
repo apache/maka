@@ -43,9 +43,10 @@ import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
 import {
-  groupLatestIsThought,
+  canonicalCallForTool,
   groupLatestToolPresentation,
   groupThought,
+  resolveActiveGroupTitle,
   turnOutcome,
   turnThought,
 } from './processGroups';
@@ -65,7 +66,7 @@ import {
 import { ToolImageStrip, type ImagePreview, type ToolImageRef } from './ToolImage';
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import { LiveToolRow } from './ToolCard';
-import { toolActivitySummary, type ToolActivity } from './toolActivity';
+import { runningToolActivityTitle, type RunningToolCall, type ToolActivity } from './toolActivity';
 import { viewRuntimeContext } from './plugins/viewContext';
 import {
   activityIcon,
@@ -164,10 +165,6 @@ function liveStepRow(value: Row | undefined): boolean {
   return value !== undefined && value.position === undefined;
 }
 
-function latestWork(group: ProcessGroup, row: (id: string) => Row | undefined) {
-  return liveStepRow(row(group.rowIds.at(-1) ?? '')) ? undefined : groupWork(group, row);
-}
-
 function stepKind(value: Row | undefined): StepKind | undefined {
   if (value?.tool) return { kind: 'tool', presentation: value.tool.call?.presentation ?? null };
   if (value?.field === 'thinking') return { kind: 'thought' };
@@ -189,43 +186,21 @@ function activityCountLabel({
     .join(' · ');
 }
 
-export function canonicalCallForTool(
-  tool: ToolActivity,
-  groups: readonly ProcessGroup[],
-  row: (id: string) => Row | undefined,
-) {
-  for (let g = groups.length - 1; g >= 0; g -= 1) {
-    const rowIds = groups[g].rowIds;
-    for (let i = rowIds.length - 1; i >= 0; i -= 1) {
-      const candidate = row(rowIds[i])?.tool;
-      if (candidate?.toolUseId === tool.toolUseId && candidate.call) return candidate.call;
-    }
-  }
-  return undefined;
-}
+export { canonicalCallForTool };
 
-type CanonicalCall =
-  | (NonNullable<Parameters<typeof activityTitle>[0]> & {
-      dispatched?: boolean;
-    })
-  | null
-  | undefined;
+type CanonicalCall = RunningToolCall | null | undefined;
 
 function runningToolTitle(
   tool: ToolActivity,
   call: CanonicalCall,
   plugins?: ToolRendererLookup | null,
 ): string {
-  const phase =
-    tool.phase === 'preparing' && !call?.dispatched ? tr('Preparing tool') : tr('Running tool');
-  const title = tool.title
-    ? displayText(tool.title)
-    : call?.presentation
-      ? activityTitle(call, plugins)
-      : tool.source === 'native'
-        ? ''
-        : undefined;
-  return toolActivitySummary(tool, phase, title);
+  return runningToolActivityTitle(tool, call, {
+    preparing: tr('Preparing tool'),
+    running: tr('Running tool'),
+    displayText,
+    activityTitle: (value) => activityTitle(value, plugins),
+  });
 }
 
 /** What a turn at work is doing: its wait, its tool, or its thinking. */
@@ -1121,30 +1096,23 @@ function GroupHeader(props: TurnPanelProps) {
       : tr('Process'));
   const desiredTitle = computed(() => {
     if (!active()) return counts();
-    const activity = props.activity();
-    if (activity.kind === 'waiting_for_user') return tr('Waiting for your response');
-    if (activity.kind === 'retrying') return tr('Waiting to retry');
-    const tool = props.toolActivity();
-    if (tool)
-      return runningToolTitle(
-        tool,
-        canonicalCallForTool(tool, [props.group()], props.row),
-        plugins,
-      );
-    if (
-      activity.kind === 'thinking' &&
-      activity.rowId &&
-      props.group().rowIds.includes(activity.rowId)
-    )
-      // On the desktop the thought itself passes under the header while it is
-      // folded, and under its own step while the steps are open.
-      return desktop
-        ? tr('Analyzing the request')
-        : `${tr('Analyzing the request')}${activity.detail ? ` · ${activity.detail}` : ''}`;
-    if (groupLatestIsThought(props.group(), props.row)) return tr('Analyzing the request');
-    const work = latestWork(props.group(), props.row);
-    const latest = work ? work.lastCall : props.row(props.group().rowIds.at(-1) ?? '')?.tool?.call;
-    return latest ? activityTitle(latest, plugins) : tr('Working…');
+    return resolveActiveGroupTitle({
+      group: props.group(),
+      activity: props.activity(),
+      tool: props.toolActivity(),
+      row: props.row,
+      desktop,
+      labels: {
+        waitingForUser: tr('Waiting for your response'),
+        waitingToRetry: tr('Waiting to retry'),
+        analyzing: tr('Analyzing the request'),
+        working: tr('Working…'),
+        preparing: tr('Preparing tool'),
+        running: tr('Running tool'),
+        displayText,
+        activityTitle: (value) => activityTitle(value, plugins),
+      },
+    });
   });
   // On the desktop a title stays long enough to be read: one that is replaced
   // sooner is never shown, so the row does not flicker through every state.

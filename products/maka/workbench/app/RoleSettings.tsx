@@ -49,6 +49,7 @@ import {
 } from './roleSettingsState';
 import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
+import { effortLabel } from './modelSelection';
 import {
   cardRaisedActiveStyle,
   cardRaisedHoverStyle,
@@ -64,6 +65,7 @@ import {
   SettingsSection,
   SettingsSearch,
   SettingsSegmented,
+  SettingsSelect,
   SettingsSwitch,
   SettingsTextArea,
 } from './SettingsPage';
@@ -295,16 +297,38 @@ export function RoleSettings(props: { owner: RoleSettingsOwner }) {
               />
             </If>
             <If when={draft().backend && thinkingOptions().length > 0}>
-              <SettingsSegmented
-                label={tr('Reasoning effort')}
-                value={currentThinkingLevel(owner)}
-                choices={[
-                  { value: '', title: tr('Default') },
-                  ...thinkingOptions().map((level) => ({ value: level, title: level })),
-                ]}
-                disabled={disabled()}
-                change={(level) => owner.effort(level)}
-              />
+              <If
+                when={thinkingOptions().length > 3}
+                else={
+                  <SettingsSegmented
+                    label={tr('Reasoning effort')}
+                    value={currentThinkingLevel(owner)}
+                    choices={[
+                      { value: '', title: tr('Default') },
+                      ...thinkingOptions().map((level) => ({
+                        value: level,
+                        title: effortLabel(level),
+                      })),
+                    ]}
+                    disabled={disabled()}
+                    change={(level) => owner.effort(level)}
+                  />
+                }
+              >
+                <SettingsSelect
+                  label={tr('Reasoning effort')}
+                  value={currentThinkingLevel(owner)}
+                  choices={[
+                    { value: '', title: tr('Default') },
+                    ...thinkingOptions().map((level) => ({
+                      value: level,
+                      title: effortLabel(level),
+                    })),
+                  ]}
+                  disabled={disabled()}
+                  change={(level) => owner.effort(level)}
+                />
+              </If>
             </If>
           </SettingsSection>
 
@@ -580,7 +604,7 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text },
+                    { ...captionTextStyle, color: C.text },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >

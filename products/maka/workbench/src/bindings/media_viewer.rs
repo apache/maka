@@ -265,13 +265,9 @@ fn sanitize_playable_mime(mime: &str) -> Option<String> {
 
 fn player_html(mime_type: &str) -> String {
     let tag = if mime_type.starts_with("video/") {
-        format!(
-            "<video controls preload=\"metadata\" playsinline><source src=\"./stream\" type=\"{mime_type}\"></video>"
-        )
+        "<video controls preload=\"metadata\" playsinline><source src=\"./stream\"></video>"
     } else {
-        format!(
-            "<audio controls preload=\"metadata\"><source src=\"./stream\" type=\"{mime_type}\"></audio>"
-        )
+        "<audio controls preload=\"metadata\"><source src=\"./stream\"></audio>"
     };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;padding:0;width:100%;height:100%;background:#111;display:flex;align-items:center;justify-content:center;overflow:hidden;}}video{{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;background:#000;outline:none;}}audio{{width:min(520px,90%);outline:none;}}</style></head><body>{tag}</body></html>"
@@ -586,7 +582,7 @@ mod tests {
                 source: MediaSource::Memory {
                     bytes: Arc::new(payload),
                 },
-                mime_type: "video/mp4".into(),
+                mime_type: "video/quicktime".into(),
                 total_bytes: 100,
                 cancel: CancellationToken::new(),
             }),
@@ -599,6 +595,7 @@ mod tests {
         .await;
         assert!(html.starts_with("HTTP/1.1 200 OK"));
         assert!(html.contains("<video controls preload=\"metadata\""));
+        assert!(html.contains("<source src=\"./stream\">"));
         assert!(!html.contains("autoplay"));
 
         let head = http_get(
@@ -608,6 +605,7 @@ mod tests {
         .await;
         assert!(head.starts_with("HTTP/1.1 200 OK"));
         assert!(head.contains("Accept-Ranges: bytes"));
+        assert!(head.contains("Content-Type: video/quicktime"));
         assert!(head.contains("Content-Length: 100"));
 
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

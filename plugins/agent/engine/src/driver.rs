@@ -45,6 +45,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod bridge;
 mod cells;
 mod cleanup;
 mod compaction;
@@ -875,10 +876,7 @@ impl Engine {
             }
             let retiring = cancellation.is_cancelled() && view.terminal.is_none();
             let complete_at_budget = !retiring && self.complete_at_budget(&view, now).await?;
-            let fenced = view.stopped
-                || view.cancelled_by_risk
-                || view.spec.budget.deadline.is_some_and(|at| now >= at)
-                || reconcile::budget_exhausted(&view);
+            let fenced = reconcile::interruption_fenced(&view, now);
             if ((fenced && !complete_at_budget) || retiring) && !cancellation_sent {
                 live.cells_observed.clear();
                 ports.cancel_live(run);
@@ -994,7 +992,7 @@ impl Engine {
                         recovery_cancelled = true;
                     }
                     if work.is_empty() || live.only_cleanup(&view) {
-                        Action::Terminate(Terminal::Failed)
+                        reconcile::after_recovery_failure(&view, &live, fenced)
                     } else {
                         Action::Idle
                     }
@@ -1229,8 +1227,11 @@ impl Engine {
                         }
                     }
                     Action::AcceptCellFinal(cell) => {
-                        self.accept_cell_final(&claim, &view, cell, ports.now())
-                            .await?;
+                        let at = ports.now();
+                        if reconcile::interruption_fenced(&view, at) {
+                            return Ok(true);
+                        }
+                        self.accept_cell_final(&claim, &view, cell, at).await?;
                     }
                     Action::ReportCellInterruption(cell) => {
                         self.report_cell_interruption(&claim, &view, cell, ports.now())
@@ -1688,6 +1689,15 @@ impl Engine {
                         }
                     }
                     Action::Terminate(terminal) => {
+                        if view.external.is_some()
+                            && let Some(activation) = ports.external_activation()
+                            && self
+                                .interrupt_lost_bridge(&claim, &view, activation, now)
+                                .await?
+                                .is_some()
+                        {
+                            return Ok(true);
+                        }
                         let diagnostic = view
                             .external
                             .as_ref()

@@ -315,9 +315,16 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
         .unwrap();
     let room = room["id"].as_str().unwrap();
     focus_room(&desktop).await;
+    let reviewer = format!("\\u005b@Room reviewer](maka://session/{})", fixture.session);
+    let remote = format!(
+        "\\u005b@Remote](maka://root/{}/session/other)",
+        "a".repeat(64)
+    );
     let report = format!(
-        "The patch is ready.\n\n> A2 · Sales · report.xlsx\n> 2 [\"\\u005b@Room reviewer](maka://session/{})\"]",
-        fixture.session
+        "The patch is ready.\n\n> A2 · Sales · report.xlsx\n> 2 [\"{reviewer}\"]\n\n\
+         > **Data rows 1 · Columns 1,2 · sales.csv**\n\
+         > sales.csv · Data rows 1 · Columns 1,2 · [\"{reviewer}\",\"{remote}\"] · Preview values\n\
+         > 1 [\"{remote}\",\"\\u005b@Reviewer](maka://role/reviewer)\"]"
     );
     desktop.type_text(&report).await;
     let bytes = STANDARD.decode(PNG).unwrap();
@@ -327,6 +334,7 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     let first = room_messages(&desktop, room, 1).await.remove(0);
     assert_eq!(first["content"]["text"], report);
     assert_eq!(first["mentions"], json!([]));
+    assert_eq!(first["deliveries"], json!([]));
     assert_eq!(
         first["content"]["attachments"],
         json!([{
@@ -519,7 +527,9 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop.press("Close side pane").await;
     desktop.control("Mention a session").await;
     desktop.press("Conversations").await;
-    desktop.press("Open conversation Room reviewer").await;
+    desktop
+        .press("Open conversation Room reviewer · Working")
+        .await;
     desktop.press("Focus message composer").await;
     let summary = "Release review · You mentioned this session · Please review @Room reviewer";
     desktop.open_group(summary).await;

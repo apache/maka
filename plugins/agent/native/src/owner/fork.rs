@@ -758,6 +758,7 @@ mod tests {
 
     fn sample_backend(model: &str) -> BackendPreference {
         BackendPreference::Model {
+            host_root_id: None,
             connection_id: "conn-1".into(),
             model_id: model.into(),
             service_tier: None,

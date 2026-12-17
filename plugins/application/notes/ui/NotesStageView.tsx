@@ -109,10 +109,23 @@ import {
   truncateCodePoints,
   WORKFLOW_STATUSES,
 } from './noteFilters.ts';
+import {
+  currentDaySnapshot,
+  useLocalDayClock,
+} from '../../../../products/maka/workbench/app/localDayClock';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
+import { dailyNoteIdForDate, ensureDailyNote, formatLocalDate } from '../../../shared/dailyNote.ts';
+import {
+  countOpenTasks,
+  createTasksSyncController,
+  resolveFullTaskText,
+  type AggregatedCheckboxTask,
+  type AggregatedNoteTask,
+} from '../../../shared/noteTasks.ts';
 import { buildNoteExportHtml, extractExportImageAssetUris } from './noteExport';
 import { formatNoteStatusLabel, NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
+import { NotesTasksView } from './NotesTasksView';
 import {
   createNotesDocSession,
   type LoadedDoc,
@@ -194,10 +207,23 @@ export function NotesStageView(props: {
       : null;
   });
 
+  const stageMode = signal<'doc' | 'tasks'>('doc');
+  const openingToday = signal(false);
   const switcherOpen = signal(false);
   const linksPopoverOpen = signal(false);
   const exportMenuOpen = signal(false);
   const sendMenuOpen = signal(false);
+
+  useLocalDayClock(() => stageProps.active());
+  const todayDate = computed(() => {
+    const snap = currentDaySnapshot();
+    return formatLocalDate(new Date(snap.now), snap.timeZone);
+  });
+  const todayNoteId = computed(() => dailyNoteIdForDate(todayDate()));
+  const openTaskCount = computed(() => countOpenTasks(store.notes(), store.taskSnapshot()));
+  const visibleOpenTaskCount = computed(() =>
+    store.taskIndexReady() && store.listError() === null ? openTaskCount() : 0,
+  );
   const sendingToSession = signal(false);
   const statusMenuOpen = signal(false);
   const statusSaving = signal(false);
@@ -461,7 +487,7 @@ export function NotesStageView(props: {
       quoteDiagram(source) {
         quoteToSession({
           label: buildStructuredQuoteLabel({
-            title: tr('Mermaid Diagram'),
+            title: tr('Mermaid diagram'),
             uri: currentDocUri(),
             revision: activeVersion() ?? undefined,
           }),
@@ -949,15 +975,96 @@ export function NotesStageView(props: {
     translate: (key, values) => tr(key, values),
   });
 
-  const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) =>
-    docSession.openWorkspace(target);
-  const openPersonalNote = async (id?: string) => docSession.openPersonal(id);
+  let modeSwitchSeq = 0;
+
+  const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) => {
+    modeSwitchSeq += 1;
+    stageMode.set('doc');
+    return docSession.openWorkspace(target);
+  };
+  const openPersonalNote = async (id?: string) => {
+    modeSwitchSeq += 1;
+    stageMode.set('doc');
+    return docSession.openPersonal(id);
+  };
   const createNewPersonalNote = async (title = tr('Untitled'), folder?: string) => {
+    modeSwitchSeq += 1;
     switcherOpen.set(false);
+    stageMode.set('doc');
     const ok = await docSession.createPersonal(title, folder);
     if (ok && alive) {
       editor.focus();
     }
+  };
+  const openTodayNote = async () => {
+    switcherOpen.set(false);
+    linksPopoverOpen.set(false);
+    exportMenuOpen.set(false);
+    sendMenuOpen.set(false);
+    statusMenuOpen.set(false);
+    if (openingToday()) return;
+    const seq = ++modeSwitchSeq;
+    openingToday.set(true);
+    try {
+      const { note, created } = await ensureDailyNote(store.dailyNoteClient, todayDate());
+      if (!alive || seq !== modeSwitchSeq) return;
+      stageMode.set('doc');
+      await docSession.openPersonal(note.id);
+      if (created && alive) {
+        editor.focus();
+      }
+    } catch (reason) {
+      if (alive) {
+        toast.show({
+          tone: 'danger',
+          message: reason instanceof Error ? reason.message : tr('Unable to open note.'),
+        });
+      }
+    } finally {
+      if (alive) openingToday.set(false);
+    }
+  };
+  const openTasksView = async () => {
+    switcherOpen.set(false);
+    linksPopoverOpen.set(false);
+    exportMenuOpen.set(false);
+    sendMenuOpen.set(false);
+    statusMenuOpen.set(false);
+    if (incomingReview() !== null) {
+      toast.show({
+        tone: 'warning',
+        message: tr('Note changed externally — review conflict before saving'),
+      });
+      return;
+    }
+    const seq = ++modeSwitchSeq;
+    const targetDoc = docSession.current;
+    if (dirty()) {
+      const saved = await docSession.flushSave();
+      if (
+        !alive ||
+        seq !== modeSwitchSeq ||
+        (targetDoc !== null && !docSession.isCurrent(targetDoc))
+      ) {
+        return;
+      }
+      if (!saved) {
+        if (incomingReview() !== null) {
+          toast.show({
+            tone: 'warning',
+            message: tr('Note changed externally — review conflict before saving'),
+          });
+        } else {
+          toast.show({
+            tone: 'danger',
+            message: saveError() ?? tr('Unable to save note.'),
+          });
+        }
+        return;
+      }
+    }
+    if (!alive || seq !== modeSwitchSeq) return;
+    stageMode.set('tasks');
   };
 
   const handleCreateFolder = async (path: string) => {
@@ -1558,6 +1665,89 @@ export function NotesStageView(props: {
     }
   };
 
+  const sendCheckboxTaskToSession = async (task: AggregatedCheckboxTask) => {
+    let taskText = task.text;
+    let taskRawLine = task.rawLine;
+    if (task.textTruncated) {
+      try {
+        const resolved = await resolveFullTaskText({ read: store.readNoteForTaskIndex }, task);
+        if (!alive) return;
+        if (!resolved.ok) {
+          toast.show({
+            tone: 'warning',
+            message:
+              resolved.reason === 'conflict'
+                ? tr('Note changed externally — refresh and try again.')
+                : tr('Task line changed in the note — list refreshed.'),
+          });
+          tasksSync.start(true);
+          return;
+        }
+        taskText = resolved.text;
+        taskRawLine = resolved.rawLine;
+      } catch (reason) {
+        if (alive) {
+          toast.show({
+            tone: 'danger',
+            message: reason instanceof Error ? reason.message : tr('Unable to open note.'),
+          });
+        }
+        return;
+      }
+    }
+    const payload = buildNoteSessionPrompt({
+      title: task.noteTitle,
+      uri: task.noteUri,
+      revision: task.noteRevision,
+      excerpt: truncateCodePoints(taskRawLine, 400),
+      mode: 'send',
+      quoteTitle: tr('Note: {title}', { title: task.noteTitle }),
+      promptText: tr(
+        'Work on task "{task}" from note "{title}" ({uri}). Please review the note and help move it forward.',
+        { task: taskText, title: task.noteTitle, uri: task.noteUri },
+      ),
+    });
+    const delivered = stageProps.stage.prompt(payload);
+    if (delivered) {
+      toast.show({ tone: 'info', message: tr('Handed off task to conversation') });
+    } else {
+      toast.show({
+        tone: 'warning',
+        message:
+          stageProps.sessionId === null
+            ? tr('Open a conversation to send this note')
+            : tr('Current conversation cannot accept input right now'),
+      });
+    }
+  };
+
+  const sendTaskNoteToSession = (note: AggregatedNoteTask) => {
+    const payload = buildNoteSessionPrompt({
+      title: note.title,
+      uri: note.uri,
+      revision: note.revision,
+      excerpt: note.title,
+      mode: 'send',
+      quoteTitle: tr('Note: {title}', { title: note.title }),
+      promptText: tr(
+        'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
+        { title: note.title, uri: note.uri },
+      ),
+    });
+    const delivered = stageProps.stage.prompt(payload);
+    if (delivered) {
+      toast.show({ tone: 'info', message: tr('Handed off note to conversation') });
+    } else {
+      toast.show({
+        tone: 'warning',
+        message:
+          stageProps.sessionId === null
+            ? tr('Open a conversation to send this note')
+            : tr('Current conversation cannot accept input right now'),
+      });
+    }
+  };
+
   const openInlineAsk = () => {
     const base = buildSelectionQuote();
     if (!base) return;
@@ -1806,6 +1996,29 @@ export function NotesStageView(props: {
     });
   });
 
+  const tasksSync = createTasksSyncController({
+    isActive: () => alive && stageProps.active() && stageMode() === 'tasks',
+    getNotes: () => store.notes(),
+    refreshList: () => store.refresh(),
+    syncTasks: (signal) => store.syncTasks({ signal }),
+  });
+
+  // Separate lifecycle abort from notes-change trigger so store.refresh() cannot abort Retry.
+  effect(() => {
+    if (!stageProps.active() || stageMode() !== 'tasks') {
+      tasksSync.abort();
+      return;
+    }
+    return () => {
+      tasksSync.abort();
+    };
+  });
+
+  effect(() => {
+    if (!stageProps.active() || stageMode() !== 'tasks') return;
+    tasksSync.onNotesChanged(store.notes());
+  });
+
   effect(() => {
     const sid = sessionId;
     const needsList =
@@ -1819,7 +2032,7 @@ export function NotesStageView(props: {
   });
 
   effect(() => {
-    if (!stageProps.active() || !sessionState().doc) return;
+    if (!stageProps.active() || stageMode() !== 'doc' || !sessionState().doc) return;
     const unbindSource = keymap.bind('mod+shift+m', () => toggleSourceMode());
     return () => {
       unbindSource();
@@ -1827,7 +2040,8 @@ export function NotesStageView(props: {
   });
 
   effect(() => {
-    if (!stageProps.active() || !sessionState().doc || sourceMode()) return;
+    if (!stageProps.active() || stageMode() !== 'doc' || !sessionState().doc || sourceMode())
+      return;
     const unbindQuote = keymap.bind('mod+l', () => quoteSelectionToAgent());
     const unbindFind = keymap.bind('mod+f', () => findOpen.set(true));
     const sidebarShowsOutline = stageProps.fullscreen() && sidebarOpen();
@@ -1846,6 +2060,7 @@ export function NotesStageView(props: {
   cleanup(() => {
     docSession.dispose(stageProps.tabKey, untracked(stageProps.params));
     alive = false;
+    tasksSync.abort();
     stopHostWatch();
     stopTx();
     stopUpdate();
@@ -1962,9 +2177,15 @@ export function NotesStageView(props: {
                   }}
                 >
                   <Icon
-                    name={docMode() === 'workspace' ? 'markdown' : 'note'}
+                    name={
+                      stageMode() === 'tasks'
+                        ? 'statusSuccess'
+                        : docMode() === 'workspace'
+                          ? 'markdown'
+                          : 'note'
+                    }
                     size={14}
-                    color={C.secondary}
+                    color={stageMode() === 'tasks' ? C.accentText : C.secondary}
                   />
                   <Text
                     style={[
@@ -1977,7 +2198,7 @@ export function NotesStageView(props: {
                       { numberOfLines: 1 },
                     ]}
                   >
-                    {currentTitle()}
+                    {stageMode() === 'tasks' ? tr('Tasks') : currentTitle()}
                   </Text>
                   <Icon name="down" size={12} color={C.muted} />
                 </Button>
@@ -1998,11 +2219,25 @@ export function NotesStageView(props: {
                       notes={store.notes}
                       folders={store.folders}
                       workspaceDocs={workspaceDocs}
+                      todayDate={todayDate}
+                      isTodaySelected={() =>
+                        stageMode() === 'doc' &&
+                        docMode() === 'personal' &&
+                        activePersonalId() === todayNoteId()
+                      }
+                      isTasksSelected={() => stageMode() === 'tasks'}
+                      openTaskCount={visibleOpenTaskCount}
+                      onOpenToday={() => void openTodayNote()}
+                      onOpenTasks={() => void openTasksView()}
                       isPersonalSelected={(id) =>
-                        docMode() === 'personal' && activePersonalId() === id
+                        stageMode() === 'doc' &&
+                        docMode() === 'personal' &&
+                        activePersonalId() === id
                       }
                       isWorkspaceSelected={(label) =>
-                        docMode() === 'workspace' && workspaceTarget()?.title === label
+                        stageMode() === 'doc' &&
+                        docMode() === 'workspace' &&
+                        workspaceTarget()?.title === label
                       }
                       onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
                       onCreateFolder={handleCreateFolder}
@@ -2047,9 +2282,15 @@ export function NotesStageView(props: {
             }}
           >
             <Icon
-              name={docMode() === 'workspace' ? 'markdown' : 'note'}
+              name={
+                stageMode() === 'tasks'
+                  ? 'statusSuccess'
+                  : docMode() === 'workspace'
+                    ? 'markdown'
+                    : 'note'
+              }
               size={14}
-              color={C.secondary}
+              color={stageMode() === 'tasks' ? C.accentText : C.secondary}
             />
             <Text
               style={[
@@ -2062,15 +2303,58 @@ export function NotesStageView(props: {
                 { numberOfLines: 1 },
               ]}
             >
-              {currentTitle()}
+              {stageMode() === 'tasks' ? tr('Tasks') : currentTitle()}
             </Text>
           </Button>
         </If>
 
         <View style={{ flex: 1 }} />
 
+        <If when={!(stageProps.fullscreen() && sidebarOpen())}>
+          <Button
+            accessibilityLabel={tr('Tasks')}
+            tooltip={textTooltip(() => tr('Tasks'))}
+            onPress={() => {
+              if (stageMode() === 'tasks') {
+                modeSwitchSeq += 1;
+                stageMode.set('doc');
+              } else {
+                void openTasksView();
+              }
+            }}
+            style={{
+              height: 24,
+              minWidth: 24,
+              paddingHorizontal: visibleOpenTaskCount() > 0 ? 6 : 4,
+              borderRadius: radius(6),
+              backgroundColor: stageMode() === 'tasks' ? stateLayer('selected') : 'transparent',
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 4,
+            }}
+          >
+            <Icon
+              name="statusSuccess"
+              size={13}
+              color={stageMode() === 'tasks' ? C.accentText : C.secondary}
+            />
+            <If when={visibleOpenTaskCount() > 0}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontSize: 10,
+                  color: stageMode() === 'tasks' ? C.accentText : C.muted,
+                }}
+              >
+                {String(visibleOpenTaskCount())}
+              </Text>
+            </If>
+          </Button>
+        </If>
+
         {/* Docked Links/Backlinks Popover (when links exist) */}
-        <If when={!stageProps.fullscreen() && totalLinksCount() > 0}>
+        <If when={stageMode() === 'doc' && !stageProps.fullscreen() && totalLinksCount() > 0}>
           <Popover
             open={linksPopoverOpen()}
             onOpenChange={({ open }) => {
@@ -2214,7 +2498,7 @@ export function NotesStageView(props: {
           <Icon name="squarePen" size={14} color={C.secondary} />
         </Button>
 
-        <If when={sessionState().doc !== null && !sourceMode()}>
+        <If when={stageMode() === 'doc' && sessionState().doc !== null && !sourceMode()}>
           <If when={!(stageProps.fullscreen() && sidebarOpen())}>
             <Button
               accessibilityLabel={tr('Outline')}
@@ -2252,7 +2536,7 @@ export function NotesStageView(props: {
           </Button>
         </If>
 
-        <If when={sessionState().doc !== null}>
+        <If when={stageMode() === 'doc' && sessionState().doc !== null}>
           <Button
             accessibilityLabel={
               sourceMode() ? tr('Switch to rich editor') : tr('Edit Markdown source')
@@ -2274,7 +2558,7 @@ export function NotesStageView(props: {
           </Button>
         </If>
 
-        <If when={sessionState().doc !== null}>
+        <If when={stageMode() === 'doc' && sessionState().doc !== null}>
           <Popover
             open={exportMenuOpen()}
             onOpenChange={({ open }) => {
@@ -2343,7 +2627,7 @@ export function NotesStageView(props: {
           </Popover>
         </If>
 
-        <If when={sessionState().doc !== null}>
+        <If when={stageMode() === 'doc' && sessionState().doc !== null}>
           <Popover
             open={sendMenuOpen()}
             onOpenChange={({ open }) => {
@@ -2416,22 +2700,24 @@ export function NotesStageView(props: {
           </Popover>
         </If>
 
-        <Button
-          accessibilityLabel={tr('Quote to Session')}
-          tooltip={textTooltip(() => tr('Quote to Session · ⌘L'))}
-          onPress={quoteSelectionToAgent}
-          style={{
-            width: 26,
-            height: 26,
-            borderRadius: radius(6),
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Icon name="ask" size={14} color={C.accentText} />
-        </Button>
+        <If when={stageMode() === 'doc'}>
+          <Button
+            accessibilityLabel={tr('Quote to Session')}
+            tooltip={textTooltip(() => tr('Quote to Session · ⌘L'))}
+            onPress={quoteSelectionToAgent}
+            style={{
+              width: 26,
+              height: 26,
+              borderRadius: radius(6),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Icon name="ask" size={14} color={C.accentText} />
+          </Button>
+        </If>
 
-        <If when={docMode() === 'personal' && activePersonalId() !== null}>
+        <If when={stageMode() === 'doc' && docMode() === 'personal' && activePersonalId() !== null}>
           <Popover
             open={confirmDelete()}
             onOpenChange={({ open }) => confirmDelete.set(open)}
@@ -2631,12 +2917,26 @@ export function NotesStageView(props: {
             notes={store.notes}
             folders={store.folders}
             workspaceDocs={workspaceDocs}
-            outline={() => (sourceMode() ? [] : outline())}
-            outgoingLinks={currentOutgoingLinks}
-            backlinks={currentBacklinks}
-            isPersonalSelected={(id) => docMode() === 'personal' && activePersonalId() === id}
+            todayDate={todayDate}
+            isTodaySelected={() =>
+              stageMode() === 'doc' &&
+              docMode() === 'personal' &&
+              activePersonalId() === todayNoteId()
+            }
+            isTasksSelected={() => stageMode() === 'tasks'}
+            openTaskCount={visibleOpenTaskCount}
+            onOpenToday={() => void openTodayNote()}
+            onOpenTasks={() => void openTasksView()}
+            outline={() => (stageMode() === 'doc' && !sourceMode() ? outline() : [])}
+            outgoingLinks={() => (stageMode() === 'doc' ? currentOutgoingLinks() : [])}
+            backlinks={() => (stageMode() === 'doc' ? currentBacklinks() : [])}
+            isPersonalSelected={(id) =>
+              stageMode() === 'doc' && docMode() === 'personal' && activePersonalId() === id
+            }
             isWorkspaceSelected={(label) =>
-              docMode() === 'workspace' && workspaceTarget()?.title === label
+              stageMode() === 'doc' &&
+              docMode() === 'workspace' &&
+              workspaceTarget()?.title === label
             }
             onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
             onCreateFolder={handleCreateFolder}
@@ -2664,8 +2964,26 @@ export function NotesStageView(props: {
           />
         </If>
 
-        {/* Document RichEditor Canvas */}
-        <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
+        <If when={stageMode() === 'tasks'}>
+          <NotesTasksView
+            store={store}
+            todayDate={todayDate}
+            canSendToSession={() => stageProps.sessionId !== null}
+            onRequestRefresh={() => tasksSync.start(true)}
+            onOpenNote={(id) => void openPersonalNote(id)}
+            onOpenToday={() => void openTodayNote()}
+            onSendCheckboxTaskToSession={(task) => void sendCheckboxTaskToSession(task)}
+            onSendTaskNoteToSession={sendTaskNoteToSession}
+          />
+        </If>
+        <View
+          style={{
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            display: stageMode() === 'doc' ? 'flex' : 'none',
+          }}
+        >
           <If when={sessionState().doc !== null}>
             <If
               when={docMode() === 'personal' || docMeta().hasAnyProp || propertiesExpanded()}
@@ -3285,6 +3603,7 @@ export function NotesStageView(props: {
 
         <If
           when={
+            stageMode() === 'doc' &&
             outlineOpen() &&
             !sourceMode() &&
             sessionState().doc !== null &&

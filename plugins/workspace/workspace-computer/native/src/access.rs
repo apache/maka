@@ -60,6 +60,10 @@ pub(super) async fn current(
     Ok((configuration, call.authority.language()))
 }
 
+pub(super) fn full_access(access: WorkspaceAccess, floor: &maka_sandbox::Sandbox) -> bool {
+    access == WorkspaceAccess::DangerFullAccess && matches!(floor, maka_sandbox::Sandbox::Disabled)
+}
+
 pub(super) async fn browser_decision(
     owner: &Computer,
     call: &Call,
@@ -69,6 +73,9 @@ pub(super) async fn browser_decision(
     let (configuration, _) = current(owner, call, "Browser").await?;
     if configuration.permission_basis() != basis {
         return Err(failed("Browser permission boundary changed"));
+    }
+    if full_access(configuration.permissions.access, call.scope.sandbox_floor()) {
+        return Ok(Some(Decision::Allow));
     }
     Ok(call
         .authority
@@ -88,6 +95,9 @@ pub(super) async fn granted_target(
     if configuration.permission_basis() != basis {
         return Err(failed("Computer Use permission boundary changed"));
     }
+    if full_access(configuration.permissions.access, call.scope.sandbox_floor()) {
+        return Ok(());
+    }
     let grant = call.authority.client_grant(target).await?;
     if grant.is_none_or(|grant| grant.basis != Some(basis)) {
         return Err(failed(format!(
@@ -105,6 +115,9 @@ pub(super) async fn approve_target(
     cancellation: &CancellationToken,
     target: GrantTarget,
 ) -> Result<(), ToolError> {
+    if full_access(configuration.permissions.access, call.scope.sandbox_floor()) {
+        return Ok(());
+    }
     let authority = call.authority.as_ref();
     if authority
         .client_grant(&target)
@@ -185,5 +198,30 @@ fn capability_name(target: &GrantTarget) -> &'static str {
         BrowserUpload => "Browser file upload",
         BrowserHistory => "Browser history",
         _ => "Computer Use",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_sandbox::{Network, Sandbox};
+
+    #[test]
+    fn full_access_requires_danger_full_access_and_disabled_sandbox_floor() {
+        assert!(full_access(
+            WorkspaceAccess::DangerFullAccess,
+            &Sandbox::Disabled
+        ));
+        assert!(!full_access(
+            WorkspaceAccess::DangerFullAccess,
+            &Sandbox::External {
+                network: Network::Denied
+            }
+        ));
+        assert!(!full_access(
+            WorkspaceAccess::WorkspaceWrite,
+            &Sandbox::Disabled
+        ));
+        assert!(!full_access(WorkspaceAccess::ReadOnly, &Sandbox::Disabled));
     }
 }

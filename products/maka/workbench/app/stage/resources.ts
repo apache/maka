@@ -60,7 +60,7 @@ import type { Host } from '../host';
 import type { ImagePreview } from '../ImageThumbnail';
 import type { ViewerImage } from '../ImageViewer';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
-import { workbookLeaveDialog } from '../viewers/WorkbookAsk';
+import { tableLeaveDialog } from '../viewers/TableAsk';
 import { tr } from '../locale';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
@@ -74,7 +74,7 @@ import {
   type ReviewNote,
 } from '../reviewState';
 import { settingsValue } from '../settingsOperations';
-import { completed, createTerminals, type TerminalModel, terminalRunning } from '../terminalState';
+import { completed, createTerminals, terminalRunning } from '../terminalState';
 import { errorText, UiError } from '../text';
 import {
   createWorkspaceFiles,
@@ -88,7 +88,7 @@ import {
 
 export type ResourceSection = 'launchpad' | 'files' | 'changes' | 'terminals' | 'agent-terminals';
 
-export type StageSectionTab = 'launchpad' | 'files' | 'changes' | 'terminals';
+export type StageSectionTab = ResourceSection;
 
 export type StageScope =
   | { readonly kind: 'session'; readonly sessionId: string }
@@ -111,7 +111,6 @@ export type ResourceTab = {
       };
     }
   | { kind: 'media'; sessionId: string; media: MediaPreview }
-  | { kind: 'terminal'; sessionId: string; model: TerminalModel }
   | {
       kind: 'pr';
       sessionId: string;
@@ -129,13 +128,13 @@ export type ResourceTab = {
     }
 );
 
-type WorkbookQuestion = NonNullable<CurrentFileModel['workbookQuestion']>;
+type TableQuestion = NonNullable<CurrentFileModel['tableQuestion']>;
 
 type StageOverlayEntry = {
   id: number;
   render(): JSX.Element;
   leave?: {
-    question: WorkbookQuestion;
+    question: TableQuestion;
     text: string;
     decision: Promise<boolean>;
     cancel(): void;
@@ -209,7 +208,6 @@ export function createResources(
   let alive = true;
   let root: ViewRef | undefined;
   const focused = signal(false);
-  const lastTerminal = new Map<string, string>();
   const headers = new Map<string, WorkspaceFocusTarget>();
   let opener: (() => boolean) | undefined;
 
@@ -280,7 +278,7 @@ export function createResources(
       const drafts = tabs().filter(
         (tab) =>
           tab.kind === 'file' &&
-          (tab.model.dirty() || tab.model.saving() || tab.model.workbookQuestion?.hasText()),
+          (tab.model.dirty() || tab.model.saving() || tab.model.tableQuestion?.hasText()),
       );
       for (const tab of tabs()) {
         if (tab.kind === 'file' && drafts.includes(tab)) {
@@ -313,7 +311,6 @@ export function createResources(
       if (current?.kind === 'root' && sessions.length > 0 && fullscreen()) fullscreen.set(false);
       if (pendingPreview && !sessions.includes(pendingPreview.sessionId)) pendingPreview = null;
       for (const id of headers.keys()) if (!sessions.includes(id)) headers.delete(id);
-      for (const id of lastTerminal.keys()) if (!sessions.includes(id)) lastTerminal.delete(id);
       for (const [id, drafts] of parked)
         if (!sessions.includes(id)) {
           drafts.forEach(dispose);
@@ -412,15 +409,15 @@ export function createResources(
   };
 
   const activeTab = () => tabs().find((tab) => tab.instance === active());
-  const activeWorkbookQuestion = () => {
+  const activeTableQuestion = () => {
     const tab = activeTab();
-    return tab?.kind === 'file' ? tab.model.workbookQuestion : undefined;
+    return tab?.kind === 'file' ? tab.model.tableQuestion : undefined;
   };
-  const deferWorkbookLeave = (proceed: () => void): boolean => {
+  const deferTableLeave = (proceed: () => void): boolean => {
     if (!shown()) return false;
     const tab = activeTab();
     if (tab?.kind !== 'file') return false;
-    const question = tab.model.workbookQuestion;
+    const question = tab.model.tableQuestion;
     if (!question?.hasText()) return false;
     question.leave(() => {
       if (alive && activeTab() === tab) proceed();
@@ -436,7 +433,7 @@ export function createResources(
       !tabs().some((tab) => tab.instance === target.instance && tab.sessionId === target.sessionId)
     )
       return;
-    if (active() !== target.instance && deferWorkbookLeave(() => select(target))) return;
+    if (active() !== target.instance && deferTableLeave(() => select(target))) return;
     pendingPreview = null;
     imageViewer.set(null);
     active.set(target.instance);
@@ -461,7 +458,7 @@ export function createResources(
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
     if (!admits(target.sessionId)) return;
-    if (deferWorkbookLeave(() => openPullRequest(target))) return;
+    if (deferTableLeave(() => openPullRequest(target))) return;
     const repoKey = target.repo
       ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
       : 'default';
@@ -534,7 +531,7 @@ export function createResources(
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
     if (!admitsScope(targetScope)) return false;
-    if (deferWorkbookLeave(() => openPluginStageInScope(contribution, targetScope, stageOptions)))
+    if (deferTableLeave(() => openPluginStageInScope(contribution, targetScope, stageOptions)))
       return true;
     const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
     if (workspaceOwned) {
@@ -683,7 +680,7 @@ export function createResources(
     const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     if (
       (session() !== displaySession || activeTab()?.identity !== identity) &&
-      deferWorkbookLeave(() => openFileRaw(target, restoreFocus, displaySession))
+      deferTableLeave(() => openFileRaw(target, restoreFocus, displaySession))
     )
       return;
     const stampedAnchor: WorkspaceFileAnchor | undefined = target.anchor
@@ -742,7 +739,7 @@ export function createResources(
 
   const openDiff = (target: CurrentDiffTarget, restoreFocus?: () => boolean) => {
     if (!admits(target.sessionId)) return;
-    if (deferWorkbookLeave(() => openDiff(target, restoreFocus))) return;
+    if (deferTableLeave(() => openDiff(target, restoreFocus))) return;
     const stampedAnchor = target.anchor ? { ...target.anchor, nonce: ++anchorNonce } : undefined;
     const enriched: CurrentDiffTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
@@ -788,7 +785,7 @@ export function createResources(
     meta?: { title?: string; externalUrl?: string; hostname?: string },
   ) => {
     if (!admits(sessionId)) return;
-    if (deferWorkbookLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
+    if (deferTableLeave(() => showImage(sessionId, uri, restoreFocus, meta))) return;
     open(sessionId, uri, (instance) => ({
       kind: 'image',
       instance,
@@ -819,7 +816,7 @@ export function createResources(
   };
   const openMedia = (media: MediaPreview): boolean => {
     if (!admits(media.sessionId)) return false;
-    if (deferWorkbookLeave(() => openMedia(media))) return true;
+    if (deferTableLeave(() => openMedia(media))) return true;
     const identity = JSON.stringify(['media', media.sessionId, media.source]);
     open(media.sessionId, identity, (instance) => ({
       kind: 'media',
@@ -904,17 +901,19 @@ export function createResources(
     if (target.sessionId === null && target.kind !== 'launchpad') return;
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
-    if (deferWorkbookLeave(() => inventory(target))) return;
+    if (deferTableLeave(() => inventory(target))) return;
     adoptScope(targetScope);
     imageViewer.set(null);
-    const stageSection: StageSectionTab =
-      target.kind === 'agent-terminals' ? 'terminals' : target.kind;
-    ensureSectionTab(stageSection);
+    ensureSectionTab(target.kind);
     active.set(target.kind);
     if (target.kind === 'launchpad' || target.kind === 'files' || target.kind === 'changes') {
       recordStep({ kind: 'section', section: target.kind });
     }
     reveal();
+    if (target.kind === 'terminals') {
+      focusRequest.set(false);
+      terminals.ensureShell();
+    }
   };
 
   const applyNavStep = (targetScope: StageScope, step: NavStep) => {
@@ -947,7 +946,7 @@ export function createResources(
   const goBack = () => {
     const current = scope();
     if (!current || !canGoBack()) return;
-    if (deferWorkbookLeave(goBack)) return;
+    if (deferTableLeave(goBack)) return;
     const nextIdx = navIndex() - 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -958,7 +957,7 @@ export function createResources(
   const goForward = () => {
     const current = scope();
     if (!current || !canGoForward()) return;
-    if (deferWorkbookLeave(goForward)) return;
+    if (deferTableLeave(goForward)) return;
     const nextIdx = navIndex() + 1;
     const step = navStack()[nextIdx];
     if (!step) return;
@@ -987,7 +986,7 @@ export function createResources(
     return dismiss;
   };
 
-  const confirmDiscard = (question: WorkbookQuestion, title: string, text: string) => {
+  const confirmDiscard = (question: TableQuestion, title: string, text: string) => {
     const pending = overlays().find((entry) => entry.leave?.question === question)?.leave;
     if (pending) return pending.text === text ? pending.decision : false;
     let finish!: (discard: boolean) => void;
@@ -998,7 +997,7 @@ export function createResources(
     const dismiss = openOverlay(
       () => {
         cleanup(cancel);
-        return workbookLeaveDialog(title, text, finish);
+        return tableLeaveDialog(title, text, finish);
       },
       { question, text, decision, cancel },
     );
@@ -1011,7 +1010,7 @@ export function createResources(
     const files = () => (session() === id ? tabs() : (parked.get(id) ?? []));
     for (const tab of files()) {
       if (tab.kind !== 'file') continue;
-      const question = tab.model.workbookQuestion;
+      const question = tab.model.tableQuestion;
       if (!question?.hasText()) continue;
       question.verification.set(null);
       const text = question.text();
@@ -1021,10 +1020,10 @@ export function createResources(
       question.text.set('');
     }
     const remaining = files();
-    if (remaining.some((tab) => tab.kind === 'file' && tab.model.workbookQuestion?.hasText()))
+    if (remaining.some((tab) => tab.kind === 'file' && tab.model.tableQuestion?.hasText()))
       return false;
     for (const tab of remaining) {
-      if (tab.kind === 'file') tab.model.workbookQuestion?.clearSelection();
+      if (tab.kind === 'file') tab.model.tableQuestion?.clearSelection();
     }
     return true;
   };
@@ -1046,8 +1045,8 @@ export function createResources(
   });
 
   const pickFallbackActive = () => {
-    const nonTerm = tabs().filter((t) => t.kind !== 'terminal');
-    if (nonTerm.length > 0) return nonTerm.at(-1)!.instance;
+    const last = tabs().at(-1);
+    if (last) return last.instance;
     const secs = openSections();
     if (secs.length > 0) return secs.at(-1)!;
     return null;
@@ -1058,30 +1057,26 @@ export function createResources(
     if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const tab = tabs().find((tab) => tab.instance === target.instance);
     if (!tab) return;
-    if (tab.kind === 'file' && tab.model.workbookQuestion?.hasText()) {
-      if (active() !== tab.instance && deferWorkbookLeave(() => void closeTab(target))) return;
+    if (tab.kind === 'file' && tab.model.tableQuestion?.hasText()) {
+      if (active() !== tab.instance && deferTableLeave(() => void closeTab(target))) return;
       active.set(tab.instance);
-      tab.model.workbookQuestion.leave(() => void closeTab(target));
+      tab.model.tableQuestion.leave(() => void closeTab(target));
       return;
     }
     if (tab.kind === 'file' && (tab.model.dirty() || tab.model.saving())) {
       const saved = await tab.model.save();
       if (!tabs().includes(tab)) return;
       if (!saved || tab.model.dirty()) {
-        active.set(tab.instance);
+        if (active() !== tab.instance && !activeTableQuestion()?.hasText())
+          active.set(tab.instance);
         return;
       }
+      if (tab.model.tableQuestion?.hasText()) return void closeTab(target);
     }
     if (imageViewer()?.tab === tab) imageViewer.set(null);
     dispose(tab);
     tabs.set(tabs().filter((candidate) => candidate !== tab));
     if (active() === tab.instance) {
-      if (tab.kind === 'terminal') {
-        ensureSectionTab('terminals');
-        active.set(tab.model.agentOwned() ? 'agent-terminals' : 'terminals');
-        focusRequest.set(true);
-        return;
-      }
       const fallback = pickFallbackActive();
       if (fallback !== null) {
         active.set(fallback);
@@ -1093,30 +1088,32 @@ export function createResources(
     }
   };
 
+  const removeSection = (section: StageSectionTab) => {
+    const wasActive = active() === section;
+    openSections.set(openSections().filter((s) => s !== section));
+    if (section === 'agent-terminals') terminals.clearAgent();
+    if (!wasActive) return;
+    const fallback = pickFallbackActive();
+    if (fallback !== null) {
+      active.set(fallback);
+      focusRequest.set(true);
+    } else {
+      active.set('launchpad');
+      hide();
+      opener?.();
+    }
+  };
   const closeSection = (target: { sessionId: string | null; section: StageSectionTab }) => {
-    const targetScope = scopeForSession(target.sessionId);
-    if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
-    const nextSecs = openSections().filter((s) => s !== target.section);
-    openSections.set(nextSecs);
+    const owner = scopeForSession(target.sessionId);
+    if (
+      !admitsScope(owner) ||
+      !sameScope(scope(), owner) ||
+      !openSections().includes(target.section)
+    )
+      return;
     if (target.section === 'terminals') {
-      const termTabs = tabs().filter((t) => t.kind === 'terminal');
-      for (const t of termTabs) dispose(t);
-      tabs.set(tabs().filter((t) => t.kind !== 'terminal'));
-    }
-    const cur = active();
-    const wasActive =
-      cur === target.section ||
-      (target.section === 'terminals' && (cur === 'agent-terminals' || activeTerminal() !== null));
-    if (wasActive) {
-      const fallback = pickFallbackActive();
-      if (fallback !== null) {
-        active.set(fallback);
-        focusRequest.set(true);
-      } else {
-        hide();
-        opener?.();
-      }
-    }
+      if (target.sessionId !== null) void terminals.closeAll(target.sessionId);
+    } else removeSection(target.section);
   };
 
   const reorderSection = (target: {
@@ -1140,11 +1137,8 @@ export function createResources(
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope) || !sameScope(scope(), targetScope)) return;
     const all = tabs();
-    const terminalTabs = all.filter((t) => t.kind === 'terminal');
-    const nonTerm = all.filter((t) => t.kind !== 'terminal');
-    const from = nonTerm.findIndex((t) => t.instance === target.instance);
-    if (from < 0) return;
-    tabs.set([...terminalTabs, ...moveArrayItem(nonTerm, from, target.targetIndex)]);
+    const from = all.findIndex((t) => t.instance === target.instance);
+    if (from >= 0) tabs.set(moveArrayItem(all, from, target.targetIndex));
   };
 
   const close = (target: { sessionId: string | null; instance: number }) => {
@@ -1155,7 +1149,7 @@ export function createResources(
       target.instance !== instance()
     )
       return;
-    if (deferWorkbookLeave(() => close(target))) return;
+    if (deferTableLeave(() => close(target))) return;
     hide();
     opener?.();
   };
@@ -1171,14 +1165,14 @@ export function createResources(
 
   const toggleStage = (target: { sessionId: string }) => {
     if (!admits(target.sessionId)) return;
-    if (deferWorkbookLeave(() => toggleStage(target))) return;
+    if (deferTableLeave(() => toggleStage(target))) return;
     if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
       opener?.();
       return;
     }
     adopt(target.sessionId);
-    if (openSections().length === 0 && tabs().filter((t) => t.kind !== 'terminal').length === 0) {
+    if (openSections().length === 0 && tabs().length === 0) {
       ensureSectionTab('launchpad');
       active.set('launchpad');
     }
@@ -1474,78 +1468,24 @@ export function createResources(
     imageViewer.set(state);
   };
 
-  const activeTerminal = () => {
-    const tab = activeTab();
-    return tab?.kind === 'terminal' ? tab.model : null;
-  };
-  const terminalSection = () => {
-    const model = activeTerminal();
-    if (model) return model.agentOwned() ? 'agent-terminals' : 'terminals';
-    const value = active();
-    return value === 'terminals' || value === 'agent-terminals' ? value : null;
-  };
   const terminals = createTerminals(host, {
     sessionId: session,
-    active: () => shown() && terminalSection() !== null,
-    open(entry: ResourceUpdate, model: TerminalModel) {
-      if (deferWorkbookLeave(() => showTerminal(entry))) return;
-      const agent = entry.initiator === 'agent';
-      const identity = `terminal:${entry.result.ref}`;
-      if (agent) {
-        const previous = tabs().find(
-          (tab) => tab.kind === 'terminal' && tab.model.agentOwned() && tab.identity !== identity,
-        );
-        if (previous) closeTab(previous);
-      } else {
-        lastTerminal.set(entry.sessionId, entry.result.ref);
-      }
-      ensureSectionTab('terminals');
-      open(entry.sessionId, identity, (instance) => ({
-        kind: 'terminal',
-        instance,
-        identity,
-        sessionId: entry.sessionId,
-        title: entry.result.cmd || tr('Terminal'),
-        model,
-      }));
-      if (!agent) {
-        focusRequest.set(false);
-        model.focusRequested.set(true);
-      }
+    sessions: options.sessions,
+    active: () => {
+      const section = active();
+      return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
     },
+    empty: (id) => {
+      if (session() === id) removeSection('terminals');
+    },
+    report: options.report,
   });
-  const personalTerminals = computed(() =>
-    terminals.entries().filter((row) => {
-      const entry = row.value();
-      return entry.initiator === 'user' && entry.result.mode === 'pty' && terminalRunning(entry);
-    }),
-  );
-  const agentTerminals = computed(() =>
-    terminals
-      .entries()
-      .filter((row) => row.value().initiator === 'agent')
-      .toReversed(),
-  );
+  const agentTerminals = computed(() => terminals.entries().toReversed());
   const showTerminal = (entry: ResourceUpdate) => {
-    if (admits(entry.sessionId)) terminals.open(entry);
+    if (session() !== entry.sessionId || !admits(entry.sessionId)) return;
+    focusRequest.set(false);
+    terminals.open(entry);
   };
-  effect(() => {
-    const closedShells = tabs().filter(
-      (tab) =>
-        tab.kind === 'terminal' && !tab.model.agentOwned() && !terminalRunning(tab.model.entry()),
-    );
-    const section = shown() && terminalSection();
-    const shells = section === 'terminals' ? personalTerminals() : [];
-    untracked(() => {
-      for (const shell of closedShells) closeTab(shell);
-      if (section !== 'terminals' || activeTerminal()) return;
-      const id = session();
-      if (!id) return;
-      const previous = lastTerminal.get(id);
-      const next = shells.find((row) => row.value().result.ref === previous) ?? shells.at(-1);
-      if (next && next.value().sessionId === id) showTerminal(next.value());
-    });
-  });
   const openAgentTerminal = async (
     target: { sessionId: string; ref: string },
     restoreFocus: () => boolean,
@@ -1562,8 +1502,9 @@ export function createResources(
         entry.result.ref !== target.ref
       )
         throw new UiError('Agent terminal is unavailable.');
-      if (deferWorkbookLeave(() => void openAgentTerminal(target, restoreFocus))) return;
-      adopt(target.sessionId);
+      if (deferTableLeave(() => void openAgentTerminal(target, restoreFocus))) return;
+      inventory({ sessionId: target.sessionId, kind: 'agent-terminals' });
+      terminals.syncSession(target.sessionId);
       showTerminal(entry);
       const fallback = headerOpener(target.sessionId);
       opener = () => restoreFocus() || fallback();
@@ -1584,7 +1525,7 @@ export function createResources(
     const current = tabs();
     untracked(() =>
       current.forEach((tab) => {
-        if (tab.kind === 'file' || tab.kind === 'terminal') {
+        if (tab.kind === 'file') {
           if (visible && selected === tab.instance) tab.model.activate();
           else tab.model.suspend();
         }
@@ -1611,9 +1552,6 @@ export function createResources(
     active,
     files,
     terminals,
-    terminalSection,
-    activeTerminal,
-    personalTerminals,
     runningAgentTerminals: computed(() =>
       agentTerminals().filter((row) => terminalRunning(row.value())),
     ),
@@ -1638,10 +1576,7 @@ export function createResources(
     sources(sid: string): readonly WorkspaceSourceItem[] {
       if (session() !== sid) return [];
       return tabs()
-        .filter(
-          (t): t is Exclude<ResourceTab, { kind: 'terminal' | 'stage' }> =>
-            t.kind !== 'terminal' && t.kind !== 'stage',
-        )
+        .filter((t): t is Exclude<ResourceTab, { kind: 'stage' }> => t.kind !== 'stage')
         .map((t) => ({
           id: String(t.instance),
           title:
@@ -1681,7 +1616,7 @@ export function createResources(
     hide,
     close,
     closePreview() {
-      const question = activeWorkbookQuestion();
+      const question = activeTableQuestion();
       if (question?.editing() && question.cancelEditor) {
         question.cancelEditor();
         return;
@@ -1693,7 +1628,7 @@ export function createResources(
     sessionId: session,
     activeTab,
     selectionConversation: () => {
-      const question = activeWorkbookQuestion();
+      const question = activeTableQuestion();
       const sessionId = session();
       return shown() && sessionId && question?.accepted()
         ? { sessionId, dismiss: () => question.accepted.set(false) }
@@ -1735,7 +1670,7 @@ export function createResources(
     },
     root: () => root,
     focused: () => {
-      const question = activeWorkbookQuestion();
+      const question = activeTableQuestion();
       return focused() || !!question?.editing() || !!question?.hasText();
     },
     setFocused: (value: boolean) => focused.set(value),

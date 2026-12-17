@@ -203,6 +203,7 @@ async fn prediction_settings_survive_reopening_the_store() {
         catch_up_sample_percent: 0.5,
         prompt: Some("Suggest one concrete next step.".into()),
         fallback_model: Some(maka_agent_facts::configuration::ModelSelection {
+            host_root_id: None,
             connection_id: "0194f3a8-7c1d-7a00-8b2e-111111111111".into(),
             model_id: "gpt-4.1-mini".into(),
             service_tier: None,
@@ -548,6 +549,7 @@ async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_doc
             .set_image_generation(
                 0,
                 ImageGenerationPolicy::Target {
+                    host_root_id: None,
                     connection_id: "  ".into(),
                     model_id: "gpt-image-2".into(),
                 }
@@ -557,6 +559,7 @@ async fn image_generation_policy_defaults_commits_validates_and_reads_legacy_doc
     ));
 
     let target = ImageGenerationPolicy::Target {
+        host_root_id: None,
         connection_id: "conn-magpie".into(),
         model_id: "codex/gpt-image-2".into(),
     };

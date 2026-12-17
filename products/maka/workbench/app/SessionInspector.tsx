@@ -18,8 +18,19 @@
  */
 
 import { formatCount } from './numberFormat';
-import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Popover } from 'nsh/base';
+import {
+  cleanup,
+  computed,
+  effect,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ScrollRef,
+  type ViewRef,
+} from 'nsh';
+import { Input, Popover } from 'nsh/base';
 
 import type {
   WorkspacePullRequestTarget,
@@ -27,8 +38,16 @@ import type {
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
 import { useHost } from './host';
-import { accessibleLinkNames, inspectorAttachmentKinds, type SessionLink } from './sessionLinks';
-import { Icon } from './Icon';
+import {
+  accessibleLinkNames,
+  filterSessionAssets,
+  inspectorAttachmentKinds,
+  type SessionAssetActor,
+  type SessionAssetFilter,
+  type SessionAssetKind,
+  type SessionLink,
+} from './sessionLinks';
+import { Icon, type IconName } from './Icon';
 import { copyLinkToClipboard, LinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import { createText, errorText } from './text';
@@ -43,25 +62,43 @@ import {
   Button,
   C,
   captionTextStyle,
-  IconButton,
   controlStyle,
   floatingElevation,
   floatingStyle,
+  fontSizes,
+  fontWeights,
+  IconButton,
+  ink,
+  isTouchIdiom,
+  layered,
   lineWidth,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sectionHeaderTextStyle,
   sheetStyle,
   textTooltip,
-  fontSizes,
-  fontWeights,
-  sectionHeaderTextStyle,
-  menuDetailTextStyle,
 } from './ui';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
+
+type InspectorTab = 'assets' | 'workspace';
+
+const ASSET_PAGE_SIZE = 100;
+
+const ASSET_FILTERS: readonly {
+  id: SessionAssetFilter;
+  labelKey: 'All' | 'Files' | 'Media' | 'Links';
+}[] = [
+  { id: 'all', labelKey: 'All' },
+  { id: 'files', labelKey: 'Files' },
+  { id: 'media', labelKey: 'Media' },
+  { id: 'links', labelKey: 'Links' },
+];
 
 function countPatchLines(patch: string): { added: number; deleted: number } {
   let added = 0;
@@ -83,22 +120,37 @@ function countPatchLines(patch: string): { added: number; deleted: number } {
   return { added, deleted };
 }
 
-const linkRowHeight = 24;
+function assetIcon(kind: SessionAssetKind): IconName {
+  if (kind === 'Image') return 'image';
+  if (kind === 'Media') return 'video';
+  if (kind === 'Web page') return 'globe';
+  return 'file';
+}
+
+function actorLabel(actor: SessionAssetActor): string {
+  if (actor === 'user') return tr('User');
+  if (actor === 'assistant') return tr('Assistant');
+  return tr('Attachment');
+}
 
 export function SessionInspector(props: {
   sessionId: string;
   workspacePath?: string;
   floating: boolean;
+  assetsFocusTick?(): number;
   activeWorktree?(): string | null;
   selectWorktree?(worktreePath: string | null): void;
   sources?(): readonly WorkspaceSourceItem[];
   answerSources(): readonly AnswerSource[];
   links(): readonly SessionLink[];
+  scanError?(): string;
   openSessionLink(
     target: string,
     restoreFocus: () => boolean,
     sourceSessionId: string,
   ): Promise<void>;
+  openHistoryAttachment?(link: SessionLink, restoreFocus: () => boolean): void;
+  jumpToAsset?(link: SessionLink): void;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   openChanges?(worktreePath?: string | null): void;
   openFiles?(): void;
@@ -117,18 +169,55 @@ export function SessionInspector(props: {
   const pulls = signal<GitHubPullSummary[]>([]);
   const githubRepo = signal<GitHubRepoRef | null>(null);
   const repoMenuOpen = signal(false);
+  const query = signal('');
+  const searchFocused = signal(false);
+  const assetFilter = signal<SessionAssetFilter>('all');
+  const visibleLimit = signal(ASSET_PAGE_SIZE);
   const scrollY = signal(0);
   const viewportHeight = signal(0);
   const contentHeight = signal(0);
+  let bodyScroll: ScrollRef | null = null;
   let alive = true;
   let loadSeq = 0;
+  let lastAssetsFocusTick = props.assetsFocusTick?.() ?? 0;
   cleanup(() => {
     alive = false;
     loadSeq += 1;
+    bodyScroll = null;
   });
 
   const selectedWorktree = () => props.activeWorktree?.() ?? null;
   const effectivePath = () => selectedWorktree() ?? props.workspacePath ?? '';
+  const openSources = () => props.sources?.() ?? [];
+
+  // Lock the opening tab once so background asset scanning never hijacks an active Workspace view.
+  const activeTab = signal<InspectorTab>(
+    untracked(() => {
+      if (props.answerSources().length > 0 || props.links().length > 0) return 'assets';
+      if (Boolean(effectivePath()) || openSources().length > 0) return 'workspace';
+      return 'assets';
+    }),
+  );
+
+  const selectTab = (tab: InspectorTab) => {
+    activeTab.set(tab);
+    scrollY.set(0);
+    bodyScroll?.scrollTo({ y: 0, animated: false });
+  };
+
+  effect(() => {
+    const tick = props.assetsFocusTick?.() ?? 0;
+    if (tick > lastAssetsFocusTick) {
+      lastAssetsFocusTick = tick;
+      selectTab('assets');
+    }
+  });
+
+  effect(() => {
+    void query();
+    void assetFilter();
+    visibleLimit.set(ASSET_PAGE_SIZE);
+  });
 
   const refreshGit = async () => {
     const seq = ++loadSeq;
@@ -239,7 +328,17 @@ export function SessionInspector(props: {
     if (mainWt) return mainWt.name;
     return basenameLabel(effectivePath()) || tr('Files');
   };
-  const openSources = () => props.sources?.() ?? [];
+  const filteredLinks = computed(() =>
+    filterSessionAssets(props.links(), {
+      filter: assetFilter(),
+      query: query(),
+      resolveKind: attachmentKind.resolve,
+    }),
+  );
+
+  const visibleLinks = computed(() => filteredLinks().slice(0, visibleLimit()));
+
+  const hasActiveFilter = () => query().trim().length > 0 || assetFilter() !== 'all';
 
   const showScrollbar = () => viewportHeight() > 48 && contentHeight() > viewportHeight() + 2;
   const thumbMetrics = () => {
@@ -259,23 +358,256 @@ export function SessionInspector(props: {
     <View style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: 12 }} />
   );
 
-  function LinksSection() {
-    const linkContentHeight = signal(0);
-    const linkViewportHeight = signal(0);
-    const linkScrollY = signal(0);
+  const openAsset = (link: SessionLink, restoreFocus: () => boolean) => {
+    if (link.historyAttachment && props.openHistoryAttachment) {
+      props.openHistoryAttachment(link, restoreFocus);
+      return;
+    }
+    void props.openSessionLink(link.openTarget, restoreFocus, link.targetSessionId);
+  };
+
+  function InspectorTabButton(tabProps: { id: InspectorTab; label: string; count?: () => number }) {
+    const selected = () => activeTab() === tabProps.id;
     return (
-      <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-        <Text style={sectionTitleStyle()}>{tr('Session links')}</Text>
-        <View style={{ position: 'relative' }}>
-          <Scroll
-            style={{ maxHeight: 3 * linkRowHeight, flexShrink: 0 }}
-            onLayout={({ bounds }) => linkViewportHeight.set(bounds.size.height)}
-            onScroll={({ offset }) => linkScrollY.set(offset.y)}
+      <Button
+        role="tab"
+        accessibilityLabel={tabProps.label}
+        selected={selected()}
+        onPress={() => selectTab(tabProps.id)}
+        surface={selected() ? 'bare' : 'quiet'}
+        focusStyle={quietFocusStyle()}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          height: 26,
+          paddingHorizontal: 8,
+          borderRadius: radius(6),
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 4,
+          ...(selected()
+            ? {
+                backgroundColor: C.raised,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+              }
+            : { backgroundColor: 'transparent' }),
+        }}
+      >
+        <Text
+          style={[
+            {
+              fontSize: fontSizes.secondary,
+              lineHeight: 16,
+              color: selected() ? C.text : C.secondary,
+              fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+            },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
+          {tabProps.label}
+        </Text>
+        <If when={(tabProps.count?.() ?? 0) > 0}>
+          <Text
+            style={{
+              fontSize: fontSizes.small,
+              lineHeight: 14,
+              color: C.muted,
+              flexShrink: 0,
+            }}
           >
-            <View onLayout={({ bounds }) => linkContentHeight.set(bounds.size.height)}>
-              <Each of={props.links()} key={(link) => link.key}>
+            {formatCount(tabProps.count!())}
+          </Text>
+        </If>
+      </Button>
+    );
+  }
+
+  function AssetsTabContent() {
+    let searchInput: { focus(): void } | null = null;
+    cleanup(() => {
+      searchFocused.set(false);
+    });
+    return (
+      <View style={{ paddingBottom: 8 }}>
+        <If when={props.answerSources().length > 0}>
+          <View style={{ paddingHorizontal: 12, paddingVertical: 10, gap: 4 }}>
+            <Text style={sectionTitleStyle()}>{tr('Answer sources')}</Text>
+            <AnswerSourceList sources={props.answerSources} openLink={props.openLink} />
+          </View>
+          {divider()}
+        </If>
+
+        <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 6, gap: 8 }}>
+          <View
+            style={{
+              height: 28,
+              borderRadius: radius(8),
+              backgroundColor: ink(0.04),
+              borderWidth: lineWidth(),
+              borderColor: searchFocused() ? C.accent : C.lineSoft,
+              paddingHorizontal: 8,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Icon name="search" size={13} color={C.muted} />
+            <Input
+              ref={(node) => {
+                searchInput = node;
+              }}
+              value={query()}
+              onFocus={() => searchFocused.set(true)}
+              onBlur={() => searchFocused.set(false)}
+              onChange={({ value }) => query.set(value)}
+              placeholder={tr('Filter assets…')}
+              accessibilityLabel={tr('Filter assets…')}
+              style={{
+                ...captionTextStyle,
+                flex: 1,
+                minWidth: 0,
+                color: C.text,
+                placeholderColor: C.muted,
+              }}
+            />
+            <If when={query().length > 0}>
+              <IconButton
+                compact
+                icon="close"
+                label={tr('Clear search')}
+                tooltip={tr('Clear search')}
+                onPress={() => {
+                  query.set('');
+                  searchInput?.focus();
+                }}
+              />
+            </If>
+          </View>
+
+          <View
+            role="tablist"
+            accessibilityLabel={tr('Filter assets by type')}
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 4,
+            }}
+          >
+            <Each of={ASSET_FILTERS} key={(item) => item.id}>
+              {(item) => {
+                const selected = () => assetFilter() === item().id;
+                const label = () => tr(item().labelKey);
+                return (
+                  <Button
+                    role="tab"
+                    accessibilityLabel={label()}
+                    selected={selected()}
+                    onPress={() => assetFilter.set(item().id)}
+                    surface={selected() ? 'bare' : 'quiet'}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusStyle={quietFocusStyle()}
+                    style={{
+                      height: 22,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(PILL),
+                      borderWidth: lineWidth(),
+                      borderColor: selected() ? C.line : C.lineSoft,
+                      backgroundColor: selected() ? C.raised : 'transparent',
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: fontSizes.small,
+                        lineHeight: 14,
+                        color: selected() ? C.text : C.secondary,
+                        fontWeight: selected() ? fontWeights.medium : fontWeights.regular,
+                      }}
+                    >
+                      {label()}
+                    </Text>
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
+
+        <If when={Boolean(props.scanError?.())}>
+          <View style={{ paddingHorizontal: 12 }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.danger }}>{props.scanError!()}</Text>
+          </View>
+        </If>
+
+        <If
+          when={props.links().length > 0}
+          else={
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 20,
+                gap: 4,
+                alignItems: 'center',
+              }}
+            >
+              <Text style={{ ...captionTextStyle, color: C.secondary, textAlign: 'center' }}>
+                {tr('No assets in this session yet.')}
+              </Text>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted, textAlign: 'center' }}>
+                {tr('Links, files, and attachments shared in messages appear here.')}
+              </Text>
+            </View>
+          }
+        >
+          <If
+            when={filteredLinks().length > 0}
+            else={
+              <View
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 20,
+                  gap: 8,
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.secondary, textAlign: 'center' }}>
+                  {tr('No matching assets.')}
+                </Text>
+                <If when={hasActiveFilter()}>
+                  <Button
+                    accessibilityLabel={tr('Clear filters')}
+                    onPress={() => {
+                      query.set('');
+                      assetFilter.set('all');
+                    }}
+                    style={{
+                      ...controlStyle(),
+                      minHeight: 26,
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      borderRadius: radius(6),
+                    }}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusStyle={quietFocusStyle()}
+                  >
+                    <Text style={{ ...menuDetailTextStyle, color: C.text }}>
+                      {tr('Clear filters')}
+                    </Text>
+                  </Button>
+                </If>
+              </View>
+            }
+          >
+            <View style={{ paddingHorizontal: 8, gap: 2 }}>
+              <Each of={visibleLinks()} key={(link) => link.key}>
                 {(link) => {
-                  let ref: import('nsh').ViewRef | undefined;
+                  let ref: ViewRef | undefined;
                   cleanup(() => {
                     ref = undefined;
                   });
@@ -284,8 +616,23 @@ export function SessionInspector(props: {
                   const kind = attachmentKind(link);
                   const name = () => link().label || link().target;
                   const accessibleName = () => accessibleNames().get(link().key) || name();
+                  const actorSummary = () => link().actors.map(actorLabel).join(' · ');
+                  const canCopyLink = () => !link().historyAttachment;
+                  const rowHighlighted = () => !isTouchIdiom() && (hovered() || focused());
+                  const actionsVisible = () => hovered() || focused() || isTouchIdiom();
+                  const rowSurfaceColor = () =>
+                    rowHighlighted() ? layered(panelColor(), 'hover') : panelColor();
+                  const restoreFocus = () => {
+                    if (!ref) return false;
+                    ref.focus();
+                    return true;
+                  };
                   const copy = () => {
-                    void copyLinkToClipboard(link().target);
+                    if (!canCopyLink()) return;
+                    void copyLinkToClipboard(link().copyTarget);
+                  };
+                  const jump = () => {
+                    props.jumpToAsset?.(link());
                   };
                   return (
                     <View
@@ -294,156 +641,199 @@ export function SessionInspector(props: {
                       onFocusIn={() => focused.set(true)}
                       onFocusOut={() => focused.set(false)}
                       style={{
+                        position: 'relative',
                         flexDirection: 'row',
                         alignItems: 'center',
-                        height: linkRowHeight,
+                        minHeight: 40,
+                        borderRadius: radius(8),
+                        backgroundColor: rowHighlighted() ? rowSurfaceColor() : undefined,
                       }}
                     >
                       <LinkContextMenu
                         style={{ flex: 1, minWidth: 0 }}
-                        url={() => link().target}
-                        onOpen={() =>
-                          void props.openSessionLink(
-                            link().target,
-                            () => {
-                              if (!ref) return false;
-                              ref.focus();
-                              return true;
-                            },
-                            link().sessionId,
-                          )
-                        }
+                        url={() => (canCopyLink() ? link().copyTarget : undefined)}
+                        openUrl={() => (canCopyLink() ? link().openTarget : undefined)}
+                        sessionId={canCopyLink() ? link().targetSessionId : undefined}
+                        onOpen={() => openAsset(link(), restoreFocus)}
+                        onJump={props.jumpToAsset ? jump : undefined}
                         trigger={
                           <Button
                             ref={(node) => {
                               ref = node;
                             }}
                             role="link"
-                            accessibilityLabel={accessibleName() + ', ' + tr(kind())}
-                            tooltip={textTooltip(() => link().target)}
-                            onPress={() =>
-                              void props.openSessionLink(
-                                link().target,
-                                () => {
-                                  if (!ref) return false;
-                                  ref.focus();
-                                  return true;
-                                },
-                                link().sessionId,
-                              )
+                            accessibilityLabel={
+                              accessibleName() +
+                              ', ' +
+                              tr(kind()) +
+                              (actorSummary() ? ', ' + actorSummary() : '')
                             }
+                            tooltip={textTooltip(() => link().copyTarget)}
+                            onPress={() => openAsset(link(), restoreFocus)}
                             style={{
-                              ...menuRowStyle(),
                               width: '100%',
                               minWidth: 0,
-                              minHeight: linkRowHeight,
-                              paddingVertical: 0,
-                              alignItems: 'baseline',
+                              minHeight: 40,
+                              paddingLeft: 8,
+                              paddingRight: isTouchIdiom() ? 56 : 8,
+                              paddingVertical: 5,
+                              borderRadius: radius(8),
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 8,
                             }}
+                            hoverStyle={isTouchIdiom() ? quietHoverStyle() : undefined}
+                            activeStyle={quietActiveStyle()}
                             focusStyle={quietFocusStyle()}
                           >
-                            <Text
-                              style={[
-                                {
-                                  ...captionTextStyle,
-                                  flex: 1,
+                            <Icon name={assetIcon(kind())} size={14} color={C.secondary} />
+                            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 5,
                                   minWidth: 0,
-                                  color: C.accentText,
-                                },
-                                { numberOfLines: 1, textOverflow: 'ellipsis' },
-                              ]}
-                            >
-                              {name()}
-                            </Text>
-                            <Text
-                              style={{
-                                ...menuDetailTextStyle,
-                                flexShrink: 0,
-                                color: C.secondary,
-                              }}
-                            >
-                              {tr(kind())}
-                            </Text>
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    {
+                                      ...captionTextStyle,
+                                      flex: 1,
+                                      minWidth: 0,
+                                      color: kind() === 'Web page' ? C.accentText : C.text,
+                                      fontWeight: fontWeights.medium,
+                                    },
+                                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                  ]}
+                                >
+                                  {name()}
+                                </Text>
+                                <If when={link().occurrenceCount > 1}>
+                                  <View
+                                    style={{
+                                      paddingHorizontal: 5,
+                                      height: 16,
+                                      borderRadius: radius(PILL),
+                                      backgroundColor: ink(0.06),
+                                      justifyContent: 'center',
+                                      alignItems: 'center',
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 14,
+                                        color: C.secondary,
+                                      }}
+                                    >
+                                      {`×${formatCount(link().occurrenceCount)}`}
+                                    </Text>
+                                  </View>
+                                </If>
+                              </View>
+                              <Text
+                                style={[
+                                  {
+                                    ...menuDetailTextStyle,
+                                    color: C.muted,
+                                    minWidth: 0,
+                                  },
+                                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                ]}
+                              >
+                                {actorSummary() ? `${tr(kind())} · ${actorSummary()}` : tr(kind())}
+                              </Text>
+                            </View>
                           </Button>
                         }
                       />
-                      <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
-                        <IconButton
-                          compact
-                          label={tr('Copy link') + ' · ' + accessibleName()}
-                          tooltip={tr('Copy link')}
-                          icon="copy"
-                          onPress={copy}
-                        />
+                      <View
+                        style={[
+                          {
+                            position: 'absolute',
+                            right: 4,
+                            top: 0,
+                            bottom: 0,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 2,
+                            paddingLeft: 8,
+                            borderRadius: radius(6),
+                            backgroundColor: actionsVisible() ? rowSurfaceColor() : 'transparent',
+                            opacity: actionsVisible() ? 1 : 0,
+                          },
+                          { pointerEvents: actionsVisible() ? 'auto' : 'none' },
+                        ]}
+                      >
+                        <If when={canCopyLink()}>
+                          <IconButton
+                            compact
+                            label={tr('Copy link') + ' · ' + accessibleName()}
+                            tooltip={tr('Copy link')}
+                            icon="copy"
+                            onPress={copy}
+                          />
+                        </If>
+                        <If when={props.jumpToAsset !== undefined}>
+                          <IconButton
+                            compact
+                            label={tr('Jump to message') + ' · ' + accessibleName()}
+                            tooltip={tr('Jump to message')}
+                            icon="arrow"
+                            onPress={jump}
+                          />
+                        </If>
                       </View>
                     </View>
                   );
                 }}
               </Each>
+              <If when={filteredLinks().length > visibleLimit()}>
+                <Button
+                  onPress={() => visibleLimit.set(visibleLimit() + ASSET_PAGE_SIZE)}
+                  style={{
+                    marginTop: 6,
+                    height: 28,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    paddingHorizontal: 10,
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                  }}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                    {`${tr('Show more')} (${formatCount(filteredLinks().length - visibleLimit())})`}
+                  </Text>
+                </Button>
+              </If>
             </View>
-          </Scroll>
-          <If when={linkContentHeight() - linkScrollY() > linkViewportHeight() + 1}>
-            <View
-              style={{
-                position: 'absolute',
-                bottom: 0,
-                left: 0,
-                right: 0,
-                height: 6,
-                pointerEvents: 'none',
-                backgroundImage: `linear-gradient(180deg, ${panelColor()}00 0%, ${panelColor()} 100%)`,
-              }}
-            />
           </If>
-        </View>
+        </If>
       </View>
     );
   }
 
-  return (
-    <View
-      accessibilityLabel={tr('Session details')}
-      onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
-      style={{
-        position: 'relative',
-        width: 272,
-        maxHeight: '100%',
-        flexShrink: 1,
-        minHeight: 0,
-        marginTop: props.floating ? 4 : 8,
-        marginBottom: 12,
-        marginRight: 12,
-        borderRadius: radius(12),
-        backgroundColor: panelColor(),
-        ...(props.floating
-          ? {
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              boxShadow: floatingElevation(),
-            }
-          : sheetStyle(12)),
-        overflow: 'hidden',
-      }}
-    >
-      <Scroll
-        onScroll={({ offset }) => scrollY.set(offset.y)}
-        style={{ flexShrink: 1, minHeight: 0 }}
+  function WorkspaceTabContent() {
+    const hasWorkspaceContent = () => Boolean(effectivePath()) || openSources().length > 0;
+    return (
+      <If
+        when={hasWorkspaceContent() || props.openFiles !== undefined}
+        else={
+          <View style={{ paddingHorizontal: 16, paddingVertical: 20, alignItems: 'center' }}>
+            <Text style={{ ...captionTextStyle, color: C.muted, textAlign: 'center' }}>
+              {tr('No workspace connected to this session.')}
+            </Text>
+          </View>
+        }
       >
-        <View
-          onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}
-          style={{ paddingVertical: 4 }}
-        >
-          <If when={props.answerSources().length > 0}>
-            <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
-              <Text style={sectionTitleStyle()}>{tr('Answer sources')}</Text>
-              <AnswerSourceList sources={props.answerSources} openLink={props.openLink} />
-            </View>
-            {divider()}
-          </If>
-          <If when={props.links().length > 0}>
-            <LinksSection />
-            {divider()}
-          </If>
+        <View style={{ paddingVertical: 4 }}>
           <If when={Boolean(effectivePath())}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 8 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -518,7 +908,6 @@ export function SessionInspector(props: {
             {divider()}
           </If>
 
-          {/* 2. Repository & Changes */}
           <If when={Boolean(effectivePath()) && props.openChanges !== undefined}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
               <View
@@ -654,7 +1043,6 @@ export function SessionInspector(props: {
             {divider()}
           </If>
 
-          {/* 3. Pull requests */}
           <If when={githubRepo() !== null && props.openPullRequest !== undefined}>
             <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
               <Text style={{ ...sectionTitleStyle(), marginBottom: 4 }}>{tr('Pull requests')}</Text>
@@ -718,7 +1106,6 @@ export function SessionInspector(props: {
             {divider()}
           </If>
 
-          {/* Open workspace tabs */}
           <View style={{ paddingHorizontal: 12, paddingVertical: 12, gap: 4 }}>
             <View
               style={{
@@ -822,23 +1209,87 @@ export function SessionInspector(props: {
             </If>
           </View>
         </View>
-      </Scroll>
-      <If when={showScrollbar()}>
-        <View
-          style={[
-            {
-              position: 'absolute',
-              right: 2,
-              top: thumbMetrics().top,
-              width: 3,
-              height: thumbMetrics().height,
-              borderRadius: 2,
-              backgroundColor: `${C.muted}75`,
-            },
-            { pointerEvents: 'none' },
-          ]}
-        />
       </If>
+    );
+  }
+
+  return (
+    <View
+      accessibilityLabel={tr('Session details')}
+      style={{
+        position: 'relative',
+        width: 272,
+        maxHeight: '100%',
+        flexShrink: 1,
+        minHeight: 0,
+        marginTop: props.floating ? 4 : 8,
+        marginBottom: 12,
+        marginRight: 12,
+        borderRadius: radius(12),
+        backgroundColor: panelColor(),
+        ...(props.floating
+          ? {
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+              boxShadow: floatingElevation(),
+            }
+          : sheetStyle(12)),
+        overflow: 'hidden',
+      }}
+    >
+      <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
+        <View
+          role="tablist"
+          accessibilityLabel={tr('Inspector sections')}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 2,
+            padding: 2,
+            borderRadius: radius(8),
+            backgroundColor: ink(0.055),
+          }}
+        >
+          <InspectorTabButton id="assets" label={tr('Assets')} count={() => props.links().length} />
+          <InspectorTabButton id="workspace" label={tr('Workspace')} />
+        </View>
+      </View>
+      <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
+
+      <View
+        onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
+        style={{ position: 'relative', flexShrink: 1, minHeight: 0 }}
+      >
+        <Scroll
+          ref={(node) => {
+            bodyScroll = node;
+          }}
+          onScroll={({ offset }) => scrollY.set(offset.y)}
+          style={{ flexShrink: 1, minHeight: 0 }}
+        >
+          <View onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}>
+            <If when={activeTab() === 'assets'} else={<WorkspaceTabContent />}>
+              <AssetsTabContent />
+            </If>
+          </View>
+        </Scroll>
+        <If when={showScrollbar()}>
+          <View
+            style={[
+              {
+                position: 'absolute',
+                right: 2,
+                top: thumbMetrics().top,
+                width: 3,
+                height: thumbMetrics().height,
+                borderRadius: 2,
+                backgroundColor: `${C.muted}75`,
+              },
+              { pointerEvents: 'none' },
+            ]}
+          />
+        </If>
+      </View>
     </View>
   );
 }

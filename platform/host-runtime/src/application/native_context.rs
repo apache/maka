@@ -56,6 +56,98 @@ pub trait RootRouter: Send + Sync {
         attachments: Attachments,
         mutation: Option<uuid::Uuid>,
     ) -> BoxFuture<'a, std::result::Result<Value, RootCallError>>;
+
+    /// Open an authenticated bidirectional stream to a registered channel on a peer Root.
+    fn open_stream<'a>(
+        &'a self,
+        _root: &'a str,
+        _channel: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<RootStream, RootCallError>> {
+        Box::pin(async {
+            Err(RootCallError::Unavailable(
+                "Root streaming is unavailable on this router".into(),
+            ))
+        })
+    }
+}
+
+pub trait RootStreamIo:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+}
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> RootStreamIo for S {}
+
+pub type RootStream = Box<dyn RootStreamIo>;
+
+/// Authenticated peer Root identity delivered to a registered Root stream handler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootStreamPeer {
+    pub root_id: String,
+    pub co_located: bool,
+}
+
+pub type RootStreamHandler = Arc<
+    dyn Fn(
+            RootStreamPeer,
+            RootStream,
+            tokio_util::sync::CancellationToken,
+        ) -> BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
+#[derive(Default)]
+pub struct RootStreamRegistry {
+    next_id: std::sync::atomic::AtomicU64,
+    handlers: std::sync::RwLock<BTreeMap<String, (u64, RootStreamHandler)>>,
+}
+
+impl RootStreamRegistry {
+    pub fn register(
+        self: &Arc<Self>,
+        channel: impl Into<String>,
+        handler: RootStreamHandler,
+    ) -> RootStreamRegistration {
+        let channel = channel.into();
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.handlers
+            .write()
+            .unwrap()
+            .insert(channel.clone(), (id, handler));
+        RootStreamRegistration {
+            registry: self.clone(),
+            channel,
+            id,
+        }
+    }
+
+    pub fn get(&self, channel: &str) -> Option<RootStreamHandler> {
+        self.handlers
+            .read()
+            .unwrap()
+            .get(channel)
+            .map(|(_, handler)| handler.clone())
+    }
+}
+
+pub struct RootStreamRegistration {
+    registry: Arc<RootStreamRegistry>,
+    channel: String,
+    id: u64,
+}
+
+impl Drop for RootStreamRegistration {
+    fn drop(&mut self) {
+        let mut handlers = self.registry.handlers.write().unwrap();
+        if handlers
+            .get(&self.channel)
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            handlers.remove(&self.channel);
+        }
+    }
 }
 
 /// Methods published to directory Host peers by the trusted embedding.
@@ -82,6 +174,7 @@ pub struct NativeContext {
     pub(super) persistence: Option<NativePersistence>,
     pub(super) services: NativeServices,
     pub(super) root_router: Option<Arc<dyn RootRouter>>,
+    pub(super) root_streams: Option<Arc<RootStreamRegistry>>,
     pub(super) active_packages:
         tokio::sync::watch::Receiver<Arc<BTreeMap<PackageRef, Arc<maka_packages::Package>>>>,
 }
@@ -102,6 +195,17 @@ impl NativeContext {
     /// An embedding may supply routes to other admitted Roots.
     pub fn root_router(&self) -> Option<Arc<dyn RootRouter>> {
         self.root_router.clone()
+    }
+
+    /// Register a handler for authenticated bidirectional streams opened by peer Roots.
+    pub fn register_root_stream(
+        &self,
+        channel: impl Into<String>,
+        handler: RootStreamHandler,
+    ) -> Option<RootStreamRegistration> {
+        self.root_streams
+            .as_ref()
+            .map(|registry| registry.register(channel, handler))
     }
 
     /// Ephemeral applications have no persistence.

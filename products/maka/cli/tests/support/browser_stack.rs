@@ -49,6 +49,7 @@ fn http_response(body: String, content_type: &str) -> Response<Full<Bytes>> {
 // The child Host still uses the real Root, authority, Bridge, REPL and CDP driver.
 struct Peer {
     code_mode: bool,
+    full_access: bool,
     origin: String,
     marker: String,
     pixels: String,
@@ -132,6 +133,9 @@ impl Peer {
                     }
                     "document.readyState" => json!({"result":{"type":"string","value":"complete"}}),
                     "window.devicePixelRatio" => json!({"result":{"type":"number","value":1}}),
+                    expr if expr.contains("document.title") => {
+                        json!({"result":{"type":"string","value":self.marker}})
+                    }
                     expression
                         if expression.contains(
                             "Object.getOwnPropertyDescriptor(Window.prototype, 'origin')",
@@ -390,7 +394,7 @@ fn nested_browser(peer: &Peer, input: &Value) -> TurnPlan {
         assert!(inventory.contains(name));
     }
     if peer.model_requests == 1 {
-        let open = json!({"steps":[{"op":"open","url":format!("{}/fixture",peer.origin)}],"observe":"both"});
+        let open = json!({"steps":[{"op":"open","url":format!("{}/fixture",peer.origin)},{"op":"eval_js","script":"document.title"}],"observe":"both"});
         TurnPlan::new()
             .with_response_id("browser-stack")
             .push_tool_call(
@@ -410,7 +414,14 @@ fn nested_browser(peer: &Peer, input: &Value) -> TurnPlan {
             .iter()
             .find(|m| m["role"] == "tool" && m["tool_call_id"] == "nested_browser")
             .unwrap();
-        check_report(&frame_result(&result["content"]), &peer.marker);
+        let report = frame_result(&result["content"]);
+        assert_eq!(report["error"], Value::Null, "{report}");
+        assert_eq!(report["executed"], 2, "{report}");
+        assert_eq!(report["stop"], Value::Null, "{report}");
+        assert_eq!(report["results"][1], peer.marker, "{report}");
+        assert_eq!(report["elements"][0]["name"], peer.marker, "{report}");
+        assert_eq!(report["elements"][0]["role"], "button");
+        assert_eq!(report["frame"]["image"]["mimeType"], "image/jpeg");
         let images = model_images(messages);
         assert_eq!(
             images.len(),
@@ -508,9 +519,14 @@ async fn start_browser_mock_ai(state: Arc<Mutex<Peer>>, stop: CancellationToken)
                                 check_image(images[1]);
                                 wait_for_presentation=Some(peer.resume_model.take().unwrap());
                                 peer.canonical_sent.take().unwrap().send(()).unwrap();
-                                TurnPlan::new().with_response_id("browser-stack").push_tool_call(
-                                    "release_owned","Browser",json!({"steps":[{"op":"tabs","action":"release"}],"observe":"none"})
-                                ).with_usage(Usage::new(100,10)).finish(FinishReason::ToolCalls)
+                                if peer.full_access {
+                                    TurnPlan::new().with_response_id("browser-stack").push_text("owned Browser regression complete")
+                                        .with_usage(Usage::new(100,10)).finish(FinishReason::Stop)
+                                } else {
+                                    TurnPlan::new().with_response_id("browser-stack").push_tool_call(
+                                        "release_owned","Browser",json!({"steps":[{"op":"tabs","action":"release"}],"observe":"none"})
+                                    ).with_usage(Usage::new(100,10)).finish(FinishReason::ToolCalls)
+                                }
                             }
                             6 => {
                                 assert_eq!(result["tool_call_id"],"release_owned");
@@ -602,7 +618,7 @@ fn frame_result(content: &Value) -> Value {
 fn check_report(report: &Value, marker: &str) {
     assert_eq!(report["error"], Value::Null, "{report}");
     assert_eq!(report["executed"], 1, "{report}");
-    assert_eq!(report["stop"]["reason"], "tab_switched");
+    assert_eq!(report["stop"], Value::Null, "{report}");
     assert_eq!(report["elements"][0]["name"], marker, "{report}");
     assert_eq!(report["elements"][0]["role"], "button");
     assert_eq!(report["frame"]["image"]["mimeType"], "image/jpeg");
@@ -775,13 +791,24 @@ async fn scenario(
         "workspace":{"kind":"directory","path":sandbox.workspace},"backend":{"kind":"model","connectionId":id,"modelId":"gpt-4.1","thinkingLevel":null}}),Attachments::new()).await?;
     let session = &created["session"];
     let sid = session["id"].as_str().unwrap();
+    let full_access = peer.lock().unwrap().full_access;
+    let access_mode = if full_access {
+        "danger_full_access"
+    } else {
+        "workspace_write"
+    };
     mutate(client,"agent","metadata",json!({"sessionId":sid,"expectedRevision":session["revision"],"title":session["title"],"labels":[],
-        "hostCapabilities":{"browser":true,"desktop":true},"permissions":{"settings":{"access":"workspace_write","requestPermissions":true},"revokeGrants":false}}),Attachments::new()).await?;
+        "hostCapabilities":{"browser":true,"desktop":true},"permissions":{"settings":{"access":access_mode,"requestPermissions":true},"revokeGrants":false}}),Attachments::new()).await?;
     progress["phase"] = json!("admit original Browser Run");
     let sent=mutate(client,"agent","send",json!({"sessionId":sid,"message":"Use Browser only for the owned-stack loopback protocol peer and its /fixture URL. Perform the one Browser regression and release the owned tab.","delivery":"queue"}),Attachments::new()).await?;
     let work_target = json!({"kind":"message","messageId":sent["messageId"]});
     progress["phase"] = json!("Browser origin approval");
-    for (kind, decision) in [("client_capability", "allow"), ("service_approval", "deny")] {
+    let approvals: &[(&str, &str)] = if full_access {
+        &[("service_approval", "deny")]
+    } else {
+        &[("client_capability", "allow"), ("service_approval", "deny")]
+    };
+    for &(kind, decision) in approvals {
         let request_id = loop {
             let pending = client
                 .query("agent", "pendingInteractions", json!({"sessionId":sid}))
@@ -1021,12 +1048,76 @@ async fn scenario(
             json!({"operationId":foreground_id,"kind":presented["kind"],"cleanup":"confirmed"});
     }
     phase("viewport subscription closed", frames.close()).await?;
-    phase("stage subscription closed", stage.close()).await?;
+    if !full_access {
+        phase("stage subscription closed", stage.close()).await?;
+    }
     presentation_done
         .send(())
         .map_err(|_| "held model response disappeared")?;
     progress["phase"] = json!("original Run completed");
     let execution = execution(client, sid, &work_target, None, None).await?;
+    if full_access {
+        progress["phase"] =
+            json!("verify Finished stage retains last frame under DangerFullAccess");
+        let finished_snapshot = loop {
+            match phase("finished stage snapshot", stage.next()).await? {
+                Some(maka_app_client::SubscriptionEvent::Item(value)) => {
+                    if value["phase"] == "finished" {
+                        break value;
+                    }
+                    assert_ne!(
+                        value["phase"], "stopped",
+                        "Finished stage was unexpectedly cleared under DangerFullAccess: {value}"
+                    );
+                }
+                _ => {
+                    return Err("stage subscription ended before Finished phase".into());
+                }
+            }
+        };
+        assert_eq!(finished_snapshot["bindingId"], binding);
+        assert!(
+            finished_snapshot["targets"]
+                .as_array()
+                .is_some_and(|targets| targets.iter().any(|t| t["id"] == target["id"])),
+            "Finished stage lost browser target: {finished_snapshot}"
+        );
+        let finished_frames = client
+            .subscribe(
+                "computer",
+                "watchFrames",
+                json!({"sessionId":sid,"bindingId":binding,"targetIds":[target["id"]],"selectedTargetId":target["id"]}),
+            )
+            .await?;
+        let finished_notice = match phase("finished frame notice", finished_frames.next()).await? {
+            Some(maka_app_client::SubscriptionEvent::Item(value)) => value,
+            _ => return Err("finished watchFrames ended before frame notice".into()),
+        };
+        let finished_frame = client
+            .query(
+                "computer",
+                "readFrame",
+                json!({"sessionId":sid,"bindingId":binding,"feedId":finished_notice["feedId"],"targetId":target["id"],"after":0}),
+            )
+            .await?;
+        phase(
+            "finished viewport subscription closed",
+            finished_frames.close(),
+        )
+        .await?;
+        assert_eq!(
+            finished_frame["kind"], "frame",
+            "Finished stage last frame unreadable under DangerFullAccess: {finished_frame}"
+        );
+        assert_eq!(finished_frame["frame"]["mimeType"], "image/jpeg");
+        assert!(
+            !finished_frame["frame"]["dataBase64"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+        );
+        phase("stage subscription closed", stage.close()).await?;
+    }
     assert_eq!(
         execution["runId"], held_run,
         "presentation must not replace the original Run"
@@ -1102,24 +1193,30 @@ async fn scenario(
                 && recorded["fact"]["tool"]["call"] == "release_owned"
         })
         .collect();
-    assert_eq!(
-        release_results.len(),
-        1,
-        "fresh release call has one canonical result"
-    );
-    assert_eq!(
-        release_results[0]["item"]["recorded"]["fact"]["is_error"],
-        false
-    );
-    let release_tool = &release_results[0]["item"]["recorded"]["fact"]["tool"];
-    for kind in ["tool_admitted", "tool_result_accepted"] {
+    if full_access {
+        assert!(release_results.is_empty());
+    } else {
         assert_eq!(
-            facts
-                .iter()
-                .filter(|row| row["fact"]["kind"] == kind && row["fact"]["tool"] == *release_tool)
-                .count(),
-            1
+            release_results.len(),
+            1,
+            "fresh release call has one canonical result"
         );
+        assert_eq!(
+            release_results[0]["item"]["recorded"]["fact"]["is_error"],
+            false
+        );
+        let release_tool = &release_results[0]["item"]["recorded"]["fact"]["tool"];
+        for kind in ["tool_admitted", "tool_result_accepted"] {
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|row| {
+                        row["fact"]["kind"] == kind && row["fact"]["tool"] == *release_tool
+                    })
+                    .count(),
+                1
+            );
+        }
     }
     let fact = &returned[0]["item"]["recorded"]["fact"];
     assert_eq!(fact["is_error"], false);
@@ -1238,10 +1335,10 @@ async fn scenario(
     );
     {
         let state = peer.lock().unwrap();
-        assert_eq!(state.model_requests, 6);
+        assert_eq!(state.model_requests, if full_access { 5 } else { 6 });
         assert!(!state.created);
         assert!(!state.methods.iter().any(|m| m == "Page.close"));
-        assert!(state.release_result_seen);
+        assert_eq!(state.release_result_seen, !full_access);
         assert!(state.preview_screenshots > 0);
         for method in [
             "Target.createTarget",
@@ -1281,15 +1378,20 @@ async fn scenario(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_stage_presents_the_same_window_after_tool_settlement() {
-    browser_stack(false).await;
+    browser_stack(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_emits_the_browser_frame_without_an_image_call() {
-    browser_stack(true).await;
+    browser_stack(true, false).await;
 }
 
-async fn browser_stack(code_mode: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn danger_full_access_skips_browser_origin_approval_and_streams_preview() {
+    browser_stack(false, true).await;
+}
+
+async fn browser_stack(code_mode: bool, full_access: bool) {
     let sandbox = Sandbox::new().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut jpeg = std::io::Cursor::new(Vec::new());
@@ -1300,6 +1402,7 @@ async fn browser_stack(code_mode: bool) {
     let (presentation_done, resume_model) = tokio::sync::oneshot::channel();
     let peer = Arc::new(Mutex::new(Peer {
         code_mode,
+        full_access,
         origin: format!("http://{}", listener.local_addr().unwrap()),
         marker: Uuid::new_v4().to_string(),
         pixels: base64::engine::general_purpose::STANDARD.encode(jpeg.into_inner()),

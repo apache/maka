@@ -37,6 +37,13 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
+The terminal module (`readOnly`, `palette`, `cursorBlink`,
+`TerminalEmulator::screen_size`), its exports and terminal regression tests
+are synchronized from `longbridge/nsh#6306`
+(`2b84d4ffbb7bb771761f6c16cfcbed74b8adc407`) and `longbridge/nsh#6358`
+(`f1b8cadd37c8bcbaebf7d66b0ade9a625a904294`). Other modules remain at their
+individual recorded revisions.
+
 ## Upstream integration
 
 Maka uses the canonical NSH component, event, ref, module and typed-style APIs.

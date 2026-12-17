@@ -114,7 +114,12 @@ function FileTile(props: {
           gap: 4,
         }}
       >
-        <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+        <Text
+          style={[
+            { ...captionTextStyle, color: C.text },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
           {props.name}
         </Text>
         <Text style={{ ...captionTextStyle, color: C.muted }}>{detail()}</Text>

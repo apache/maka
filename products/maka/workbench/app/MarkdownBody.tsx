@@ -19,7 +19,6 @@
 
 import type { JSX } from 'nsh';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
-import { TextView } from 'nsh/base';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
@@ -29,7 +28,7 @@ import { MarkdownImageView } from './MarkdownImage';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
 import { SourceText } from './SourceText';
-import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
+import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
@@ -226,7 +225,7 @@ export function MarkdownBody(props: {
                 <If
                   when={seg().kind === 'spec'}
                   else={
-                    <TextView
+                    <MessageTextView
                       ref={toc ? (node) => toc.onRef(node) : undefined}
                       onHeadingsChange={toc ? (event) => toc.onHeadingsChange(event) : undefined}
                       onVisibleBlocksChange={
@@ -295,10 +294,9 @@ export function MarkdownBody(props: {
                       labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                       onScrollIntent={props.userScroll}
                       onParseError={({ reason }) => failure.set(reason)}
-                      contextMenu={textViewLinkContextMenu({ selection: props.selection })}
-                      onContextMenuSelect={(event) =>
-                        handleTextViewLinkContextMenuSelect(event, { selection: props.selection })
-                      }
+                      sessionId={props.sessionId}
+                      streaming={isStreaming()}
+                      selection={props.selection}
                       onLinkPress={(event) => {
                         const owns = makeLinkGuard();
                         const target = event.target;

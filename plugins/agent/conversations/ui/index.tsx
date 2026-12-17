@@ -145,6 +145,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     props.input.attach({
       ...views.sessionHandle,
       title,
+      hasUnsavedDraft: () => composer?.hasUnsavedDraft() ?? false,
       async leave(current = () => true) {
         if (!rooms().includes(pane)) return current();
         await pane.flush();

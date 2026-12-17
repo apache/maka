@@ -95,6 +95,7 @@ struct Wire(WireEncoding, ModelPreparationResources);
 impl Wire {
     fn new(kind: ProviderKind) -> Self {
         let provider = ProviderConfig {
+            remote: None,
             image_input: None,
             adapter: None,
             connection_id: None,

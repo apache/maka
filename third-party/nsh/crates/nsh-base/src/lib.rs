@@ -121,9 +121,10 @@ pub use crate::emoji_picker::{
 };
 #[cfg(feature = "term")]
 pub use crate::term::{
-    Terminal, TerminalApi, TerminalColor, TerminalCursor, TerminalElement, TerminalEmulator,
-    TerminalEmulatorEvent, TerminalEmulatorFactory, TerminalEvent, TerminalLine, TerminalModes,
-    TerminalProps, TerminalRun, TerminalSize, TerminalStyle, VtEmulator, terminal,
+    Terminal, TerminalAnsi, TerminalApi, TerminalColor, TerminalCursor, TerminalElement,
+    TerminalEmulator, TerminalEmulatorEvent, TerminalEmulatorFactory, TerminalEvent, TerminalLine,
+    TerminalModes, TerminalPalette, TerminalProps, TerminalRun, TerminalSize, TerminalStyle,
+    VtEmulator, terminal,
 };
 pub use crate::{
     accordion::{

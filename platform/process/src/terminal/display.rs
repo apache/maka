@@ -32,90 +32,148 @@ use alacritty_terminal::{
     vte::ansi::{self, Handler},
 };
 use maka_plugin_core::terminal::{
-    TerminalCursor,
+    MouseTracking, TerminalCursor, TerminalInputModes, TerminalSize,
     display::{self, Color, Display, Metadata, Row, Run, Style},
 };
 
-/// A physical viewport into the original styled grid. Capturing it visits only
-/// the requested rows, irrespective of the amount of retained scrollback.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Viewport {
-    pub metadata: Metadata,
-    pub rows: Vec<Row>,
-    /// Rows above the bottom of the grid, clamped to the retained extent.
-    pub offset: usize,
-    pub total_rows: usize,
-    pub scrollback_rows: usize,
-    /// Original grid coordinate: current screen starts at zero, history is negative.
-    pub first_line: i32,
+pub use alacritty_terminal::term::cell::Flags as CellFlags;
+
+#[derive(Clone, Copy)]
+pub enum View<'a> {
+    Live(&'a Screen),
+    Settled(&'a Display),
 }
 
-impl Viewport {
-    /// Read a validated, settled display (for example from `Assembly::finish`)
-    /// without cloning its other rows or alternate buffer. This is not an input
-    /// validation boundary: validating again would walk the entire history.
-    pub fn from_display(
-        display: &Display,
-        offset: usize,
-        count: usize,
-    ) -> Result<Self, &'static str> {
-        let history = display.scrollback.len();
-        let (offset, first_line) = viewport_range(display.metadata.size, history, offset, count)?;
-        let first = (first_line + history as i32) as usize;
-        let rows = (first..first + count)
-            .map(|line| {
-                if line < history {
-                    display.scrollback[line].clone()
+impl View<'_> {
+    pub fn size(self) -> TerminalSize {
+        match self {
+            Self::Live(screen) => screen.size(),
+            Self::Settled(display) => display.metadata.size,
+        }
+    }
+
+    pub fn line_count(self) -> usize {
+        let history = match self {
+            Self::Live(screen) => screen.history_size(),
+            Self::Settled(display) => display.scrollback.len(),
+        };
+        history + usize::from(self.size().rows())
+    }
+
+    pub fn cursor(self) -> TerminalCursor {
+        match self {
+            Self::Live(screen) => {
+                let term = &screen.state.term;
+                let mut pos = cursor(term);
+                pos.visible &= term.cursor_style().shape != ansi::CursorShape::Hidden;
+                pos
+            }
+            Self::Settled(display) => {
+                let mut pos = display.metadata.cursor.clone();
+                pos.visible &= display.metadata.cursor_shape != display::CursorShape::Hidden;
+                pos
+            }
+        }
+    }
+
+    pub fn input_modes(self) -> TerminalInputModes {
+        match self {
+            Self::Live(screen) => screen.input_modes(),
+            Self::Settled(display) => display.metadata.input,
+        }
+    }
+
+    pub fn mouse_tracking(self) -> MouseTracking {
+        self.input_modes().mouse_tracking_mode
+    }
+
+    pub fn palette(self, index: u16) -> Option<[u8; 3]> {
+        match self {
+            Self::Live(screen) if usize::from(index) < color::COUNT => {
+                screen.state.term.colors()[usize::from(index)].map(|rgb| [rgb.r, rgb.g, rgb.b])
+            }
+            Self::Live(_) => None,
+            Self::Settled(display) => display
+                .metadata
+                .palette
+                .iter()
+                .find_map(|&(i, rgb)| (i == index).then_some(rgb)),
+        }
+    }
+
+    pub fn visit_line(
+        self,
+        index: usize,
+        scratch: &mut String,
+        mut visit: impl FnMut(&str, &Style),
+    ) {
+        if index >= self.line_count() {
+            return;
+        }
+        match self {
+            Self::Settled(display) => {
+                let history = display.scrollback.len();
+                let row = if index < history {
+                    &display.scrollback[index]
                 } else {
-                    display.screen[line - history].clone()
+                    &display.screen[index - history]
+                };
+                for run in row {
+                    if !CellFlags::from_bits_retain(run.style.flags)
+                        .contains(CellFlags::WIDE_CHAR_SPACER)
+                    {
+                        visit(&run.text, &run.style);
+                    }
                 }
-            })
-            .collect();
-        Ok(Self {
-            metadata: display.metadata.clone(),
-            rows,
-            offset,
-            total_rows: history + usize::from(display.metadata.size.rows()),
-            scrollback_rows: history,
-            first_line,
-        })
+            }
+            Self::Live(screen) => {
+                let term = &screen.state.term;
+                let row = &term.grid()[Line(index as i32 - screen.history_size() as i32)];
+                let mut style = None;
+                scratch.clear();
+                for column in 0..term.columns() {
+                    let cell = &row[Column(column)];
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    let next = cell_style(cell);
+                    if let Some(previous) = &style
+                        && previous != &next
+                    {
+                        visit(scratch, previous);
+                        scratch.clear();
+                    }
+                    style = Some(next);
+                    scratch.push(cell.c);
+                    scratch.extend(cell.zerowidth().unwrap_or_default());
+                }
+                if let Some(style) = style {
+                    visit(scratch, &style);
+                }
+            }
+        }
     }
 }
 
-fn viewport_range(
-    size: maka_plugin_core::terminal::TerminalSize,
-    history: usize,
-    offset: usize,
-    count: usize,
-) -> Result<(usize, i32), &'static str> {
-    let screen_rows = usize::from(size.rows());
-    if count == 0 || count > screen_rows {
-        return Err("terminal viewport must contain between one and the screen's rows");
+fn cursor(term: &Term<Events>) -> TerminalCursor {
+    let point = term.grid().cursor.point;
+    TerminalCursor {
+        x: point.column.0 as u16,
+        y: point.line.0.max(0) as u16,
+        visible: term.mode().contains(TermMode::SHOW_CURSOR),
     }
-    let offset = offset.min(history + screen_rows - count);
-    Ok((offset, (screen_rows - count) as i32 - offset as i32))
+}
+
+fn cell_style(cell: &Cell) -> Style {
+    Style {
+        foreground: color(cell.fg),
+        background: color(cell.bg),
+        flags: cell.flags.bits(),
+        underline: cell.underline_color().map(color),
+    }
 }
 
 impl Screen {
-    /// Capture at most one screen of original styled cells, without walking or
-    /// encoding the retained history. Offset zero follows the live bottom.
-    pub fn viewport(&self, offset: usize, count: usize) -> Result<Viewport, &'static str> {
-        let term = &self.state.term;
-        let history = term.history_size();
-        let (offset, first_line) = viewport_range(self.size(), history, offset, count)?;
-        let mut metadata = metadata(term, self);
-        metadata.truncated |= self.failed;
-        Ok(Viewport {
-            metadata,
-            rows: rows(term, first_line..first_line + count as i32),
-            offset,
-            total_rows: history + term.screen_lines(),
-            scrollback_rows: history,
-            first_line,
-        })
-    }
-
     /// Capture even a sticky-failed parser's structurally valid grid. The failed
     /// display includes only the applied prefix, and is explicitly incomplete.
     pub fn display(&self) -> Display {
@@ -147,15 +205,10 @@ impl Screen {
 }
 
 fn metadata(term: &Term<Events>, screen: &Screen) -> Metadata {
-    let point = term.grid().cursor.point;
     let style = term.cursor_style();
     Metadata {
         size: screen.size(),
-        cursor: TerminalCursor {
-            x: point.column.0 as u16,
-            y: point.line.0.max(0) as u16,
-            visible: term.mode().contains(TermMode::SHOW_CURSOR),
-        },
+        cursor: cursor(term),
         cursor_shape: match style.shape {
             ansi::CursorShape::Block => display::CursorShape::Block,
             ansi::CursorShape::Underline => display::CursorShape::Underline,
@@ -183,12 +236,7 @@ fn row(term: &Term<Events>, line: i32) -> Row {
     let mut columns = 0;
     for column in 0..term.columns() {
         let cell = &term.grid()[Line(line)][Column(column)];
-        let style = Style {
-            foreground: color(cell.fg),
-            background: color(cell.bg),
-            flags: cell.flags.bits(),
-            underline: cell.underline_color().map(color),
-        };
+        let style = cell_style(cell);
         if out.last().is_none_or(|run| run.style != style) {
             out.push(Run {
                 style,

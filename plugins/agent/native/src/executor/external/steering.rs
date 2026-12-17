@@ -21,7 +21,16 @@
 use super::*;
 use maka_agent_state::artifacts::{ArtifactStore, SessionScope};
 
-pub(super) struct Steering {
+pub(super) enum Steering {
+    Local(Box<LocalSteering>),
+    Remote {
+        cancellation: CancellationToken,
+        notify: Arc<tokio::sync::Notify>,
+        queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+    },
+}
+
+pub(super) struct LocalSteering {
     artifacts: ArtifactStore,
     scope: SessionScope,
     language: maka_agent_facts::language::Language,
@@ -32,6 +41,7 @@ pub(super) struct Steering {
     resources: Arc<CallResources>,
     structured_files: bool,
 }
+
 impl Steering {
     #[expect(
         clippy::too_many_arguments,
@@ -48,7 +58,7 @@ impl Steering {
         resources: Arc<CallResources>,
         structured_files: bool,
     ) -> Self {
-        Self {
+        Self::Local(Box::new(LocalSteering {
             artifacts,
             scope,
             language,
@@ -58,45 +68,95 @@ impl Steering {
             material_root,
             resources,
             structured_files,
+        }))
+    }
+
+    pub fn remote(
+        cancellation: CancellationToken,
+        notify: Arc<tokio::sync::Notify>,
+        queue: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+    ) -> Self {
+        Self::Remote {
+            cancellation,
+            notify,
+            queue,
         }
     }
+
     pub async fn ready(&self) -> Result<(), Error> {
-        tokio::select! {
-            biased;
-            () = self.cancellation.cancelled() => std::future::pending().await,
-            ready = self.inputs.steering_ready(self.task) => ready,
+        match self {
+            Self::Local(local) => tokio::select! {
+                biased;
+                () = local.cancellation.cancelled() => std::future::pending().await,
+                ready = local.inputs.steering_ready(local.task) => ready,
+            },
+            Self::Remote {
+                cancellation,
+                notify,
+                queue,
+            } => loop {
+                if !queue.lock().expect("remote steering queue").is_empty() {
+                    return Ok(());
+                }
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !queue.lock().expect("remote steering queue").is_empty() {
+                    return Ok(());
+                }
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => return std::future::pending().await,
+                    () = notified => {}
+                }
+            },
         }
     }
+
     pub async fn take(&mut self) -> Result<Option<Value>, Error> {
-        let Some(content) = self.inputs.take_steering(self.task).await? else {
-            return Ok(None);
-        };
-        if self.cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
+        match self {
+            Self::Local(local) => {
+                let Some(content) = local.inputs.take_steering(local.task).await? else {
+                    return Ok(None);
+                };
+                if local.cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let mut materials = attachments::prepare(
+                    &local.artifacts,
+                    &local.scope,
+                    &content,
+                    local.language,
+                    &local.cancellation,
+                    &local.material_root,
+                )
+                .await?;
+                if !local.structured_files {
+                    materials.append_files_to_message();
+                }
+                let value = serde_json::json!({
+                    "message": materials.message,
+                    "images": materials.images,
+                    "files": materials.files,
+                });
+                if local.cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(dir) = materials.handoff() {
+                    local.resources.record_materialized_dir(dir);
+                }
+                Ok(Some(value))
+            }
+            Self::Remote {
+                cancellation,
+                queue,
+                ..
+            } => {
+                if cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Ok(queue.lock().expect("remote steering queue").pop_front())
+            }
         }
-        let mut materials = attachments::prepare(
-            &self.artifacts,
-            &self.scope,
-            &content,
-            self.language,
-            &self.cancellation,
-            &self.material_root,
-        )
-        .await?;
-        if !self.structured_files {
-            materials.append_files_to_message();
-        }
-        let value = serde_json::json!({
-            "message": materials.message,
-            "images": materials.images,
-            "files": materials.files,
-        });
-        if self.cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if let Some(dir) = materials.handoff() {
-            self.resources.record_materialized_dir(dir);
-        }
-        Ok(Some(value))
     }
 }

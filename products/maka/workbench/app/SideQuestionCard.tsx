@@ -109,7 +109,7 @@ export function SideQuotes(props: { quotes: readonly QuoteRef[] }) {
           <View style={{ borderLeftWidth: 2, borderColor: C.accent, paddingLeft: 10 }}>
             <Text
               style={[
-                { ...captionTextStyle, lineHeight: 20, color: C.secondary },
+                { ...captionTextStyle, color: C.secondary },
                 { numberOfLines: 3, textOverflow: 'ellipsis', userSelect: 'text' },
               ]}
             >
