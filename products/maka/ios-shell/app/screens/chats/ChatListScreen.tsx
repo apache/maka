@@ -324,8 +324,8 @@ function ChatPreview(props: {
     untracked(() => props.onUpdate());
   });
   effect(() => {
-    if (!props.visible) return;
     snapshot.set(undefined);
+    if (!props.visible) return;
     const current = generation();
     if (current === undefined) return;
     let cancelled = false;
