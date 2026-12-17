@@ -56,7 +56,12 @@ impl NativeComponent for CatalogSearch {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&Value>) {
-        let value = value.map_or("", |v| v.as_str().expect("catalog search string"));
+        if !matches!(name, "initialQuery" | "placeholder") {
+            return;
+        }
+        let Some(value) = value.and_then(Value::as_str) else {
+            return;
+        };
         // SAFETY: The component owns the view; the setter copies both strings as needed.
         unsafe {
             maka_catalog_search_set(
@@ -64,6 +69,13 @@ impl NativeComponent for CatalogSearch {
                 &NSString::from_str(name),
                 &NSString::from_str(value),
             );
+        }
+    }
+
+    fn command(&mut self, name: &str, _: &Value) {
+        if name == "detach" {
+            // SAFETY: NSH dispatches commands on main while the component owns the view.
+            unsafe { maka_catalog_search_detach(&self.0) }
         }
     }
 }

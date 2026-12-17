@@ -26,8 +26,7 @@
 @property(nonatomic) BOOL hidSearch;
 @property(nonatomic) UINavigationItemSearchBarPlacement placement API_AVAILABLE(ios(16.0));
 @property(nonatomic, copy) void (^changed)(NSString *);
-@property(nonatomic, copy) NSString *host;
-@property(nonatomic, copy) NSString *project;
+@property(nonatomic, copy) NSString *lastQuery;
 @end
 
 @implementation MakaCatalogSearch
@@ -49,23 +48,18 @@
         self.placement = item.preferredSearchBarPlacement;
         item.preferredSearchBarPlacement = UINavigationItemSearchBarPlacementStacked;
     }
-    item.hidesSearchBarWhenScrolling = YES;
+    item.hidesSearchBarWhenScrolling = self.search.searchBar.text.length == 0;
     item.searchController = self.search;
 }
 
 - (void)updateSearchResultsForSearchController:(UISearchController *)controller {
-    self.changed(controller.searchBar.text ?: @"");
-}
-
-- (void)updateTokens {
-    NSMutableArray *tokens = [NSMutableArray array];
-    if (self.host.length)
-        [tokens addObject:[UISearchToken tokenWithIcon:[UIImage systemImageNamed:@"desktopcomputer"]
-                                                 text:self.host]];
-    if (self.project.length)
-        [tokens addObject:[UISearchToken tokenWithIcon:[UIImage systemImageNamed:@"folder"]
-                                                 text:self.project]];
-    self.search.searchBar.searchTextField.tokens = tokens;
+    // UIKit can report marked text before the IME commits it. Emit it without
+    // writing it back; the catalog must not scroll in response to each update.
+    NSString *query = controller.searchBar.text ?: @"";
+    self.page.navigationItem.hidesSearchBarWhenScrolling = query.length == 0;
+    if ([query isEqualToString:self.lastQuery]) return;
+    self.lastQuery = query;
+    if (self.changed) self.changed(query);
 }
 
 @end
@@ -74,13 +68,12 @@ MakaCatalogSearch *maka_catalog_search_new(void (^changed)(NSString *)) NS_RETUR
     MakaCatalogSearch *view = [MakaCatalogSearch new];
     view.userInteractionEnabled = NO;
     view.changed = changed;
+    view.lastQuery = @"";
     UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
     view.search = search;
     search.obscuresBackgroundDuringPresentation = NO;
     search.hidesNavigationBarDuringPresentation = NO;
     UISearchTextField *field = search.searchBar.searchTextField;
-    field.allowsCopyingTokens = NO;
-    field.allowsDeletingTokens = NO;
     field.autocorrectionType = UITextAutocorrectionTypeNo;
     field.autocapitalizationType = UITextAutocapitalizationTypeNone;
     search.searchResultsUpdater = view;
@@ -90,21 +83,18 @@ MakaCatalogSearch *maka_catalog_search_new(void (^changed)(NSString *)) NS_RETUR
 void maka_catalog_search_set(MakaCatalogSearch *view, NSString *name, NSString *value) {
     UISearchBar *bar = view.search.searchBar;
     if ([name isEqualToString:@"initialQuery"]) {
+        view.lastQuery = value;
         bar.text = value;
+        view.page.navigationItem.hidesSearchBarWhenScrolling = value.length == 0;
     } else if ([name isEqualToString:@"placeholder"]) {
         bar.placeholder = value;
         bar.searchTextField.accessibilityLabel = value;
-    } else if ([name isEqualToString:@"host"]) {
-        view.host = value;
-        [view updateTokens];
-    } else if ([name isEqualToString:@"project"]) {
-        view.project = value;
-        [view updateTokens];
     }
 }
 
 void maka_catalog_search_detach(MakaCatalogSearch *view) {
     view.search.searchResultsUpdater = nil;
+    view.changed = nil;
     UIViewController *page = view.page;
     UINavigationItem *item = page.navigationItem;
     if (item.searchController != view.search) return;

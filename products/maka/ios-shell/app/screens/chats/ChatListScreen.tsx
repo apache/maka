@@ -30,6 +30,7 @@ import {
   reduceMotion,
   type Bounds,
   type ScrollRef,
+  type NativeComponentRef,
   type Signal,
   keyboardFrame,
   safeAreaInsets,
@@ -48,7 +49,6 @@ import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
   activeHostInfo,
   connectedHosts,
-  hostById,
   directoryStatus,
   dismissRecoveryNotice,
   hostListStatus,
@@ -651,12 +651,25 @@ function SessionSection(props: {
 }
 
 const CatalogSearch = nativeComponent<
-  { initialQuery: string; placeholder: string; host: string; project: string },
+  { initialQuery: string; placeholder: string },
   { query: { value: string } }
 >('MakaCatalogSearch', {
-  props: ['initialQuery', 'placeholder', 'host', 'project'],
+  props: ['initialQuery', 'placeholder'],
   events: ['query'],
 });
+
+function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef) => void }) {
+  const initialQuery = untracked(sessionSearchQuery);
+  return (
+    <CatalogSearch
+      ref={props.onRef}
+      style={{ position: 'absolute', width: 0, height: 0 }}
+      initialQuery={initialQuery}
+      placeholder={tr('Search chats or projects')}
+      onQuery={({ value }) => setSessionSearchQuery(value)}
+    />
+  );
+}
 
 export function ChatListScreen(props: {
   active: () => boolean;
@@ -677,14 +690,9 @@ export function ChatListScreen(props: {
   // Start below every sticky threshold with a value that stays finite in f32.
   const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
   let catalog: ScrollRef | undefined;
+  let catalogSearch: NativeComponentRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
-  // Echoing each keystroke back through the bridge would overwrite marked text.
-  const initialQuery = untracked(sessionSearchQuery);
-  const searchHost = () => {
-    const id = selectedScopeRootId();
-    return id ? (hostById(id)?.hostName ?? '') : '';
-  };
   const listScope = computed(() =>
     JSON.stringify([
       selectedScopeRootId(),
@@ -694,6 +702,14 @@ export function ChatListScreen(props: {
     ]),
   );
   const catalogScope = computed(() => JSON.stringify([listScope(), category()]));
+  const positionScope = computed(() =>
+    JSON.stringify([
+      selectedScopeRootId(),
+      showingArchivedSessions(),
+      projects.selectionKey(),
+      category(),
+    ]),
+  );
   const pagingScope = computed(() =>
     JSON.stringify([
       catalogScope(),
@@ -739,7 +755,11 @@ export function ChatListScreen(props: {
   const barHeight = signal(spacing.rowMinHeight + 8);
   const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
   const bottomPadding = () =>
-    selection.editing() ? selectionBarBottom() + barHeight() + spacing.pageX : props.bottomPadding;
+    selection.editing()
+      ? selectionBarBottom() + barHeight() + spacing.pageX
+      : platform.os === 'ios' && !newChatOpen() && !renamingItem() && keyboardFrame().height > 0
+        ? Math.max(props.bottomPadding, keyboardFrame().height)
+        : props.bottomPadding;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -816,6 +836,8 @@ export function ChatListScreen(props: {
     selection.reset();
   });
   const beginSelection = () => {
+    if (!props.active() || !selection.canBegin()) return;
+    catalogSearch?.command('detach');
     if (selection.begin()) selectionEpoch++;
   };
   const title = () =>
@@ -912,7 +934,12 @@ export function ChatListScreen(props: {
         );
   };
 
+  const openNewChat = () => {
+    catalogSearch?.command('detach');
+    newChatOpen.set(true);
+  };
   const openRename = (item: ScopedSession) => {
+    catalogSearch?.command('detach');
     renameValue.set(item.session.title);
     renamingItem.set(item);
   };
@@ -974,7 +1001,7 @@ export function ChatListScreen(props: {
         symbol: 'square.and.pencil',
         label: tr('New Chat'),
         onPress: () => {
-          if (canCompose()) newChatOpen.set(true);
+          if (canCompose()) openNewChat();
           else openAddComputerFlow();
         },
       },
@@ -1052,7 +1079,7 @@ export function ChatListScreen(props: {
                 <View
                   role="button"
                   accessibilityLabel={tr('New Chat')}
-                  onPress={() => newChatOpen.set(true)}
+                  onPress={openNewChat}
                   style={{
                     minHeight: 44,
                     minWidth: 44,
@@ -1069,19 +1096,15 @@ export function ChatListScreen(props: {
       }
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
-        <If when={platform.os === 'ios'}>
-          <CatalogSearch
-            style={{ position: 'absolute', width: 0, height: 0 }}
-            initialQuery={initialQuery}
-            placeholder={tr('Search chats or projects')}
-            host={searchHost()}
-            project={projects.selected()?.name ?? ''}
-            onQuery={({ value }) => setSessionSearchQuery(value)}
-          />
+        <If
+          when={platform.os === 'ios' && !selection.editing() && !newChatOpen() && !renamingItem()}
+        >
+          <CatalogSearchControl onRef={(ref) => (catalogSearch = ref)} />
         </If>
         <Scroll
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
+          keyboardDismissMode="interactive"
           scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
@@ -1444,7 +1467,7 @@ export function ChatListScreen(props: {
                   projects.selected()
                     ? () => projects.choose(null)
                     : canCreateFromEmpty()
-                      ? () => newChatOpen.set(true)
+                      ? openNewChat
                       : undefined
                 }
               />
@@ -1472,7 +1495,7 @@ export function ChatListScreen(props: {
               />
             </View>
           </If>
-          <Each of={[catalogScope()]} key={(scope) => scope}>
+          <Each of={[positionScope()]} key={(scope) => scope}>
             {() => {
               let first = true;
               return (
