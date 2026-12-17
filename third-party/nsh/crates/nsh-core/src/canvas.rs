@@ -558,7 +558,7 @@ fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str)
         };
         attributed.push(text, font.text_style());
         let prepared = engine.prepare(&attributed);
-        engine.measure(&prepared, None).width
+        engine.measure_advance(&prepared)
     };
     // A line break ends the line: what follows it is not on it.
     let hangs =
@@ -1816,6 +1816,42 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn measure_line_uses_unrounded_measure_advance_including_through_rc() {
+        struct CeiledBox;
+        impl TextEngine for CeiledBox {
+            type Prepared = String;
+            fn prepare(&self, text: &AttributedText) -> String {
+                text.text.to_string()
+            }
+            fn prepare_aligned(
+                &self,
+                text: &AttributedText,
+                _: &crate::text::AttachmentAlignments,
+            ) -> String {
+                self.prepare(text)
+            }
+            fn measure(&self, text: &String, _: Option<Points>) -> Size<Points> {
+                Size::new(
+                    Points((7.25 * text.chars().count() as f32).ceil()),
+                    Points(13.0),
+                )
+            }
+            fn measure_advance(&self, text: &String) -> Points {
+                Points(7.25 * text.chars().count() as f32)
+            }
+            fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
+                TextLayout(std::sync::Arc::new(()))
+            }
+        }
+
+        let font = CanvasFont::default();
+        let rc = std::rc::Rc::new(CeiledBox);
+        assert_eq!(measure_line(&CeiledBox, &font, "a"), Points(7.25));
+        assert_eq!(measure_line(&rc, &font, "a"), Points(7.25));
+        assert_eq!(measure_line(&rc, &font, "a "), Points(14.5));
     }
 
     fn consts(op: &PathOp) -> Vec<f32> {
