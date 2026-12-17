@@ -19,11 +19,8 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  actionWidth,
-  revealOffset,
-  selectionStroke,
-} from '../app/screens/chats/chatRowGestures.ts';
+import { selectionStroke } from '../app/screens/chats/selectionStroke.ts';
+import { actionWidth, revealOffset } from '../app/screens/chats/chatRowGestures.ts';
 
 const pair = (y: number, x = 80) =>
   [0, 1].map((identifier) => ({

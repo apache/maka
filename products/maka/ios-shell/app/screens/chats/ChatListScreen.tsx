@@ -122,7 +122,8 @@ import { createChatProjects, type ProjectDisclosure } from '../../state/chatProj
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { adjacentChatKey, selectableChats, type Selection } from './chatListSelection';
 import { recentMessages, type PreviewMessage } from './chatPreview';
-import { actionWidth, revealOffset, selectionStroke } from './chatRowGestures';
+import { actionWidth, revealOffset } from './chatRowGestures';
+import { selectionStroke } from './selectionStroke';
 import {
   ChatListSelectionBar,
   type ChatSelection,
