@@ -29,6 +29,7 @@ export type ContextPin = {
   id: 'goal' | 'family' | 'sides';
   title: string;
   detail: string;
+  zoomSource?: string;
 };
 
 export function contextPageHeight(folded: boolean) {
@@ -71,6 +72,7 @@ export function ChatContext(props: {
   const layout = () => [height(), ...props.pins.map((pin) => pin.id)].join(':');
   return (
     <View
+      sharedElement={props.pins[page()]?.zoomSource}
       style={{
         ...glassSurfaceStyle(spacing.panelRadius),
         width: '100%',
