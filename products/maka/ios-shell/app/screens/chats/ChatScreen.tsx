@@ -203,7 +203,7 @@ import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
 import { chatDrag, dragScope } from './chatDrag';
-import { selectionStroke } from './chatRowGestures';
+import { selectionStroke } from './selectionStroke';
 import { SwipeReply } from './SwipeReply';
 import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
