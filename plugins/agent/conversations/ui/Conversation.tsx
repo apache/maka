@@ -166,6 +166,7 @@ import {
 import {
   acceptedSend,
   activityMessage,
+  advanceWorkMetadataThrough,
   applyWorkTailThought,
   hasTextPrefix,
   sameHistoryRow,
@@ -381,6 +382,7 @@ import type {
   TurnViewState,
 } from '../../../../products/maka/workbench/app/TurnPanel';
 import {
+  activeGroupToolActivity,
   groupLatestIsThought,
   projectProcessGroups,
   sameProcessActivity,
@@ -2736,6 +2738,7 @@ export function Conversation(props: ConversationProps) {
     position: HistoryPosition,
     view: HistoryListView | 'turn' | 'steps' = 'conversation',
     thought?: HistoryCursor,
+    workThrough?: number,
   ) => {
     const page = await host.query('agent', 'history', {
       sessionId,
@@ -2744,6 +2747,7 @@ export function Conversation(props: ConversationProps) {
       includeThinking: true,
       view,
       ...(thought ? { thought } : {}),
+      ...(workThrough !== undefined ? { workThrough } : {}),
     });
     if (page.kind !== 'ready') throw new Error('Expected conversation history.');
     if (page.through === null || (through !== null && page.through !== through))
@@ -3274,7 +3278,15 @@ export function Conversation(props: ConversationProps) {
                   offset: tail.work.lastThought.offset,
                 }
               : undefined;
+          const workThrough =
+            owner.view === 'chat' &&
+            initial.kind === 'after' &&
+            tail?.work &&
+            tail.metadataThrough != null
+              ? tail.metadataThrough
+              : undefined;
           let tailThought: ConversationHistoryPage['tailThought'] = null;
+          let checkedThrough: number | null = null;
           let position = initial;
           for (;;) {
             const page = await history(
@@ -3282,8 +3294,10 @@ export function Conversation(props: ConversationProps) {
               position,
               owner.view,
               position === initial ? thoughtCursor : undefined,
+              position === initial ? workThrough : undefined,
             );
             if (!ownsWindow(owner.identity)) return;
+            if (position === initial && workThrough !== undefined) checkedThrough = page.through;
             chunks.push(...page.chunks);
             if (page.tailThought) tailThought = page.tailThought;
             if (page.after === null) break;
@@ -3292,13 +3306,17 @@ export function Conversation(props: ConversationProps) {
           batch(() => {
             historyWindow.set({ ...historyWindow()!, through: fence, after: null });
             publishHistory(chunks, fence, false, coveredFrom, windowStart);
-            if (tailThought && tail?.work) {
+            const advanceCheckedTail = checkedThrough !== null && chunks.length === 0;
+            if (tail?.work && (tailThought || advanceCheckedTail)) {
               const current = historyRows();
               const target = current.byKey.get(tail.key);
-              const next = target && applyWorkTailThought(target, tailThought);
-              if (next && next !== target) {
-                current.put([next]);
-                historyRows.set(current);
+              if (target) {
+                let next = tailThought ? applyWorkTailThought(target, tailThought) : target;
+                if (advanceCheckedTail) next = advanceWorkMetadataThrough(next, checkedThrough!);
+                if (next !== target) {
+                  current.put([next]);
+                  historyRows.set(current);
+                }
               }
             }
           });
@@ -7716,10 +7734,12 @@ export function Conversation(props: ConversationProps) {
             if (!first) return <View />;
             const turn = () => projectedTurn(initial.group.turnKey) ?? first;
             const tool = () =>
-              latestToolActivity(
-                toolActivity().filter((item) => group().toolIds.includes(item.toolUseId)),
+              activeGroupToolActivity(
+                group(),
+                toolActivity(),
                 runId(),
                 group().turnKey === runTurn() ? runTurn() : null,
+                currentRow,
               );
             effect(() => {
               const id = group().workRowId;

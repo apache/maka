@@ -36,9 +36,10 @@ export type ModelDetails =
 
 export const routeKey = (backend: ModelBackend): string =>
   backend.kind === 'model'
-    ? JSON.stringify(['model', backend.connectionId, backend.modelId])
+    ? JSON.stringify(['model', backend.hostRootId ?? null, backend.connectionId, backend.modelId])
     : JSON.stringify([
         'executor',
+        backend.selection.hostRootId ?? null,
         backend.selection.executor,
         backend.selection.settings.runtime ?? null,
         backend.selection.settings.model ?? null,
@@ -76,8 +77,13 @@ export const thinkingLevel = (backend: BackendIdentity): string | null =>
 export function nativeModelSelection(
   backend: Extract<ModelBackend, { kind: 'model' }>,
 ): ModelSelection {
-  const { connectionId, modelId, serviceTier } = backend;
-  return serviceTier ? { connectionId, modelId, serviceTier } : { connectionId, modelId };
+  const { hostRootId, connectionId, modelId, serviceTier } = backend;
+  return {
+    ...(hostRootId ? { hostRootId } : {}),
+    connectionId,
+    modelId,
+    ...(serviceTier ? { serviceTier } : {}),
+  };
 }
 
 export const serviceTier = (backend: BackendIdentity): string | null =>
@@ -148,14 +154,39 @@ export function unsupportedThinkingLevel(
   return level !== null && !choice.thinkingLevels.includes(level) ? level : null;
 }
 
+export function effortLabel(level: string): string {
+  switch (level) {
+    case 'off':
+      return tr('Off');
+    case 'minimal':
+      return tr('Minimal');
+    case 'low':
+      return tr('Low');
+    case 'medium':
+      return tr('Medium');
+    case 'high':
+      return tr('High');
+    case 'xhigh':
+      return tr('Extra high');
+    case 'max':
+      return tr('Max');
+    case 'ultra':
+      return tr('Ultra');
+    default:
+      return level;
+  }
+}
+
 export function effortCaption(backend: BackendIdentity, details: ModelDetails): string {
   const choice =
     details.kind === 'ready' && selectionForChoice(backend, details.choice) ? details.choice : null;
   const level = thinkingLevel(choice ? selectionForChoice(backend, choice) : backend);
-  if (level === null) return choice?.defaultThinkingLevel ?? '';
+  if (level === null)
+    return choice?.defaultThinkingLevel ? effortLabel(choice.defaultThinkingLevel) : '';
+  const label = effortLabel(level);
   return choice && !choice.thinkingLevels.includes(level)
-    ? tr('{level} · Unavailable', { level })
-    : level;
+    ? tr('{level} · Unavailable', { level: label })
+    : label;
 }
 
 export const effectiveThinkingLevel = (

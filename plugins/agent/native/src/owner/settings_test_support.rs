@@ -659,6 +659,7 @@ impl Boundary {
             &self.access,
             self.bot,
             external,
+            false,
         )
         .await;
         self.revision += 1;

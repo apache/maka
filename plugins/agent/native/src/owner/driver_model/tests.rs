@@ -704,6 +704,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
     };
     let local_backend = || BackendSpec::Model {
         binding: ModelBinding {
+            host_root_id: None,
             connection_id: "c1".into(),
             connection_slug: "fix".into(),
             model: "fix".into(),
@@ -743,6 +744,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         request_contents: Vec::new(),
         accounting: ModelEvidence {
             binding: ModelBinding {
+                host_root_id: None,
                 connection_id: "c1".into(),
                 connection_slug: "fix".into(),
                 model: "fix".into(),
@@ -2629,6 +2631,7 @@ async fn test_preparation_io(
 
 fn test_chat_provider_config() -> maka_model::ProviderConfig {
     maka_model::ProviderConfig {
+        remote: None,
         adapter: None,
         connection_id: None,
         capabilities: Default::default(),

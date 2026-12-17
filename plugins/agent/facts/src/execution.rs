@@ -83,6 +83,8 @@ pub enum ToolMode {
 /// Public model identity. Credentials and provider handles never belong here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ModelBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_id: Option<String>,
     pub connection_id: String,
     pub connection_slug: String,
     pub model: String,

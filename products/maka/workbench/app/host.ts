@@ -598,6 +598,7 @@ export async function terminalMutation<M extends Method<'terminal', 'mutation'>>
 ): Promise<Output<'terminal', M>> {
   const observed = await scope.terminal(method, input);
   if (!object(observed) || !object(observed.reply)) throw new Error('Invalid terminal receipt.');
+  if (typeof observed.cleanupError === 'string') throw new Error(observed.cleanupError);
   const reply = observed.reply as unknown as OperationReply;
   if (reply.receipt.kind !== 'recorded' || reply.receipt.outcome.kind !== 'returned')
     throw new Error(

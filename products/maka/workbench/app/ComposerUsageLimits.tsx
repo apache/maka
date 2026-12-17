@@ -133,7 +133,12 @@ function ComposerUsagePopover(props: {
           activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <If when={balanceSummary() !== null}>
-            <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.secondary },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
               {(useToolbarCompact() ? balanceSummary()?.compactText : balanceSummary()?.text) ?? ''}
             </Text>
           </If>
@@ -158,7 +163,12 @@ function ComposerUsagePopover(props: {
                 cx.stroke();
               }}
             />
-            <Text style={[{ ...menuDetailTextStyle, color: toneColor() }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                { ...menuDetailTextStyle, color: toneColor() },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
               {`${windowSummary()?.remainingPercent ?? 0}%`}
             </Text>
           </If>
@@ -182,7 +192,12 @@ function ComposerUsagePopover(props: {
                 }}
               />
             </View>
-            <Text style={[{ ...menuDetailTextStyle, color: toneColor() }, { numberOfLines: 1 }]}>
+            <Text
+              style={[
+                { ...menuDetailTextStyle, color: toneColor() },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
               {windowWideText()}
             </Text>
           </If>

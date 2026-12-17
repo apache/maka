@@ -66,6 +66,7 @@ export {
   LiveImage,
   MarkdownFileEditor,
   TerminalGrid,
+  TerminalView,
   type ComposerInputProps,
   type ComposerInputRef,
   type ComposerInputState,

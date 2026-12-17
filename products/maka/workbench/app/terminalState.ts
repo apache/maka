@@ -17,9 +17,10 @@
  * under the License.
  */
 
+import { controlQueue } from './terminalInput';
 import { createPendingRecovery } from './pendingRecovery';
 import { ActionPending, errorText, isObservationCancelled, renderText, UiError } from './text';
-import { cleanup, effect, signal, untracked, type Signal } from 'nsh';
+import { cleanup, effect, platform, signal, untracked, type Signal } from 'nsh';
 import { TerminalGrid } from 'maka/host';
 import { terminalMutation, pendingTerminals, recoverTerminal, abandonTerminal } from './host';
 import type { Host, ScopedHost } from './host';
@@ -30,6 +31,8 @@ import type {
   RawAction,
   ResourceUpdate,
   TerminalSize,
+  TerminalPage,
+  TerminalControlReceipt,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
 type Stream<T> = { next(): Promise<T | null>; close(): Promise<void> };
@@ -62,35 +65,63 @@ export function completed<T>(
 }
 export const terminalRunning = (entry: ResourceUpdate) =>
   entry.result.status === 'starting' || entry.result.status === 'running';
+function confirmedExit(target: TerminalTarget, original: ResourceUpdate, resource: ResourceUpdate) {
+  if (
+    resource.sessionId !== target.sessionId ||
+    resource.result.ref !== target.ref ||
+    resource.initiator !== original.initiator ||
+    resource.result.mode !== original.result.mode ||
+    resource.ownership.kind !== 'local' ||
+    terminalRunning(resource)
+  )
+    throw new UiError('Invalid terminal receipt.');
+  if (resource.result.status === 'orphaned')
+    throw new UiError('The original terminal result is still unknown. It was not repeated.');
+  return resource;
+}
+const closeError = (reason: unknown) => {
+  if (!isObservationCancelled(reason))
+    console.warn('Could not close terminal observation:', reason);
+};
 const stop = (watch: Watch<unknown> | null) => {
   if (!watch) return;
   watch.closed = true;
   const stream = watch.stream;
   watch.stream = null;
-  if (stream) void stream.close().catch(() => {});
+  if (stream) void stream.close().catch(closeError);
 };
+const nativeTerminal = platform.os !== 'web';
 const DEFAULT_SIZE = { cols: 80, rows: 24 };
 
 export function createTerminals(
   host: Host,
   options: {
     sessionId(): string | null;
-    active(): boolean;
-    open(entry: ResourceUpdate, model: TerminalModel): void;
+    sessions(): readonly string[];
+    active(): 'terminals' | 'agent-terminals' | null;
+    empty(sessionId: string): void;
+    report(reason: unknown): void;
   },
 ) {
+  const observe = () => options.active() !== null;
+  let initialSize: TerminalSize = DEFAULT_SIZE;
+  const setInitialSize = (size: TerminalSize) => {
+    if (size.cols >= 2 && size.rows >= 1) initialSize = size;
+  };
   const entries = signal<TerminalRow[]>([]);
   const error = signal<unknown>('');
-  const loading = signal(false);
+  const listState = signal<'idle' | 'loading' | 'ready'>('idle');
+  const loading = () => listState() === 'loading';
   const starting = signal(false);
+  const wantShell = signal(false);
   const pending = signal<ClientOperation[]>([]);
   const recovering = signal(false);
   const known = signal(false);
   const models = new Map<string, TerminalModel>();
   let scope: ScopedHost | null = null;
   let alive = true;
-  let watch: Watch<unknown> | null = null;
-  let listGeneration = 0;
+  type ListWatch = Watch<unknown> & { dismissed: Set<string> };
+  let watch: ListWatch | null = null;
   const owns = (session: string) =>
     alive && options.sessionId() === session && scope?.sessionId === session;
   const refreshPending = async (session: string, owner: ScopedHost) => {
@@ -105,12 +136,11 @@ export function createTerminals(
     method: M,
     input: Parameters<typeof terminalMutation<M>>[2],
   ): ReturnType<typeof terminalMutation<M>> => {
-    // Releases are cleanup of their immutable original, including after selection changes.
-    if (
-      method !== 'release' &&
-      (!owns(owner.sessionId) || scope !== owner || !known() || pending().length)
-    )
-      throw new ActionPending();
+    if (method !== 'release') {
+      if (scope !== owner || !owns(owner.sessionId)) {
+        if (method !== 'stop' || (await pendingTerminals(owner)).length) throw new ActionPending();
+      } else if (!known() || pending().length) throw new ActionPending();
+    }
     try {
       return await terminalMutation(owner, method, input);
     } catch (reason) {
@@ -127,45 +157,128 @@ export function createTerminals(
       throw reason;
     }
   };
-  const accept = (resources: ResourceUpdate[]) => {
-    // A fresh Host snapshot updates an existing terminal; it does not replace
-    // the List's row owner while its original native control is being used.
-    const previous = new Map(entries().map((row) => [row.value().result.ref, row]));
-    entries.set(
-      resources
-        .filter(
-          (entry) => entry.sessionId === scope?.sessionId && entry.result.kind === 'shell_run',
-        )
-        .sort(
-          (a, b) =>
-            a.result.startedAt - b.result.startedAt || a.result.ref.localeCompare(b.result.ref),
-        )
-        .map((entry) => {
-          let row = previous.get(entry.result.ref);
-          if (row) row.value.set(entry);
-          else row = { value: signal(entry) };
-          if (entry.result.mode === 'pty') models.get(entry.result.ref)?.update(entry);
-          return row;
-        }),
+  type Shell = TerminalRow & { number: number };
+  type Inventory = {
+    next: number;
+    selected: string | null;
+    numbers: Map<string, number>;
+    closing: Map<string, Promise<boolean>>;
+    all: boolean;
+    launch: Promise<void> | null;
+  };
+  const inventories = new Map<string, Inventory>();
+  const inventory = (session: string) => {
+    let value = inventories.get(session);
+    if (!value) {
+      value = {
+        next: 1,
+        selected: null,
+        numbers: new Map(),
+        closing: new Map(),
+        all: false,
+        launch: null,
+      };
+      inventories.set(session, value);
+    }
+    return value;
+  };
+  const shells = signal<Shell[]>([]);
+  const selectedShellRef = signal<string | null>(null);
+  const agent = signal<TerminalModel | null>(null);
+  const selected = signal<TerminalModel | null>(null);
+  const closing = signal<ReadonlySet<string>>(new Set());
+  const closingAll = signal(false);
+  const changed = (list: Inventory) => {
+    if (alive && scope && inventories.get(scope.sessionId) === list) {
+      closing.set(new Set(list.closing.keys()));
+      closingAll.set(list.all);
+      starting.set(Boolean(list.launch));
+    }
+  };
+  effect(() => {
+    const ids = new Set(options.sessions());
+    for (const id of inventories.keys()) if (!ids.has(id)) inventories.delete(id);
+  });
+  const personal = (entry: ResourceUpdate) =>
+    entry.initiator === 'user' && entry.ownership.kind === 'local' && entry.result.mode === 'pty';
+  const choose = (ref: string | null) => {
+    if (!scope) return;
+    inventory(scope.sessionId).selected = ref;
+    selectedShellRef.set(ref);
+  };
+  const admitShell = (list: Inventory, entry: ResourceUpdate) => {
+    const ref = entry.result.ref;
+    if (watch?.dismissed.has(ref)) {
+      if (!terminalRunning(entry)) watch.dismissed.delete(ref);
+      return;
+    }
+    let number = list.numbers.get(ref);
+    if (!number) {
+      if (!terminalRunning(entry)) return;
+      number = list.next++;
+      list.numbers.set(ref, number);
+    }
+    return number;
+  };
+  const accept = (resources: ResourceUpdate[], launched = false) => {
+    if (!scope) return;
+    const list = inventory(scope.sessionId);
+    const previous = new Map(
+      launched ? [] : entries().map((row) => [row.value().result.ref, row] as const),
     );
+    const users = new Map(shells().map((row) => [row.value().result.ref, row]));
+    const agents: TerminalRow[] = [];
+    for (const entry of resources.sort(
+      (a, b) => a.result.startedAt - b.result.startedAt || a.result.ref.localeCompare(b.result.ref),
+    )) {
+      if (entry.sessionId !== scope.sessionId || entry.result.kind !== 'shell_run') continue;
+      const ref = entry.result.ref;
+      if (personal(entry)) {
+        const number = admitShell(list, entry);
+        if (!number) continue;
+        const row = users.get(ref);
+        if (!row) users.set(ref, { value: signal(entry), number });
+        else if (row.value().result.revision <= entry.result.revision) row.value.set(entry);
+      } else if (entry.initiator === 'agent') {
+        const row = previous.get(ref) ?? { value: signal(entry) };
+        row.value.set(entry);
+        agents.push(row);
+      }
+      models.get(ref)?.update(entry);
+    }
+    if (!launched) entries.set(agents);
+    const next = Array.from(users.values()).sort((a, b) => a.number - b.number);
+    shells.set(next);
+    if (!list.selected || !users.has(list.selected))
+      choose(next.at(-1)?.value().result.ref ?? null);
+    else selectedShellRef.set(list.selected);
+  };
+  const pages = async (sessionId: string, page: TerminalPage, current: () => boolean) => {
+    const resources = [...page.resources];
+    for (let offset = page.nextOffset ?? null; offset !== null && current(); ) {
+      const more = completed(await host.query('terminal', 'list', { sessionId, offset }));
+      if (more.revision !== page.revision) return null;
+      resources.push(...more.resources);
+      offset = more.nextOffset ?? null;
+    }
+    return resources;
+  };
+  const stopList = () => {
+    stop(watch);
+    watch = null;
+    listState.set('idle');
   };
   const follow = (session: string) => {
     stop(watch);
-    const run: Watch<unknown> = { closed: false, stream: null };
+    const run: ListWatch = { closed: false, stream: null, dismissed: new Set() };
     watch = run;
-    const generation = ++listGeneration;
-    const current = () =>
-      owns(session) &&
-      options.active() &&
-      watch === run &&
-      !run.closed &&
-      generation === listGeneration;
-    loading.set(true);
+    const current = () => owns(session) && observe() && watch === run && !run.closed;
     error.set('');
     void (async () => {
       try {
         for (let reconnects = 0; current(); ) {
           try {
+            listState.set('loading');
             const opened = await host.subscribe('terminal', 'watchList', {
               sessionId: session,
               offset: 0,
@@ -189,23 +302,16 @@ export function createTerminals(
                   throw new UiError('The Host closed the terminal list.');
                 }
                 reconnects = 0;
-                const page = completed(outcome);
-                const resources = [...page.resources];
-                for (let offset = page.nextOffset ?? null; offset !== null; ) {
-                  const more = completed(
-                    await host.query('terminal', 'list', { sessionId: session, offset }),
-                  );
-                  if (!current()) return;
-                  resources.push(...more.resources);
-                  offset = more.nextOffset ?? null;
-                }
+                const resources = await pages(session, completed(outcome), current);
+                if (!current()) return;
+                if (!resources) continue;
                 accept(resources);
-                loading.set(false);
+                listState.set('ready');
               }
             } finally {
               if (run.stream === opened) {
                 run.stream = null;
-                await opened.close().catch(() => {});
+                await opened.close().catch(closeError);
               }
             }
           } catch (reason) {
@@ -222,8 +328,9 @@ export function createTerminals(
       } catch (reason) {
         if (current()) {
           console.warn('Could not load conversation terminals:', reason);
+          wantShell.set(false);
           error.set(new UiError('Could not load terminals. Refresh to try again.'));
-          loading.set(false);
+          listState.set('idle');
         }
       } finally {
         stop(run);
@@ -231,84 +338,264 @@ export function createTerminals(
       }
     })();
   };
+  const modelFor = (entry: ResourceUpdate) => {
+    const owner = scope!;
+    const ref = entry.result.ref;
+    let model = models.get(ref);
+    if (!model) {
+      model = createTerminal(
+        host,
+        entry,
+        owner,
+        {
+          admitted: () =>
+            scope === owner &&
+            owns(entry.sessionId) &&
+            known() &&
+            !pending().length &&
+            (entry.initiator === 'agent' || (!closingAll() && !closing().has(ref))),
+          mutate,
+          removed: () => models.delete(ref),
+        },
+        initialSize,
+      );
+      models.set(ref, model);
+    }
+    return model;
+  };
   const open = (entry: ResourceUpdate) => {
     if (!scope || !owns(entry.sessionId)) return;
-    let model = models.get(entry.result.ref);
-    if (!model) {
-      model = createTerminal(host, entry, scope, {
-        admitted: () => owns(entry.sessionId) && known() && !pending().length,
-        mutate,
-        removed: () => models.delete(entry.result.ref),
-      });
-      models.set(entry.result.ref, model);
+    if (entry.initiator === 'agent') {
+      if (agent()?.target.ref !== entry.result.ref) {
+        agent()?.dispose();
+        agent.set(modelFor(entry));
+      }
+    } else if (personal(entry) && shells().some((s) => s.value().result.ref === entry.result.ref)) {
+      choose(entry.result.ref);
+      if (selected()?.target.ref === entry.result.ref) selected()?.focusRequested.set(true);
     }
-    options.open(entry, model);
+  };
+  const clearAgent = () => {
+    agent()?.dispose();
+    agent.set(null);
+  };
+  const syncSession = (sessionId: string | null) => {
+    if (sessionId === (scope?.sessionId ?? null)) return;
+    wantShell.set(false);
+    stopList();
+    for (const model of [...models.values()]) model.dispose();
+    models.clear();
+    agent.set(null);
+    selected.set(null);
+    selectedShellRef.set(null);
+    shells.set([]);
+    scope = sessionId ? host.session(sessionId) : null;
+    entries.set([]);
+    error.set('');
+    recovering.set(false);
+    pending.set([]);
+    known.set(false);
+    const owner = scope;
+    if (sessionId && owner && nativeTerminal) {
+      changed(inventory(sessionId));
+      void refreshPending(sessionId, owner).catch((reason) => {
+        if (scope === owner) error.set(reason);
+      });
+    }
   };
   effect(() => {
-    const selected = options.sessionId();
+    const session = options.sessionId();
+    untracked(() => syncSession(session));
+  });
+  effect(() => {
+    const section = options.active();
+    const ref = selectedShellRef();
+    const row =
+      section === 'terminals' && !closingAll()
+        ? shells().find((row) => row.value().result.ref === ref)
+        : null;
+    const command = section === 'agent-terminals' ? agent() : null;
+    const ready = !row || listState() === 'ready';
     untracked(() => {
-      if (selected === (scope?.sessionId ?? null)) return;
-      stop(watch);
-      watch = null;
-      for (const model of [...models.values()]) model.dispose();
-      models.clear();
-      scope = selected ? host.session(selected) : null;
-      entries.set([]);
-      error.set('');
-      starting.set(false);
-      recovering.set(false);
-      pending.set([]);
-      known.set(false);
-      const owner = scope;
-      if (selected && owner)
-        void refreshPending(selected, owner).catch((reason) => {
-          if (owns(selected) && scope === owner) error.set(reason);
-        });
+      const current = row ? modelFor(row.value()) : command;
+      if (selected() !== current) {
+        selected()?.suspend();
+        selected.set(current);
+        if (row) current?.focusRequested.set(true);
+      }
+      if (ready) current?.activate();
     });
   });
   effect(() => {
     const selected = options.sessionId();
-    const visible = options.active();
+    const observing = observe();
     untracked(() => {
-      if (selected && selected === scope?.sessionId && visible) {
+      if (selected && selected === scope?.sessionId && observing) {
         if (!watch) follow(selected);
-      } else {
-        stop(watch);
-        watch = null;
-      }
+      } else stopList();
     });
   });
   const refresh = () => {
     const owner = scope;
     if (!owner || !owns(owner.sessionId)) return;
     const selected = owner.sessionId;
-    void refreshPending(selected, owner).catch((reason) => {
-      if (owns(selected) && scope === owner) error.set(reason);
-    });
-    if (options.active()) follow(selected);
+    if (nativeTerminal) {
+      void refreshPending(selected, owner).catch((reason) => {
+        if (owns(selected) && scope === owner) error.set(reason);
+      });
+    }
+    if (observe()) follow(selected);
   };
-  const start = async () => {
+  const ensureShell = () => {
+    const session = options.sessionId();
+    if (!nativeTerminal || !session) return;
+    syncSession(session);
+    if (!watch) follow(session);
+    if (starting() || closingAll() || closing().size) return;
+    if (!shells().length) wantShell.set(true);
+    else {
+      const current = selected();
+      if (current && !current.agentOwned()) current.focusRequested.set(true);
+    }
+  };
+  const start = () => {
     const owner = scope;
-    if (!owner || !owns(owner.sessionId) || starting() || !known() || pending().length) return;
-    const selected = owner.sessionId;
-    starting.set(true);
+    if (!owner || !owns(owner.sessionId) || !known() || pending().length) return;
+    const sessionId = owner.sessionId;
+    const list = inventory(sessionId);
+    if (list.launch || list.all) return;
+    wantShell.set(false);
+    if (!watch && observe()) follow(sessionId);
+    else error.set('');
+    list.launch = (async () => {
+      try {
+        const entry = completed(await mutate(owner, 'start', { sessionId, size: initialSize }));
+        if (!owns(sessionId) || scope !== owner) return;
+        if (entry.sessionId !== sessionId || !personal(entry))
+          throw new UiError('Invalid terminal receipt.');
+        if (!list.numbers.has(entry.result.ref)) list.numbers.set(entry.result.ref, list.next++);
+        accept([entry], true);
+        if (!list.all) open(entry);
+      } catch (reason) {
+        if (scope === owner) error.set(reason);
+      } finally {
+        list.launch = null;
+        changed(list);
+      }
+    })();
+    changed(list);
+    return list.launch;
+  };
+  effect(() => {
+    if (!wantShell()) return;
+    if (options.active() !== 'terminals' || shells().length) {
+      wantShell.set(false);
+      return;
+    }
+    if (listState() === 'ready' && known() && !pending().length && !recovering()) untracked(start);
+  });
+  const dismiss = (list: Inventory, target: TerminalTarget) => {
+    list.numbers.delete(target.ref);
+    if (scope?.sessionId !== target.sessionId || !alive) {
+      if (list.selected === target.ref) list.selected = null;
+      return;
+    }
+    const current = shells();
+    const index = current.findIndex((s) => s.value().result.ref === target.ref);
+    if (index < 0 || terminalRunning(current[index]!.value())) watch?.dismissed.add(target.ref);
+    if (index < 0) return;
+    const next = current.filter((_, i) => i !== index);
+    if (target.ref === selectedShellRef()) {
+      choose((next[index] ?? next[index - 1])?.value().result.ref ?? null);
+    }
+    shells.set(next);
+    models.get(target.ref)?.dispose();
+    if (!next.length && !list.all && !list.launch) options.empty(target.sessionId);
+  };
+  const closeOne = (owner: ScopedHost, list: Inventory, entry: ResourceUpdate) => {
+    const target = { sessionId: owner.sessionId, ref: entry.result.ref };
+    const pendingClose = list.closing.get(target.ref);
+    if (pendingClose) return pendingClose;
+    const done = Promise.resolve().then(async () => {
+      try {
+        // watchList can publish the new PTY before its start receipt arrives.
+        if (list.launch) await list.launch;
+        const current =
+          scope === owner
+            ? (shells()
+                .find((row) => row.value().result.ref === target.ref)
+                ?.value() ?? entry)
+            : entry;
+        const resource = terminalRunning(current)
+          ? completed(await mutate(owner, 'stop', target)).resource
+          : current;
+        confirmedExit(target, entry, resource);
+        dismiss(list, target);
+        return true;
+      } catch (reason) {
+        if (scope === owner) error.set(reason);
+        if (scope !== owner || options.active() !== 'terminals') options.report(reason);
+        return false;
+      } finally {
+        list.closing.delete(target.ref);
+        changed(list);
+      }
+    });
+    list.closing.set(target.ref, done);
+    changed(list);
+    return done;
+  };
+  const closeShell = (target: TerminalTarget) => {
+    const owner = scope;
+    if (!owner || !owns(target.sessionId)) return;
+    const list = inventory(target.sessionId);
+    const entry = shells()
+      .find((s) => s.value().result.ref === target.ref)
+      ?.value();
+    if (list.all || !entry || !personal(entry)) return;
+    wantShell.set(false);
+    error.set('');
+    return closeOne(owner, list, entry);
+  };
+  const closeAll = async (sessionId: string) => {
+    const owner = scope;
+    if (!owner || !owns(sessionId)) return;
+    const list = inventory(sessionId);
+    if (list.all) return;
+    wantShell.set(false);
+    list.all = true;
+    const inFlight = new Map(list.closing);
+    changed(list);
     error.set('');
     try {
-      const entry = completed(
-        await mutate(owner, 'start', { sessionId: selected, size: DEFAULT_SIZE }),
-      );
-      if (!owns(selected) || scope !== owner) return;
-      accept([
-        ...entries()
-          .map((row) => row.value())
-          .filter((item) => item.result.ref !== entry.result.ref),
-        entry,
-      ]);
-      open(entry);
+      if (list.launch) await list.launch;
+      let ok = true;
+      for (const done of inFlight.values()) if (!(await done)) ok = false;
+      if (scope === owner && !known()) await refreshPending(sessionId, owner);
+      if (scope === owner && pending().length) throw new ActionPending();
+      const first = completed(await host.query('terminal', 'list', { sessionId, offset: 0 }));
+      const resources = await pages(sessionId, first, () => true);
+      if (!resources) throw new UiError('Could not load terminals. Refresh to try again.');
+      if (scope === owner) accept(resources);
+      const targets =
+        scope === owner
+          ? shells().map((row) => row.value())
+          : resources.filter(
+              (entry) =>
+                entry.sessionId === sessionId &&
+                personal(entry) &&
+                (terminalRunning(entry) || list.numbers.has(entry.result.ref)),
+            );
+      for (const entry of targets) {
+        if (!inFlight.has(entry.result.ref) && !(await closeOne(owner, list, entry))) ok = false;
+      }
+      if (ok && scope === owner && !shells().length) options.empty(sessionId);
     } catch (reason) {
-      if (owns(selected) && scope === owner) error.set(reason);
+      if (scope === owner) error.set(reason);
+      if (scope !== owner || options.active() !== 'terminals') options.report(reason);
     } finally {
-      if (owns(selected) && scope === owner) starting.set(false);
+      list.all = false;
+      changed(list);
     }
   };
   const recover = async (target: { sessionId: string; id: string; abandon: boolean }) => {
@@ -345,7 +632,8 @@ export function createTerminals(
   };
   createPendingRecovery({
     pending: () => !known() || pending().length > 0,
-    blocked: () => starting() || recovering() || !options.active(),
+    blocked: () =>
+      !nativeTerminal || starting() || closingAll() || recovering() || !options.active(),
     recover: async () => {
       const owner = scope;
       if (!owner) return;
@@ -364,9 +652,20 @@ export function createTerminals(
   });
   return {
     entries,
+    shells,
+    selected,
+    selectedShellRef,
+    closing,
+    closingAll,
+    closeAll,
+    closeShell,
+    clearAgent,
+    syncSession,
     error: () => renderText(errorText(error(), 'Could not complete the terminal command.')),
     loading,
     starting,
+    opening: () => loading() || wantShell() || starting(),
+    ensureShell,
     pending,
     recovering,
     known,
@@ -374,6 +673,7 @@ export function createTerminals(
     refresh,
     recover,
     open,
+    setInitialSize,
   };
 }
 
@@ -386,15 +686,30 @@ function createTerminal(
     mutate: typeof terminalMutation;
     removed(): void;
   },
+  startSize: TerminalSize,
 ) {
   const entry = signal(initial);
-  const version = signal(0);
+  let repaint: (() => void) | undefined;
+  let frame: ReturnType<typeof requestAnimationFrame> | undefined;
+  const invalidate = () => {
+    if (frame !== undefined || !repaint) return;
+    frame = requestAnimationFrame(() => {
+      frame = undefined;
+      repaint?.();
+    });
+  };
+  const present = (refresh?: () => void) => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+    repaint = refresh;
+    repaint?.();
+  };
   const focusRequested = signal(false);
   const state = signal<'idle' | 'loading' | 'live' | 'closed' | 'unavailable' | 'failed'>('idle');
   const error = signal<unknown>('');
-  const control = signal<'none' | 'acquiring' | 'held' | 'refused'>('none');
+  const refusal = signal<{ reason: unknown } | null>(null);
   const stopping = signal(false);
-  const grid = new TerminalGrid(DEFAULT_SIZE);
+  const grid = nativeTerminal && initial.result.mode === 'pty' ? new TerminalGrid(startSize) : null;
   const target = { sessionId: initial.sessionId, ref: initial.result.ref };
   let alive = true;
   let active = false;
@@ -402,28 +717,33 @@ function createTerminal(
   let reading: Watch<unknown> | null = null;
   let observing: Watch<unknown> | null = null;
   let retained: Watch<unknown> | null = null;
-  let lease: (Watch<unknown> & { id: string | null; next: number; held: boolean }) | null = null;
-  let size: TerminalSize = DEFAULT_SIZE;
-  let sentSize: TerminalSize | null = null;
-  let queue: RawAction[] = [];
+  let lease:
+    | (Watch<unknown> & {
+        id: string | null;
+        next: number;
+        held: boolean;
+        queue: ReturnType<typeof controlQueue>;
+      })
+    | null = null;
+  let size: TerminalSize = startSize;
   let sending = false;
   const local = () => entry().ownership.kind === 'local';
   const agentOwned = () => initial.initiator === 'agent';
-  const controllable = () =>
+  const acquirable = () =>
     alive &&
     active &&
+    !refusal() &&
+    (state() === 'loading' || state() === 'live') &&
     !stopping() &&
     !agentOwned() &&
     hooks.admitted() &&
     local() &&
-    terminalRunning(entry()) &&
-    entry().result.mode === 'pty' &&
-    state() === 'live';
+    entry().result.status === 'running' &&
+    entry().result.mode === 'pty';
+  const controllable = () => state() === 'live' && acquirable();
   const release = () => {
-    queue = [];
     const previous = lease;
     lease = null;
-    control.set('none');
     if (!previous) return;
     previous.closed = true;
     // Closing acquire itself revokes its native controller, including if release fails.
@@ -432,23 +752,32 @@ function createTerminal(
         if (previous.held && previous.id)
           completed(await hooks.mutate(scope, 'release', { target, controllerId: previous.id }));
       } catch (reason) {
-        if (alive) error.set(reason);
+        if (acquirable() && !lease) refusal.set({ reason });
+        else console.warn('Could not release terminal control:', reason);
       } finally {
         stop(previous);
       }
     })();
   };
+  const resetControl = () => {
+    release();
+    refusal.set(null);
+  };
+  const refuse = (reason: unknown) => {
+    release();
+    refusal.set({ reason });
+  };
   const fail = (reason: unknown) => {
     if (!alive || !active) return;
     error.set(reason);
     state.set('failed');
-    release();
+    resetControl();
   };
   const snapshot = () => {
     if (!alive || !active || terminalRunning(entry()) || retained) return;
     const run: Watch<unknown> = { closed: false, stream: null };
     retained = run;
-    grid.discardDisplay();
+    grid?.discardDisplay();
     void (async () => {
       try {
         const opened = await host.subscribe('terminal', 'readDisplay', target);
@@ -462,13 +791,13 @@ function createTerminal(
           const value = await opened.next();
           if (!alive || !active || run.closed || retained !== run) return;
           if (!value) break;
-          installed = grid.displayPart(completed(value)) || installed;
+          installed = grid!.displayPart(completed(value)) || installed;
         }
         await opened.close();
         run.stream = null;
         if (!alive || !active || run.closed || retained !== run) return;
         if (!installed) throw new UiError('The retained terminal display did not complete.');
-        version.set(version() + 1);
+        invalidate();
         state.set('closed');
       } catch (reason) {
         if (!run.closed && alive && active) {
@@ -478,7 +807,7 @@ function createTerminal(
       } finally {
         stop(run);
         if (retained === run) {
-          grid.discardDisplay();
+          grid?.discardDisplay();
           retained = null;
         }
       }
@@ -509,7 +838,10 @@ function createTerminal(
               }
               reconnects = 0;
               entry.set(completed(value));
-              if (state() === 'unavailable' && !terminalRunning(entry())) snapshot();
+              if (!terminalRunning(entry())) {
+                resetControl();
+                if (state() === 'unavailable') snapshot();
+              }
             }
           } catch (reason) {
             if (run.closed || !alive || !active || observing !== run) return;
@@ -522,7 +854,7 @@ function createTerminal(
             }
           } finally {
             if (run.stream === opened) run.stream = null;
-            await opened?.close().catch(() => {});
+            await opened?.close().catch(closeError);
           }
           if (!retry) return;
           const delay = 250 * 2 ** reconnects;
@@ -537,7 +869,7 @@ function createTerminal(
   };
   const follow = () => {
     if (!alive || !active || reading) return;
-    if (entry().result.mode === 'pipes') {
+    if (!grid) {
       state.set('live');
       return;
     }
@@ -576,19 +908,20 @@ function createTerminal(
               const event = completed(value);
               const applied = grid.apply(event) as { after: number; status: string };
               after = applied.after;
-              version.set(version() + 1);
+              invalidate();
               if (event.kind === 'unavailable') {
                 state.set('unavailable');
-                release();
+                resetControl();
                 if (!observing) observe();
                 snapshot();
                 return;
               }
               state.set(event.kind === 'closed' ? 'closed' : 'live');
               if (event.kind === 'closed') {
-                release();
+                resetControl();
                 return;
               }
+              if (lease?.held) void pump();
             }
           } catch (reason) {
             if (run.closed || !alive || !active || reading !== run) return;
@@ -601,7 +934,7 @@ function createTerminal(
             }
           } finally {
             if (run.stream === opened) run.stream = null;
-            await opened?.close().catch(() => {});
+            await opened?.close().catch(closeError);
           }
           if (!retry) return;
           const delay = 250 * 2 ** reconnects;
@@ -614,65 +947,49 @@ function createTerminal(
       }
     })();
   };
-  const wantedSize = () =>
-    sentSize?.cols === size.cols && sentSize?.rows === size.rows ? null : size;
   const pump = async () => {
     const owner = lease;
     if (sending || !owner || !owner.held || !owner.id) return;
     sending = true;
     try {
       while (lease === owner && !owner.closed && controllable()) {
-        const resize = wantedSize();
-        if (!queue.length && !resize) break;
-        // These are the original Processes controller's 32 KiB / 64-action admission limits,
-        // not limits on how much user input may wait for the serialized owner.
-        const actions: RawAction[] = [];
-        let bytes = 0;
-        while (queue.length && actions.length < 64) {
-          const action = queue[0]!;
-          const length = 'text' in action ? new TextEncoder().encode(action.text).length + 12 : 32;
-          if (actions.length && bytes + length > 32 * 1024) break;
-          actions.push(queue.shift()!);
-          bytes += length;
-        }
-        const receipt = completed(
+        const batch = owner.queue.take();
+        if (!batch) break;
+        const receipt: TerminalControlReceipt = completed(
           await hooks.mutate(scope, 'control', {
             controller: { target, controllerId: owner.id },
             sequence: owner.next,
-            actions,
-            ...(resize ? { size: resize } : {}),
+            ...batch,
           }),
         );
         if (lease !== owner || owner.closed) return;
-        owner.next = receipt.sequence + 1;
-        if (resize) sentSize = resize;
+        if (receipt.controllerId !== owner.id || receipt.sequence !== owner.next)
+          throw new UiError('Invalid terminal receipt.');
+        owner.next++;
       }
     } catch (reason) {
-      if (lease === owner && !owner.closed) {
-        release();
-        control.set('refused');
-        error.set(reason);
-      }
+      if (lease === owner && !owner.closed) refuse(reason);
     } finally {
       sending = false;
       if (lease && lease !== owner && lease.held) void pump();
     }
   };
   const acquire = async () => {
-    if (!controllable() || lease) return;
+    if (!acquirable() || lease) return;
     const owner = {
       closed: false,
       stream: null as Stream<unknown> | null,
       id: null as string | null,
       next: 1,
       held: false,
+      queue: controlQueue(),
     };
+    owner.queue.resize(size);
     lease = owner;
-    control.set('acquiring');
     error.set('');
     try {
       const opened = await host.subscribe('terminal', 'acquire', target);
-      if (lease !== owner || owner.closed || !controllable()) {
+      if (lease !== owner || owner.closed || !acquirable()) {
         await opened.close();
         return;
       }
@@ -684,46 +1001,42 @@ function createTerminal(
         const held = completed(outcome);
         if (!held.held || held.nextSequence == null)
           throw new UiError('Another controller owns this terminal.');
+        const output = held.resource.result.output;
+        if (output?.mode !== 'pty') throw new UiError('Invalid terminal receipt.');
+        owner.queue.confirmSize(output);
         owner.id = held.controllerId;
         owner.next = held.nextSequence;
         owner.held = true;
-        sentSize = null;
-        control.set('held');
         void pump();
       }
     } catch (reason) {
-      if (lease === owner && !owner.closed) {
-        release();
-        control.set('refused');
-        error.set(reason);
-      }
+      if (lease === owner && !owner.closed) refuse(reason);
     } finally {
       stop(owner);
-      if (lease === owner) {
-        lease = null;
-        control.set('none');
-      }
+      if (lease === owner) lease = null;
     }
   };
-  const input = (actions: RawAction[]) => {
+  const acquireRequested = () => {
+    if (focusRequested()) void acquire();
+  };
+  const overflow = () =>
+    refuse(new UiError('Terminal input queue is full. Reconnect to continue.'));
+  const data = (bytes: string) => {
+    if (!bytes || !controllable()) return;
+    if (!lease) void acquire();
+    if (!lease) return;
+    if (!lease.queue.addData(bytes)) overflow();
+    else if (lease.held) void pump();
+  };
+  const action = (item: RawAction) => {
     if (!controllable()) return;
-    if (control() === 'refused') return;
-    if (!lease && actions.every((action) => action.type === 'mouse')) return;
-    for (const action of actions) {
-      if ('text' in action) {
-        // At most three UTF-8 bytes per UTF-16 unit; leave the original control
-        // framing room and never split a surrogate pair between native calls.
-        for (let offset = 0; offset < action.text.length; ) {
-          let end = Math.min(offset + 8 * 1024, action.text.length);
-          const last = action.text.charCodeAt(end - 1);
-          if (end < action.text.length && last >= 0xd800 && last <= 0xdbff) end--;
-          queue.push({ ...action, text: action.text.slice(offset, end) });
-          offset = end;
-        }
-      } else queue.push(action);
+    if (!lease) {
+      if (item.type === 'mouse' && item.event !== 'press') return;
+      void acquire();
     }
-    if (lease?.held) void pump();
-    else if (!lease) void acquire();
+    if (!lease) return;
+    if (!lease.queue.addAction(item)) overflow();
+    else if (lease.held) void pump();
   };
   const suspend = () => {
     active = false;
@@ -735,45 +1048,53 @@ function createTerminal(
     observing = null;
     stop(retained);
     retained = null;
-    grid.discardDisplay();
-    release();
+    grid?.discardDisplay();
+    resetControl();
   };
   const model = {
     target,
     entry,
-    version,
+    present,
     grid,
     state,
-    error: () => renderText(errorText(error(), 'Could not control the terminal.')),
-    control,
+    error: () =>
+      renderText(errorText(refusal()?.reason ?? error(), 'Could not control the terminal.')),
     stopping,
     running: () => terminalRunning(entry()),
-    local,
     agentOwned,
+    canStop: () => nativeTerminal && agentOwned() && local() && terminalRunning(entry()),
     focusRequested,
     controllable,
-    position: { x: 0, y: 0 },
-    atBottom: true,
     update(value: ResourceUpdate) {
       if (alive && value.sessionId === target.sessionId && value.result.ref === target.ref) {
-        entry.set(value);
-        if (state() === 'unavailable' && !terminalRunning(value)) snapshot();
+        if (value.result.revision < entry().result.revision) return;
+        const starting = entry().result.status === 'starting';
+        if (grid || !observing) entry.set(value);
+        if (starting && value.result.status === 'running') acquireRequested();
+        if (!terminalRunning(value)) {
+          resetControl();
+          if (state() === 'unavailable') snapshot();
+        }
       }
     },
     activate() {
       if (!alive || active) return;
       active = true;
-      if (entry().result.mode === 'pipes') observe();
+      if (!grid) observe();
       follow();
+      acquireRequested();
     },
     suspend,
-    input,
+    data,
+    action,
     resize(value: TerminalSize) {
-      size = { cols: value.cols, rows: Math.min(value.rows, Math.floor(65536 / value.cols)) };
-      if (lease?.held) void pump();
+      if (value.cols === size.cols && value.rows === size.rows) return;
+      size = value;
+      if (!lease) return;
+      if (!lease.queue.resize(value)) overflow();
+      else if (lease.held) void pump();
     },
     takeControl() {
-      if (control() === 'refused') control.set('none');
       void acquire();
     },
     release,
@@ -784,12 +1105,19 @@ function createTerminal(
           reading = null;
           stop(retained);
           retained = null;
-          grid.reset(DEFAULT_SIZE);
+          grid?.reset(DEFAULT_SIZE);
+          invalidate();
           after = 0;
           state.set('idle');
-          if (entry().result.mode === 'pipes' && !observing) observe();
+          if (!grid && !observing) observe();
           follow();
-        } else model.takeControl();
+        } else {
+          error.set('');
+          if (!agentOwned()) {
+            refusal.set(null);
+            focusRequested.set(true);
+          }
+        }
       }
     },
     async stop() {
@@ -797,6 +1125,7 @@ function createTerminal(
         !alive ||
         !active ||
         !hooks.admitted() ||
+        !agentOwned() ||
         !local() ||
         !terminalRunning(entry()) ||
         stopping()
@@ -804,7 +1133,8 @@ function createTerminal(
         return;
       stopping.set(true);
       try {
-        entry.set(completed(await hooks.mutate(scope, 'stop', target)).resource);
+        const { resource } = completed(await hooks.mutate(scope, 'stop', target));
+        entry.set(confirmedExit(target, initial, resource));
         release();
       } catch (reason) {
         if (alive) {
@@ -818,6 +1148,7 @@ function createTerminal(
     dispose() {
       if (!alive) return;
       alive = false;
+      present();
       suspend();
       hooks.removed();
     },

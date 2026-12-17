@@ -1008,6 +1008,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let addr = Some(([127, 0, 0, 1], 0).into());
         let (server, ready) = MakaServer::bind(MakaServerConfig {
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: crate::maka_server::ServerUpdates::Development,
             state_dir: dir.path().to_owned(),
             relay_http: addr,
             relay_https: None,

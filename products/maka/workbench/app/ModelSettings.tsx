@@ -371,7 +371,7 @@ export function ModelSettings(props: {
               >
                 <Text
                   style={[
-                    { ...captionTextStyle, lineHeight: terminal ? 16 : 18, color: C.text },
+                    { ...captionTextStyle, color: C.text },
                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                   ]}
                 >
@@ -549,7 +549,6 @@ export function ModelSettings(props: {
         style={[
           {
             ...captionTextStyle,
-            lineHeight: terminal ? 16 : 20,
             color: C.secondary,
             ...(fullWidth ? { flex: 1, minWidth: 0 } : {}),
           },
@@ -607,7 +606,6 @@ export function ModelSettings(props: {
                 minWidth: 0,
                 flexShrink: 1,
                 ...captionTextStyle,
-                lineHeight: terminal ? 16 : 20,
                 fontWeight: contributed()?.key === item().key ? fontWeights.medium : undefined,
                 color: contributed()?.key === item().key ? C.text : C.secondary,
               },

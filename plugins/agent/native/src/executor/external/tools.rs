@@ -72,12 +72,88 @@ struct BoundTools {
     effects: Arc<dyn HostEffects>,
 }
 
+pub(crate) type RemoteToolInvoker = Arc<
+    dyn Fn(String, Value, CancellationToken) -> BoxFuture<'static, (Value, Option<Error>)>
+        + Send
+        + Sync,
+>;
+
+pub(crate) struct RemoteToolProxy {
+    pub definitions: Vec<Value>,
+    pub history_file_delivery: bool,
+    pub finish: CancellationToken,
+    pub invoke: RemoteToolInvoker,
+}
+
+pub(crate) enum ToolBackend {
+    Local(Tools),
+    Remote(RemoteToolProxy),
+}
+
+impl ToolBackend {
+    pub fn finish_signal(&self) -> CancellationToken {
+        match self {
+            Self::Local(tools) => tools.finish_signal(),
+            Self::Remote(proxy) => proxy.finish.clone(),
+        }
+    }
+
+    pub fn definitions(&self) -> Vec<Value> {
+        match self {
+            Self::Local(tools) => tools.definitions(),
+            Self::Remote(proxy) => proxy.definitions.clone(),
+        }
+    }
+
+    pub fn history_delivery(&self) -> history::HistoryDelivery {
+        match self {
+            Self::Local(tools) => history::HistoryDelivery::for_tools(tools),
+            Self::Remote(proxy) => {
+                if proxy.history_file_delivery {
+                    history::HistoryDelivery::File
+                } else {
+                    history::HistoryDelivery::Inline
+                }
+            }
+        }
+    }
+
+    pub fn invoke(
+        &self,
+        name: String,
+        input: Value,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'static, (Value, Option<Error>)> {
+        match self {
+            Self::Local(tools) => tools.invoke(name, input, cancellation),
+            Self::Remote(proxy) => (proxy.invoke)(name, input, cancellation),
+        }
+    }
+}
+
 impl Tools {
     pub async fn bind(
         tools: Option<HostTools>,
         request: &Request,
         custody: Arc<dyn WorkCustody>,
         owner: &External,
+        cancellation: CancellationToken,
+    ) -> Result<Self, Error> {
+        Self::bind_with_source(
+            tools,
+            request,
+            custody,
+            owner.source_identity(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub async fn bind_with_source(
+        tools: Option<HostTools>,
+        request: &Request,
+        custody: Arc<dyn WorkCustody>,
+        source: maka_agent_facts::executor::Binding,
         cancellation: CancellationToken,
     ) -> Result<Self, Error> {
         let tools = if let Some(tools) = tools {
@@ -109,7 +185,7 @@ impl Tools {
             execution: request.execution.clone(),
             custody,
             task: request.task_id,
-            source: owner.source_identity(),
+            source,
         })
     }
 

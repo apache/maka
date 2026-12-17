@@ -31,6 +31,59 @@ impl Owner {
         &self,
         backend: &BackendPreference,
     ) -> Result<bool, String> {
+        if let Some(host_root_id) = backend.host_root_id() {
+            let Some(router) = self.remote_inference.router() else {
+                return Ok(false);
+            };
+            let peer = router
+                .peers()
+                .into_iter()
+                .find(|p| p.root_id == host_root_id);
+            if peer.as_ref().is_none_or(|p| !p.online) {
+                return Ok(false);
+            }
+            let host_name = peer
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| host_root_id.chars().take(8).collect());
+            let matches_catalog = |catalog: &crate::remote_inference::CachedPeerCatalog| {
+                catalog
+                    .native
+                    .iter()
+                    .chain(catalog.external.iter())
+                    .any(|choice| {
+                        super::models::same_model(&choice.selection, backend)
+                            || choice
+                                .aliases
+                                .iter()
+                                .any(|alias| super::models::same_model(alias, backend))
+                    })
+            };
+            if let Some(cached) = self.remote_inference.cached_catalog_fresh(host_root_id)
+                && matches_catalog(&cached)
+            {
+                return Ok(true);
+            }
+            return match tokio::time::timeout(
+                Duration::from_secs(4),
+                crate::remote_inference::model::fetch_peer_catalog(
+                    &router,
+                    host_root_id,
+                    &host_name,
+                    false,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(catalog)) => {
+                    let matched = matches_catalog(&catalog);
+                    self.remote_inference
+                        .store_catalog(host_root_id.to_owned(), catalog);
+                    Ok(matched)
+                }
+                _ => Ok(false),
+            };
+        }
         Ok(match backend {
             BackendPreference::Model {
                 connection_id,
@@ -204,6 +257,7 @@ impl Owner {
                 let accepted = crate::model::AcceptedModel::from_backend(&backend, &bytes)
                     .map_err(|error| error.to_string())?;
                 BackendPreference::Model {
+                    host_root_id: accepted.binding.host_root_id,
                     connection_id: accepted.binding.connection_id,
                     model_id: accepted.binding.model,
                     service_tier: accepted.service_tier,

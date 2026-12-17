@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Text, View, type JSX } from 'nsh';
+import { cleanup, signal, Text, View, type JSX } from 'nsh';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { SettingsPageInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { SettingsAnchor } from '../../../../products/maka/workbench/app/SettingsAnchor';
@@ -26,15 +26,14 @@ import {
   SettingsButton,
   SettingsDiscard,
   SettingsInput,
-  SettingsLede,
   SettingsProblem,
   SettingsRow,
   SettingsSection,
   SettingsSegmented,
-  SettingsSwitchControl,
 } from '../../../../products/maka/workbench/app/SettingsPage';
 import { createSettingsDiscard } from '../../../../products/maka/workbench/app/settingsDiscard';
 import { C, captionTextStyle, fontWeights } from '../../../../products/maka/workbench/app/ui';
+import { ChannelAccountActions, ChannelPairingsSections } from '../../../shared/ChannelSettingsKit';
 import type { TelegramChatScope } from '../contract.js';
 import type { TelegramTranslator } from './i18n';
 import {
@@ -43,7 +42,6 @@ import {
   accountDisplayLabel,
   accountProfile,
   customEndpointHost,
-  type FlattenedPairing,
   type ProbeStatus,
   type TelegramChannelAccount,
   type TelegramSettingsStore,
@@ -57,9 +55,10 @@ export function telegramSettingsSearch(t: TelegramTranslator): SettingsSearchIte
       keywords: [
         'telegram',
         'bot',
-        'botfather',
         'token',
+        'botfather',
         'long polling',
+        'api',
         ...t.keywords('search.addAccount'),
       ],
     },
@@ -133,9 +132,14 @@ export function TelegramSettings(props: {
   store.mount();
   cleanup(() => store.unmount());
 
+  const adding = signal(false);
+  const accountsRevealed = signal(false);
   const discard = createSettingsDiscard(
     () => store.hasUnsavedDraft(),
-    () => store.discardDraft(),
+    () => {
+      adding.set(false);
+      store.discardDraft();
+    },
   );
 
   const parent = props.input?.settings;
@@ -144,7 +148,7 @@ export function TelegramSettings(props: {
       parent.attach({
         title: () => t('page.title'),
         nested: () => false,
-        navigation: () => store.editingAccountId() ?? '',
+        navigation: () => store.editingAccountId() ?? (adding() ? 'adding' : ''),
         busy: () => store.busy(),
         leave: (next) => {
           if (store.busy()) return;
@@ -154,7 +158,12 @@ export function TelegramSettings(props: {
           if (store.busy()) return false;
           if (discard.back()) return false;
           if (store.editingAccountId() !== null) {
+            adding.set(false);
             store.cancelEdit();
+            return false;
+          }
+          if (adding() && store.accounts().length > 0) {
+            adding.set(false);
             return false;
           }
           return true;
@@ -168,6 +177,8 @@ export function TelegramSettings(props: {
     return id ? (store.accounts().find((a) => a.id === id) ?? null) : null;
   };
   const isEditing = () => editingAccount() !== null;
+  const showForm = () =>
+    isEditing() || adding() || (!store.loading() && store.accounts().length === 0);
   const formInstallationLabel = () => {
     const current = editingAccount();
     if (current) {
@@ -187,8 +198,6 @@ export function TelegramSettings(props: {
   return (
     <>
       <SettingsBody>
-        <SettingsLede>{t('page.lede')}</SettingsLede>
-
         <If when={store.errorKey() !== null}>
           <SettingsProblem
             message={store.errorKey() ? t(store.errorKey()!) : ''}
@@ -196,356 +205,278 @@ export function TelegramSettings(props: {
           />
         </If>
 
-        <SettingsAnchor id="telegram-bot-form">
-          <SettingsSection title={isEditing() ? t('section.editAccount') : t('section.addAccount')}>
-            <SettingsInput
-              label={t('account.labelInput')}
-              placeholder={t('account.labelPlaceholder')}
-              value={store.labelDraft()}
-              disabled={store.busy()}
-              change={(value) => {
-                store.labelDraft.set(value);
-                store.formProbe.set(null);
-              }}
-            />
-            <SettingsInput
-              label={t('account.tokenInput')}
-              description={t('account.tokenDescription')}
-              placeholder={
-                isEditing() ? t('account.tokenPlaceholderKeep') : t('account.tokenPlaceholder')
-              }
-              masked
-              value={store.tokenDraft()}
-              disabled={store.busy()}
-              change={(value) => {
-                store.tokenDraft.set(value);
-                store.formProbe.set(null);
-              }}
-            />
-            <SettingsSegmented
-              label={t('account.chatScopeLabel')}
-              description={t('account.chatScopeDescription')}
-              value={store.chatScopeDraft()}
-              disabled={store.busy()}
-              choices={[
-                { value: 'private', title: t('account.scopePrivate') },
-                { value: 'private_and_mentions', title: t('account.scopeMentions') },
-              ]}
-              change={(value) => {
-                store.chatScopeDraft.set(value as TelegramChatScope);
-              }}
-            />
-            <SettingsInput
-              label={t('account.apiBaseUrlInput')}
-              description={t('account.apiBaseUrlDescription')}
-              placeholder={t('account.apiBaseUrlPlaceholder')}
-              value={store.apiBaseUrlDraft()}
-              disabled={store.busy()}
-              change={(value) => {
-                store.apiBaseUrlDraft.set(value);
-                store.formProbe.set(null);
-              }}
-            />
-            <SettingsRow
-              label={formInstallationLabel()}
-              detail={
-                <If when={store.formProbe() !== null}>
-                  <Text
-                    style={{
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                      color: probeMessage(store.formProbe(), t).color,
-                    }}
-                  >
-                    {probeMessage(store.formProbe(), t).text}
-                  </Text>
+        <SettingsAnchor id="telegram-accounts" onReveal={() => accountsRevealed.set(true)}>
+          <If when={accountsRevealed() && !store.loading() && store.accounts().length === 0}>
+            <SettingsSection title={t('section.accounts')}>
+              <SettingsRow label={t('account.empty')} tone="muted" />
+            </SettingsSection>
+          </If>
+          <If when={store.accounts().length > 0}>
+            <SettingsSection
+              title={t('section.accounts')}
+              trailing={
+                <If when={!showForm()}>
+                  <SettingsButton
+                    label={t('section.addAccount')}
+                    disabled={store.busy()}
+                    onPress={() => adding.set(true)}
+                  />
                 </If>
               }
-              trailing={
-                <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
-                  <SettingsButton
-                    label={t('account.testButton')}
-                    disabled={!canTest()}
-                    onPress={() => void store.testFormConnection()}
-                  />
-                  <If when={isEditing()}>
-                    <SettingsButton
-                      label={t('account.cancelEditButton')}
-                      tone="quiet"
-                      disabled={store.busy()}
-                      onPress={() => store.cancelEdit()}
-                    />
-                  </If>
-                  <SettingsButton
-                    label={isEditing() ? t('account.saveButton') : t('account.addButton')}
-                    tone="primary"
-                    disabled={!canSubmit()}
-                    onPress={() => void store.submitForm()}
-                  />
-                </View>
-              }
-            />
-          </SettingsSection>
-        </SettingsAnchor>
-
-        <SettingsAnchor id="telegram-accounts">
-          <SettingsSection title={t('section.accounts')}>
-            <If when={store.accounts().length === 0}>
-              <SettingsRow label={t('account.empty')} tone="muted" />
-            </If>
-            <Each<TelegramChannelAccount> of={store.accounts()} key={(acc) => acc.id}>
-              {(item) => {
-                const acc = () => item();
-                const meta = () => statusMeta(acc(), t);
-                const confirming = () => store.confirmRemoveId() === acc().id;
-                const prof = () => accountProfile(acc(), store.profiles());
-                const probe = () => store.accountProbes()[acc().id] ?? null;
-                const detailHint = () => statusDetailHint(acc(), t);
-                const desc = () => {
-                  const parts: string[] = [];
-                  const p = prof();
-                  if (p?.username) {
-                    parts.push(t('account.username', { username: p.username }));
-                  } else if (p?.botId) {
-                    parts.push(t('account.botId', { botId: p.botId }));
-                  }
-                  const scope = accountConfigChatScope(acc());
-                  parts.push(
-                    scope === 'private_and_mentions'
-                      ? t('account.scopeMentions')
-                      : t('account.scopePrivate'),
-                  );
-                  const customHost = customEndpointHost(accountConfigApiBaseUrl(acc()));
-                  if (customHost) {
-                    parts.push(t('account.customEndpoint', { host: customHost }));
-                  }
-                  parts.push(
-                    t('account.installation', {
-                      name: store.installationName(acc().installationId),
-                    }),
-                  );
-                  return parts.join(' · ');
-                };
-                return (
-                  <SettingsRow
-                    strongLabel
-                    label={accountDisplayLabel(acc(), t('account.defaultLabel'), store.profiles())}
-                    description={desc()}
-                    detail={
-                      <View class="flex-row items-center gap-2" style={{ flexWrap: 'wrap' }}>
-                        <Text
-                          style={{
-                            ...captionTextStyle,
-                            fontWeight: fontWeights.medium,
-                            color: meta().color,
-                          }}
-                        >
-                          {meta().label}
-                        </Text>
-                        <If when={probe() !== null}>
+            >
+              <Each<TelegramChannelAccount> of={store.accounts()} key={(acc) => acc.id}>
+                {(item) => {
+                  const acc = () => item();
+                  const meta = () => statusMeta(acc(), t);
+                  const confirming = () => store.confirmRemoveId() === acc().id;
+                  const prof = () => accountProfile(acc(), store.profiles());
+                  const probe = () => store.accountProbes()[acc().id] ?? null;
+                  const detailHint = () => statusDetailHint(acc(), t);
+                  const desc = () => {
+                    const parts: string[] = [];
+                    const p = prof();
+                    if (p?.username) {
+                      parts.push(t('account.username', { username: p.username }));
+                    } else if (p?.botId) {
+                      parts.push(t('account.botId', { botId: p.botId }));
+                    }
+                    const scope = accountConfigChatScope(acc());
+                    parts.push(
+                      scope === 'private_and_mentions'
+                        ? t('account.scopeMentions')
+                        : t('account.scopePrivate'),
+                    );
+                    const customHost = customEndpointHost(accountConfigApiBaseUrl(acc()));
+                    if (customHost) {
+                      parts.push(t('account.customEndpoint', { host: customHost }));
+                    }
+                    parts.push(
+                      t('account.installation', {
+                        name: store.installationName(acc().installationId),
+                      }),
+                    );
+                    return parts.join(' · ');
+                  };
+                  return (
+                    <SettingsRow
+                      strongLabel
+                      label={accountDisplayLabel(
+                        acc(),
+                        t('account.defaultLabel'),
+                        store.profiles(),
+                      )}
+                      description={desc()}
+                      detail={
+                        <View class="flex-row items-center gap-2" style={{ flexWrap: 'wrap' }}>
                           <Text
                             style={{
                               ...captionTextStyle,
                               fontWeight: fontWeights.medium,
-                              color: probeMessage(probe(), t).color,
+                              color: meta().color,
                             }}
                           >
-                            {probeMessage(probe(), t).text}
+                            {meta().label}
                           </Text>
-                        </If>
-                        <If when={detailHint() !== null}>
-                          <Text style={{ ...captionTextStyle, color: C.warning }}>
-                            {detailHint() ?? ''}
-                          </Text>
-                        </If>
-                      </View>
-                    }
-                    trailing={
-                      <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
-                        <If when={!confirming()}>
-                          <SettingsButton
-                            label={t('account.verifyButton')}
-                            disabled={store.busy() || !acc().enabled || !acc().credentialConfigured}
-                            onPress={() => void store.verifyAccount(acc())}
-                          />
-                          <SettingsButton
-                            label={t('account.editButton')}
-                            disabled={store.busy()}
-                            onPress={() => discard.leave(() => store.startEdit(acc()))}
-                          />
-                          <SettingsButton
-                            label={
-                              acc().enabled ? t('account.disableButton') : t('account.enableButton')
-                            }
-                            disabled={store.busy()}
-                            onPress={() => void store.toggleAccountEnabled(acc())}
-                          />
-                          <SettingsButton
-                            label={t('account.removeButton')}
-                            tone="danger"
-                            disabled={store.busy()}
-                            onPress={() => store.confirmRemoveId.set(acc().id)}
-                          />
-                        </If>
-                        <If when={confirming()}>
-                          <SettingsButton
-                            label={t('account.confirmRemove')}
-                            tone="danger"
-                            disabled={store.busy()}
-                            onPress={() => void store.removeAccount(acc())}
-                          />
-                          <SettingsButton
-                            label={t('account.cancelRemove')}
-                            onPress={() => store.confirmRemoveId.set(null)}
-                          />
-                        </If>
-                      </View>
-                    }
-                  />
-                );
-              }}
-            </Each>
-          </SettingsSection>
-        </SettingsAnchor>
-
-        <SettingsAnchor id="telegram-pairings">
-          <SettingsSection
-            title={t('section.pendingPairings')}
-            note={t('section.pendingPairingsNote')}
-          >
-            <If when={store.pendingPairings().length === 0}>
-              <SettingsRow label={t('pairing.emptyPending')} tone="muted" />
-            </If>
-            <Each<FlattenedPairing> of={store.pendingPairings()} key={(row) => row.key}>
-              {(entry) => (
-                <SettingsRow
-                  strongLabel
-                  label={t('pairing.senderLabel', { senderId: entry().pairing.senderId })}
-                  description={t('pairing.accountMeta', {
-                    account: accountDisplayLabel(
-                      entry().account,
-                      t('account.defaultLabel'),
-                      store.profiles(),
-                    ),
-                    conversationId: entry().pairing.conversationId,
-                  })}
-                  trailing={
-                    <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
-                      <SettingsButton
-                        label={t('pairing.approveButton')}
-                        disabled={store.busy()}
-                        onPress={() =>
-                          void store.decidePairing(entry().account, entry().pairing, 'approved')
-                        }
-                      />
-                      <SettingsButton
-                        label={t('pairing.denyButton')}
-                        tone="danger"
-                        disabled={store.busy()}
-                        onPress={() =>
-                          void store.decidePairing(entry().account, entry().pairing, 'denied')
-                        }
-                      />
-                    </View>
-                  }
-                />
-              )}
-            </Each>
-          </SettingsSection>
-
-          <SettingsSection title={t('section.reviewedPairings')}>
-            <If when={store.reviewedPairings().length === 0}>
-              <SettingsRow label={t('pairing.emptyReviewed')} tone="muted" />
-            </If>
-            <Each<FlattenedPairing> of={store.reviewedPairings()} key={(row) => row.key}>
-              {(entry) => {
-                const approved = () => entry().pairing.decision === 'approved';
-                return (
-                  <SettingsRow
-                    label={t('pairing.senderLabel', { senderId: entry().pairing.senderId })}
-                    description={t('pairing.accountMeta', {
-                      account: accountDisplayLabel(
-                        entry().account,
-                        t('account.defaultLabel'),
-                        store.profiles(),
-                      ),
-                      conversationId: entry().pairing.conversationId,
-                    })}
-                    detail={
-                      <Text
-                        style={{
-                          ...captionTextStyle,
-                          fontWeight: fontWeights.medium,
-                          color: approved() ? C.success : C.muted,
-                        }}
-                      >
-                        {approved() ? t('pairing.approvedBadge') : t('pairing.deniedBadge')}
-                      </Text>
-                    }
-                    below={
-                      <If when={approved()}>
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            flexWrap: 'wrap',
-                            alignItems: 'center',
-                            columnGap: 12,
-                            rowGap: 6,
-                            paddingTop: 8,
-                          }}
-                        >
-                          <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+                          <If when={probe() !== null}>
                             <Text
                               style={{
                                 ...captionTextStyle,
                                 fontWeight: fontWeights.medium,
-                                color: C.text,
+                                color: probeMessage(probe(), t).color,
                               }}
                             >
-                              {t('pairing.proactiveLabel')}
+                              {probeMessage(probe(), t).text}
                             </Text>
-                            <Text style={{ ...captionTextStyle, color: C.muted }}>
-                              {t('pairing.proactiveNote')}
+                          </If>
+                          <If when={detailHint() !== null}>
+                            <Text style={{ ...captionTextStyle, color: C.warning }}>
+                              {detailHint() ?? ''}
                             </Text>
-                          </View>
-                          <SettingsSwitchControl
-                            accessibilityLabel={t('pairing.proactiveAccessibility', {
-                              senderId: entry().pairing.senderId,
-                            })}
-                            checked={entry().pairing.proactiveEnabled === true}
-                            disabled={store.busy()}
-                            onChange={() =>
-                              void store.setPairingProactive(
-                                entry().account,
-                                entry().pairing,
-                                entry().pairing.proactiveEnabled !== true,
-                              )
-                            }
-                          />
+                          </If>
                         </View>
-                      </If>
-                    }
-                    trailing={
-                      <SettingsButton
-                        label={approved() ? t('pairing.revokeButton') : t('pairing.approveButton')}
-                        tone={approved() ? 'danger' : undefined}
-                        disabled={store.busy()}
-                        onPress={() =>
-                          void store.decidePairing(
-                            entry().account,
-                            entry().pairing,
-                            approved() ? 'denied' : 'approved',
-                          )
-                        }
-                      />
-                    }
-                  />
-                );
-              }}
-            </Each>
-          </SettingsSection>
+                      }
+                      trailing={
+                        <ChannelAccountActions
+                          confirming={confirming}
+                          busy={store.busy}
+                          primaryLabel={t('account.editButton')}
+                          onPrimary={() =>
+                            discard.leave(() => {
+                              adding.set(false);
+                              store.startEdit(acc());
+                            })
+                          }
+                          testLabel={() => t('account.verifyButton')}
+                          testDisabled={() =>
+                            store.busy() || !acc().enabled || !acc().credentialConfigured
+                          }
+                          onTest={() => void store.verifyAccount(acc())}
+                          toggleLabel={() =>
+                            acc().enabled ? t('account.disableButton') : t('account.enableButton')
+                          }
+                          onToggle={() => void store.toggleAccountEnabled(acc())}
+                          removeLabel={t('account.removeButton')}
+                          confirmRemoveLabel={t('account.confirmRemove')}
+                          cancelRemoveLabel={t('account.cancelRemove')}
+                          onRequestRemove={() => store.confirmRemoveId.set(acc().id)}
+                          onConfirmRemove={() => void store.removeAccount(acc())}
+                          onCancelRemove={() => store.confirmRemoveId.set(null)}
+                        />
+                      }
+                    />
+                  );
+                }}
+              </Each>
+            </SettingsSection>
+          </If>
         </SettingsAnchor>
+
+        <SettingsAnchor
+          id="telegram-bot-form"
+          onReveal={() => {
+            if (!isEditing()) adding.set(true);
+          }}
+        >
+          <If when={showForm()}>
+            <SettingsSection
+              title={isEditing() ? t('section.editAccount') : t('section.addAccount')}
+            >
+              <SettingsInput
+                label={t('account.labelInput')}
+                placeholder={t('account.labelPlaceholder')}
+                value={store.labelDraft()}
+                disabled={store.busy()}
+                change={(value) => {
+                  store.labelDraft.set(value);
+                  store.formProbe.set(null);
+                }}
+              />
+              <SettingsInput
+                label={t('account.tokenInput')}
+                description={t('account.tokenDescription')}
+                placeholder={
+                  isEditing() ? t('account.tokenPlaceholderKeep') : t('account.tokenPlaceholder')
+                }
+                masked
+                value={store.tokenDraft()}
+                disabled={store.busy()}
+                change={(value) => {
+                  store.tokenDraft.set(value);
+                  store.formProbe.set(null);
+                }}
+              />
+              <SettingsSegmented
+                label={t('account.chatScopeLabel')}
+                value={store.chatScopeDraft()}
+                disabled={store.busy()}
+                choices={[
+                  { value: 'private', title: t('account.scopePrivate') },
+                  { value: 'private_and_mentions', title: t('account.scopeMentions') },
+                ]}
+                change={(value) => {
+                  store.chatScopeDraft.set(value as TelegramChatScope);
+                }}
+              />
+              <SettingsInput
+                label={t('account.apiBaseUrlInput')}
+                placeholder={t('account.apiBaseUrlPlaceholder')}
+                value={store.apiBaseUrlDraft()}
+                disabled={store.busy()}
+                change={(value) => {
+                  store.apiBaseUrlDraft.set(value);
+                  store.formProbe.set(null);
+                }}
+              />
+              <SettingsRow
+                label={formInstallationLabel()}
+                detail={
+                  <If when={store.formProbe() !== null}>
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        fontWeight: fontWeights.medium,
+                        color: probeMessage(store.formProbe(), t).color,
+                      }}
+                    >
+                      {probeMessage(store.formProbe(), t).text}
+                    </Text>
+                  </If>
+                }
+                trailing={
+                  <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
+                    <SettingsButton
+                      label={t('account.testButton')}
+                      disabled={!canTest()}
+                      onPress={() => void store.testFormConnection()}
+                    />
+                    <If when={isEditing() || (adding() && store.accounts().length > 0)}>
+                      <SettingsButton
+                        label={t('account.cancelEditButton')}
+                        tone="quiet"
+                        disabled={store.busy()}
+                        onPress={() => {
+                          adding.set(false);
+                          store.cancelEdit();
+                        }}
+                      />
+                    </If>
+                    <SettingsButton
+                      label={isEditing() ? t('account.saveButton') : t('account.addButton')}
+                      tone="primary"
+                      disabled={!canSubmit()}
+                      onPress={() => {
+                        void store.submitForm().then((saved) => {
+                          if (saved) adding.set(false);
+                        });
+                      }}
+                    />
+                  </View>
+                }
+              />
+            </SettingsSection>
+          </If>
+        </SettingsAnchor>
+
+        <ChannelPairingsSections
+          anchorId="telegram-pairings"
+          pending={store.pendingPairings}
+          reviewed={store.reviewedPairings}
+          loading={store.loading}
+          busy={store.busy}
+          pendingTitle={t('section.pendingPairings')}
+          pendingNote={t('section.pendingPairingsNote')}
+          reviewedTitle={t('section.reviewedPairings')}
+          emptyLabel={t('pairing.emptyPending')}
+          senderLabel={(entry) => t('pairing.senderLabel', { senderId: entry.pairing.senderId })}
+          accountMeta={(entry) =>
+            t('pairing.accountMeta', {
+              account: accountDisplayLabel(
+                entry.account,
+                t('account.defaultLabel'),
+                store.profiles(),
+              ),
+              conversationId: entry.pairing.conversationId,
+            })
+          }
+          approveLabel={t('pairing.approveButton')}
+          denyLabel={t('pairing.denyButton')}
+          revokeLabel={t('pairing.revokeButton')}
+          approvedBadge={t('pairing.approvedBadge')}
+          deniedBadge={t('pairing.deniedBadge')}
+          proactiveLabel={t('pairing.proactiveLabel')}
+          proactiveNote={t('pairing.proactiveNote')}
+          proactiveAccessibility={(entry) =>
+            t('pairing.proactiveAccessibility', { senderId: entry.pairing.senderId })
+          }
+          onDecide={(account, pairing, decision) =>
+            void store.decidePairing(account, pairing, decision)
+          }
+          onToggleProactive={(account, pairing, enabled) =>
+            void store.setPairingProactive(account, pairing, enabled)
+          }
+        />
       </SettingsBody>
+
       <If when={discard.asking()}>
         <SettingsDiscard
           name={store.labelDraft().trim() || t('page.title')}

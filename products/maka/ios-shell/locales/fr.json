@@ -956,5 +956,10 @@
   "No available projects": "Aucun projet disponible",
   "Maka Bot can’t be edited in bulk.": "Maka Bot ne peut pas être modifié en lot.",
   "Already in this project: {count}": "Déjà dans ce projet : {count}",
-  "The project directory is unavailable.": "Le dossier du projet est indisponible."
+  "The project directory is unavailable.": "Le dossier du projet est indisponible.",
+  "Notifications are off in Settings.": "Les notifications sont désactivées dans Réglages.",
+  "Notifications": "Notifications",
+  "Turn completed": "Tour terminé",
+  "Turn failed": "Échec du tour",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Vous risquez de ne pas recevoir de notifications si Maka est en arrière-plan ou déconnectée."
 }

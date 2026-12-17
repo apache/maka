@@ -19,17 +19,20 @@
 
 use maka_agent_api::contract::cross_root::{DELIVER, ENDPOINT, LIST, READ};
 use maka_host_runtime::application::{
-    Attachments, PeerRootSummary, RootCallError, RootIngressGrant, RootRouter,
-    host::{PeerId, call_root_client},
+    Attachments, PeerRootSummary, RootCallError, RootIngressGrant, RootRouter, RootStream,
+    host::{PeerId, call_root_client, open_root_stream},
 };
 use maka_remote_pairing::directory::{RevokedHost, ServerHostEntry};
-use maka_remote_transport::PeerEndpoint;
+use maka_remote_transport::{PeerConnection, PeerEndpoint};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -42,9 +45,21 @@ struct HostRoute {
     revision: u64,
 }
 
+#[derive(Clone)]
+struct CachedConnection {
+    id: u64,
+    peer: PeerId,
+    dialer_gen: u64,
+    connection: PeerConnection,
+}
+
 pub(crate) struct DirectoryRouter {
     hosts: RwLock<BTreeMap<String, HostRoute>>,
     dialer: RwLock<Option<Arc<PeerEndpoint>>>,
+    dialer_gen: AtomicU64,
+    next_conn_id: AtomicU64,
+    connections: RwLock<BTreeMap<String, CachedConnection>>,
+    connect_locks: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     online_tx: broadcast::Sender<String>,
 }
 
@@ -54,6 +69,10 @@ impl Default for DirectoryRouter {
         Self {
             hosts: RwLock::new(BTreeMap::new()),
             dialer: RwLock::new(None),
+            dialer_gen: AtomicU64::new(0),
+            next_conn_id: AtomicU64::new(1),
+            connections: RwLock::new(BTreeMap::new()),
+            connect_locks: std::sync::Mutex::new(BTreeMap::new()),
             online_tx,
         }
     }
@@ -105,7 +124,25 @@ impl DirectoryRouter {
                 })
                 .map(|(root, _)| root.clone())
                 .collect();
+            let evicted: Vec<PeerConnection> = {
+                let mut conns = self.connections.write().unwrap();
+                let mut removed = Vec::new();
+                conns.retain(|root, cached| {
+                    let keep = routes
+                        .get(root)
+                        .is_some_and(|route| route.peer == cached.peer);
+                    if !keep {
+                        removed.push(cached.connection.clone());
+                    }
+                    keep
+                });
+                removed
+            };
             *guard = routes;
+            drop(guard);
+            for conn in evicted {
+                conn.close();
+            }
             woke
         };
         for root in newly_online {
@@ -119,14 +156,132 @@ impl DirectoryRouter {
             .write()
             .unwrap()
             .retain(|_, route| !revoked.contains(&route.peer));
+        let evicted: Vec<PeerConnection> = {
+            let mut conns = self.connections.write().unwrap();
+            let mut removed = Vec::new();
+            conns.retain(|_, cached| {
+                let keep = !revoked.contains(&cached.peer);
+                if !keep {
+                    removed.push(cached.connection.clone());
+                }
+                keep
+            });
+            removed
+        };
+        for conn in evicted {
+            conn.close();
+        }
     }
 
     pub(super) fn clear_hosts(&self) {
         self.hosts.write().unwrap().clear();
+        let evicted: Vec<PeerConnection> = std::mem::take(&mut *self.connections.write().unwrap())
+            .into_values()
+            .map(|cached| cached.connection)
+            .collect();
+        for conn in evicted {
+            conn.close();
+        }
     }
 
     pub(super) fn set_dialer(&self, dialer: Option<Arc<PeerEndpoint>>) {
+        self.dialer_gen.fetch_add(1, Ordering::AcqRel);
         *self.dialer.write().unwrap() = dialer;
+        let evicted: Vec<PeerConnection> = std::mem::take(&mut *self.connections.write().unwrap())
+            .into_values()
+            .map(|cached| cached.connection)
+            .collect();
+        for conn in evicted {
+            conn.close();
+        }
+    }
+
+    async fn acquire_connection(
+        &self,
+        root: &str,
+        replace_id: Option<u64>,
+    ) -> Result<(PeerId, u64, PeerConnection, bool), RootCallError> {
+        let lookup = || -> Result<(PeerId, u64), RootCallError> {
+            let peer = self
+                .hosts
+                .read()
+                .unwrap()
+                .get(root)
+                .map(|route| route.peer.clone())
+                .ok_or_else(|| {
+                    RootCallError::Unavailable(format!(
+                        "Root {root} is absent from the enrolled directory"
+                    ))
+                })?;
+            Ok((peer, self.dialer_gen.load(Ordering::Acquire)))
+        };
+        let (peer, dialer_gen) = lookup()?;
+        if let Some(cached) = self.connections.read().unwrap().get(root).cloned()
+            && cached.peer == peer
+            && cached.dialer_gen == dialer_gen
+            && replace_id != Some(cached.id)
+        {
+            return Ok((peer, cached.id, cached.connection, true));
+        }
+
+        let lock = {
+            let mut locks = self.connect_locks.lock().unwrap();
+            locks.retain(|_, mutex| Arc::strong_count(mutex) > 1);
+            locks
+                .entry(root.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+
+        let (peer, dialer_gen) = lookup()?;
+        if let Some(cached) = self.connections.read().unwrap().get(root).cloned()
+            && cached.peer == peer
+            && cached.dialer_gen == dialer_gen
+            && replace_id != Some(cached.id)
+        {
+            return Ok((peer, cached.id, cached.connection, true));
+        }
+        let dialer = self.dialer.read().unwrap().clone().ok_or_else(|| {
+            RootCallError::Unavailable("enrolled Host transport is starting".into())
+        })?;
+        let key = maka_remote_pairing::parse_peer_id(peer.as_str())
+            .map_err(|e| RootCallError::Rejected(e.to_string()))?;
+        let connection = dialer
+            .connect(&key)
+            .await
+            .map_err(|e| RootCallError::Unavailable(e.to_string()))?;
+        let still_valid = self.dialer_gen.load(Ordering::Acquire) == dialer_gen
+            && self
+                .hosts
+                .read()
+                .unwrap()
+                .get(root)
+                .is_some_and(|route| route.peer == peer);
+        if !still_valid {
+            connection.close();
+            return Err(RootCallError::Unavailable(format!(
+                "Root {root} is absent from the enrolled directory"
+            )));
+        }
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        self.connections.write().unwrap().insert(
+            root.to_owned(),
+            CachedConnection {
+                id,
+                peer: peer.clone(),
+                dialer_gen,
+                connection: connection.clone(),
+            },
+        );
+        Ok((peer, id, connection, false))
+    }
+
+    fn evict_connection(&self, root: &str, conn_id: u64) {
+        let mut conns = self.connections.write().unwrap();
+        if conns.get(root).is_some_and(|cached| cached.id == conn_id) {
+            conns.remove(root);
+        }
     }
 
     pub(super) async fn network_change(&self) {
@@ -172,56 +327,98 @@ impl RootRouter for DirectoryRouter {
         mutation: Option<Uuid>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, RootCallError>> + Send + 'a>> {
         Box::pin(async move {
-            let peer = self
+            let (mut peer, mut conn_id, mut connection, was_cached) =
+                self.acquire_connection(root, None).await?;
+            let mut client = match connection.connect_client().await {
+                Ok(client) => client,
+                Err(_err) if was_cached => {
+                    self.evict_connection(root, conn_id);
+                    let fresh = self.acquire_connection(root, Some(conn_id)).await?;
+                    peer = fresh.0;
+                    conn_id = fresh.1;
+                    connection = fresh.2;
+                    connection
+                        .connect_client()
+                        .await
+                        .map_err(|e| RootCallError::Unavailable(e.to_string()))?
+                }
+                Err(err) => {
+                    self.evict_connection(root, conn_id);
+                    return Err(RootCallError::Unavailable(err.to_string()));
+                }
+            };
+            let still_authorized = self
                 .hosts
                 .read()
                 .unwrap()
                 .get(root)
-                .map(|route| route.peer.clone())
-                .ok_or_else(|| {
-                    RootCallError::Unavailable(format!(
-                        "Root {root} is absent from the enrolled directory"
-                    ))
-                })?;
-            let dialer = self.dialer.read().unwrap().clone().ok_or_else(|| {
-                RootCallError::Unavailable("enrolled Host transport is starting".into())
-            })?;
-            let key = maka_remote_pairing::parse_peer_id(peer.as_str())
-                .map_err(|e| RootCallError::Rejected(e.to_string()))?;
-            let connection = dialer
-                .connect(&key)
-                .await
-                .map_err(|e| RootCallError::Unavailable(e.to_string()))?;
-            let result = async {
-                let mut client = connection
-                    .connect_client()
-                    .await
-                    .map_err(|e| RootCallError::Unavailable(e.to_string()))?;
-                let still_authorized = self
-                    .hosts
-                    .read()
-                    .unwrap()
-                    .get(root)
-                    .is_some_and(|route| route.peer == peer);
-                let result = if !still_authorized {
-                    Err(RootCallError::Unavailable(format!(
-                        "Root {root} is absent from the enrolled directory"
-                    )))
-                } else if client.source().state_domain == root {
-                    call_root_client(&client, endpoint, method, input, attachments, mutation).await
-                } else {
-                    Err(RootCallError::Rejected(format!(
-                        "authenticated target did not publish Root {root}"
-                    )))
-                };
-                let cleanup = client.close().await.map_err(RootCallError::Unavailable);
-                let value = result?;
-                cleanup?;
-                Ok(value)
+                .is_some_and(|route| route.peer == peer);
+            let result = if !still_authorized {
+                Err(RootCallError::Unavailable(format!(
+                    "Root {root} is absent from the enrolled directory"
+                )))
+            } else if client.source().state_domain == root {
+                call_root_client(&client, endpoint, method, input, attachments, mutation).await
+            } else {
+                Err(RootCallError::Rejected(format!(
+                    "authenticated target did not publish Root {root}"
+                )))
+            };
+            let cleanup = client.close().await.map_err(RootCallError::Unavailable);
+            if matches!(result, Err(RootCallError::Unavailable(_))) || cleanup.is_err() {
+                self.evict_connection(root, conn_id);
             }
-            .await;
-            connection.close();
-            result
+            let value = result?;
+            cleanup?;
+            Ok(value)
+        })
+    }
+
+    fn open_stream<'a>(
+        &'a self,
+        root: &'a str,
+        channel: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<RootStream, RootCallError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (mut peer, mut conn_id, mut connection, was_cached) =
+                self.acquire_connection(root, None).await?;
+            let raw = match connection.open_bi().await {
+                Ok(stream) => stream,
+                Err(_err) if was_cached => {
+                    self.evict_connection(root, conn_id);
+                    let fresh = self.acquire_connection(root, Some(conn_id)).await?;
+                    peer = fresh.0;
+                    conn_id = fresh.1;
+                    connection = fresh.2;
+                    connection
+                        .open_bi()
+                        .await
+                        .map_err(|e| RootCallError::Unavailable(e.to_string()))?
+                }
+                Err(err) => {
+                    self.evict_connection(root, conn_id);
+                    return Err(RootCallError::Unavailable(err.to_string()));
+                }
+            };
+            let still_authorized = self
+                .hosts
+                .read()
+                .unwrap()
+                .get(root)
+                .is_some_and(|route| route.peer == peer);
+            if !still_authorized {
+                return Err(RootCallError::Unavailable(format!(
+                    "Root {root} is absent from the enrolled directory"
+                )));
+            }
+            match open_root_stream(Box::new(raw), root, channel).await {
+                Ok(stream) => Ok(stream),
+                Err(err @ RootCallError::Unavailable(_)) => {
+                    self.evict_connection(root, conn_id);
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            }
         })
     }
 }

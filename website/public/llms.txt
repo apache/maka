@@ -8,6 +8,8 @@ Apache Maka (Incubating) is a high-performance agent workspace that keeps a comp
 - [简体中文首页](https://maka.apache.org/zh-CN/)
 - [English downloads](https://maka.apache.org/en/downloads/)
 - [简体中文下载页](https://maka.apache.org/zh-CN/downloads/)
+- [Maka Browser Connector privacy policy (English)](https://maka.apache.org/en/browser-connector/privacy/)
+- [Maka Browser Connector 隐私政策（简体中文）](https://maka.apache.org/zh-CN/browser-connector/privacy/)
 
 ## Authoritative repository documents
 

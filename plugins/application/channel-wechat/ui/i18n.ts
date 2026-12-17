@@ -17,27 +17,24 @@
  * under the License.
  */
 
-import {
-  SUPPORTED_LOCALES,
-  createI18n,
-  resolveLocale,
-} from '../../../../packages/plugin-sdk/src/index.js';
+import { createChannelTranslator, type ChannelTranslator } from '../../../shared/channelI18n';
+import de from '../locales/de.json';
 import en from '../locales/en.json';
-import zhCN from '../locales/zh-CN.json';
-import zhTW from '../locales/zh-TW.json';
-import zhHK from '../locales/zh-HK.json';
-import ja from '../locales/ja.json';
-import ko from '../locales/ko.json';
 import es from '../locales/es.json';
 import fr from '../locales/fr.json';
-import de from '../locales/de.json';
+import it from '../locales/it.json';
+import ja from '../locales/ja.json';
+import ko from '../locales/ko.json';
 import ptBR from '../locales/pt-BR.json';
 import ru from '../locales/ru.json';
-import it from '../locales/it.json';
+import zhCN from '../locales/zh-CN.json';
+import zhHK from '../locales/zh-HK.json';
+import zhTW from '../locales/zh-TW.json';
 
 export type WechatMessageKey = keyof typeof en;
+export type WechatTranslator = ChannelTranslator<WechatMessageKey>;
 
-const catalog = createI18n<WechatMessageKey>({
+const catalogs = {
   en,
   'zh-CN': zhCN,
   'zh-TW': zhTW,
@@ -50,26 +47,8 @@ const catalog = createI18n<WechatMessageKey>({
   'pt-BR': ptBR,
   ru,
   it,
-});
-
-export interface WechatTranslator {
-  (key: WechatMessageKey, params?: Record<string, string | number>): string;
-  keywords(key: WechatMessageKey): string[];
-}
+};
 
 export function createWechatTranslator(getLocale: () => string): WechatTranslator {
-  const fn = ((key: WechatMessageKey, params?: Record<string, string | number>): string => {
-    const tag = resolveLocale(getLocale());
-    return catalog.t(tag, key, params);
-  }) as WechatTranslator;
-
-  fn.keywords = (key: WechatMessageKey): string[] => {
-    const set = new Set<string>();
-    for (const locale of SUPPORTED_LOCALES) {
-      set.add(catalog.t(locale.tag, key));
-    }
-    return [...set];
-  };
-
-  return fn;
+  return createChannelTranslator<WechatMessageKey>(catalogs, getLocale);
 }

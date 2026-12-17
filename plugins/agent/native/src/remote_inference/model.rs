@@ -1,0 +1,1311 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    CachedPeerCatalog, FrameReader, MODEL_CHANNEL,
+    protocol::{
+        ModelClientFrame, ModelServerFrame, RemoteGeneratedImageMeta, RemoteGeneratedImageResponse,
+        RemotePreparedModel,
+    },
+    sanitize_remote_error_message, spawn_policy_cancel_guard, write_blob, write_frame,
+};
+use crate::owner::Owner;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use futures_util::future::BoxFuture;
+use maka_agent_api::contract::ModelChoice;
+use maka_agent_engine::ModelSource;
+use maka_agent_facts::{
+    configuration::ModelSelection,
+    execution::ThinkingLevel,
+    executor::BackendPreference,
+    model::{
+        ToolInput,
+        error::ModelError,
+        prompt::{AssistantPart, ContentPart, FileData, Message, Prompt, ToolOutput},
+        prompt_source::source::{
+            AssistantRecipe, ChargedBuffer, ContentRecipe, JsonSource, MessageRecipe, RecipeSource,
+            SourceBudget, SourceBytes, TextEncoding, TextSource, ToolInputRecipe, ToolOutputRecipe,
+            ToolResultRecipe,
+        },
+    },
+};
+use maka_agent_ports::model::Emission;
+use maka_host_runtime::application::{RootRouter, RootStream, RootStreamPeer};
+use maka_model::{
+    ModelRequest, RemoteModelDispatch, RemoteModelDispatcher,
+    image_generation::{
+        AspectRatio, GeneratedImage, ImageBackground, ImageGenerationResponse, ImageInputBytes,
+        ImageQuality,
+    },
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Instant};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+
+const BLOB_PREFIX: &str = "__maka_remote_blob__:";
+
+pub(crate) struct RemoteModelClient {
+    router: Arc<dyn RootRouter>,
+}
+
+impl RemoteModelClient {
+    pub(crate) fn new(router: Arc<dyn RootRouter>) -> Arc<Self> {
+        Arc::new(Self { router })
+    }
+}
+
+impl RemoteModelDispatcher for RemoteModelClient {
+    fn execute(&self, dispatch: RemoteModelDispatch) -> BoxFuture<'static, Result<(), ModelError>> {
+        let router = self.router.clone();
+        Box::pin(async move { execute_remote_model(router, dispatch).await })
+    }
+}
+
+fn stamp_preference(pref: &mut BackendPreference, root_id: &str) {
+    match pref {
+        BackendPreference::Model { host_root_id, .. } => {
+            *host_root_id = Some(root_id.to_owned());
+        }
+        BackendPreference::Executor { selection } => {
+            selection.host_root_id = Some(root_id.to_owned());
+        }
+    }
+}
+
+fn stamp_choice(mut choice: ModelChoice, root_id: &str, host_name: &str) -> ModelChoice {
+    choice.host_root_id = Some(root_id.to_owned());
+    choice.host_name = Some(host_name.to_owned());
+    stamp_preference(&mut choice.selection, root_id);
+    for alias in &mut choice.aliases {
+        stamp_preference(alias, root_id);
+    }
+    choice
+}
+
+pub(crate) async fn fetch_peer_catalog(
+    router: &Arc<dyn RootRouter>,
+    root_id: &str,
+    host_name: &str,
+    refresh: bool,
+) -> Result<CachedPeerCatalog, String> {
+    let stream = router
+        .open_stream(root_id, MODEL_CHANNEL)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    write_frame(&mut writer, &ModelClientFrame::ListCatalog { refresh })
+        .await
+        .map_err(|error| error.to_string())?;
+    match reader
+        .read_frame::<ModelServerFrame>()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        Some(ModelServerFrame::Catalog { native, external }) => Ok(CachedPeerCatalog {
+            native: native
+                .into_iter()
+                .map(|c| stamp_choice(c, root_id, host_name))
+                .collect(),
+            external: external
+                .into_iter()
+                .map(|c| stamp_choice(c, root_id, host_name))
+                .collect(),
+            fetched_at: Instant::now(),
+        }),
+        Some(ModelServerFrame::Error(error)) => Err(error.to_string()),
+        _ => Err("remote peer returned unexpected catalog response".into()),
+    }
+}
+
+pub(crate) async fn prepare_remote_model(
+    router: &Arc<dyn RootRouter>,
+    host_root_id: &str,
+    connection_id: &str,
+    model_id: &str,
+    service_tier: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
+    session_id: &str,
+) -> Result<RemotePreparedModel, String> {
+    let stream = router
+        .open_stream(host_root_id, MODEL_CHANNEL)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    write_frame(
+        &mut writer,
+        &ModelClientFrame::PrepareModel {
+            connection_id: connection_id.to_owned(),
+            model_id: model_id.to_owned(),
+            service_tier,
+            thinking_level,
+            session_id: session_id.to_owned(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    match reader
+        .read_frame::<ModelServerFrame>()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        Some(ModelServerFrame::PreparedModel(Ok(prepared))) => Ok(*prepared),
+        Some(ModelServerFrame::PreparedModel(Err(error))) => Err(error),
+        Some(ModelServerFrame::Error(error)) => Err(error.to_string()),
+        _ => Err("remote peer returned unexpected model preparation response".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_remote_image(
+    router: &Arc<dyn RootRouter>,
+    host_root_id: &str,
+    connection_id: &str,
+    model_id: &str,
+    prompt: &str,
+    reference_images: Vec<ImageInputBytes>,
+    mask: Option<ImageInputBytes>,
+    aspect_ratio: Option<AspectRatio>,
+    quality: Option<ImageQuality>,
+    background: Option<ImageBackground>,
+    cancellation: &CancellationToken,
+) -> Result<(RemoteGeneratedImageResponse, ImageGenerationResponse), String> {
+    let stream = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err("cancelled".into()),
+        res = router.open_stream(host_root_id, MODEL_CHANNEL) => res.map_err(|e| e.to_string())?,
+    };
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    let reference_mimes = reference_images
+        .iter()
+        .map(|img| img.mime_type.clone())
+        .collect();
+    let has_mask = mask.is_some();
+    let mask_mime = mask.as_ref().map(|m| m.mime_type.clone());
+    write_frame(
+        &mut writer,
+        &ModelClientFrame::GenerateImage {
+            connection_id: connection_id.to_owned(),
+            model_id: model_id.to_owned(),
+            prompt: prompt.to_owned(),
+            reference_mimes,
+            has_mask,
+            mask_mime,
+            aspect_ratio,
+            quality,
+            background,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    for img in &reference_images {
+        write_blob(&mut writer, &img.bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(mask) = &mask {
+        write_blob(&mut writer, &mask.bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let response = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            let _ = write_frame(&mut writer, &ModelClientFrame::Cancel).await;
+            return Err("cancelled".into());
+        }
+        frame = reader.read_frame::<ModelServerFrame>() => {
+            frame.map_err(|e| e.to_string())?
+        }
+    };
+    match response {
+        Some(ModelServerFrame::GeneratedImages(Ok(meta))) => {
+            let mut images = Vec::with_capacity(meta.images.len());
+            for item in &meta.images {
+                let bytes = reader
+                    .read_blob()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "remote image stream truncated".to_owned())?;
+                images.push(GeneratedImage {
+                    bytes,
+                    mime_type: item.mime_type.clone(),
+                    width: item.width as usize,
+                    height: item.height as usize,
+                    revised_prompt: item.revised_prompt.clone(),
+                });
+            }
+            let text = meta.text.clone();
+            Ok((meta, ImageGenerationResponse { images, text }))
+        }
+        Some(ModelServerFrame::GeneratedImages(Err(err))) => Err(err),
+        Some(ModelServerFrame::Error(err)) => Err(err.to_string()),
+        _ => Err("remote peer returned unexpected image generation response".into()),
+    }
+}
+
+async fn execute_remote_model(
+    router: Arc<dyn RootRouter>,
+    dispatch: RemoteModelDispatch,
+) -> Result<(), ModelError> {
+    let RemoteModelDispatch {
+        route,
+        request,
+        conversation_id,
+        events,
+        cancellation,
+    } = dispatch;
+    let (messages, media_blobs) = materialize_prompt_messages(&request.prompt).await?;
+    let stream = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(ModelError::Cancelled),
+        opened = router.open_stream(&route.host_root_id, MODEL_CHANNEL) => {
+            opened.map_err(|error| ModelError::Adapter(format!("remote host unavailable: {error}")))?
+        }
+    };
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    let media_count = u32::try_from(media_blobs.len())
+        .map_err(|_| ModelError::Adapter("too many media attachments in prompt".into()))?;
+    let tools = request.tools.iter().map(|t| (**t).clone()).collect();
+    let start = ModelClientFrame::StreamStart {
+        connection_id: route.connection_id,
+        model_id: request.provider.model,
+        service_tier: route.service_tier,
+        expected_route_fingerprint: route.route_fingerprint,
+        conversation_id,
+        operation: request.operation,
+        language: request.language,
+        messages,
+        media_count,
+        tools,
+        tool_choice: request.tool_choice,
+        provider_options: request.provider_options,
+        max_output_tokens: request.max_output_tokens,
+    };
+    write_frame(&mut writer, &start)
+        .await
+        .map_err(|error| ModelError::Adapter(format!("remote model send failed: {error}")))?;
+    for blob in &media_blobs {
+        write_blob(&mut writer, blob)
+            .await
+            .map_err(|error| ModelError::Adapter(format!("remote media send failed: {error}")))?;
+    }
+    let cancel_done = CancellationToken::new();
+    let cancel_signal = cancellation.clone();
+    let cancel_stop = cancel_done.clone();
+    let cancel_task = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = cancel_stop.cancelled() => {}
+            () = cancel_signal.cancelled() => {
+                let _ = write_frame(&mut writer, &ModelClientFrame::Cancel).await;
+                let _ = writer.shutdown().await;
+            }
+        }
+    });
+    let outcome = loop {
+        let frame = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => break Err(ModelError::Cancelled),
+            frame = reader.read_frame::<ModelServerFrame>() => match frame {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break Err(ModelError::Adapter("remote model stream closed unexpectedly".into())),
+                Err(error) => break Err(ModelError::Adapter(format!("remote model stream error: {error}"))),
+            }
+        };
+        match frame {
+            ModelServerFrame::Event(event) => {
+                events.emit(Emission::from(*event)).await?;
+            }
+            ModelServerFrame::Done => break Ok(()),
+            ModelServerFrame::Error(error) => break Err(error),
+            _ => {
+                break Err(ModelError::Adapter(
+                    "unexpected frame on remote model stream".into(),
+                ));
+            }
+        }
+    };
+    cancel_done.cancel();
+    let _ = cancel_task.await;
+    outcome
+}
+
+fn compute_route_fingerprint(
+    adapter: &str,
+    protocol: &maka_agent_facts::model::request::ProviderKind,
+    base_url: &str,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(adapter.as_bytes());
+    hash.update(b"\0");
+    hash.update(serde_json::to_vec(protocol).unwrap_or_default());
+    hash.update(b"\0");
+    hash.update(base_url.as_bytes());
+    hex::encode(hash.finalize())
+}
+
+fn sanitize_model_error(error: ModelError) -> ModelError {
+    match error {
+        ModelError::Http { status, message } => ModelError::Http {
+            status,
+            message: message.map(|m| sanitize_remote_error_message(&m)),
+        },
+        ModelError::RequestEncodingRejected {
+            encoding,
+            status,
+            message,
+        } => ModelError::RequestEncodingRejected {
+            encoding,
+            status,
+            message: message.map(|m| sanitize_remote_error_message(&m)),
+        },
+        ModelError::Adapter(message) => {
+            ModelError::Adapter(sanitize_remote_error_message(&message))
+        }
+        ModelError::LocalAuthorization(message) => {
+            ModelError::LocalAuthorization(sanitize_remote_error_message(&message))
+        }
+        ModelError::ImageInputRejected {
+            message,
+            index,
+            replay_safe,
+            status,
+            code,
+        } => ModelError::ImageInputRejected {
+            message: sanitize_remote_error_message(&message),
+            index,
+            replay_safe,
+            status,
+            code,
+        },
+        ModelError::Provider(failure) => {
+            let reason = failure.reason();
+            let clean = sanitize_remote_error_message(failure.message());
+            let mut next = maka_agent_facts::model::error::ProviderFailure::new(
+                reason,
+                clean,
+                failure.replay_safe(),
+                failure.retry_at_unix_ms(),
+            );
+            next = next
+                .with_diagnostic(failure.status(), failure.code().map(str::to_owned))
+                .with_retained_output(failure.retained_output_safe());
+            ModelError::Provider(next)
+        }
+        other => other,
+    }
+}
+
+pub(crate) async fn handle_model_stream(
+    owner: Arc<Owner>,
+    peer: RootStreamPeer,
+    stream: RootStream,
+    cancel: CancellationToken,
+) {
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    let request = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        frame = reader.read_frame::<ModelClientFrame>() => match frame {
+            Ok(Some(frame)) => frame,
+            _ => return,
+        }
+    };
+    let policy_rx = owner.configuration.subscribe_runtime_policy();
+    let policy = match owner.configuration.runtime_policy().await {
+        Ok(snapshot) => snapshot.policy.remote_model_sharing,
+        Err(error) => {
+            tracing::warn!(%error, "Remote model stream configuration unavailable");
+            let _ = write_frame(
+                &mut writer,
+                &ModelServerFrame::Error(ModelError::Adapter(
+                    "configuration unavailable on provider Host".into(),
+                )),
+            )
+            .await;
+            return;
+        }
+    };
+    match request {
+        ModelClientFrame::ListCatalog { refresh } => {
+            if !policy.allows_models(peer.co_located) {
+                let _ = write_frame(
+                    &mut writer,
+                    &ModelServerFrame::Catalog {
+                        native: Vec::new(),
+                        external: Vec::new(),
+                    },
+                )
+                .await;
+                return;
+            }
+            let native = owner.local_native_choices().await.unwrap_or_default();
+            let external = if policy.allows_external(peer.co_located) {
+                owner
+                    .local_external_choices(refresh, &cancel)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let _ = write_frame(&mut writer, &ModelServerFrame::Catalog { native, external }).await;
+        }
+        ModelClientFrame::PrepareModel {
+            connection_id,
+            model_id,
+            service_tier,
+            thinking_level,
+            session_id,
+        } => {
+            if !policy.allows_models(peer.co_located) {
+                let _ = write_frame(
+                    &mut writer,
+                    &ModelServerFrame::PreparedModel(Err(
+                        "remote model sharing is disabled on this Host".into(),
+                    )),
+                )
+                .await;
+                return;
+            }
+            let result = prepare_local_for_remote(
+                &owner,
+                connection_id,
+                model_id,
+                service_tier,
+                thinking_level,
+                session_id,
+            )
+            .await;
+            let _ = write_frame(
+                &mut writer,
+                &ModelServerFrame::PreparedModel(result.map(Box::new)),
+            )
+            .await;
+        }
+        ModelClientFrame::StreamStart {
+            connection_id,
+            model_id,
+            service_tier,
+            expected_route_fingerprint,
+            conversation_id,
+            operation,
+            language,
+            mut messages,
+            media_count,
+            tools,
+            tool_choice,
+            provider_options,
+            max_output_tokens,
+        } => {
+            if !policy.allows_models(peer.co_located) {
+                let _ = write_frame(
+                    &mut writer,
+                    &ModelServerFrame::Error(ModelError::Adapter(
+                        "remote model sharing is disabled on this Host".into(),
+                    )),
+                )
+                .await;
+                return;
+            }
+            let exec_cancel = cancel.child_token();
+            let policy_guard = spawn_policy_cancel_guard(
+                owner.configuration.clone(),
+                policy_rx,
+                peer.co_located,
+                false,
+                exec_cancel.clone(),
+            );
+            let mut blobs = Vec::with_capacity(media_count as usize);
+            for _ in 0..media_count {
+                let blob = tokio::select! {
+                    biased;
+                    () = exec_cancel.cancelled() => {
+                        let _ = write_frame(
+                            &mut writer,
+                            &ModelServerFrame::Error(ModelError::Cancelled),
+                        )
+                        .await;
+                        let _ = policy_guard.await;
+                        return;
+                    }
+                    res = reader.read_blob() => match res {
+                        Ok(Some(blob)) => blob,
+                        _ => {
+                            exec_cancel.cancel();
+                            let _ = policy_guard.await;
+                            return;
+                        }
+                    }
+                };
+                blobs.push(blob);
+            }
+            hydrate_message_blobs(&mut messages, &blobs);
+            let cancel_watcher = exec_cancel.clone();
+            let reader_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel_watcher.cancelled() => break,
+                        frame = reader.read_frame::<ModelClientFrame>() => match frame {
+                            Ok(Some(ModelClientFrame::Cancel)) | Ok(None) | Err(_) => {
+                                cancel_watcher.cancel();
+                                break;
+                            }
+                            Ok(Some(_)) => {}
+                        }
+                    }
+                }
+            });
+            let selection = ModelSelection {
+                host_root_id: None,
+                service_tier,
+                connection_id,
+                model_id,
+            };
+            let source = match crate::model::Source::select(
+                owner.configuration.clone(),
+                owner.catalog.clone(),
+                owner.credentials_clone(),
+                selection,
+                None,
+                format!("remote:{}", peer.root_id),
+                owner.source_revision_clone(),
+            )
+            .await
+            {
+                Ok(source) => source,
+                Err(error) => {
+                    tracing::warn!(%error, "Remote model selection failed");
+                    let _ = write_frame(
+                        &mut writer,
+                        &ModelServerFrame::Error(ModelError::Adapter(
+                            sanitize_remote_error_message(&error.to_string()),
+                        )),
+                    )
+                    .await;
+                    exec_cancel.cancel();
+                    let _ = reader_task.await;
+                    let _ = policy_guard.await;
+                    return;
+                }
+            };
+            if let Some(expected_fp) = expected_route_fingerprint.as_deref() {
+                let actual_fp = compute_route_fingerprint(
+                    &source.accepted.route.adapter,
+                    &source.accepted.route.protocol,
+                    &source.accepted.route.base_url,
+                );
+                if actual_fp != expected_fp {
+                    let _ = write_frame(
+                        &mut writer,
+                        &ModelServerFrame::Error(ModelError::Adapter(
+                            "remote model route changed since preparation".into(),
+                        )),
+                    )
+                    .await;
+                    exec_cancel.cancel();
+                    let _ = reader_task.await;
+                    let _ = policy_guard.await;
+                    return;
+                }
+            }
+            let prepared = match source.capture().await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    tracing::warn!(%error, "Remote model capture failed");
+                    let _ = write_frame(
+                        &mut writer,
+                        &ModelServerFrame::Error(ModelError::Adapter(
+                            sanitize_remote_error_message(&error.to_string()),
+                        )),
+                    )
+                    .await;
+                    exec_cancel.cancel();
+                    let _ = reader_task.await;
+                    let _ = policy_guard.await;
+                    return;
+                }
+            };
+            let prompt = Prompt::from_messages(messages);
+            let model_request = ModelRequest {
+                operation,
+                language,
+                provider: prepared.provider,
+                prompt,
+                tools: tools.into_iter().map(Arc::new).collect(),
+                tool_choice,
+                provider_options,
+                max_output_tokens,
+            };
+            let conversation = conversation_id.map(|id| {
+                owner
+                    .remote_inference
+                    .get_or_create_conversation(&peer.root_id, id)
+            });
+            let stream_result = owner
+                .model_executor()
+                .stream_in_conversation(model_request, exec_cancel.clone(), conversation)
+                .await;
+            match stream_result {
+                Ok(mut model_stream) => {
+                    let mut failed = false;
+                    while let Some(item) = model_stream.next().await {
+                        match item {
+                            Ok(emission) => {
+                                if write_frame(
+                                    &mut writer,
+                                    &ModelServerFrame::Event(Box::new(emission.event)),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Remote model stream failed");
+                                let _ = write_frame(
+                                    &mut writer,
+                                    &ModelServerFrame::Error(sanitize_model_error(error)),
+                                )
+                                .await;
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !failed {
+                        let _ = write_frame(&mut writer, &ModelServerFrame::Done).await;
+                    }
+                    let _ = model_stream.cancel_and_wait().await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Remote model stream startup failed");
+                    let _ = write_frame(
+                        &mut writer,
+                        &ModelServerFrame::Error(sanitize_model_error(error)),
+                    )
+                    .await;
+                }
+            }
+            exec_cancel.cancel();
+            let _ = reader_task.await;
+            let _ = policy_guard.await;
+        }
+        ModelClientFrame::GenerateImage {
+            connection_id,
+            model_id,
+            prompt,
+            reference_mimes,
+            has_mask,
+            mask_mime,
+            aspect_ratio,
+            quality,
+            background,
+        } => {
+            if !policy.allows_models(peer.co_located) {
+                let _ = write_frame(
+                    &mut writer,
+                    &ModelServerFrame::GeneratedImages(Err(
+                        "remote model sharing is disabled on this Host".into(),
+                    )),
+                )
+                .await;
+                return;
+            }
+            let exec_cancel = cancel.child_token();
+            let policy_guard = spawn_policy_cancel_guard(
+                owner.configuration.clone(),
+                policy_rx,
+                peer.co_located,
+                false,
+                exec_cancel.clone(),
+            );
+            let mut reference_images = Vec::with_capacity(reference_mimes.len());
+            for mime_type in reference_mimes {
+                let bytes = tokio::select! {
+                    biased;
+                    () = exec_cancel.cancelled() => {
+                        let _ = write_frame(
+                            &mut writer,
+                            &ModelServerFrame::GeneratedImages(Err(
+                                "remote image generation cancelled".into(),
+                            )),
+                        )
+                        .await;
+                        let _ = policy_guard.await;
+                        return;
+                    }
+                    res = reader.read_blob() => match res {
+                        Ok(Some(bytes)) => bytes,
+                        _ => {
+                            exec_cancel.cancel();
+                            let _ = policy_guard.await;
+                            return;
+                        }
+                    }
+                };
+                reference_images.push(ImageInputBytes { bytes, mime_type });
+            }
+            let mask = if has_mask {
+                let bytes = tokio::select! {
+                    biased;
+                    () = exec_cancel.cancelled() => {
+                        let _ = write_frame(
+                            &mut writer,
+                            &ModelServerFrame::GeneratedImages(Err(
+                                "remote image generation cancelled".into(),
+                            )),
+                        )
+                        .await;
+                        let _ = policy_guard.await;
+                        return;
+                    }
+                    res = reader.read_blob() => match res {
+                        Ok(Some(bytes)) => bytes,
+                        _ => {
+                            exec_cancel.cancel();
+                            let _ = policy_guard.await;
+                            return;
+                        }
+                    }
+                };
+                Some(ImageInputBytes {
+                    bytes,
+                    mime_type: mask_mime.unwrap_or_else(|| "image/png".into()),
+                })
+            } else {
+                None
+            };
+            let cancel_watcher = exec_cancel.clone();
+            let reader_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel_watcher.cancelled() => break,
+                        frame = reader.read_frame::<ModelClientFrame>() => match frame {
+                            Ok(Some(ModelClientFrame::Cancel)) | Ok(None) | Err(_) => {
+                                cancel_watcher.cancel();
+                                break;
+                            }
+                            Ok(Some(_)) => {}
+                        }
+                    }
+                }
+            });
+            let result = owner
+                .execute_local_image_generation(
+                    &connection_id,
+                    &model_id,
+                    &format!("remote:{}", peer.root_id),
+                    &prompt,
+                    reference_images,
+                    mask,
+                    aspect_ratio,
+                    quality,
+                    background,
+                    &exec_cancel,
+                )
+                .await;
+            match result {
+                Ok((candidate, response)) => {
+                    let meta = RemoteGeneratedImageResponse {
+                        model: candidate.model_id,
+                        display_name: candidate.display_name,
+                        connection_name: candidate.connection_name,
+                        text: response.text,
+                        images: response
+                            .images
+                            .iter()
+                            .map(|img| RemoteGeneratedImageMeta {
+                                mime_type: img.mime_type.clone(),
+                                width: img.width as u32,
+                                height: img.height as u32,
+                                revised_prompt: img.revised_prompt.clone(),
+                            })
+                            .collect(),
+                    };
+                    if write_frame(&mut writer, &ModelServerFrame::GeneratedImages(Ok(meta)))
+                        .await
+                        .is_ok()
+                    {
+                        for img in &response.images {
+                            if write_blob(&mut writer, &img.bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Remote image generation failed");
+                    let _ = write_frame(
+                        &mut writer,
+                        &ModelServerFrame::GeneratedImages(Err(sanitize_remote_error_message(
+                            &error,
+                        ))),
+                    )
+                    .await;
+                }
+            }
+            exec_cancel.cancel();
+            let _ = reader_task.await;
+            let _ = policy_guard.await;
+        }
+        ModelClientFrame::Cancel => {}
+    }
+}
+
+async fn prepare_local_for_remote(
+    owner: &Arc<Owner>,
+    connection_id: String,
+    model_id: String,
+    service_tier: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
+    session_id: String,
+) -> Result<RemotePreparedModel, String> {
+    let selection = ModelSelection {
+        host_root_id: None,
+        service_tier: service_tier.clone(),
+        connection_id: connection_id.clone(),
+        model_id: model_id.clone(),
+    };
+    let source = crate::model::Source::select(
+        owner.configuration.clone(),
+        owner.catalog.clone(),
+        owner.credentials_clone(),
+        selection,
+        thinking_level,
+        session_id,
+        owner.source_revision_clone(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let prepared = source
+        .capture_public_without_auth()
+        .await
+        .map_err(|error| error.to_string())?;
+    let route_fingerprint =
+        compute_route_fingerprint(&prepared.adapter, &prepared.protocol, &prepared.base_url);
+    let provider = source.accepted.provider_identity();
+    let public_model = source.accepted.public_model_clone();
+    let model_override = source.accepted.model_override_clone();
+    Ok(RemotePreparedModel {
+        connection_id,
+        connection_slug: source.accepted.binding.connection_slug,
+        model: source.accepted.binding.model,
+        service_tier: source.accepted.service_tier,
+        provider_id: prepared.provider_id,
+        provider,
+        adapter: prepared.adapter,
+        protocol: prepared.protocol,
+        capabilities: prepared.capabilities,
+        input_modalities: prepared.input_modalities,
+        media_transport: prepared.media_transport,
+        image_input: prepared.image_input,
+        provider_tools: prepared.provider_tools,
+        request_compression: prepared.request_compression,
+        options: prepared.options,
+        context: prepared.context,
+        main_output_limit: prepared.main_output_limit,
+        input_limit: source.accepted.input_limit,
+        thinking_level: source.accepted.thinking_level,
+        editing_tools: source.accepted.editing_tools,
+        code_language: source.accepted.code_language,
+        public_model,
+        model_override,
+        route_fingerprint,
+    })
+}
+
+struct UnboundedBudget;
+impl SourceBudget for UnboundedBudget {
+    fn allocate(
+        &self,
+        bytes: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<ChargedBuffer>> + Send + '_>,
+    > {
+        Box::pin(async move { Ok(ChargedBuffer::new(vec![0u8; bytes], ())) })
+    }
+}
+
+async fn read_source_bytes(bytes: &SourceBytes) -> Result<Vec<u8>, ModelError> {
+    match bytes {
+        SourceBytes::Inline(b) => Ok(b.to_vec()),
+        SourceBytes::Source(src) => {
+            let budget: Arc<dyn SourceBudget> = Arc::new(UnboundedBudget);
+            let mut cursor = src.open(budget.clone());
+            let mut out = Vec::new();
+            loop {
+                let buf = budget
+                    .allocate(64 * 1024)
+                    .await
+                    .map_err(|e| ModelError::Adapter(e.to_string()))?;
+                let read = cursor
+                    .read_chunk(buf)
+                    .await
+                    .map_err(|e| ModelError::Adapter(e.to_string()))?;
+                if read.bytes_read > 0 {
+                    out.extend_from_slice(&read.buffer.as_ref()[..read.bytes_read]);
+                }
+                if read.eof {
+                    break;
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+async fn read_text_source(source: &TextSource) -> Result<String, ModelError> {
+    let raw = read_source_bytes(source.bytes()).await?;
+    match source.encoding() {
+        TextEncoding::Utf8 => {
+            String::from_utf8(raw).map_err(|e| ModelError::Adapter(e.to_string()))
+        }
+        TextEncoding::JsonString => {
+            serde_json::from_slice(&raw).map_err(|e| ModelError::Adapter(e.to_string()))
+        }
+    }
+}
+
+async fn read_json_source(source: &JsonSource) -> Result<Value, ModelError> {
+    let raw = read_source_bytes(source.bytes()).await?;
+    serde_json::from_slice(&raw).map_err(|e| ModelError::Adapter(e.to_string()))
+}
+
+async fn read_opt_json(source: &Option<JsonSource>) -> Result<Option<Value>, ModelError> {
+    match source {
+        Some(src) => read_json_source(src).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn read_content_recipes(
+    source: &Arc<dyn RecipeSource<ContentRecipe>>,
+    blobs: &mut Vec<Vec<u8>>,
+) -> Result<Vec<ContentPart>, ModelError> {
+    let mut cursor = source.open(0);
+    let mut parts = Vec::with_capacity(source.len());
+    while let Some(recipe) = cursor
+        .next()
+        .await
+        .map_err(|e| ModelError::Adapter(e.to_string()))?
+    {
+        match recipe {
+            ContentRecipe::Text {
+                text,
+                provider_options,
+            } => {
+                parts.push(ContentPart::Text {
+                    text: read_text_source(&text).await?,
+                    provider_options: read_opt_json(&provider_options).await?,
+                });
+            }
+            ContentRecipe::Media {
+                media,
+                provider_options,
+            } => {
+                let raw = read_source_bytes(&media.bytes).await?;
+                let media_type = read_text_source(&media.media_type).await?;
+                let idx = blobs.len();
+                blobs.push(raw);
+                parts.push(ContentPart::File {
+                    data: FileData::Data(format!("{BLOB_PREFIX}{idx}")),
+                    media_type,
+                    provider_options: read_opt_json(&provider_options).await?,
+                });
+            }
+        }
+    }
+    Ok(parts)
+}
+
+async fn read_tool_output_recipe(
+    recipe: &ToolOutputRecipe,
+    blobs: &mut Vec<Vec<u8>>,
+) -> Result<ToolOutput, ModelError> {
+    Ok(match recipe {
+        ToolOutputRecipe::Text(t) => ToolOutput::Text(read_text_source(t).await?),
+        ToolOutputRecipe::ErrorText(t) => ToolOutput::ErrorText(read_text_source(t).await?),
+        ToolOutputRecipe::Json(j) => ToolOutput::Json(read_json_source(j).await?),
+        ToolOutputRecipe::ErrorJson(j) => ToolOutput::ErrorJson(read_json_source(j).await?),
+        ToolOutputRecipe::Content(c) => ToolOutput::Content(read_content_recipes(c, blobs).await?),
+    })
+}
+
+async fn read_tool_result_recipe(
+    recipe: &ToolResultRecipe,
+    blobs: &mut Vec<Vec<u8>>,
+) -> Result<maka_agent_facts::model::prompt::ToolResult, ModelError> {
+    let id = read_text_source(&recipe.tool_call_id).await?;
+    let name = read_text_source(&recipe.tool_name).await?;
+    let output = read_tool_output_recipe(&recipe.output, blobs).await?;
+    let provider_options = read_opt_json(&recipe.provider_options).await?;
+    let msg = Message::tool(id, name, output);
+    let Message::Tool { mut content, .. } = msg else {
+        unreachable!();
+    };
+    let mut result = content.pop().unwrap();
+    result.provider_options = provider_options;
+    Ok(result)
+}
+
+async fn extract_message_blobs(
+    msg: &mut Message,
+    blobs: &mut Vec<Vec<u8>>,
+) -> Result<(), ModelError> {
+    match msg {
+        Message::User { content, .. } => {
+            for part in content {
+                extract_content_part_blobs(part, blobs).await?;
+            }
+        }
+        Message::Tool { content, .. } => {
+            for result in content {
+                if let ToolOutput::Content(parts) = &mut result.output {
+                    for part in parts {
+                        extract_content_part_blobs(part, blobs).await?;
+                    }
+                }
+            }
+        }
+        Message::Assistant { content, .. } => {
+            for part in content {
+                if let AssistantPart::ToolResult {
+                    output: ToolOutput::Content(parts),
+                    ..
+                } = part
+                {
+                    for part in parts {
+                        extract_content_part_blobs(part, blobs).await?;
+                    }
+                }
+            }
+        }
+        Message::System { .. } => {}
+    }
+    Ok(())
+}
+
+async fn extract_content_part_blobs(
+    part: &mut ContentPart,
+    blobs: &mut Vec<Vec<u8>>,
+) -> Result<(), ModelError> {
+    if let ContentPart::File { data, .. } = part
+        && let FileData::Source(source) = data
+    {
+        let raw = source
+            .read_all_bytes()
+            .await
+            .map_err(|e| ModelError::Adapter(e.to_string()))?;
+        let idx = blobs.len();
+        blobs.push(raw);
+        *data = FileData::Data(format!("{BLOB_PREFIX}{idx}"));
+    }
+    Ok(())
+}
+
+fn hydrate_content_part_blobs(part: &mut ContentPart, blobs: &[Vec<u8>]) {
+    if let ContentPart::File {
+        data: FileData::Data(text),
+        ..
+    } = part
+        && let Some(idx_str) = text.strip_prefix(BLOB_PREFIX)
+        && let Ok(idx) = idx_str.parse::<usize>()
+        && let Some(raw) = blobs.get(idx)
+    {
+        *text = BASE64.encode(raw);
+    }
+}
+
+fn hydrate_message_blobs(messages: &mut [Message], blobs: &[Vec<u8>]) {
+    if blobs.is_empty() {
+        return;
+    }
+    for msg in messages {
+        match msg {
+            Message::User { content, .. } => {
+                for part in content {
+                    hydrate_content_part_blobs(part, blobs);
+                }
+            }
+            Message::Tool { content, .. } => {
+                for result in content {
+                    if let ToolOutput::Content(parts) = &mut result.output {
+                        for part in parts {
+                            hydrate_content_part_blobs(part, blobs);
+                        }
+                    }
+                }
+            }
+            Message::Assistant { content, .. } => {
+                for part in content {
+                    if let AssistantPart::ToolResult {
+                        output: ToolOutput::Content(parts),
+                        ..
+                    } = part
+                    {
+                        for part in parts {
+                            hydrate_content_part_blobs(part, blobs);
+                        }
+                    }
+                }
+            }
+            Message::System { .. } => {}
+        }
+    }
+}
+
+async fn materialize_prompt_messages(
+    prompt: &Prompt,
+) -> Result<(Vec<Message>, Vec<Vec<u8>>), ModelError> {
+    let mut blobs = Vec::new();
+    if let Some(recipes) = prompt.recipes() {
+        let mut cursor = recipes.open(0);
+        let mut messages = Vec::with_capacity(recipes.len());
+        while let Some(recipe) = cursor
+            .next()
+            .await
+            .map_err(|e| ModelError::Adapter(e.to_string()))?
+        {
+            let msg = match recipe {
+                MessageRecipe::System {
+                    content,
+                    provider_options,
+                } => Message::System {
+                    content: read_text_source(&content).await?,
+                    provider_options: read_opt_json(&provider_options).await?,
+                },
+                MessageRecipe::User {
+                    content,
+                    provider_options,
+                    ..
+                } => Message::User {
+                    content: read_content_recipes(&content, &mut blobs).await?,
+                    provider_options: read_opt_json(&provider_options).await?,
+                },
+                MessageRecipe::Assistant {
+                    content,
+                    provider_options,
+                } => {
+                    let mut pcursor = content.open(0);
+                    let mut parts = Vec::with_capacity(content.len());
+                    while let Some(part) = pcursor
+                        .next()
+                        .await
+                        .map_err(|e| ModelError::Adapter(e.to_string()))?
+                    {
+                        let converted = match part {
+                            AssistantRecipe::CodexCompaction { item } => {
+                                AssistantPart::CodexCompaction {
+                                    item: read_json_source(&item).await?,
+                                }
+                            }
+                            AssistantRecipe::Text {
+                                text,
+                                provider_options,
+                            } => AssistantPart::Text {
+                                text: read_text_source(&text).await?,
+                                provider_options: read_opt_json(&provider_options).await?,
+                            },
+                            AssistantRecipe::Reasoning {
+                                text,
+                                provider_options,
+                            } => AssistantPart::Reasoning {
+                                text: read_text_source(&text).await?,
+                                provider_options: read_opt_json(&provider_options).await?,
+                            },
+                            AssistantRecipe::ToolCall {
+                                tool_call_id,
+                                tool_name,
+                                input,
+                                provider_executed,
+                                provider_options,
+                                ..
+                            } => {
+                                let input = match input {
+                                    ToolInputRecipe::Text(raw) => ToolInput::InvalidJson {
+                                        raw: read_text_source(&raw).await?,
+                                    },
+                                    ToolInputRecipe::Json(val) => {
+                                        ToolInput::Json(read_json_source(&val).await?)
+                                    }
+                                };
+                                AssistantPart::ToolCall {
+                                    tool_call_id: read_text_source(&tool_call_id).await?,
+                                    tool_name: read_text_source(&tool_name).await?,
+                                    input,
+                                    provider_executed,
+                                    provider_options: read_opt_json(&provider_options).await?,
+                                }
+                            }
+                            AssistantRecipe::ToolResult(result) => AssistantPart::ToolResult {
+                                tool_call_id: read_text_source(&result.tool_call_id).await?,
+                                tool_name: read_text_source(&result.tool_name).await?,
+                                output: read_tool_output_recipe(&result.output, &mut blobs).await?,
+                                provider_options: read_opt_json(&result.provider_options).await?,
+                            },
+                        };
+                        parts.push(converted);
+                    }
+                    Message::Assistant {
+                        content: parts,
+                        provider_options: read_opt_json(&provider_options).await?,
+                    }
+                }
+                MessageRecipe::Tool {
+                    content,
+                    provider_options,
+                } => {
+                    let mut rcursor = content.open(0);
+                    let mut results = Vec::with_capacity(content.len());
+                    while let Some(result) = rcursor
+                        .next()
+                        .await
+                        .map_err(|e| ModelError::Adapter(e.to_string()))?
+                    {
+                        results.push(read_tool_result_recipe(&result, &mut blobs).await?);
+                    }
+                    Message::Tool {
+                        content: results,
+                        provider_options: read_opt_json(&provider_options).await?,
+                    }
+                }
+            };
+            messages.push(msg);
+        }
+        return Ok((messages, blobs));
+    }
+    let mut cursor = prompt.open();
+    let mut messages = Vec::new();
+    while let Some(mut msg) = cursor.next().await? {
+        extract_message_blobs(&mut msg, &mut blobs).await?;
+        messages.push(msg);
+    }
+    Ok((messages, blobs))
+}

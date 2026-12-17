@@ -32,9 +32,7 @@ import {
   MutationNotSubmitted,
   MutationRejected,
   onRecoveredSend,
-  watchHost,
   onWatchAvailability,
-  type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
   type AgentFork,
@@ -65,6 +63,7 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
@@ -1025,8 +1024,6 @@ export function sendPreview(draft: DraftContent) {
   );
 }
 
-let watchSeq = 0;
-
 export function createConversationController(
   rootId: string,
   initialSession: AgentSession,
@@ -1071,17 +1068,11 @@ export function createConversationController(
       ? snapshot.value
       : undefined;
   };
-  const visibleQueue = computed(
+  const queuedMessages = computed(
     () =>
       queue()?.entries.filter(
-        (entry) =>
-          entry.kind !== 'in_flight' &&
-          entry.origin?.kind !== 'session_completion' &&
-          entry.origin?.kind !== 'goal',
+        (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
       ) ?? [],
-  );
-  const queuedMessages = computed(() =>
-    visibleQueue().filter((entry) => entry.kind === 'followup' || entry.kind === 'held'),
   );
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
@@ -1277,7 +1268,7 @@ export function createConversationController(
     pageEpoch++;
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
-  let stopSubscription: HostWatch | undefined;
+  let stopSubscription: ReturnType<typeof watchConversation> | undefined;
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -1795,19 +1786,20 @@ export function createConversationController(
   const startWatch = (gen: number) => {
     stopWatch();
     const fence = historyFence();
-    const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
     const historyThrough = fence?.generation === gen ? (fence.through ?? 0) : 0;
     const input = {
       sessionId,
       after: isRoom() ? historyThrough : accumulator.replayAfter(historyThrough, observation()),
     };
     let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
-    stopSubscription = watchHost<AgentDeliveryPage>(
+    stopSubscription = watchConversation(
       rootId,
       gen,
-      subId,
-      'watch',
       input,
+      fence?.generation === gen && fence.through != null
+        ? Math.max(fence.through, observation()?.through ?? 0)
+        : undefined,
+      observation()?.run?.runId,
       (page) => {
         if (page.kind === 'interactions') {
           if (!isCurrent(gen)) return;
@@ -1825,11 +1817,9 @@ export function createConversationController(
           return;
         }
         applyWatchItem(page, gen, historyThrough);
-        // through can be ahead of the last delivered page during catch-up.
-        if (page.kind === 'events') input.after = page.nextAfter;
-        if (page.kind === 'room') input.after = page.through;
       },
-      (cause) => console.warn('Could not watch conversation', cause),
+      observation()?.session,
+      observation()?.through,
     );
   };
 
@@ -2325,10 +2315,16 @@ export function createConversationController(
       let preparedMessageId = pending?.messageId;
       if (!keep({ ...send, state: 'sending', attempt, messageId: preparedMessageId })) return false;
       const settle = (next: ComposerSend) => {
-        const original = composerSends().find((item) => item.id === send.id);
-        if (original?.state !== 'sending' || original.generation !== generation) return false;
-        updateSends((sends) => sends.map((item) => (item === original ? next : item)));
-        return true;
+        let updated = false;
+        updateSends((sends) => {
+          const index = sends.findIndex(
+            (item) => item.id === send.id && item.state === 'sending' && item.attempt === attempt,
+          );
+          if (index < 0) return sends;
+          updated = true;
+          return sends.with(index, next);
+        });
+        return updated;
       };
       let result: AgentSendResult;
       try {
@@ -3077,7 +3073,8 @@ export function createConversationController(
 
   cleanup(() => {
     disposed = true;
-    stopWatch();
+    stopSubscription?.leave();
+    stopSubscription = undefined;
   });
 
   const forking = signal(false);

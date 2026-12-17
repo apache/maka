@@ -29,6 +29,8 @@ import { tr } from './locale';
 export type HostPlatform = 'macOS' | 'Windows' | 'Linux';
 
 export interface SavedHostItem {
+  pairingId?: string;
+  serverBinding?: string | null;
   rootId: string;
   hostName: string;
   platform?: HostPlatform | null;

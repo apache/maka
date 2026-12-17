@@ -37,6 +37,13 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
+The terminal module (`readOnly`, `palette`, `cursorBlink`,
+`TerminalEmulator::screen_size`), its exports and terminal regression tests
+are synchronized from `longbridge/nsh#6306`
+(`2b84d4ffbb7bb771761f6c16cfcbed74b8adc407`) and `longbridge/nsh#6358`
+(`f1b8cadd37c8bcbaebf7d66b0ade9a625a904294`). Other modules remain at their
+individual recorded revisions.
+
 ## Upstream integration
 
 Maka uses the canonical NSH component, event, ref, module and typed-style APIs.
@@ -259,6 +266,12 @@ detaches. In-tree pads move with the subtree and remain available for
 autofocus when the opening batch already has the window's first frame.
 Replayed native keys retain
 their originating window rather than being dispatched to the main window.
+Multiline AppKit inputs route wheel and trackpad gestures in a dedicated
+`NSScrollView` subclass (`AreaScrollView`) without `hitTest:` side effects,
+keeping per-view trackpad ownership by `NSEventPhase` / `momentumPhase` rather
+than a 150 ms gap, handing off boundary/embedded gestures only when an outer
+scroll target or embedding host exists, and yielding horizontal-dominant
+diagonal scrolls only when an outer horizontal scroll target exists.
 
 The Web mouse fixtures use upstream's pointer metadata assertions (#3566).
 AppKit's local `menu_labels`, `menu_lifetime` and `text_view_selection` tests

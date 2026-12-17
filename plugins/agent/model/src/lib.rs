@@ -55,10 +55,36 @@ use tokio_util::sync::CancellationToken;
 mod auth;
 pub use auth::{AuthResolver, ProviderAuth};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteProviderRoute {
+    pub host_root_id: String,
+    pub connection_id: String,
+    pub service_tier: Option<String>,
+    pub provider_tools: Option<maka_agent_facts::tools::ProviderToolProtocol>,
+    pub route_fingerprint: Option<String>,
+}
+
+pub struct RemoteModelDispatch {
+    pub route: RemoteProviderRoute,
+    pub request: ModelRequest,
+    pub conversation_id: Option<uuid::Uuid>,
+    pub events: Arc<dyn maka_agent_ports::model::Events>,
+    pub cancellation: CancellationToken,
+}
+
+pub trait RemoteModelDispatcher: Send + Sync {
+    fn execute(
+        &self,
+        dispatch: RemoteModelDispatch,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), ModelError>>;
+}
+
 /// Trusted configuration, never exposed to a Code Mode isolate or event log.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
+    #[serde(skip)]
+    pub remote: Option<RemoteProviderRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
     #[serde(skip)]
@@ -111,13 +137,17 @@ impl ProviderConfig {
             connection_id: self.connection_id.clone(),
             capabilities: self.capabilities,
             input_modalities: self.input_modalities,
-            provider_tools: match self.kind {
-                ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
-                ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
-                    Some(ProviderToolProtocol::DeepseekResponses)
+            provider_tools: if let Some(remote) = &self.remote {
+                remote.provider_tools
+            } else {
+                match self.kind {
+                    ProviderKind::OpenaiResponses => Some(ProviderToolProtocol::OpenaiResponses),
+                    ProviderKind::OpenResponses(_) if is_deepseek_endpoint(&self.base_url) => {
+                        Some(ProviderToolProtocol::DeepseekResponses)
+                    }
+                    ProviderKind::Anthropic => Some(ProviderToolProtocol::AnthropicMessages),
+                    _ => None,
                 }
-                ProviderKind::Anthropic => Some(ProviderToolProtocol::AnthropicMessages),
-                _ => None,
             },
         }
     }
@@ -360,6 +390,7 @@ pub struct ModelExecutor {
     idle_timeout: Duration,
     adapters: std::collections::BTreeMap<String, maka_agent_ports::model::Binding>,
     networks: Arc<network::Pool>,
+    remote_dispatcher: Option<Arc<dyn RemoteModelDispatcher>>,
 }
 
 #[derive(Clone, Debug)]
@@ -437,6 +468,7 @@ impl ModelExecutor {
             idle_timeout,
             adapters: adapters::builtin(source),
             networks: Arc::default(),
+            remote_dispatcher: None,
         })
     }
 
@@ -446,6 +478,12 @@ impl ModelExecutor {
         adapters: std::collections::BTreeMap<String, maka_agent_ports::model::Binding>,
     ) -> Self {
         self.adapters = adapters;
+        self
+    }
+
+    /// Install a cross-Root dispatcher for requests targeting peer Host model connections.
+    pub fn with_remote_dispatcher(mut self, dispatcher: Arc<dyn RemoteModelDispatcher>) -> Self {
+        self.remote_dispatcher = Some(dispatcher);
         self
     }
 
@@ -570,6 +608,19 @@ impl ModelExecutor {
             if let Some(source) = &source {
                 source.frozen.authorize(cancellation.clone()).await?;
             }
+            if let Some(route) = request.provider.remote.clone() {
+                let dispatcher = self.remote_dispatcher.clone().ok_or_else(|| {
+                    ModelError::Adapter("remote model execution is unavailable on this Host".into())
+                })?;
+                if let Some(check) = &authorize {
+                    check().await?;
+                }
+                return Ok(PreparedTarget::Remote {
+                    route,
+                    request,
+                    dispatcher,
+                });
+            }
             let authenticated = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(ModelError::Cancelled),
@@ -613,10 +664,21 @@ impl ModelExecutor {
             }
             let network = self.networks.get(&request.provider.network)?;
             let request = request.into_adapter()?;
-            Ok((request, network))
+            Ok(PreparedTarget::Local { request, network })
         }
         .await;
-        let (request, network) = match prepared {
+        enum PreparedTarget {
+            Local {
+                request: maka_agent_facts::model::request::Request,
+                network: Arc<network::Network>,
+            },
+            Remote {
+                route: RemoteProviderRoute,
+                request: ModelRequest,
+                dispatcher: Arc<dyn RemoteModelDispatcher>,
+            },
+        }
+        let target = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let error = if !error.cleanup_unconfirmed() {
@@ -670,44 +732,63 @@ impl ModelExecutor {
                 activity,
                 terminal_usage: observed_usage,
             });
-            let network = Arc::new(network::Call {
-                transport: network,
-                authorize,
-                events: events.clone(),
-                cancellation: adapter_cancel.clone(),
-                source: source.clone(),
-            });
             let operation = async {
-                if let Some(source) = &source {
-                    source.frozen.authorize(adapter_cancel.clone()).await?;
-                }
-                let session = match conversation {
-                    Some(conversation) => {
-                        conversation
-                            .session(&binding, adapter_cancel.clone())
-                            .await?
-                    }
-                    None => {
-                        binding
-                            .open(
-                                maka_agent_ports::model::Lifetime::Request,
-                                adapter_cancel.clone(),
-                            )
-                            .await?
-                    }
-                };
-                session
-                    .stream(
+                match target {
+                    PreparedTarget::Remote {
+                        route,
                         request,
-                        maka_agent_ports::model::Context {
-                            events,
-                            cancellation: adapter_cancel.clone(),
-                            idle_timeout,
+                        dispatcher,
+                    } => {
+                        dispatcher
+                            .execute(RemoteModelDispatch {
+                                route,
+                                request,
+                                conversation_id: conversation.as_ref().map(Conversation::remote_id),
+                                events,
+                                cancellation: adapter_cancel.clone(),
+                            })
+                            .await
+                    }
+                    PreparedTarget::Local { request, network } => {
+                        let network = Arc::new(network::Call {
                             transport: network,
+                            authorize,
+                            events: events.clone(),
+                            cancellation: adapter_cancel.clone(),
                             source: source.clone(),
-                        },
-                    )
-                    .await
+                        });
+                        if let Some(source) = &source {
+                            source.frozen.authorize(adapter_cancel.clone()).await?;
+                        }
+                        let session = match conversation {
+                            Some(conversation) => {
+                                conversation
+                                    .session(&binding, adapter_cancel.clone())
+                                    .await?
+                            }
+                            None => {
+                                binding
+                                    .open(
+                                        maka_agent_ports::model::Lifetime::Request,
+                                        adapter_cancel.clone(),
+                                    )
+                                    .await?
+                            }
+                        };
+                        session
+                            .stream(
+                                request,
+                                maka_agent_ports::model::Context {
+                                    events,
+                                    cancellation: adapter_cancel.clone(),
+                                    idle_timeout,
+                                    transport: network,
+                                    source: source.clone(),
+                                },
+                            )
+                            .await
+                    }
+                }
             };
             let mut operation = Box::pin(operation);
             let mut original_cause = None;

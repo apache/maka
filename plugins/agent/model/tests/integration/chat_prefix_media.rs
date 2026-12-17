@@ -63,6 +63,7 @@ fn resources() -> ModelPreparationResources {
 
 fn chat_encoding() -> WireEncoding {
     let provider = ProviderConfig {
+        remote: None,
         image_input: None,
         adapter: None,
         connection_id: None,

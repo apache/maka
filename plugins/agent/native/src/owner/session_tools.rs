@@ -766,6 +766,7 @@ impl Owner {
             include_thinking,
             view: hist_view,
             thought: None,
+            work_through: None,
         };
         let handle =
             tokio::spawn(
@@ -1319,6 +1320,7 @@ impl Owner {
                             include_thinking: false,
                             view: wire::HistoryView::Conversation,
                             thought: None,
+                            work_through: None,
                         },
                     )
                     .await

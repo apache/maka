@@ -253,7 +253,6 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                   <Text
                     style={{
                       ...captionTextStyle,
-                      lineHeight: terminal ? 16 : 18,
                       color: selected() ? C.text : C.secondary,
                       fontWeight: fontWeights.medium,
                     }}

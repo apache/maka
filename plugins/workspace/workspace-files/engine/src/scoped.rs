@@ -50,6 +50,10 @@ pub fn same_path_spelling(left: &Path, right: &Path) -> bool {
     path::same_spelling(left, right)
 }
 
+pub fn normalize_system_alias(path: PathBuf) -> PathBuf {
+    path::normalize_system_alias(path)
+}
+
 /// Resolve external parent aliases for both approval and execution. Keep the
 /// leaf intact so a symlink cannot be mistaken for its target or a new file.
 pub fn resolve_external_write_path(absolute: &Path) -> Result<PathBuf, ToolError> {
@@ -100,9 +104,14 @@ impl Authority {
         if !path.is_absolute() {
             return Err(failed("Captured directory location must be absolute"));
         }
+        let normalized = path::normalize_system_root_alias(path.clone());
+        let mut aliases = vec![normalized.clone()];
+        if path != normalized {
+            aliases.push(path);
+        }
         let root = Root {
-            aliases: vec![path.clone()],
-            path: path.clone(),
+            aliases,
+            path: normalized.clone(),
             dir,
         };
         let scope = if policy.is_some() {
@@ -111,7 +120,7 @@ impl Authority {
             CapturedScope::Restricted(vec![root])
         };
         Ok(Self {
-            cwd: path.clone(),
+            cwd: normalized,
             policy,
             scope,
         })
@@ -217,7 +226,8 @@ impl Authority {
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new("."));
-                if root.dir.canonicalize(relative).is_ok()
+                if !read
+                    || root.dir.canonicalize(relative).is_ok()
                     || (root
                         .dir
                         .symlink_metadata(relative)
@@ -266,6 +276,8 @@ impl Authority {
                     } else if matches!(self.scope, CapturedScope::Workspace(_)) {
                         absolute = resolve_external_write_path(&absolute)?;
                     }
+                } else if !read && !path::within_canonical_root(&absolute, &self.cwd) {
+                    absolute = resolve_external_write_path(&absolute)?;
                 }
                 let root = absolute
                     .ancestors()
@@ -333,16 +345,21 @@ impl Authority {
                 return Err(failed("Read roots must be absolute"));
             }
             let canonical = path.canonicalize().map_err(io_error)?;
+            let alias = path::normalize_system_root_alias(path.clone());
             if let Some(root) = roots.iter_mut().find(|root| root.path == canonical) {
-                if !root.aliases.contains(&path) {
-                    root.aliases.push(path);
+                for candidate in [alias, path] {
+                    if !root.aliases.contains(&candidate) {
+                        root.aliases.push(candidate);
+                    }
                 }
                 continue;
             }
             let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(io_error)?;
             let mut aliases = vec![canonical.clone()];
-            if path != canonical {
-                aliases.push(path);
+            for candidate in [alias, path] {
+                if !aliases.contains(&candidate) {
+                    aliases.push(candidate);
+                }
             }
             roots.push(Root {
                 path: canonical,

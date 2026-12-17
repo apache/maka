@@ -71,7 +71,6 @@ function NotificationPermissionRow({
                 style={{
                   ...captionTextStyle,
                   fontWeight: fontWeights.medium,
-                  lineHeight: 20,
                   color:
                     row.status() === 'granted' ? C.success : row.blocked() ? C.warning : C.muted,
                 }}
@@ -194,7 +193,6 @@ export function SystemPermissionSettings({
                   style={{
                     ...captionTextStyle,
                     fontWeight: fontWeights.medium,
-                    lineHeight: 20,
                     color:
                       value() === true || value() === 'granted'
                         ? C.success
