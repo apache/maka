@@ -19,6 +19,7 @@
 
 import { keymap, Scroll, Text, View, token } from 'nsh';
 import { Slider } from 'nsh/base';
+import { hasLiquidGlass } from 'nsh/mobile';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { glassSurfaceStyle } from '../../ui';
@@ -69,14 +70,22 @@ export function ThinkingSlider(props: {
           }}
           rangeStyle={{ borderRadius: 3, backgroundColor: token('glass-accent') }}
           thumbClass="focus-visible:ring-2"
-          thumbStyle={{
-            width: 22,
-            height: 22,
-            borderRadius: 11,
-            backgroundColor: token('glass-slider-thumb'),
-            borderColor: token('surface'),
-            borderWidth: 2,
-          }}
+          thumbStyle={
+            hasLiquidGlass
+              ? {
+                  ...glassSurfaceStyle(14, { interactive: !props.disabled }),
+                  width: 40,
+                  height: 28,
+                }
+              : {
+                  width: 22,
+                  height: 22,
+                  borderRadius: 11,
+                  backgroundColor: token('glass-slider-thumb'),
+                  borderColor: token('surface'),
+                  borderWidth: 2,
+                }
+          }
           onChange={({ value }) => {
             if (typeof value === 'number') props.onChange(props.stops[value]!, 'preview');
           }}
@@ -108,15 +117,13 @@ export function ThinkingSlider(props: {
                   justifyContent: 'center',
                   borderRadius: 16,
                   paddingHorizontal: 5,
-                  backgroundColor:
-                    props.value === level() ? token('glass-action-bg') : 'transparent',
                 }}
               >
                 <Text
                   style={{
                     ...type.caption,
                     fontWeight: props.value === level() ? '700' : '500',
-                    color: token('glass-foreground'),
+                    color: token(props.value === level() ? 'glass-accent' : 'glass-foreground'),
                     textAlign: 'center',
                   }}
                 >

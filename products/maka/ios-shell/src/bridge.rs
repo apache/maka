@@ -724,7 +724,8 @@ impl From<String> for MutationFailure {
 impl From<RemoteClientError> for MutationFailure {
     fn from(cause: RemoteClientError) -> Self {
         match cause {
-            RemoteClientError::MutationNotExecuted => Self::NotSubmitted(error(cause)),
+            // Unlike a preflight failure, this receipt retires the operation ID.
+            RemoteClientError::MutationNotExecuted => Self::Rejected(error(cause)),
             _ => Self::Unconfirmed(error(cause)),
         }
     }
@@ -1900,7 +1901,7 @@ impl Bridge {
             &self.runtime,
         );
         if can_recover {
-            self.start_reconciliation(root_id, id, retired, calls.clone());
+            self.start_reconciliation(root_id, retired, calls.clone());
         }
         if let Some((scope, references)) = uploads {
             for reference in references {

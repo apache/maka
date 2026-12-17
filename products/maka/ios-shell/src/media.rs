@@ -19,9 +19,11 @@
 
 #[cfg(any(target_os = "ios", test))]
 use crate::attachments::MAX_BYTES;
+#[cfg(target_os = "ios")]
+use nsh_core::element::blocking;
 use nsh_core::{
     ImageData,
-    element::{Instance, JsError, JsHost, JsOwned, Later, PropError, Ret, TsTypes, blocking},
+    element::{Instance, JsError, JsHost, JsOwned, Later, PropError, Ret, TsTypes},
 };
 use serde_json::Value;
 use std::{
@@ -41,12 +43,14 @@ fn error(message: impl ToString) -> JsError {
     JsError::Error(message.to_string())
 }
 
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 struct StagedFile {
     _directory: TempDir,
     path: PathBuf,
 }
 
 impl StagedFile {
+    #[cfg(any(target_os = "ios", test))]
     fn new(name: &str) -> Result<Self, JsError> {
         if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name)
             || name.contains(['\\', ':'])
@@ -75,6 +79,7 @@ impl StagedFile {
         Ok(file)
     }
 
+    #[cfg(target_os = "ios")]
     async fn write(name: String, blob: ImageData) -> Result<Self, JsError> {
         blocking(move || {
             let file = Self::new(&name)?;
@@ -136,37 +141,6 @@ pub(crate) async fn preview_document(
     _: CancellationToken,
 ) -> Result<(), JsError> {
     Err(error("Quick Look requires iOS"))
-}
-
-fn video_name(mime: &str) -> Result<&'static str, JsError> {
-    match mime {
-        "video/mp4" | "video/x-m4v" => Ok("clip.mp4"),
-        "video/quicktime" => Ok("clip.mov"),
-        "video/3gpp" => Ok("clip.3gp"),
-        "video/webm" => Ok("clip.webm"),
-        "video/x-matroska" => Ok("clip.mkv"),
-        "video/x-msvideo" => Ok("clip.avi"),
-        _ if mime.starts_with("video/") && mime.len() > 6 => Ok("clip.video"),
-        _ => Err(error("Expected a video")),
-    }
-}
-
-#[nsh_core::element::class]
-pub(crate) struct Playback {
-    file: StagedFile,
-}
-
-#[nsh_core::element::class]
-impl Playback {
-    #[getter]
-    pub fn path(&self) -> String {
-        self.file.path.to_string_lossy().into_owned()
-    }
-}
-
-pub(crate) async fn playback(blob: ImageData, mime: String) -> Result<Instance<Playback>, JsError> {
-    let file = StagedFile::write(video_name(&mime)?.into(), blob).await?;
-    Ok(Instance::new(Playback { file }))
 }
 
 #[cfg(target_os = "ios")]
@@ -430,8 +404,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn playback_uses_a_scoped_file_and_share_names_cannot_escape_it() {
+    #[test]
+    fn share_names_cannot_escape_staging() {
         for name in [
             "",
             ".",
@@ -444,14 +418,5 @@ mod tests {
         ] {
             assert!(StagedFile::new(name).is_err());
         }
-        assert!(video_name("image/png").is_err());
-        let file = playback(ImageData::new(b"movie"), "video/quicktime".into())
-            .await
-            .unwrap();
-        let path = file.with(Playback::path);
-        assert!(path.ends_with(".mov"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"movie");
-        drop(file);
-        assert!(!Path::new(&path).exists());
     }
 }
