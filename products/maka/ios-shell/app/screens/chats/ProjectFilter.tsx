@@ -177,7 +177,12 @@ export function ProjectFilter(props: { projects: Projects; pagingScope: () => st
           paddingTop: 4,
         }}
       >
-        <SheetHeader title={tr('Projects')} action={tr('Cancel')} onPress={close} />
+        <SheetHeader
+          title={tr('Projects')}
+          action={tr('Cancel')}
+          onPress={close}
+          onLoadMore={canLoadMoreSessions() ? loadMoreSessions : undefined}
+        />
         <Scroll
           onScrollDragStart={pager.start}
           onScroll={pager.scroll}

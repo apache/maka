@@ -66,3 +66,19 @@ test('a new scope ignores the previous drag but still supports non-touch edge cr
   pager.scroll(scroll(450, 150, 1200));
   assert.deepEqual(loads, ['room']);
 });
+
+test('a short catalog can page without a touch drag, once per forward crossing', () => {
+  let pages = 0;
+  const pager = catalogPager(
+    () => 'projects',
+    () => true,
+    () => pages++,
+  );
+  pager.scroll(scroll(0, 0));
+  pager.scroll(scroll(8, 8));
+  pager.scroll(scroll(24, 16));
+  assert.equal(pages, 1);
+  pager.scroll(scroll(0, -24));
+  pager.scroll(scroll(8, 8));
+  assert.equal(pages, 2);
+});

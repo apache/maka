@@ -51,7 +51,12 @@ export function catalogPager(scope: () => string, canLoad: () => boolean, load: 
         drag = 'consumed';
       } else {
         // Wheel and accessibility scrolling need not begin with a touch drag.
-        if (last?.scope !== key || offset.y <= last.y || height - viewport <= 1) return;
+        if (last && (last.scope !== key || offset.y <= last.y)) return;
+        if (height <= viewport + 1) {
+          if (offset.y > 0 && (last?.y ?? 0) <= 0 && canLoad()) load();
+          return;
+        }
+        if (!last) return;
         const crossed =
           last.height === height && last.viewport === viewport && height - viewport - last.y > edge;
         const bottom = distance <= 1 && distance + delta.y > 1;

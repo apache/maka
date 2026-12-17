@@ -30,6 +30,7 @@ import {
   type ScrollRef,
   type Signal,
   keyboardFrame,
+  keymap,
   safeAreaInsets,
   Scroll,
   signal,
@@ -213,6 +214,14 @@ function ChatTabs(props: {
                 <Tab
                   testID={'chat-tab-' + tab().id}
                   selected={active()}
+                  accessibilityActions={
+                    active() && canLoadMoreSessions()
+                      ? [{ name: 'nextPage', label: tr('Load more') }]
+                      : []
+                  }
+                  onAccessibilityAction={({ actionName }) => {
+                    if (actionName === 'nextPage' && active()) void loadMoreSessions();
+                  }}
                   accessibilityLabel={count() ? label() + ', ' + formatCount(count()) : label()}
                   onLayout={({ bounds }) => {
                     frames.set(tab().id, bounds);
@@ -682,6 +691,10 @@ export function ChatListScreen(props: {
     ]),
   );
   const pager = catalogPager(pagingScope, canLoadMoreSessions, loadMoreSessions);
+  effect(() => {
+    if (!props.active() || newChatOpen() || renamingItem() || !canLoadMoreSessions()) return;
+    return keymap.bind('mod+pagedown', () => void loadMoreSessions(), { when: 'notEditing' });
+  });
   let selectionEpoch = 0;
   effect(() => {
     listScope();
