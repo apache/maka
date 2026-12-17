@@ -1825,6 +1825,7 @@ export function createConversationController(
         applyWatchItem(page, gen, historyThrough);
       },
       observation()?.session,
+      observation()?.through,
     );
   };
 

@@ -364,7 +364,7 @@ test('a background head cannot truncate a paginated window during reconnect', as
   assert.equal(store.catalogSessions().length, 33);
 });
 
-function alerts(host) {
+function alerts(host, executionState = () => 'failed') {
   const nsh = reactive();
   const server = nsh.signal({ sync: 'ready' });
   const hosts = nsh.signal([host]);
@@ -392,7 +392,10 @@ function alerts(host) {
         if (method === 'ios.hostQuery') {
           assert.equal(input.method, 'execution');
           return {
-            value: { kind: 'found', execution: { ...input.input, state: { kind: 'failed' } } },
+            value: {
+              kind: 'found',
+              execution: { ...input.input, state: { kind: executionState(input.input.runId) } },
+            },
           };
         }
         assert.equal(method, 'ios.subscribe');
@@ -464,7 +467,9 @@ function alerts(host) {
 
 test('iOS alerts require opt-in, diff complete inboxes and route only the original pairing', async () => {
   const host = { rootId: 'root', hostName: 'MacBook Air', pairingId: 'aa-bb' };
-  const { hosts, inbox, shown, closed, opened, badges, store, asked, press } = alerts(host);
+  const { hosts, inbox, shown, closed, opened, badges, store, asked, press } = alerts(host, (id) =>
+    id === 'cancel' ? 'cancelled' : 'failed',
+  );
   await setImmediate();
   assert.equal(asked(), 0);
   await store.setNotification('approvals', true);
@@ -499,15 +504,13 @@ test('iOS alerts require opt-in, diff complete inboxes and route only the origin
   await store.notifyEnd(
     'root',
     { sessionId: 'chat', generation: 2, sessionTitle: 'Release' },
-    true,
-    async () => false,
+    [{ sequence: 3, runId: 'cancel', fact: { kind: 'ended', failed: true } }],
     () => true,
   );
   await store.notifyEnd(
     'root',
     { sessionId: 'chat', generation: 2, sessionTitle: 'Release' },
-    true,
-    async () => true,
+    [{ sequence: 4, runId: 'failure', fact: { kind: 'ended', failed: true } }],
     () => true,
   );
   await setImmediate();
@@ -625,6 +628,90 @@ test('a later success in the same page does not suppress an opted-in failure', a
     ['Turn failed'],
   );
   watch();
+});
+
+test('a replayed end behind the alert fence releases the watch even after leave', async () => {
+  for (const leaveFirst of [false, true]) {
+    const { events, subscription, shown, stopped, store } = alerts({
+      rootId: 'root',
+      pairingId: 'aa-bb',
+      hostName: 'Mac',
+    });
+    await setImmediate();
+    await store.setNotification('completed', true);
+    const watch = store.watchConversation(
+      'root',
+      2,
+      { sessionId: 'chat', after: 2 },
+      3,
+      'A',
+      () => {},
+      undefined,
+      2,
+    );
+    await setImmediate();
+    if (leaveFirst) watch.leave();
+    events['ios.subscriptionItem']({
+      rootId: 'root',
+      subscriptionId: subscription(),
+      generation: 9,
+      item: {
+        kind: 'events',
+        nextAfter: 3,
+        events: [{ sequence: 3, runId: 'A', fact: { kind: 'ended', failed: false } }],
+      },
+    });
+    if (!leaveFirst) watch.leave();
+    await setImmediate();
+    assert.deepEqual(stopped, [subscription()]);
+    assert.deepEqual(shown, []);
+  }
+});
+
+test('a cancellation does not mask a failure or duplicate its alert on overlapping watches', async () => {
+  const checked = [];
+  const { events, subscription, shown, store } = alerts(
+    { rootId: 'root', pairingId: 'aa-bb', hostName: 'Mac' },
+    (id) => {
+      checked.push(id);
+      return id === 'cancel' ? 'cancelled' : 'failed';
+    },
+  );
+  await setImmediate();
+  await store.setNotification('failed', true);
+  const start = () =>
+    store.watchConversation('root', 2, { sessionId: 'chat', after: 2 }, 2, 'failure', () => {});
+  const first = start();
+  await setImmediate();
+  const id = subscription();
+  const second = start();
+  await setImmediate();
+  const emit = (subscriptionId) =>
+    events['ios.subscriptionItem']({
+      rootId: 'root',
+      subscriptionId,
+      generation: 9,
+      item: {
+        kind: 'events',
+        nextAfter: 4,
+        events: [
+          { sequence: 3, runId: 'failure', fact: { kind: 'ended', failed: true } },
+          { sequence: 4, runId: 'cancel', fact: { kind: 'ended', failed: true } },
+        ],
+      },
+    });
+  emit(id);
+  await setImmediate();
+  assert.deepEqual(checked, ['cancel', 'failure']);
+  assert.equal(shown.length, 1);
+  second.leave();
+  emit(subscription());
+  await setImmediate();
+  assert.deepEqual(
+    shown.map((n) => n.title),
+    ['Turn failed'],
+  );
+  first();
 });
 
 test('iOS turn alerts skip history, replay and unfenced watches', () => {

@@ -26,6 +26,7 @@ import {
   type AgentSession,
   type ServiceMethods,
 } from '../bridge';
+import type { AgentDelivery } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { tr } from '../locale';
 import {
   activeHostInfo,
@@ -98,7 +99,10 @@ export async function setNotification(category: Category, checked: boolean) {
 
 type Target = { rootId: string; sessionId: string };
 let visible: Target | undefined;
-const delivered = new Map<string, Target & { category: Category; binding: string }>();
+const delivered = new Map<
+  string,
+  Target & { category: Category; binding: string; sequence?: number }
+>();
 // A resolution can race UserNotifications' asynchronous add completion.
 let writes = Promise.resolve();
 function close(id: string) {
@@ -119,12 +123,21 @@ const titles = {
   failed: 'Turn failed',
 } as const;
 
-function notify(rootId: string, source: AlertSource, category: Category, show = true) {
+function notify(
+  rootId: string,
+  source: AlertSource,
+  category: Category,
+  show = true,
+  sequence?: number,
+) {
   const { sessionId, generation, sessionTitle, incognito } = source;
   const binding = notificationBinding(hostById(rootId));
   if (!binding) return;
   const id = ['maka', category, binding, sessionId].join(':');
-  const item = { rootId, sessionId, category, binding };
+  // Mounted and finishing watches can report the same run, or resolve out of order.
+  const previous = delivered.get(id)?.sequence;
+  if (sequence !== undefined && previous !== undefined && sequence <= previous) return;
+  const item = { rootId, sessionId, category, binding, sequence };
   if (!show || !notificationEnabled(category) || viewing(item)) return close(id);
   delivered.delete(id);
   if (delivered.size >= 64) close(delivered.keys().next().value!);
@@ -155,21 +168,38 @@ function notify(rootId: string, source: AlertSource, category: Category, show = 
 export async function notifyEnd(
   rootId: string,
   source: AlertSource,
-  failed: boolean,
-  confirmFailure: () => Promise<boolean>,
+  candidates: readonly AgentDelivery[],
   current: () => boolean,
 ) {
-  const category = failed ? 'failed' : 'completed';
-  if (
-    !notificationEnabled(category) ||
-    viewing({ rootId, sessionId: source.sessionId }) ||
-    !current() ||
-    !notificationBinding(hostById(rootId))
-  )
-    return;
-  // The delivery bit also covers cancellation.
-  if (failed && !(await confirmFailure())) return;
-  if (current()) notify(rootId, source, category);
+  const { sessionId, generation } = source;
+  if (!notificationBinding(hostById(rootId)) || viewing({ rootId, sessionId })) return;
+  // A failed delivery may be a cancellation. Check newest first and stop
+  // at the first genuine failure, without querying successful runs.
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const { fact, runId, sequence } = candidates[i];
+    if (fact.kind !== 'ended' || !current()) return;
+    if (!fact.failed) {
+      if (notificationEnabled('completed')) notify(rootId, source, 'completed', true, sequence);
+      continue;
+    }
+    if (!notificationEnabled('failed')) return;
+    const result = await hostQuery<ServiceMethods['agent']['execution']['output']>(
+      'agent',
+      'execution',
+      { sessionId, runId },
+      rootId,
+      generation,
+    );
+    if (
+      result.kind === 'found' &&
+      result.execution.sessionId === sessionId &&
+      result.execution.runId === runId &&
+      result.execution.state.kind === 'failed'
+    ) {
+      if (current()) notify(rootId, source, 'failed', true, sequence);
+      return;
+    }
+  }
 }
 
 // Pushing a chat hides the tab bar. Popping it releases the screen but
@@ -185,6 +215,7 @@ export function watchConversation(
   runId: string | undefined,
   receive: ((page: AgentDeliveryPage) => void) | undefined,
   session?: Pick<AgentSession, 'id' | 'title' | 'incognito'>,
+  observedThrough?: number,
 ) {
   const { sessionId } = input;
   const source = {
@@ -201,7 +232,7 @@ export function watchConversation(
     binding === notificationBinding(hostById(rootId));
   const valid = () =>
     !!binding && current() && (notificationEnabled('completed') || notificationEnabled('failed'));
-  const turns = trackTurns(through, runId);
+  const turns = trackTurns(through, runId, observedThrough);
   let interrupted = false;
   const stop = () => {
     finishing.delete(key);
@@ -219,31 +250,9 @@ export function watchConversation(
       if (page.kind !== 'events') return;
       // through can be ahead of the last delivered page during catch-up.
       input.after = page.nextAfter;
-      for (const latest of turns.end(page.events, !receive)) {
-        if (latest.fact.kind !== 'ended') continue;
-        if (!receive) stop();
-        void notifyEnd(
-          rootId,
-          source,
-          latest.fact.failed,
-          async () => {
-            const result = await hostQuery<ServiceMethods['agent']['execution']['output']>(
-              'agent',
-              'execution',
-              { sessionId, runId: latest.runId },
-              rootId,
-              generation,
-            );
-            return (
-              result.kind === 'found' &&
-              result.execution.sessionId === sessionId &&
-              result.execution.runId === latest.runId &&
-              result.execution.state.kind === 'failed'
-            );
-          },
-          current,
-        ).catch(report);
-      }
+      const candidates = turns.end(page.events, !receive);
+      if (!receive && !turns.pending()) stop();
+      if (candidates.length) void notifyEnd(rootId, source, candidates, current).catch(report);
     },
     (cause) => {
       interrupted = true;
