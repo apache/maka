@@ -718,6 +718,7 @@ let nextChatPage = 0;
 export function ChatScreen(
   props: {
     item: ScopedSession;
+    covered?: boolean;
     backToChat?: boolean;
     zoomSource?: string;
     active: Accessor<boolean>;
@@ -1569,12 +1570,10 @@ export function ChatScreen(
   );
   const computer = signal<RunTarget | null>(null);
   const closeComputer = () => computer.set(null);
-  const inlineAvailable = () =>
+  const chatUnobstructed = () =>
     !pending &&
     lifecycle() === 'active' &&
     !isPairingModalOpen() &&
-    network().online &&
-    !searching() &&
     composerAvailable() &&
     !codeBlockOpen() &&
     !attachmentPreview.state() &&
@@ -1587,6 +1586,7 @@ export function ChatScreen(
     !thinkingOpen() &&
     !composerSheet() &&
     moving() === null;
+  const inlineAvailable = () => chatUnobstructed() && network().online && !searching();
   const previewRun = () =>
     inlineAvailable() &&
     !hasInteractions() &&
@@ -2707,6 +2707,19 @@ export function ChatScreen(
             },
           ],
   }));
+  const searchKeysEnabled = () =>
+    chatUnobstructed() &&
+    !props.covered &&
+    !dictation.active() &&
+    !composing() &&
+    !suggestions.visible() &&
+    !mentionChoices().length;
+  effect(() => {
+    if (searching() || !searchKeysEnabled()) return;
+    const when = suggestions.focused() ? 'always' : 'notEditing';
+    cleanup(keymap.bind('mod+f', () => selectNavigationAction('search'), { when }));
+  });
+
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
       <Button
@@ -3961,6 +3974,7 @@ export function ChatScreen(
             }}
           >
             <ChatSearchBar
+              keysEnabled={searchKeysEnabled()}
               rows={transcript()}
               hasEarlier={hasMoreBefore()}
               busy={ctrl.loadingEarlier() || ctrl.loading() || ctrl.jumping()}
