@@ -146,7 +146,7 @@ import {
   roomMemberId,
   roomMentionAt,
 } from '../../../../workbench/app/roomMessage';
-import { roomReply, roomText, type RoomReply } from '../../state/roomDraft';
+import { roomReply, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember } from '../../state/sessions';
 import { RoomInfoSheet } from './RoomInfoSheet';
 import {
@@ -208,6 +208,7 @@ import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import { sendMotionKey, sendTransition } from './sendMotion';
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
@@ -584,13 +585,19 @@ function CollapsibleActivity(props: {
   );
 }
 
-function UserBubble(props: { children?: JSX.Element; onHeight?: (height: number) => void }) {
+function UserBubble(props: {
+  children?: JSX.Element;
+  onHeight?: (height: number) => void;
+  motionKey?: string;
+}) {
   return (
     <View
       onLayout={({ bounds }) => props.onHeight?.(bounds.size.height)}
       style={{ alignItems: 'flex-end' }}
     >
       <View
+        sharedBounds={props.motionKey}
+        sharedTransition={sendTransition}
         style={{
           maxWidth: '84%',
           paddingHorizontal: 14,
@@ -1240,11 +1247,13 @@ export function ChatScreen(
   // Three lines on a short screen leave the attachment strip and the last reply visible.
   const inputLimit = () => Math.max(composerInputHeight(), availableHeight() < 320 ? 72 : 116);
   const transcriptReserve = () => 112 + (hasLivePreview() ? 44 : 0);
+  const deliveryReserve = () =>
+    keyboardFrame().height ? pendingDockLimits.compactDelivery : pendingDockLimits.delivery;
   const dockReserve = () =>
     sideDraft
       ? 0
       : (hasQueueDock() ? pendingDockLimits.queue : 0) +
-        (hasDeliveryDock() ? pendingDockLimits.delivery : 0);
+        (hasDeliveryDock() ? deliveryReserve() : 0);
   // Decide which controls fit independently of the draft and the dock's expanded state.
   const compact = computed(
     () =>
@@ -2188,7 +2197,14 @@ export function ChatScreen(
           </View>
         }
       >
-        <UserBubble onHeight={measureHead}>
+        <UserBubble
+          onHeight={measureHead}
+          motionKey={
+            props.turn.first.messageId
+              ? sendMotionKey(rootId, sessionId, props.turn.first.messageId)
+              : undefined
+          }
+        >
           <HistoryQuotes quotes={props.turn.quotes ?? []} />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
@@ -2608,7 +2624,6 @@ export function ChatScreen(
       clearSections();
     });
     const queueCount = () => ctrl.queuedMessages().length;
-    const hasPendingDock = () => !sideDraft && (hasQueueDock() || hasDeliveryDock());
     const pendingDockLabel = () =>
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
     const showLatest = () => !ctrl.roomWindow() && awaySince() !== null;
@@ -2923,11 +2938,18 @@ export function ChatScreen(
         </If>
       </Button>
     );
-    const inlineDock = () => composerSheet() !== 'pending' && (!compact() || !!queueEditor());
+    const inlineQueue = () => !compact() || !!queueEditor();
+    const inlineDock = () =>
+      !sideDraft &&
+      composerSheet() !== 'pending' &&
+      (hasDeliveryDock() || (inlineQueue() && hasQueueDock()));
     const inputMaxHeight = () => {
       if (!compact()) return inputLimit();
       const remaining =
-        availableHeight() - transcriptReserve() - (inlineDock() ? dockReserve() : 0);
+        availableHeight() -
+        transcriptReserve() -
+        (inlineDock() && hasDeliveryDock() ? pendingDockLimits.compactDelivery : 0) -
+        (inlineDock() && queueEditor() ? pendingDockLimits.queue : 0);
       return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
     };
     effect(() => {
@@ -2998,7 +3020,7 @@ export function ChatScreen(
             ]
           : []),
         ...(hasReferences() ? [{ id: 'quotes', label: tr('Quote'), icon: 'quote.bubble' }] : []),
-        ...(hasPendingDock() && !inlineDock()
+        ...(!sideDraft && hasQueueDock() && !inlineQueue()
           ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
           : []),
         ...(showLatest() ? [{ id: 'latest', label: latestLabel(), icon: 'arrow.down' }] : []),
@@ -3253,8 +3275,12 @@ export function ChatScreen(
     const pendingDock = (inSheet: boolean) => (
       <ComposerPendingDock
         ctrl={ctrl}
+        rootId={rootId}
+        sessionId={sessionId}
         editor={queueEditor}
         inSheet={inSheet}
+        showQueue={hasQueueDock() && (inSheet || inlineQueue())}
+        compactDelivery={!inSheet && (compact() || !!keyboardFrame().height)}
         expanded={queueExpanded()}
         onExpandedChange={queueExpanded.set}
         running={isRunning()}
@@ -3490,59 +3516,6 @@ export function ChatScreen(
                   />
                 )}
               </If>
-              <Each
-                of={sideDraft || ctrl.roomWindow() ? [] : ctrl.optimisticSends()}
-                key={(send) => send.id}
-              >
-                {(send) => {
-                  const expanded = signal(false);
-                  return (
-                    <UserBubble>
-                      <If when={send().draft.reply}>
-                        {(reply) => (
-                          <RoomReplyBar
-                            reply={reply()}
-                            name={replyName(reply())}
-                            onJump={(id) => void jumpTo(id)}
-                          />
-                        )}
-                      </If>
-                      <HistoryQuotes
-                        quotes={send().draft.quotes.map(({ reference }) => ({
-                          text: reference.text,
-                          label: reference.label ?? reference.source?.sessionName ?? null,
-                          truncated: false,
-                          ...(reference.note
-                            ? { note: { text: reference.note, truncated: false } }
-                            : {}),
-                        }))}
-                      />
-                      <If when={send().draft.input.text}>
-                        <UserMessageBody
-                          text={() =>
-                            ctrl.isRoom()
-                              ? roomText(send().draft.input.text)
-                              : send().draft.input.text
-                          }
-                          expanded={expanded()}
-                          onToggle={() => expanded.update((value) => !value)}
-                        />
-                      </If>
-                      <Each of={send().draft.links} key={(link) => link.id}>
-                        {(link) => (
-                          <Text style={{ ...type.body, color: token('primary') }}>
-                            {link().title}
-                          </Text>
-                        )}
-                      </Each>
-                      <UploadedAttachments
-                        items={send().draft.attachments}
-                        onPreview={openRemotePreview}
-                      />
-                    </UserBubble>
-                  );
-                }}
-              </Each>
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
@@ -3680,6 +3653,7 @@ export function ChatScreen(
                         </View>
                       </If>
                       <RoomTranscriptItem
+                        motionKey={sendMotionKey(rootId, sessionId, row().key)}
                         onLink={onLink}
                         message={(row() as RoomTranscriptRow).message}
                         details={detailsAction(row().key)}
@@ -3937,9 +3911,7 @@ export function ChatScreen(
               insert={editComposer}
             />
           </If>
-          <If when={inlineDock() && hasPendingDock() && !suggestions.visible()}>
-            {pendingDock(false)}
-          </If>
+          <If when={inlineDock() && !suggestions.visible()}>{pendingDock(false)}</If>
           <If when={attachments && !compact() && attachmentCount() && !suggestions.visible()}>
             <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} />
           </If>

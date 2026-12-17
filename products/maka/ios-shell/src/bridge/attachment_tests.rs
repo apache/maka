@@ -363,7 +363,7 @@ async fn known_non_execution_is_retryable_after_confirm() {
             )
             .await;
             let reply = events.recv().await.unwrap();
-            assert!(reply["reply"]["notSubmitted"].is_string(), "{reply}");
+            assert!(reply["reply"]["rejected"].is_string(), "{reply}");
             assert!(reply.get("error").is_none(), "{reply}");
         }
     })
@@ -440,7 +440,7 @@ async fn progress_fixture(
             const {rootId} = data;
             try {
                 const reply = await host.call('ios.hostMutate', { ...data, operationId: randomUUID() }, {timeout: 0});
-                host.post('test.event', reply.rejected ? {rootId, error: reply.rejected} : {rootId, reply});
+                host.post('test.event', {rootId, reply});
             } catch (error) {
                 host.post('test.event', {rootId, error: String(error)});
             }
