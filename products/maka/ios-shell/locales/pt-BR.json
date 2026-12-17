@@ -957,6 +957,7 @@
   "Maka Bot can’t be edited in bulk.": "Não é possível editar o Maka Bot em lote.",
   "Already in this project: {count}": "Já neste projeto: {count}",
   "The project directory is unavailable.": "O diretório do projeto não está disponível.",
+  "Notifications are off in Settings.": "As notificações estão desativadas nos Ajustes.",
   "Notifications": "Notificações",
   "Turn completed": "Turno concluído",
   "Turn failed": "Falha no turno",

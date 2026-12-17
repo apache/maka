@@ -100,6 +100,7 @@ import {
 import { ConnectionModelScreen } from './screens/settings/ConnectionModelScreen';
 import { WebSearchSettingsScreen } from './screens/settings/WebSearchSettingsScreen';
 import { NetworkSettingsScreen } from './screens/settings/NetworkSettingsScreen';
+import { NotificationsSettingsScreen } from './screens/settings/NotificationsSettingsScreen';
 import { SettingsRootScreen } from './screens/settings/SettingsRootScreen';
 import type { ConnectionCatalog } from './state/settings/models';
 import { seedSideDraft, sendDraft, type ParsedDiffFile } from './state/chat';
@@ -156,6 +157,7 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
+  | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
@@ -790,6 +792,8 @@ function MainTabShell() {
           }
         />
       );
+    if (route.name === 'notifications')
+      return <NotificationsSettingsScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'serverSettings')
       return (
         <ServerSettingsScreen
@@ -1043,6 +1047,7 @@ function MainTabShell() {
       <SettingsRootScreen
         bottomPadding={rootBottomPadding()}
         modelSettingsRevision={modelSettingsRevision()}
+        onOpenNotifications={() => settingsNav.push({ name: 'notifications' })}
         onOpenServer={() =>
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
         }

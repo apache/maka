@@ -957,6 +957,7 @@
   "Maka Bot can’t be edited in bulk.": "無法批次編輯 Maka Bot。",
   "Already in this project: {count}": "已在此專案中：{count} 項",
   "The project directory is unavailable.": "專案目錄無法使用。",
+  "Notifications are off in Settings.": "系統設定中已關閉通知。",
   "Notifications": "通知",
   "Turn completed": "回合已完成",
   "Turn failed": "回合失敗",

@@ -44,15 +44,7 @@ import {
   resolveDefaultModel,
 } from '../../state/settings/models';
 import { settingsRpc } from '../../state/settings/rpc';
-import { categories } from '../../state/notificationPolicy';
-import {
-  notificationEnabled,
-  notificationsBusy,
-  notificationsDenied,
-  openNotificationSettings,
-  setNotification,
-} from '../../state/notifications';
-import { SettingSwitch, SettingSwitchControl } from './SettingsForm';
+import { SettingSwitchControl } from './SettingsForm';
 import {
   BannerNotice,
   GroupRow,
@@ -92,16 +84,10 @@ const DOMAIN_ORDER = [
   { domain: 'network', badgeToken: 'warning' },
 ] as const;
 
-const notificationLabels = {
-  approvals: 'Approvals',
-  questions: 'Questions',
-  completed: 'Turn completed',
-  failed: 'Turn failed',
-} as const;
-
 export function SettingsRootScreen(props: {
   bottomPadding: number;
   modelSettingsRevision: number;
+  onOpenNotifications(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
   onOpenDevice: (rootId: string) => void;
@@ -279,6 +265,16 @@ export function SettingsRootScreen(props: {
 
             <GroupRow
               leading={
+                <IconBadge name="inbox" background={token('primary')} size={28} iconSize={16} />
+              }
+              title={tr('Notifications')}
+              chevron
+              divider
+              onPress={props.onOpenNotifications}
+            />
+
+            <GroupRow
+              leading={
                 <IconBadge name="haptics" background={token('teal')} size={28} iconSize={16} />
               }
               title={tr('Haptic Feedback')}
@@ -291,31 +287,6 @@ export function SettingsRootScreen(props: {
                 />
               }
             />
-          </InsetGroup>
-          <InsetGroup
-            header={tr('Notifications')}
-            footer={tr(
-              'You may not receive notifications when Maka is in the background or disconnected.',
-            )}
-          >
-            <Each of={categories} key={(category) => category}>
-              {(category) => (
-                <SettingSwitch
-                  title={tr(notificationLabels[category()])}
-                  checked={notificationEnabled(category())}
-                  disabled={notificationsBusy() || notificationsDenied()}
-                  divider={category() !== 'failed' || notificationsDenied()}
-                  change={(checked) => void setNotification(category(), checked)}
-                />
-              )}
-            </Each>
-            <If when={notificationsDenied()}>
-              <GroupRow
-                title={tr('Open Settings')}
-                chevron
-                onPress={() => void openNotificationSettings()}
-              />
-            </If>
           </InsetGroup>
         </Scroll>
       </View>
