@@ -9528,6 +9528,10 @@ export interface AgentHistoryRead {
   includeThinking?: boolean;
   view?: HistoryView;
   thought?: Cursor | null;
+  /**
+   * Sequence fence at which the caller's tail WorkGroup was last summarized.
+   */
+  workThrough?: number | null;
 }
 /**
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
@@ -9775,6 +9779,10 @@ export interface HistoryWorkGroup {
    * The first step's tool, when it is one.
    */
   firstToolUseId?: string | null;
+  /**
+   * The latest shown step's tool, when it is one (matches `last_call`).
+   */
+  lastToolUseId?: string | null;
   /**
    * Presentation key of the group's latest shown tool call, when that tool has one.
    */

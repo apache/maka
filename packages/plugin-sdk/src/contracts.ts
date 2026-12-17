@@ -20290,6 +20290,14 @@ export const contracts: {
                 ],
                 default: null,
               },
+              workThrough: {
+                description:
+                  "Sequence fence at which the caller's tail WorkGroup was last summarized.",
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'position'],
@@ -22285,6 +22293,11 @@ export const contracts: {
                   },
                   firstToolUseId: {
                     description: "The first step's tool, when it is one.",
+                    type: ['string', 'null'],
+                  },
+                  lastToolUseId: {
+                    description:
+                      "The latest shown step's tool, when it is one (matches `last_call`).",
                     type: ['string', 'null'],
                   },
                   lastToolPresentation: {
@@ -33192,6 +33205,11 @@ export const contracts: {
                   },
                   firstToolUseId: {
                     description: "The first step's tool, when it is one.",
+                    type: ['string', 'null'],
+                  },
+                  lastToolUseId: {
+                    description:
+                      "The latest shown step's tool, when it is one (matches `last_call`).",
                     type: ['string', 'null'],
                   },
                   lastToolPresentation: {
