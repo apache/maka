@@ -959,5 +959,6 @@
   "The project directory is unavailable.": "Каталог проекта недоступен.",
   "Notifications": "Уведомления",
   "Turn completed": "Ход завершён",
-  "Turn failed": "Сбой хода"
+  "Turn failed": "Сбой хода",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Если Maka работает в фоновом режиме или соединение прервано, уведомления могут не приходить."
 }

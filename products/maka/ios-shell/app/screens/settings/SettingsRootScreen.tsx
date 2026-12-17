@@ -292,7 +292,12 @@ export function SettingsRootScreen(props: {
               }
             />
           </InsetGroup>
-          <InsetGroup header={tr('Notifications')}>
+          <InsetGroup
+            header={tr('Notifications')}
+            footer={tr(
+              'You may not receive notifications when Maka is in the background or disconnected.',
+            )}
+          >
             <Each of={categories} key={(category) => category}>
               {(category) => (
                 <SettingSwitch

@@ -959,5 +959,6 @@
   "The project directory is unavailable.": "项目目录不可用。",
   "Notifications": "通知",
   "Turn completed": "回合已完成",
-  "Turn failed": "回合失败"
+  "Turn failed": "回合失败",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在后台或断开连接时，你可能收不到通知。"
 }

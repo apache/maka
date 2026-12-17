@@ -959,5 +959,6 @@
   "The project directory is unavailable.": "프로젝트 디렉터리를 사용할 수 없습니다.",
   "Notifications": "알림",
   "Turn completed": "턴 완료",
-  "Turn failed": "턴 실패"
+  "Turn failed": "턴 실패",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka가 백그라운드에서 실행 중이거나 연결이 끊기면 알림을 받지 못할 수 있습니다."
 }

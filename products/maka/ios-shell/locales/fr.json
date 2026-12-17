@@ -959,5 +959,6 @@
   "The project directory is unavailable.": "Le dossier du projet est indisponible.",
   "Notifications": "Notifications",
   "Turn completed": "Tour terminé",
-  "Turn failed": "Échec du tour"
+  "Turn failed": "Échec du tour",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Vous risquez de ne pas recevoir de notifications si Maka est en arrière-plan ou déconnectée."
 }
