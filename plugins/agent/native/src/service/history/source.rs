@@ -64,6 +64,13 @@ pub(super) struct Cache {
     pub chat: bool,
 }
 impl Cache {
+    pub(super) fn is_executor_run(&self, run: RunId) -> bool {
+        self.key == Some((None, run))
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|source| matches!(source.spec.backend, BackendSpec::Executor { .. }))
+    }
     pub(super) fn executor_thinking(&self, address: &wire::HistoryRowAddress) -> Option<&TextBody> {
         let wire::HistoryRowAddress::Live {
             sequence,

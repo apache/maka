@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { advanceWorkMetadataThrough, applyWorkTailThought } from '../app/history.ts';
 import {
   activeGroupToolActivity,
   canonicalCallForTool,
@@ -637,4 +638,46 @@ test('GroupHeader matches hidden outer exec caller and selects active child A ov
     }),
     'Running tool · Run script',
   );
+});
+
+test('tailThought and empty follow advance tail WorkGroup metadataThrough monotonically', () => {
+  const thoughtPos = { kind: 'live', sequence: 2, fact: 'f-2', itemIndex: 0 };
+  const initial = workRow(
+    {
+      end: { position: thoughtPos, field: 'thinking', offset: 5 },
+      kinds: [{ kind: 'thought' }],
+      last: { kind: 'thought' },
+      thoughts: 1,
+      tools: 0,
+      lastThought: { position: thoughtPos, offset: 5, text: 'step1' },
+    },
+    { metadataThrough: 10 },
+  );
+
+  // Continuous tailThought updates advance both thought state and metadataThrough.
+  const afterThought = advanceWorkMetadataThrough(
+    applyWorkTailThought(initial, { position: thoughtPos, offset: 12, text: 'step1 step2' }),
+    15,
+  );
+  assert.equal(afterThought.work.lastThought.text, 'step1 step2');
+  assert.equal(afterThought.work.end.offset, 12);
+  assert.equal(afterThought.metadataThrough, 15);
+
+  // Empty follow with no tailThought still advances metadataThrough monotonically.
+  const afterEmpty = advanceWorkMetadataThrough(afterThought, 22);
+  assert.equal(afterEmpty.metadataThrough, 22);
+
+  // Older/equal response.through does not regress metadataThrough or allocate a new row.
+  assert.equal(advanceWorkMetadataThrough(afterEmpty, 22), afterEmpty);
+  assert.equal(advanceWorkMetadataThrough(afterEmpty, 18), afterEmpty);
+
+  // Non-work rows are left untouched.
+  const plainRow = {
+    key: 'msg-1',
+    field: 'body',
+    role: 'assistant',
+    text: 'hi',
+    metadataThrough: 10,
+  };
+  assert.equal(advanceWorkMetadataThrough(plainRow, 30), plainRow);
 });

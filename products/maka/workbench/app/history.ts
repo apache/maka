@@ -406,6 +406,12 @@ export function applyWorkTailThought(
   };
 }
 
+/** Advance a tail WorkGroup's checked metadata fence after a confirmed empty/tailThought follow. */
+export function advanceWorkMetadataThrough(row: Row, through: number): Row {
+  if (!row.work || (row.metadataThrough != null && row.metadataThrough >= through)) return row;
+  return { ...row, metadataThrough: through };
+}
+
 /** Return the next `after` cursor for an open steps window at tail, catching up stale thoughts before `window.last`. */
 export function groupStepsFollowCursor(
   row: Pick<Row, 'work' | 'metadataThrough'>,

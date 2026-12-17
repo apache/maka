@@ -166,6 +166,7 @@ import {
 import {
   acceptedSend,
   activityMessage,
+  advanceWorkMetadataThrough,
   applyWorkTailThought,
   hasTextPrefix,
   sameHistoryRow,
@@ -3285,6 +3286,7 @@ export function Conversation(props: ConversationProps) {
               ? tail.metadataThrough
               : undefined;
           let tailThought: ConversationHistoryPage['tailThought'] = null;
+          let checkedThrough: number | null = null;
           let position = initial;
           for (;;) {
             const page = await history(
@@ -3295,6 +3297,7 @@ export function Conversation(props: ConversationProps) {
               position === initial ? workThrough : undefined,
             );
             if (!ownsWindow(owner.identity)) return;
+            if (position === initial && workThrough !== undefined) checkedThrough = page.through;
             chunks.push(...page.chunks);
             if (page.tailThought) tailThought = page.tailThought;
             if (page.after === null) break;
@@ -3303,13 +3306,17 @@ export function Conversation(props: ConversationProps) {
           batch(() => {
             historyWindow.set({ ...historyWindow()!, through: fence, after: null });
             publishHistory(chunks, fence, false, coveredFrom, windowStart);
-            if (tailThought && tail?.work) {
+            const advanceCheckedTail = checkedThrough !== null && chunks.length === 0;
+            if (tail?.work && (tailThought || advanceCheckedTail)) {
               const current = historyRows();
               const target = current.byKey.get(tail.key);
-              const next = target && applyWorkTailThought(target, tailThought);
-              if (next && next !== target) {
-                current.put([next]);
-                historyRows.set(current);
+              if (target) {
+                let next = tailThought ? applyWorkTailThought(target, tailThought) : target;
+                if (advanceCheckedTail) next = advanceWorkMetadataThrough(next, checkedThrough!);
+                if (next !== target) {
+                  current.put([next]);
+                  historyRows.set(current);
+                }
               }
             }
           });

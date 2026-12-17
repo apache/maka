@@ -634,6 +634,7 @@ async fn tree_window(
                 && work_through < cut_sequence
                 && let maka_agent_state::session_history::source_tree::SourceItem::Canonical(item) =
                     &selected.item
+                && !cache.is_executor_run(item.recorded.run)
                 && tree
                     .has_run_tool_update(item.recorded.run, work_through, cut_sequence)
                     .await
