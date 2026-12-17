@@ -88,6 +88,8 @@ import {
   scopedSessionLoad,
   openHostBot,
   readRoom,
+  previewGeneration,
+  readPreview,
   type ScopedSession,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -112,6 +114,7 @@ import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
+import { recentMessages, type PreviewMessage } from './chatPreview';
 import { selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
@@ -289,6 +292,84 @@ async function confirmDelete(title: string, computer: string) {
   return action === 'delete';
 }
 
+function ChatPreview(props: { item: ScopedSession; held: boolean }) {
+  const snapshot = signal<{ generation: number; messages: PreviewMessage[] } | undefined>(
+    undefined,
+  );
+  const generation = computed(() => previewGeneration(props.item));
+  // UIKit can cancel the touch as it takes the picture. Keep the completed
+  // snapshot until the slot is released, but never reuse it on a new hold.
+  const messages = () => {
+    const value = snapshot();
+    return value && value.generation === generation() ? value.messages : [];
+  };
+  effect(() => {
+    if (!props.held) return;
+    snapshot.set(undefined);
+    const current = generation();
+    if (current === undefined) return;
+    // NSH mounts the preview on touch-down, even for a tap or scroll.
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const page = await readPreview(props.item, current);
+        if (!cancelled) snapshot.set({ generation: current, messages: recentMessages(page) });
+      } catch (cause) {
+        if (!cancelled) console.warn('Chat preview unavailable', cause);
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
+  return (
+    <View class="w-80 gap-3 p-4" style={{ backgroundColor: token('surface') }}>
+      <View class="gap-1">
+        <Text
+          style={{
+            ...type.headline,
+            color: token('foreground'),
+            numberOfLines: 2,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {props.item.session.title}
+        </Text>
+        <Text
+          style={{
+            ...type.footnote,
+            color: token('muted-foreground'),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {props.item.hostName}
+        </Text>
+      </View>
+      <Each of={messages()} key={(message) => message.id}>
+        {(message) => (
+          <View class="gap-1">
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+              {tr(message().sender)}
+            </Text>
+            <Text
+              style={{
+                ...type.body,
+                color: token('foreground'),
+                numberOfLines: 2,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {message().text}
+            </Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
 function SessionRow(props: {
   selection: ChatSelection;
   item: ScopedSession;
@@ -365,6 +446,8 @@ function SessionRow(props: {
     return null;
   };
 
+  const held = signal(false);
+  const menuDisabled = () => selection.editing() || selection.busy();
   const rowTrigger = (
     <View
       role="button"
@@ -382,6 +465,9 @@ function SessionRow(props: {
         selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
       }
       onAccessibilityAction={({ actionName }) => selectAction(actionName)}
+      onTouchStart={() => held.set(true)}
+      onTouchEnd={() => held.set(false)}
+      onTouchCancel={() => held.set(false)}
       onPress={() => {
         if (disabled()) return;
         if (selection.editing()) selection.toggle(props.item.key);
@@ -526,7 +612,11 @@ function SessionRow(props: {
   return (
     <View>
       <ContextMenu
-        disabled={selection.editing() || selection.busy()}
+        disabled={menuDisabled()}
+        preview={<ChatPreview item={props.item} held={held() && !menuDisabled()} />}
+        onPreviewPress={() => {
+          if (!menuDisabled()) props.onOpen(props.item);
+        }}
         title={s().title}
         items={actions()}
         onSelect={({ id }) => selectAction(id)}
