@@ -36,15 +36,45 @@ const versionHash = (n: number) => `sha256:${String(n).padStart(64, 'a')}`;
 function makeDocxModel(
   title: string,
   responder: () => DocxPreviewOutput,
-  options?: { withOpenDefault?: boolean },
+  options?: { withOpenDefault?: boolean; workspace?: boolean },
 ) {
+  let notify: ((change: { kind: 'changed' } | null) => void) | undefined;
+  let hold = false;
+  let release: (() => void) | undefined;
+  const waiting = signal(false);
+  const hints = signal(0);
   const host = {
     localFolderPicker: Boolean(options?.withOpenDefault),
+    async subscribe() {
+      let ready = false;
+      return {
+        async next() {
+          if (ready)
+            return new Promise((resolve) => {
+              notify = resolve;
+            });
+          ready = true;
+          return { kind: 'ready' };
+        },
+        async close() {
+          notify?.(null);
+        },
+      };
+    },
     async query(_endpoint: string, method: string) {
-      if (method === 'readDocxPreview') return responder();
+      if (method === 'readDocxPreview') {
+        const preview = responder();
+        if (options?.workspace && hold) {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+            waiting.set(true);
+          });
+        }
+        return preview;
+      }
       if (method === 'readFileRange') {
-        const current = responder();
-        if (current.kind === 'ready') return { kind: 'ready', version: current.version };
+        hints.set(hints() + 1);
+        return { kind: 'ready', version: versionHash(0) };
       }
       throw new Error(`unexpected query ${method}`);
     },
@@ -54,13 +84,28 @@ function makeDocxModel(
 
   const target = {
     sessionId: 'session-docx',
-    path: { absolute: `/tmp/${title}` },
+    path: options?.workspace
+      ? { bytesBase64: 'QWdyZWVtZW50LmRvY3g=' }
+      : { absolute: `/tmp/${title}` },
     parent: null,
     title,
   };
   const model = createCurrentFile(host, target);
   model.activate();
-  return { model };
+  return {
+    model,
+    waiting,
+    hints,
+    hold: () => {
+      hold = true;
+    },
+    hint: () => notify?.({ kind: 'changed' }),
+    finish: () => {
+      hold = false;
+      waiting.set(false);
+      release?.();
+    },
+  };
 }
 
 mount(() => {
@@ -72,32 +117,32 @@ mount(() => {
   const reject = signal(false);
   let long = false;
   let version = 1;
-  const contract = makeDocxModel(
-    'Agreement.docx',
-    () => ({
-      kind: 'ready',
-      version: versionHash(version),
-      bytes: 1024,
-      title: long ? undefined : 'Service agreement',
-      paragraphCount: long ? 200 : 5,
-      wordCount: long ? 2000 : 19,
-      truncated: false,
-      markdown: long
-        ? Array.from(
-            { length: 200 },
-            (_, i) =>
-              'Pay the full amount within thirty days under contract ' + String(i).padStart(3, '0'),
-          ).join('\n\n')
-        : [
-            'First term: **30 days**.',
-            'Second term: **30 days**.',
-            'See [clause 3](https://example.com/3).',
-            '| Party | Amount |\n| --- | --- |\n| Vendor | 250 |',
-            'End of contract.',
-          ].join('\n\n'),
-    }),
-    { withOpenDefault: true },
-  );
+  const contractPreview = (): DocxPreviewOutput => ({
+    kind: 'ready',
+    version: versionHash(version),
+    rangeVersion: versionHash(0),
+    bytes: 1024,
+    title: long ? undefined : 'Service agreement',
+    paragraphCount: long ? 200 : 5,
+    wordCount: long ? 2000 : 19,
+    truncated: false,
+    markdown: long
+      ? Array.from(
+          { length: 200 },
+          (_, i) =>
+            'Pay the full amount within thirty days under contract ' + String(i).padStart(3, '0'),
+        ).join('\n\n')
+      : [
+          'First term: **30 days**.',
+          version === 1 ? 'Second term: **30 days**.' : 'Second term: **60 days**.',
+          'See [clause 3](https://example.com/3).',
+          '| Party | Amount |\n| --- | --- |\n| Vendor | 250 |',
+          'End of contract.',
+        ].join('\n\n'),
+  });
+  const contract = makeDocxModel('Agreement.docx', contractPreview, { withOpenDefault: true });
+  const workspace = makeDocxModel('Agreement.docx', contractPreview, { workspace: true });
+  const inWorkspace = signal(false);
 
   const richFixture = makeDocxModel(
     'architecture.docx',
@@ -106,6 +151,7 @@ mount(() => {
         ? {
             kind: 'ready',
             version: versionHash(1),
+            rangeVersion: versionHash(0),
             bytes: 18432,
             title: 'Q4 Architecture Plan',
             author: 'Ada Lovelace',
@@ -129,6 +175,7 @@ mount(() => {
         : {
             kind: 'ready',
             version: versionHash(2),
+            rangeVersion: versionHash(0),
             bytes: 19200,
             title: 'Q4 Architecture Plan',
             author: 'Ada Lovelace',
@@ -147,6 +194,7 @@ mount(() => {
     () => ({
       kind: 'ready',
       version: versionHash(3),
+      rangeVersion: versionHash(0),
       bytes: 1048576,
       title: 'Annual Report',
       author: 'Grace Hopper',
@@ -161,6 +209,7 @@ mount(() => {
   const emptyFixture = makeDocxModel('blank.docx', () => ({
     kind: 'ready',
     version: versionHash(4),
+    rangeVersion: versionHash(0),
     bytes: 4096,
     paragraphCount: 0,
     wordCount: 0,
@@ -207,6 +256,15 @@ mount(() => {
           <View
             role="button"
             onPress={() => {
+              inWorkspace.set(true);
+              scenario.set('contract');
+            }}
+          >
+            <Text>Workspace contract</Text>
+          </View>
+          <View
+            role="button"
+            onPress={() => {
               long = true;
               contract.model.refresh();
               scenario.set('contract');
@@ -226,10 +284,25 @@ mount(() => {
             role="button"
             onPress={() => {
               version += 1;
+              if (inWorkspace()) workspace.hint();
             }}
           >
             <Text>Replace file</Text>
           </View>
+          <If when={inWorkspace()}>
+            <View role="button" onPress={workspace.hint}>
+              <Text>Hint</Text>
+            </View>
+            <View role="button" onPress={workspace.hold}>
+              <Text>Hold</Text>
+            </View>
+            <If when={workspace.waiting()}>
+              <View role="button" onPress={workspace.finish}>
+                <Text>Release</Text>
+              </View>
+            </If>
+            <Text>{'Hints ' + workspace.hints()}</Text>
+          </If>
           <Text>{receipt()}</Text>
         </If>
       </View>
@@ -284,7 +357,7 @@ mount(() => {
       </If>
       <If when={scenario() === 'contract'}>
         <CurrentFile
-          model={contract.model}
+          model={inWorkspace() ? workspace.model : contract.model}
           openImageViewer={() => {}}
           onAsk={(quote) => {
             receipt.set('File ' + quote.text);

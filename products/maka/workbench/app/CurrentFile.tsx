@@ -316,6 +316,11 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       previous: captured(state()),
     });
   };
+  const readDocxPreview = () =>
+    host.query('agent', 'readDocxPreview', {
+      sessionId: target.sessionId,
+      path: target.path,
+    });
   const probeVersion = (expectedVersion?: string) =>
     host.query('agent', 'readFileRange', {
       sessionId: target.sessionId,
@@ -344,7 +349,10 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     const diskText = file.kind === 'text' && !isAttachment;
     const changes = watching?.changes;
     let matches: boolean;
-    if (diskText && phase !== 'watch') {
+    if (file.kind === 'docx' && !isAttachment && phase !== 'watch') {
+      const result = await readDocxPreview();
+      matches = result.kind === 'ready' && result.version === version;
+    } else if (diskText && phase !== 'watch') {
       const opened = await host.readFile({
         sessionId: target.sessionId,
         path: target.path,
@@ -357,10 +365,11 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         await opened.close();
       }
     } else {
-      const result = await probeVersion(diskText ? undefined : version);
+      const rangeVersion = file.kind === 'docx' ? file.rangeVersion : version;
+      const result = await probeVersion(diskText ? undefined : rangeVersion);
       matches =
         result.kind === 'ready' &&
-        (diskText ? matchesRangeHint(file, result.version) : result.version === version);
+        (diskText ? matchesRangeHint(file, result.version) : result.version === rangeVersion);
     }
     if (!alive || !active || file !== state() || stale() || saving()) return false;
     if (matches) {
@@ -404,10 +413,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       await close(previous);
       if (!ownsRead(request, watch)) return;
       if (isDocx) {
-        const raw = await host.query('agent', 'readDocxPreview', {
-          sessionId: target.sessionId,
-          path: target.path,
-        });
+        const raw = await readDocxPreview();
         if (!ownsRead(request, watch)) return;
         let result: CurrentFileView;
         switch (raw.kind) {
@@ -415,6 +421,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
             result = {
               kind: 'docx',
               version: raw.version,
+              rangeVersion: raw.rangeVersion,
               bytes: raw.bytes,
               markdown: raw.markdown,
               title: raw.title ?? undefined,

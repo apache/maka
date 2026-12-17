@@ -70,6 +70,7 @@ import {
 export type DocxFileView = {
   kind: 'docx';
   version: string;
+  rangeVersion: string;
   bytes: number;
   markdown: string;
   title?: string;

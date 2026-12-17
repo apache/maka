@@ -107,9 +107,6 @@ const host = createHost({
   pathLabel: (p: unknown) => (typeof p === 'string' ? p : 'file'),
   async query(_endpoint: string, method: string, input: Record<string, unknown>) {
     if (method === 'readFileRange') {
-      if ((input.path as { absolute?: string }).absolute === '/tmp/shared.docx') {
-        return { kind: 'ready', version: input.sessionId === 'session-a' ? 'shared' : 'wrong' };
-      }
       if (hold)
         await new Promise<void>((resolve) => {
           releaseCheck = resolve;
@@ -165,6 +162,7 @@ const host = createHost({
         return {
           kind: 'ready',
           version: 'shared',
+          rangeVersion: 'shared-range',
           bytes: 1024,
           paragraphCount: 1,
           wordCount: 2,
@@ -177,6 +175,7 @@ const host = createHost({
         return {
           kind: 'ready',
           version: 'sha256:' + 'a'.repeat(64),
+          rangeVersion: 'sha256:' + 'a'.repeat(64),
           bytes: 2048,
           title: 'Attachment Spec',
           author: 'Maka',

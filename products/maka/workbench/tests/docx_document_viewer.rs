@@ -333,6 +333,40 @@ fn docx_checks_both_ends_when_scrolling_recycles_repeated_paragraphs() {
 }
 
 #[test]
+fn docx_rechecks_content_when_a_directory_hint_arrives_during_draft_insertion() {
+    for changed in [false, true] {
+        let mut app = start_docx_viewer_app(Idiom::Desktop);
+        app.wait_for("text:Workspace contract").unwrap();
+        app.press("text:Workspace contract").unwrap();
+        app.wait_for(SECOND).unwrap();
+        select_line(&mut app, SECOND);
+        app.press(ASK).unwrap();
+        app.type_text(INPUT, "Compare").unwrap();
+        app.press("text:Hold").unwrap();
+        app.press("role:button[Add to draft]").unwrap();
+        app.wait_for("text:Release").unwrap();
+        app.press(if changed {
+            "text:Replace file"
+        } else {
+            "text:Hint"
+        })
+        .unwrap();
+        app.wait_for("text:Hints 1").unwrap();
+        assert!(marked(&app, "text:Second term"));
+        app.press("text:Release").unwrap();
+        if changed {
+            app.wait_for("text:Select text again to use your unsent question.")
+                .unwrap();
+            assert!(app.screen().shows("Compare"));
+            assert!(app.screen().shows("Idle"));
+        } else {
+            app.wait_for("text:insert / Compare / Agreement.docx / Second term: 30 days.")
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn docx_cross_paragraph_quote_stops_on_replacement_and_preserves_unsent_text() {
     let mut app = contract();
     let center = |line| app.screen().layout(line).unwrap().unwrap().bounds.center();
