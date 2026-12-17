@@ -116,7 +116,37 @@ function PendingBubble(props: {
     ? undefined
     : createMotion({ enter: 'fadeInUp', duration: motion.normal });
   return (
-    <View style={{ ...entrance?.style, flexDirection: 'row', alignItems: 'center' }}>
+    <View
+      style={{
+        ...entrance?.style,
+        flexDirection: 'row',
+        justifyContent: 'flex-end',
+        alignItems: 'center',
+      }}
+    >
+      <If when={props.problem}>
+        <MenuButton
+          accessibilityLabel={props.accessibilityLabel}
+          items={props.items}
+          onSelect={props.onSelect}
+          style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <View
+            style={{
+              width: 20,
+              height: 20,
+              borderRadius: 10,
+              backgroundColor: token(props.uncertain ? 'glass-muted' : 'glass-destructive'),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Text style={{ fontSize: 14, fontWeight: '600', color: token('primary-foreground') }}>
+              !
+            </Text>
+          </View>
+        </MenuButton>
+      </If>
       <View style={{ flexShrink: 1, maxWidth: '84%' }}>
         <ContextMenu
           items={props.items}
@@ -148,29 +178,6 @@ function PendingBubble(props: {
           }
         />
       </View>
-      <If when={props.problem}>
-        <MenuButton
-          accessibilityLabel={props.accessibilityLabel}
-          items={props.items}
-          onSelect={props.onSelect}
-          style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
-        >
-          <View
-            style={{
-              width: 20,
-              height: 20,
-              borderRadius: 10,
-              backgroundColor: token(props.uncertain ? 'glass-muted' : 'glass-destructive'),
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Text style={{ fontSize: 14, fontWeight: '600', color: token('primary-foreground') }}>
-              !
-            </Text>
-          </View>
-        </MenuButton>
-      </If>
     </View>
   );
 }
