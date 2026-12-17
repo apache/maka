@@ -4699,5 +4699,14 @@
   "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "기본 클릭 시 Maka 창을 표시하거나 숨깁니다. 오른쪽 클릭 또는 Control-클릭으로 아래 메뉴를 엽니다.",
   "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "기본 클릭 시 빠른 실행기를 열거나 닫습니다. 오른쪽 클릭 또는 Control-클릭으로 아래 메뉴를 엽니다.",
   "Toggle Quick launcher on primary click and open the menu on secondary click.": "기본 클릭 시 빠른 실행기를 열거나 닫고 보조 클릭 시 메뉴를 엽니다.",
-  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "빠른 도구가 꺼져 있어 다시 켤 때까지 클릭하면 아래 메뉴가 열립니다."
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "빠른 도구가 꺼져 있어 다시 켤 때까지 클릭하면 아래 메뉴가 열립니다.",
+  "Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.": "작업 공간 파일과 도구 실행은 요청한 컴퓨터에 유지한 채, 다른 컴퓨터가 이 컴퓨터를 통해 모델 요청과 외부 에이전트를 실행하도록 허용합니다.",
+  "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.": "WSL과 같은 동일 기기 로컬 피어 Host가 이 컴퓨터의 모델 연결 및 외부 에이전트를 사용할 수 있도록 허용합니다.",
+  "Could not update model sharing settings.": "모델 공유 설정을 업데이트할 수 없습니다.",
+  "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.": "승인된 피어가 자체 Maka MCP 작업 공간에서 이 컴퓨터의 외부 에이전트(Claude, AGY, Codex, ACP)를 호출할 수 있도록 허용합니다.",
+  "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.": "자격 증명을 복사하지 않고 등록된 Maka Server 컴퓨터가 이 컴퓨터의 모델 연결을 사용할 수 있도록 허용합니다.",
+  "Model & external agent sharing": "모델 및 외부 에이전트 공유",
+  "Share external agents": "외부 에이전트 공유",
+  "Share models with peer computers": "피어 컴퓨터와 모델 공유",
+  "Share with co-located local peers (WSL)": "동일 기기 로컬 피어(WSL)와 공유"
 }

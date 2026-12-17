@@ -4699,5 +4699,14 @@
   "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.",
   "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.",
   "Toggle Quick launcher on primary click and open the menu on secondary click.": "Toggle Quick launcher on primary click and open the menu on secondary click.",
-  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Quick tools are turned off, so clicking opens the menu below until you turn them back on."
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Quick tools are turned off, so clicking opens the menu below until you turn them back on.",
+  "Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.": "Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.",
+  "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.": "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.",
+  "Could not update model sharing settings.": "Could not update model sharing settings.",
+  "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.": "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.",
+  "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.": "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.",
+  "Model & external agent sharing": "Model & external agent sharing",
+  "Share external agents": "Share external agents",
+  "Share models with peer computers": "Share models with peer computers",
+  "Share with co-located local peers (WSL)": "Share with co-located local peers (WSL)"
 }

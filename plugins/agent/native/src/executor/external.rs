@@ -50,7 +50,9 @@ const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
 const SESSION_TITLE_VERSION: u32 = 7;
-pub(crate) use attachments::{prepare as prepare_attachments, remove_materialized_dir};
+pub(crate) use attachments::{
+    MaterializedFile, append_file_summary, prepare as prepare_attachments, remove_materialized_dir,
+};
 pub(crate) use history::{HistoryDelivery, Inputs};
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
@@ -1051,9 +1053,8 @@ impl External {
         let runtime = self.require_runtime(Some(runtime_name))?;
         let config = &self.commands[&runtime];
         let conversation_key = format!("remote:{source_root}:{session_id}");
-        let endpoint = self
-            .ensure_endpoint(&conversation_key, &conversation_key, runtime.clone())
-            .await?;
+        let endpoint = mcp::Endpoint::open(conversation_key.clone()).await?;
+        endpoint.local_addr().await?;
         let mcp_dir = isolated.inputs().join("mcp");
         tokio::fs::create_dir_all(&mcp_dir)
             .await
@@ -1166,6 +1167,7 @@ impl External {
         )
         .await;
         let _ = bridge.close().await;
+        let _ = endpoint.finish().await;
         result
     }
     pub async fn remove_sessions(&self, sessions: &[String]) -> Result<(), String> {

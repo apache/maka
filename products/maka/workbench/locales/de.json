@@ -4699,5 +4699,14 @@
   "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Zeigt oder verbirgt das Maka-Fenster beim Primärklick. Rechtsklick oder Ctrl-Klick öffnet das Menü unten.",
   "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Öffnet oder schließt den Schnellstarter beim Primärklick. Rechtsklick oder Ctrl-Klick öffnet das Menü unten.",
   "Toggle Quick launcher on primary click and open the menu on secondary click.": "Öffnet oder schließt den Schnellstarter beim Primärklick und öffnet das Menü beim Sekundärklick.",
-  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Schnelltools sind deaktiviert, daher öffnet ein Klick das Menü unten, bis du sie wieder aktivierst."
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Schnelltools sind deaktiviert, daher öffnet ein Klick das Menü unten, bis du sie wieder aktivierst.",
+  "Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.": "Erlaubt anderen Computern, Modellanfragen und externe Agents über diesen Computer auszuführen, während Arbeitsbereichsdateien und Tools auf dem anfragenden Computer bleiben.",
+  "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.": "Erlaubt lokalen Co-Location-Peer-Hosts wie WSL die Nutzung der Modellverbindungen und externen Agents dieses Computers.",
+  "Could not update model sharing settings.": "Einstellungen für die Modellfreigabe konnten nicht aktualisiert werden.",
+  "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.": "Erlaubt autorisierten Peers, externe Agents dieses Computers (Claude, AGY, Codex, ACP) für ihren eigenen Maka-MCP-Arbeitsbereich aufzurufen.",
+  "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.": "Erlaubt registrierten Maka-Server-Computern die Nutzung der Modellverbindungen dieses Computers ohne Kopieren von Zugangsdaten.",
+  "Model & external agent sharing": "Modell- & externe Agent-Freigabe",
+  "Share external agents": "Externe Agents teilen",
+  "Share models with peer computers": "Modelle mit Peer-Computern teilen",
+  "Share with co-located local peers (WSL)": "Mit lokalen Co-Location-Peers (WSL) teilen"
 }

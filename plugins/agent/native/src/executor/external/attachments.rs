@@ -68,7 +68,7 @@ impl Materials {
     }
 }
 
-pub(super) fn append_file_summary(message: &mut String, files: &[MaterializedFile]) {
+pub(crate) fn append_file_summary(message: &mut String, files: &[MaterializedFile]) {
     if files.is_empty() {
         return;
     }

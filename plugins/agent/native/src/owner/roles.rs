@@ -1459,6 +1459,14 @@ impl Owner {
                 field: "name".into(),
             });
         }
+        if matches!(
+            &input.backend,
+            Some(RoleBackend::Executor { selection }) if selection.host_root_id.is_some()
+        ) {
+            return Ok(RoleResult::InvalidInput {
+                field: "backend".into(),
+            });
+        }
         let rename_from = match input.rename_from {
             Some(old) => match RoleSlug::parse(old.as_str()) {
                 Ok(valid) => Some(valid),

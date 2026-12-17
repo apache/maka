@@ -595,10 +595,12 @@ impl Owner {
         let skills = skills::Library::select(&context, &settings, revision.clone())?;
         let decisions = decisions::Client::select(&context)?;
         let instruction_home = assistant::open_home(settings.assistant.as_ref())?;
+        let remote_inference = crate::remote_inference::RemoteInference::new(context.root_router());
         let executors = crate::executor::Executors::capture(
             &context,
             &settings.executors,
             settings.external.as_ref(),
+            remote_inference.clone(),
         )?;
         let private_paths = resources.private_paths.into_iter().chain(
             resources
@@ -770,7 +772,6 @@ impl Owner {
                 stop.clone(),
             )),
         };
-        let remote_inference = crate::remote_inference::RemoteInference::new(context.root_router());
         let producers = TaskTracker::new();
         let tool_providers = tool_providers::Registry::start(
             context.services().clone(),
@@ -939,36 +940,6 @@ impl Owner {
             .await
             .map_err(|e| e.to_string())?;
         Ok(choices)
-    }
-
-    pub(crate) async fn local_image_candidates(
-        &self,
-    ) -> Result<Vec<crate::remote_inference::protocol::RemoteImageCandidate>, String> {
-        let catalog = self
-            .configuration
-            .model_catalog(None)
-            .await
-            .map_err(|_| "settings_store_unavailable".to_owned())?;
-        let snapshot = self
-            .catalog
-            .snapshot
-            .read()
-            .await
-            .clone()
-            .map_err(|e| e.to_string())?;
-        Ok(
-            maka_providers::image_generation::candidates(&catalog.connections, Some(&snapshot))
-                .into_iter()
-                .map(
-                    |c| crate::remote_inference::protocol::RemoteImageCandidate {
-                        connection_id: c.connection_id,
-                        connection_name: c.connection_name,
-                        model_id: c.model_id,
-                        display_name: c.display_name,
-                    },
-                )
-                .collect(),
-        )
     }
 
     #[allow(clippy::too_many_arguments)]

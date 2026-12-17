@@ -42,15 +42,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RemoteImageCandidate {
-    pub connection_id: String,
-    pub connection_name: String,
-    pub model_id: String,
-    pub display_name: String,
-}
-
 /// Public preparation facts resolved by the provider Host without exposing Vault secrets or URLs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +90,7 @@ pub(crate) enum ModelClientFrame {
         connection_id: String,
         model_id: String,
         service_tier: Option<String>,
+        expected_route_fingerprint: Option<String>,
         conversation_id: Option<Uuid>,
         operation: ModelOperation,
         language: Language,
@@ -129,11 +121,9 @@ pub(crate) enum ModelServerFrame {
     Catalog {
         native: Vec<ModelChoice>,
         external: Vec<ModelChoice>,
-        image_candidates: Vec<RemoteImageCandidate>,
     },
     PreparedModel(Result<Box<RemotePreparedModel>, String>),
     Event(Box<ModelEvent>),
-    Progress,
     Done,
     Error(ModelError),
     GeneratedImages(Result<RemoteGeneratedImageResponse, String>),
@@ -174,11 +164,9 @@ pub(crate) enum ExternalClientFrame {
         runtime: String,
         model: Option<String>,
         effort: Option<String>,
-        native_session_id: Option<String>,
         message: String,
         instructions: Option<String>,
         workspace_path: String,
-        history_file_delivery: bool,
         tool_definitions: Vec<Value>,
         attachments: Vec<RemoteAttachmentManifest>,
     },
@@ -198,9 +186,6 @@ pub(crate) enum ExternalClientFrame {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub(crate) enum ExternalServerFrame {
-    SessionBound {
-        native_session_id: String,
-    },
     Output(ExecutorOutput),
     ToolCall {
         call_id: Uuid,

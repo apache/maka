@@ -46,10 +46,10 @@ use tracing::Instrument;
 /// Transport identity stays valid independently of mutable request defaults.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExecutionRoute {
-    adapter: String,
-    protocol: maka_agent_facts::model::request::ProviderKind,
-    base_url: String,
+pub(crate) struct ExecutionRoute {
+    pub(crate) adapter: String,
+    pub(crate) protocol: maka_agent_facts::model::request::ProviderKind,
+    pub(crate) base_url: String,
 }
 impl ExecutionRoute {
     fn new(model: &Model) -> Self {
@@ -90,7 +90,7 @@ pub(crate) struct AcceptedModel {
     #[serde(deserialize_with = "Option::deserialize")]
     public_model: Option<ModelInfo>,
     provider: maka_agent_facts::provider::Identity,
-    route: ExecutionRoute,
+    pub(crate) route: ExecutionRoute,
     model_override: Option<ModelOverride>,
     body_overlay: Option<Value>,
 }
@@ -899,6 +899,7 @@ impl Source {
                     connection_id: prepared.connection_id,
                     service_tier: prepared.service_tier,
                     provider_tools: prepared.provider_tools,
+                    route_fingerprint: Some(prepared.route_fingerprint),
                 }),
                 adapter: Some(prepared.adapter),
                 connection_id: Some(self.accepted.binding.connection_id.clone()),

@@ -18,16 +18,16 @@
  */
 
 use super::{
-    EXTERNAL_CHANNEL,
+    EXTERNAL_CHANNEL, FrameReader, RemoteInference,
     protocol::{ExternalClientFrame, ExternalServerFrame, RemoteAttachmentManifest},
-    read_blob, read_frame, write_blob, write_frame,
+    spawn_policy_cancel_guard, write_chunked_file, write_frame,
 };
 use crate::{
     executor::{
         RecoveryDescriptor, TaskBinding,
         external::{
-            HistoryDelivery, HostBoundTools, HostTools, Inputs, RemoteToolProxy,
-            prepare_attachments, remove_materialized_dir,
+            HistoryDelivery, HostBoundTools, HostTools, Inputs, MaterializedFile, RemoteToolProxy,
+            append_file_summary, prepare_attachments, remove_materialized_dir,
         },
     },
     owner::Owner,
@@ -43,13 +43,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Notify, mpsc, oneshot},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -57,6 +60,7 @@ use uuid::Uuid;
 pub(crate) struct RemoteExternalBackend {
     pub host_root_id: String,
     pub router: Arc<dyn RootRouter>,
+    pub remote_inference: Arc<RemoteInference>,
     pub package_id: String,
     pub activation: String,
 }
@@ -204,7 +208,9 @@ impl RemoteExternalCall {
             )
             .await?,
         );
-        let history_delivery = HistoryDelivery::for_tools(&tools);
+        // Remote external agents run on a peer Host that cannot read a Work Host tempdir, so
+        // always deliver history inline bounded by INLINE_HISTORY_MAX_BYTES and incrementally
+        // from the last confirmed run on this (host_root_id, session_id, runtime).
         let temp_dir = tempfile::tempdir().map_err(|e| Error::Provider(e.to_string()))?;
         let (artifacts, scope) = self.inputs.artifacts();
         let mut materials = prepare_attachments(
@@ -217,11 +223,8 @@ impl RemoteExternalCall {
         )
         .await?;
         let mut attachments_meta = Vec::new();
-        let mut attachment_blobs: Vec<Vec<u8>> = Vec::new();
+        let mut attachment_paths: Vec<PathBuf> = Vec::new();
         for img in &materials.images {
-            let bytes = tokio::fs::read(&img.path)
-                .await
-                .map_err(|e| Error::Provider(e.to_string()))?;
             let name = Path::new(&img.path)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -232,24 +235,26 @@ impl RemoteExternalCall {
                 mime_type: img.media_type.clone(),
                 is_image: true,
             });
-            attachment_blobs.push(bytes);
+            attachment_paths.push(PathBuf::from(&img.path));
         }
         for file in &materials.files {
-            let bytes = tokio::fs::read(&file.path)
-                .await
-                .map_err(|e| Error::Provider(e.to_string()))?;
             attachments_meta.push(RemoteAttachmentManifest {
                 name: file.name.clone(),
                 mime_type: file.mime_type.clone(),
                 is_image: false,
             });
-            attachment_blobs.push(bytes);
+            attachment_paths.push(PathBuf::from(&file.path));
         }
-        history_delivery
+        let last_delivered = self.backend.remote_inference.last_external_delivered(
+            &self.backend.host_root_id,
+            &self.request.execution.session_id,
+            &self.runtime,
+        );
+        HistoryDelivery::Inline
             .apply(
                 self.inputs.as_ref(),
                 self.request.task_id,
-                None,
+                last_delivered,
                 temp_dir.path(),
                 &mut materials.message,
             )
@@ -272,20 +277,32 @@ impl RemoteExternalCall {
             })
             .await?;
 
-        let (mut reader, writer) = tokio::io::split(stream);
-        let (tx, mut rx) = mpsc::channel::<(ExternalClientFrame, Vec<Vec<u8>>)>(64);
+        let (reader, writer) = tokio::io::split(stream);
+        let mut reader = FrameReader::new(reader);
+        let (tx, mut rx) = mpsc::channel::<(ExternalClientFrame, Vec<PathBuf>)>(64);
+        let (writer_err_tx, mut writer_err_rx) = oneshot::channel::<String>();
         let writer_task = tokio::spawn(async move {
             let mut writer = writer;
-            while let Some((frame, blobs)) = rx.recv().await {
-                if write_frame(&mut writer, &frame).await.is_err() {
-                    break;
+            let mut writer_err_tx = Some(writer_err_tx);
+            while let Some((frame, paths)) = rx.recv().await {
+                if let Err(err) = write_frame(&mut writer, &frame).await {
+                    let _ = writer.shutdown().await;
+                    if let Some(tx) = writer_err_tx.take() {
+                        let _ = tx.send(format!("remote external write failed: {err}"));
+                    }
+                    return;
                 }
-                for blob in blobs {
-                    if write_blob(&mut writer, &blob).await.is_err() {
+                for path in paths {
+                    if let Err(err) = write_chunked_file(&mut writer, &path).await {
+                        let _ = writer.shutdown().await;
+                        if let Some(tx) = writer_err_tx.take() {
+                            let _ = tx.send(format!("remote attachment transfer failed: {err}"));
+                        }
                         return;
                     }
                 }
             }
+            let _ = writer.shutdown().await;
         });
 
         let start = ExternalClientFrame::Start {
@@ -298,15 +315,14 @@ impl RemoteExternalCall {
                 .thinking_level
                 .as_ref()
                 .map(|e| e.as_str().to_owned()),
-            native_session_id: None,
             message: std::mem::take(&mut materials.message),
             instructions: self.request.instructions.clone(),
             workspace_path: self.request.cwd.clone(),
-            history_file_delivery: matches!(history_delivery, HistoryDelivery::File),
             tool_definitions: tools.definitions(),
             attachments: attachments_meta,
         };
-        if tx.send((start, attachment_blobs)).await.is_err() {
+        if tx.send((start, attachment_paths)).await.is_err() {
+            drop(tx);
             let _ = writer_task.await;
             self.binding.cleanup(OperationCleanup::Confirmed).await?;
             return Err(Error::Provider(
@@ -319,35 +335,72 @@ impl RemoteExternalCall {
             Arc::new(Mutex::new(BTreeMap::new()));
         let mut cancel_sent = false;
         let mut finish_sent = false;
+        let mut steering_closed = false;
+        let mut steer_temp_dirs: Vec<tempfile::TempDir> = Vec::new();
 
-        let outcome = loop {
+        let outcome: Result<Outcome, Error> = loop {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled(), if !cancel_sent => {
                     cancel_sent = true;
                     let _ = tx.send((ExternalClientFrame::Cancel, Vec::new())).await;
+                    for tok in active_calls.lock().unwrap().values() {
+                        tok.cancel();
+                    }
                 }
                 () = finish_signal.cancelled(), if !finish_sent => {
                     finish_sent = true;
                     let _ = tx.send((ExternalClientFrame::FinishTurn, Vec::new())).await;
                 }
-                ready = self.inputs.steering_ready(self.request.task_id), if !cancel_sent => {
-                    if ready.is_ok()
-                        && let Ok(Some(content)) = self.inputs.take_steering(self.request.task_id).await
-                    {
-                        let steer_dir = tempfile::tempdir().map_err(|e| Error::Provider(e.to_string()))?;
-                        if let Ok(mut steer_materials) = prepare_attachments(
-                            &artifacts,
-                            &scope,
-                            &content,
-                            self.request.language,
-                            &cancellation,
-                            steer_dir.path(),
-                        ).await {
-                            let mut meta = Vec::new();
-                            let mut blobs = Vec::new();
-                            for img in &steer_materials.images {
-                                if let Ok(bytes) = tokio::fs::read(&img.path).await {
+                Ok(err_msg) = &mut writer_err_rx => {
+                    break Ok(Outcome::Failed {
+                        message: err_msg,
+                        code: Some("remote_external_write_error".into()),
+                        recoverable: false,
+                    });
+                }
+                ready = self.inputs.steering_ready(self.request.task_id), if !cancel_sent && !steering_closed => {
+                    match ready {
+                        Err(error) => {
+                            tracing::warn!(%error, "Remote steering watcher failed; disabling steering for this turn");
+                            steering_closed = true;
+                        }
+                        Ok(()) => {
+                            let pending = match self.inputs.take_steering(self.request.task_id).await {
+                                Ok(pending) => pending,
+                                Err(error) => {
+                                    tracing::warn!(%error, "Failed to take pending steering input");
+                                    steering_closed = true;
+                                    continue;
+                                }
+                            };
+                            for content in pending.into_iter() {
+                                let steer_dir = match tempfile::tempdir() {
+                                    Ok(dir) => dir,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "Failed to create steering temp dir");
+                                        break;
+                                    }
+                                };
+                                let mut steer_materials = match prepare_attachments(
+                                    &artifacts,
+                                    &scope,
+                                    &content,
+                                    self.request.language,
+                                    &cancellation,
+                                    steer_dir.path(),
+                                )
+                                .await
+                                {
+                                    Ok(materials) => materials,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "Failed to materialize remote steering attachments");
+                                        continue;
+                                    }
+                                };
+                                let mut meta = Vec::new();
+                                let mut paths = Vec::new();
+                                for img in &steer_materials.images {
                                     let name = Path::new(&img.path)
                                         .file_name()
                                         .and_then(|n| n.to_str())
@@ -358,32 +411,37 @@ impl RemoteExternalCall {
                                         mime_type: img.media_type.clone(),
                                         is_image: true,
                                     });
-                                    blobs.push(bytes);
+                                    paths.push(PathBuf::from(&img.path));
                                 }
-                            }
-                            for file in &steer_materials.files {
-                                if let Ok(bytes) = tokio::fs::read(&file.path).await {
+                                for file in &steer_materials.files {
                                     meta.push(RemoteAttachmentManifest {
                                         name: file.name.clone(),
                                         mime_type: file.mime_type.clone(),
                                         is_image: false,
                                     });
-                                    blobs.push(bytes);
+                                    paths.push(PathBuf::from(&file.path));
+                                }
+                                // Keep steer_dir alive until writer_task finishes streaming paths.
+                                steer_temp_dirs.push(steer_dir);
+                                if tx
+                                    .send((
+                                        ExternalClientFrame::Steer {
+                                            message: std::mem::take(&mut steer_materials.message),
+                                            attachments: meta,
+                                        },
+                                        paths,
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
                                 }
                             }
-                            let _ = tx.send((
-                                ExternalClientFrame::Steer {
-                                    message: std::mem::take(&mut steer_materials.message),
-                                    attachments: meta,
-                                },
-                                blobs,
-                            )).await;
                         }
                     }
                 }
-                frame = read_frame::<_, ExternalServerFrame>(&mut reader) => {
+                frame = reader.read_frame::<ExternalServerFrame>() => {
                     match frame {
-                        Ok(Some(ExternalServerFrame::SessionBound { .. })) => {}
                         Ok(Some(ExternalServerFrame::Output(item))) => {
                             output.emit(item).await?;
                         }
@@ -427,8 +485,15 @@ impl RemoteExternalCall {
                             });
                         }
                         Ok(None) => {
-                            break Ok(Outcome::Cancelled {
-                                reason: Some("Remote external agent disconnected".into()),
+                            if cancel_sent {
+                                break Ok(Outcome::Cancelled {
+                                    reason: Some("Remote external agent cancelled".into()),
+                                });
+                            }
+                            break Ok(Outcome::Failed {
+                                message: "Remote external agent disconnected".into(),
+                                code: Some("remote_external_disconnected".into()),
+                                recoverable: false,
                             });
                         }
                         Err(error) => {
@@ -443,12 +508,27 @@ impl RemoteExternalCall {
             }
         };
 
+        // Cancel any still in-flight reverse MCP tool calls before waiting for settlement drain
+        // so disconnect/failure never hangs on a pending tool approval or long-running shell.
+        for tok in active_calls.lock().unwrap().values() {
+            tok.cancel();
+        }
         drop(tx);
         let _ = writer_task.await;
+        drop(steer_temp_dirs);
+        drop(temp_dir);
         settlement.wait_drained().await;
         self.binding.cleanup(OperationCleanup::Confirmed).await?;
+        if let Ok(Outcome::Completed { .. }) = outcome {
+            self.backend.remote_inference.record_external_delivered(
+                &self.backend.host_root_id,
+                &self.request.execution.session_id,
+                &self.runtime,
+                self.request.execution.run_id,
+            );
+        }
         if let Ok(ref outcome) = outcome {
-            self.binding.closed(outcome.clone()).await?;
+            tracing::debug!(?outcome, "Remote external agent turn settled");
         }
         outcome
     }
@@ -460,58 +540,76 @@ struct RemoteOutputSink {
 
 impl OutputSink for RemoteOutputSink {
     fn emit(&self, output: maka_agent_facts::executor::Output) -> BoxFuture<'_, Result<(), Error>> {
-        let tx = self.tx.clone();
         Box::pin(async move {
-            tx.send(ExternalServerFrame::Output(output))
+            self.tx
+                .send(ExternalServerFrame::Output(output))
                 .await
-                .map_err(|_| Error::Cancelled)
+                .map_err(|_| Error::ObservationRetired)
         })
     }
 }
 
-fn remote_workspace_guidance(workspace_path: &str) -> String {
+fn remote_scratch_cwd(
+    root_dir: &Path,
+    source_root: &str,
+    session_id: &str,
+    runtime: &str,
+) -> PathBuf {
+    let mut hash = Sha256::new();
+    hash.update(source_root.as_bytes());
+    hash.update(b"\0");
+    hash.update(session_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(runtime.as_bytes());
+    let digest = hex::encode(hash.finalize());
+    root_dir.join("remote-external-cwd").join(&digest[..24])
+}
+
+fn remote_workspace_guidance(work_host_name: &str, workspace_path: &str) -> String {
     format!(
-        "IMPORTANT: You are running on a remote compute host to serve a workspace located on another computer (workspace path on the user's machine: {workspace_path}). Your local working directory is an empty scratch directory and does NOT contain the user's project files. Use the Maka MCP server tools (mcp_maka_exec / mcp_maka_wait / mcp_maka_AskUserQuestion / mcp__maka__*) for all workspace file reads, edits, searches, shell commands, and user interactions."
+        "Remote workspace mode: this session's real workspace is on computer '{work_host_name}' at '{workspace_path}'. Your current working directory on this inference computer is an empty scratch directory, NOT the user's project. Use the Maka MCP tools (Read, Write, Edit, Shell, exec, etc.) for ALL file reads, edits, searches, and commands on the user's workspace."
     )
 }
 
-fn materialize_remote_attachments(
-    dir: &Path,
+async fn receive_remote_attachments<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut FrameReader<R>,
+    dest_dir: &Path,
     manifests: &[RemoteAttachmentManifest],
-    blobs: &[Vec<u8>],
-) -> Result<(Vec<Value>, Vec<Value>), String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+) -> std::io::Result<(Vec<Value>, Vec<Value>, Vec<MaterializedFile>)> {
+    if !manifests.is_empty() {
+        tokio::fs::create_dir_all(dest_dir).await?;
+    }
     let mut images = Vec::new();
     let mut files = Vec::new();
-    for (idx, (manifest, bytes)) in manifests.iter().zip(blobs.iter()).enumerate() {
-        let safe = sanitize_attachment_filename(&manifest.name);
-        let ext = if manifest.is_image {
-            native_image_extension(&manifest.mime_type)
+    let mut materialized_files = Vec::new();
+    for (idx, meta) in manifests.iter().enumerate() {
+        let filename = if meta.is_image {
+            let ext = native_image_extension(&meta.mime_type).unwrap_or("bin");
+            format!("image-{idx}.{ext}")
         } else {
-            None
+            let safe = sanitize_attachment_filename(&meta.name);
+            format!("{idx:02}-{safe}")
         };
-        let filename = match ext {
-            Some(ext) if !safe.ends_with(&format!(".{ext}")) => format!("{idx}-{safe}.{ext}"),
-            _ => format!("{idx}-{safe}"),
-        };
-        let path = dir.join(filename);
-        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        let path = dest_dir.join(filename);
+        let bytes_written = reader.read_chunked_file(&path).await?;
         let path_str = path.to_string_lossy().into_owned();
-        if manifest.is_image {
+        if meta.is_image {
             images.push(serde_json::json!({
                 "path": path_str,
-                "mediaType": manifest.mime_type,
+                "mediaType": meta.mime_type,
             }));
         } else {
-            files.push(serde_json::json!({
-                "name": manifest.name,
-                "mimeType": manifest.mime_type,
-                "bytes": bytes.len() as u64,
-                "path": path_str,
-            }));
+            let entry = MaterializedFile {
+                name: meta.name.clone(),
+                mime_type: meta.mime_type.clone(),
+                bytes: bytes_written,
+                path: path_str,
+            };
+            files.push(serde_json::to_value(&entry).expect("materialized file json"));
+            materialized_files.push(entry);
         }
     }
-    Ok((images, files))
+    Ok((images, files, materialized_files))
 }
 
 pub(crate) async fn handle_external_stream(
@@ -520,23 +618,29 @@ pub(crate) async fn handle_external_stream(
     stream: RootStream,
     cancel: CancellationToken,
 ) {
-    let (mut reader, writer) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::channel::<ExternalServerFrame>(64);
+    let (reader, writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    let (tx, mut rx) = mpsc::channel::<ExternalServerFrame>(128);
+    let turn_cancel = cancel.child_token();
+    let writer_cancel = turn_cancel.clone();
     let writer_task = tokio::spawn(async move {
         let mut writer = writer;
         while let Some(frame) = rx.recv().await {
             if write_frame(&mut writer, &frame).await.is_err() {
+                writer_cancel.cancel();
                 break;
             }
         }
+        let _ = writer.shutdown().await;
     });
 
     let policy = match owner.configuration.runtime_policy().await {
         Ok(snapshot) => snapshot.policy.remote_model_sharing,
         Err(error) => {
+            tracing::warn!(%error, "Remote external stream configuration unavailable");
             let _ = tx
                 .send(ExternalServerFrame::Failed {
-                    message: format!("configuration unavailable: {error}"),
+                    message: "configuration unavailable on provider Host".into(),
                     cancelled: false,
                 })
                 .await;
@@ -560,7 +664,7 @@ pub(crate) async fn handle_external_stream(
     let Some(external_owner) = owner.local_external_owner() else {
         let _ = tx
             .send(ExternalServerFrame::Failed {
-                message: "no external agent runtimes are enabled on this Host".into(),
+                message: "external agents are not enabled on this Host".into(),
                 cancelled: false,
             })
             .await;
@@ -569,7 +673,7 @@ pub(crate) async fn handle_external_stream(
         return;
     };
 
-    let start = match read_frame::<_, ExternalClientFrame>(&mut reader).await {
+    let start = match reader.read_frame::<ExternalClientFrame>().await {
         Ok(Some(ExternalClientFrame::Start {
             session_id,
             runtime,
@@ -578,10 +682,8 @@ pub(crate) async fn handle_external_stream(
             message,
             instructions,
             workspace_path,
-            history_file_delivery,
             tool_definitions,
             attachments,
-            ..
         })) => (
             session_id,
             runtime,
@@ -590,7 +692,6 @@ pub(crate) async fn handle_external_stream(
             message,
             instructions,
             workspace_path,
-            history_file_delivery,
             tool_definitions,
             attachments,
         ),
@@ -600,30 +701,25 @@ pub(crate) async fn handle_external_stream(
             return;
         }
     };
+
     let (
         session_id,
         runtime,
         model,
         effort,
-        message,
+        mut message,
         instructions,
         workspace_path,
-        history_file_delivery,
         tool_definitions,
         attachments,
     ) = start;
 
-    let mut start_blobs = Vec::with_capacity(attachments.len());
-    for _ in 0..attachments.len() {
-        match read_blob(&mut reader).await {
-            Ok(Some(blob)) => start_blobs.push(blob),
-            _ => {
-                drop(tx);
-                let _ = writer_task.await;
-                return;
-            }
-        }
-    }
+    let policy_guard = spawn_policy_cancel_guard(
+        owner.configuration.clone(),
+        peer.co_located,
+        true,
+        turn_cancel.clone(),
+    );
 
     let state_root = match owner.store.owned_root() {
         Ok(root) => root.canonical_path().to_path_buf(),
@@ -634,75 +730,76 @@ pub(crate) async fn handle_external_stream(
                     cancelled: false,
                 })
                 .await;
+            turn_cancel.cancel();
             drop(tx);
             let _ = writer_task.await;
+            let _ = policy_guard.await;
             return;
         }
     };
-    let scratch_hash = hex::encode(Sha256::digest(
-        format!("{}:{}:{}", peer.root_id, session_id, runtime).as_bytes(),
-    ));
-    let scratch_cwd = state_root
-        .join("remote-external-cwd")
-        .join(&scratch_hash[..24]);
+    let scratch_cwd = remote_scratch_cwd(&state_root, &peer.root_id, &session_id, &runtime);
     if let Err(error) = tokio::fs::create_dir_all(&scratch_cwd).await {
         let _ = tx
             .send(ExternalServerFrame::Failed {
-                message: format!("failed to prepare scratch cwd: {error}"),
+                message: format!("failed to prepare remote scratch directory: {error}"),
                 cancelled: false,
             })
             .await;
+        turn_cancel.cancel();
         drop(tx);
         let _ = writer_task.await;
+        let _ = policy_guard.await;
         return;
     }
 
     let turn_attachments_dir = state_root
         .join("remote-external-tmp")
         .join(Uuid::new_v4().to_string());
-    let (images, files) = if !attachments.is_empty() {
-        match materialize_remote_attachments(&turn_attachments_dir, &attachments, &start_blobs) {
-            Ok(pair) => pair,
+    let (images, files, materialized_files) =
+        match receive_remote_attachments(&mut reader, &turn_attachments_dir, &attachments).await {
+            Ok(result) => result,
             Err(error) => {
                 let _ = tx
                     .send(ExternalServerFrame::Failed {
-                        message: format!("failed to materialize remote attachments: {error}"),
+                        message: format!("failed to receive remote attachments: {error}"),
                         cancelled: false,
                     })
                     .await;
+                let _ = remove_materialized_dir(&turn_attachments_dir);
+                turn_cancel.cancel();
                 drop(tx);
                 let _ = writer_task.await;
+                let _ = policy_guard.await;
                 return;
             }
-        }
-    } else {
-        (Vec::new(), Vec::new())
-    };
+        };
+    append_file_summary(&mut message, &materialized_files);
 
     let isolated = match maka_process::isolated::TaskOwner::prepare_live(
         &scratch_cwd,
         &state_root,
         &owner.helper,
-        cancel.child_token(),
+        turn_cancel.child_token(),
     )
     .await
     {
         Ok(isolated) => isolated,
         Err(error) => {
-            let _ = remove_materialized_dir(&turn_attachments_dir);
             let _ = tx
                 .send(ExternalServerFrame::Failed {
-                    message: format!("failed to prepare remote task owner: {error}"),
+                    message: format!("failed to prepare isolated runner: {error}"),
                     cancelled: false,
                 })
                 .await;
+            let _ = remove_materialized_dir(&turn_attachments_dir);
+            turn_cancel.cancel();
             drop(tx);
             let _ = writer_task.await;
+            let _ = policy_guard.await;
             return;
         }
     };
 
-    let turn_cancel = cancel.child_token();
     let finish_signal = CancellationToken::new();
     let steering_notify = Arc::new(Notify::new());
     let steering_queue: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -721,7 +818,7 @@ pub(crate) async fn handle_external_stream(
             let frame = tokio::select! {
                 biased;
                 () = reader_cancel.cancelled() => break,
-                res = read_frame::<_, ExternalClientFrame>(&mut reader) => match res {
+                res = reader.read_frame::<ExternalClientFrame>() => match res {
                     Ok(Some(frame)) => frame,
                     Ok(None) | Err(_) => {
                         reader_cancel.cancel();
@@ -740,32 +837,24 @@ pub(crate) async fn handle_external_stream(
                     }
                 }
                 ExternalClientFrame::Steer {
-                    message,
+                    mut message,
                     attachments,
                 } => {
-                    let mut blobs = Vec::with_capacity(attachments.len());
-                    let mut ok = true;
-                    for _ in 0..attachments.len() {
-                        match read_blob(&mut reader).await {
-                            Ok(Some(blob)) => blobs.push(blob),
-                            _ => {
-                                ok = false;
+                    let (imgs, fls, mat_files) = if !attachments.is_empty() {
+                        steer_index += 1;
+                        let dir = steer_tmp_root.join(format!("steer-{steer_index}"));
+                        match receive_remote_attachments(&mut reader, &dir, &attachments).await {
+                            Ok(res) => res,
+                            Err(error) => {
+                                tracing::warn!(%error, "Failed to receive remote steering attachments");
+                                reader_cancel.cancel();
                                 break;
                             }
                         }
-                    }
-                    if !ok {
-                        reader_cancel.cancel();
-                        break;
-                    }
-                    let (imgs, fls) = if !attachments.is_empty() {
-                        steer_index += 1;
-                        let dir = steer_tmp_root.join(format!("steer-{steer_index}"));
-                        materialize_remote_attachments(&dir, &attachments, &blobs)
-                            .unwrap_or_default()
                     } else {
-                        (Vec::new(), Vec::new())
+                        (Vec::new(), Vec::new(), Vec::new())
                     };
+                    append_file_summary(&mut message, &mat_files);
                     reader_steer_queue
                         .lock()
                         .unwrap()
@@ -803,7 +892,7 @@ pub(crate) async fn handle_external_stream(
     let invoke_cancel = turn_cancel.clone();
     let proxy = RemoteToolProxy {
         definitions: tool_definitions,
-        history_file_delivery,
+        history_file_delivery: false,
         finish: finish_signal,
         invoke: Arc::new(move |name, arguments, call_cancel| {
             let tx = invoke_tx.clone();
@@ -843,6 +932,7 @@ pub(crate) async fn handle_external_stream(
                         )
                     }
                     () = turn_cancel.cancelled() => {
+                        let _ = tx.send(ExternalServerFrame::ToolCancel { call_id }).await;
                         pending.lock().unwrap().remove(&call_id);
                         (
                             serde_json::json!({"isError": true, "content": [{"type": "text", "text": "Remote turn cancelled"}]}),
@@ -854,7 +944,11 @@ pub(crate) async fn handle_external_stream(
         }),
     };
 
-    let guidance = remote_workspace_guidance(&workspace_path);
+    let work_host_name = owner
+        .remote_inference
+        .peer_name(&peer.root_id)
+        .unwrap_or_else(|| peer.root_id.chars().take(8).collect());
+    let guidance = remote_workspace_guidance(&work_host_name, &workspace_path);
     let combined_instructions = match instructions.filter(|s| !s.trim().is_empty()) {
         Some(existing) => Some(format!("{guidance}\n\n{existing}")),
         None => Some(guidance),
@@ -898,10 +992,9 @@ pub(crate) async fn handle_external_stream(
     }
 
     turn_cancel.cancel();
-    let _ = reader_task.await;
     drop(tx);
+    let _ = reader_task.await;
     let _ = writer_task.await;
-    if turn_attachments_dir.exists() {
-        let _ = remove_materialized_dir(&turn_attachments_dir);
-    }
+    let _ = policy_guard.await;
+    let _ = remove_materialized_dir(&turn_attachments_dir);
 }

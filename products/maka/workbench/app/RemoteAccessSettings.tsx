@@ -20,6 +20,7 @@
 import { SettingsAnchor } from './SettingsAnchor';
 import { Canvas, Text, View, effect, platform, signal } from 'nsh';
 import { useHost } from './host';
+import { settingsValue } from './settingsOperations';
 import type {
   RemoteModelSharingPolicy,
   SettingsAssistantPreferences,
@@ -53,17 +54,23 @@ import {
 } from './remoteAccessSettingsState';
 import { C, captionTextStyle, fontWeights, fontSizes, radius } from './ui';
 
+function normalizeSharingPolicy(
+  raw: RemoteModelSharingPolicy | null | undefined,
+): Required<RemoteModelSharingPolicy> {
+  return {
+    enabled: Boolean(raw?.enabled),
+    allowCoLocated: raw?.allowCoLocated ?? true,
+    shareExternalAgents: raw?.shareExternalAgents ?? true,
+  };
+}
+
 function RemoteModelSharingSection() {
   const host = useHost();
   const loading = signal(true);
   const saving = signal(false);
   const error = signal<string | null>(null);
   const revision = signal<number | null>(null);
-  const policy = signal<RemoteModelSharingPolicy>({
-    enabled: false,
-    allowCoLocated: true,
-    shareExternalAgents: true,
-  });
+  const policy = signal<Required<RemoteModelSharingPolicy>>(normalizeSharingPolicy(undefined));
   let alive = true;
   const load = async () => {
     try {
@@ -74,7 +81,7 @@ function RemoteModelSharingSection() {
       )) as SettingsAssistantPreferences;
       if (!alive) return;
       revision.set(prefs.revision);
-      policy.set(prefs.remoteModelSharing);
+      policy.set(normalizeSharingPolicy(prefs.remoteModelSharing));
       error.set(null);
     } catch (reason) {
       if (alive) error.set(reason instanceof Error ? reason.message : String(reason));
@@ -89,28 +96,35 @@ function RemoteModelSharingSection() {
       alive = false;
     };
   });
-  const update = async (patch: Partial<RemoteModelSharingPolicy>) => {
+  const update = async (patch: Partial<Required<RemoteModelSharingPolicy>>) => {
     if (saving()) return;
     saving.set(true);
     error.set(null);
     try {
       if (revision() === null) await load();
-      const rev = revision();
-      if (rev === null) return;
-      const next: RemoteModelSharingPolicy = { ...policy(), ...patch };
-      const res = (await host.mutate('settings', 'updateAssistantPreferences', {
-        expectedRevision: rev,
-        mutation: { kind: 'remote_model_sharing', value: next },
-      })) as SettingsPreferencesUpdated;
-      if (!alive) return;
-      if (res.kind === 'committed') {
-        revision.set(res.revision);
-        policy.set(next);
-      } else if (res.kind === 'revision_conflict') {
-        await load();
-      } else {
-        error.set('Could not update model sharing settings.');
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const rev = revision();
+        if (rev === null) return;
+        const next: Required<RemoteModelSharingPolicy> = { ...policy(), ...patch };
+        const reply = await host.settingsMutation('settings', 'updateAssistantPreferences', {
+          expectedRevision: rev,
+          mutation: { kind: 'remote_model_sharing', value: next },
+        });
+        const res = settingsValue(reply) as SettingsPreferencesUpdated;
+        if (!alive) return;
+        if (res.kind === 'committed') {
+          revision.set(res.revision);
+          policy.set(next);
+          return;
+        }
+        if (res.kind === 'revision_conflict') {
+          await load();
+          continue;
+        }
+        error.set(tr('Could not update model sharing settings.'));
+        return;
       }
+      error.set(tr('Could not update model sharing settings.'));
     } catch (reason) {
       if (alive) error.set(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -125,44 +139,32 @@ function RemoteModelSharingSection() {
       )}
     >
       <If when={error()}>{(msg) => <SettingsProblem message={msg()} />}</If>
-      <SettingsRow
+      <SettingsSwitch
         label={tr('Share models with peer computers')}
         description={tr(
           'Let enrolled Maka Server computers use this computer’s model connections without copying credentials.',
         )}
-        trailing={
-          <SettingsSwitch
-            checked={policy().enabled}
-            disabled={loading() || saving()}
-            onChange={(enabled) => void update({ enabled })}
-          />
-        }
+        checked={Boolean(policy().enabled)}
+        disabled={loading() || saving()}
+        onPress={() => void update({ enabled: !policy().enabled })}
       />
-      <SettingsRow
+      <SettingsSwitch
         label={tr('Share external agents')}
         description={tr(
           'Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.',
         )}
-        trailing={
-          <SettingsSwitch
-            checked={policy().shareExternalAgents}
-            disabled={loading() || saving()}
-            onChange={(shareExternalAgents) => void update({ shareExternalAgents })}
-          />
-        }
+        checked={Boolean(policy().shareExternalAgents)}
+        disabled={loading() || saving()}
+        onPress={() => void update({ shareExternalAgents: !policy().shareExternalAgents })}
       />
-      <SettingsRow
+      <SettingsSwitch
         label={tr('Share with co-located local peers (WSL)')}
         description={tr(
           'Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.',
         )}
-        trailing={
-          <SettingsSwitch
-            checked={policy().allowCoLocated}
-            disabled={loading() || saving()}
-            onChange={(allowCoLocated) => void update({ allowCoLocated })}
-          />
-        }
+        checked={Boolean(policy().allowCoLocated)}
+        disabled={loading() || saving()}
+        onPress={() => void update({ allowCoLocated: !policy().allowCoLocated })}
       />
     </SettingsSection>
   );

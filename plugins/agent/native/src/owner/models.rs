@@ -351,15 +351,6 @@ impl Owner {
             })
         };
         if let Some(host_root_id) = input.backend.host_root_id() {
-            if let Some(cached) = self.remote_inference.cached_catalog(host_root_id) {
-                let all: Vec<ModelChoice> =
-                    cached.native.into_iter().chain(cached.external).collect();
-                if let Some(choice) = find_match(all) {
-                    return Ok(ModelResult::Ready {
-                        choice: Box::new(choice),
-                    });
-                }
-            }
             let Some(router) = self.remote_inference.router() else {
                 return Ok(ModelResult::Unavailable {
                     message: "Remote host routing is unavailable".into(),
@@ -374,11 +365,20 @@ impl Owner {
                 .as_ref()
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| host_root_id.chars().take(8).collect());
-            if peer.as_ref().is_some_and(|p| !p.online) {
+            if peer.as_ref().is_none_or(|p| !p.online) {
                 return Ok(ModelResult::Unavailable {
                     message: format!("Remote host '{host_name}' is offline"),
                     temporary: true,
                 });
+            }
+            if let Some(cached) = self.remote_inference.cached_catalog_fresh(host_root_id) {
+                let all: Vec<ModelChoice> =
+                    cached.native.into_iter().chain(cached.external).collect();
+                if let Some(choice) = find_match(all) {
+                    return Ok(ModelResult::Ready {
+                        choice: Box::new(choice),
+                    });
+                }
             }
             let fetched = tokio::time::timeout(
                 Duration::from_secs(4),

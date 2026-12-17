@@ -61,6 +61,7 @@ pub struct RemoteProviderRoute {
     pub connection_id: String,
     pub service_tier: Option<String>,
     pub provider_tools: Option<maka_agent_facts::tools::ProviderToolProtocol>,
+    pub route_fingerprint: Option<String>,
 }
 
 pub struct RemoteModelDispatch {

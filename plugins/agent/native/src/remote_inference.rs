@@ -23,6 +23,8 @@ pub(crate) mod protocol;
 
 use crate::owner::Owner;
 use maka_agent_api::contract::ModelChoice;
+use maka_agent_facts::durable::RunId;
+use maka_config::ConfigurationStore;
 use maka_host_runtime::application::{
     PeerRootSummary, RootRouter, RootStreamPeer, RootStreamRegistration,
 };
@@ -30,19 +32,23 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     io,
+    path::Path,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) const MODEL_CHANNEL: &str = "agent.remote_model";
 pub(crate) const EXTERNAL_CHANNEL: &str = "agent.remote_external";
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
 const CONVERSATION_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_CACHED_CONVERSATIONS: usize = 64;
+const MAX_EXTERNAL_DELIVERED: usize = 256;
 
 #[derive(Clone)]
 pub(crate) struct CachedPeerCatalog {
@@ -51,10 +57,12 @@ pub(crate) struct CachedPeerCatalog {
     pub fetched_at: Instant,
 }
 
+#[derive(Default)]
 pub(crate) struct RemoteInference {
     router: Option<Arc<dyn RootRouter>>,
     catalog_cache: Mutex<BTreeMap<String, CachedPeerCatalog>>,
     conversations: Mutex<BTreeMap<(String, Uuid), (Instant, maka_model::Conversation)>>,
+    external_delivered: Mutex<BTreeMap<(String, String, String), (Instant, RunId)>>,
     registrations: Mutex<Vec<RootStreamRegistration>>,
 }
 
@@ -64,6 +72,7 @@ impl RemoteInference {
             router,
             catalog_cache: Mutex::new(BTreeMap::new()),
             conversations: Mutex::new(BTreeMap::new()),
+            external_delivered: Mutex::new(BTreeMap::new()),
             registrations: Mutex::new(Vec::new()),
         })
     }
@@ -156,8 +165,48 @@ impl RemoteInference {
         conv
     }
 
-    pub(crate) fn cached_catalog(&self, root_id: &str) -> Option<CachedPeerCatalog> {
-        self.catalog_cache.lock().unwrap().get(root_id).cloned()
+    pub(crate) fn last_external_delivered(
+        &self,
+        host_root_id: &str,
+        session_id: &str,
+        runtime: &str,
+    ) -> Option<RunId> {
+        self.external_delivered
+            .lock()
+            .unwrap()
+            .get(&(
+                host_root_id.to_owned(),
+                session_id.to_owned(),
+                runtime.to_owned(),
+            ))
+            .map(|(_, run_id)| *run_id)
+    }
+
+    pub(crate) fn record_external_delivered(
+        &self,
+        host_root_id: &str,
+        session_id: &str,
+        runtime: &str,
+        run_id: RunId,
+    ) {
+        let now = Instant::now();
+        let mut guard = self.external_delivered.lock().unwrap();
+        if guard.len() >= MAX_EXTERNAL_DELIVERED
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            (
+                host_root_id.to_owned(),
+                session_id.to_owned(),
+                runtime.to_owned(),
+            ),
+            (now, run_id),
+        );
     }
 
     pub(crate) fn cached_catalog_fresh(&self, root_id: &str) -> Option<CachedPeerCatalog> {
@@ -175,6 +224,176 @@ impl RemoteInference {
     }
 }
 
+/// Cancel an active remote execution if RuntimePolicy disables sharing while it is in flight.
+pub(crate) fn spawn_policy_cancel_guard(
+    configuration: Arc<ConfigurationStore>,
+    co_located: bool,
+    is_external: bool,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = configuration.subscribe_runtime_policy();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    if let Ok(snapshot) = configuration.runtime_policy().await {
+                        let policy = snapshot.policy.remote_model_sharing;
+                        let allowed = if is_external {
+                            policy.allows_external(co_located)
+                        } else {
+                            policy.allows_models(co_located)
+                        };
+                        if !allowed {
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Strip Inference Host upstream URLs (such as reqwest `for url (...)` suffixes) before returning
+/// diagnostics across host boundaries.
+pub(crate) fn sanitize_remote_error_message(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find(" for url (") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + " for url (".len()..];
+        if let Some(end) = after.find(')') {
+            rest = &after[end + 1..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    let mut redacted = String::with_capacity(out.len());
+    let mut slice = out.as_str();
+    loop {
+        let next_http = slice.find("http://");
+        let next_https = slice.find("https://");
+        let pos = match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(idx) = pos else {
+            redacted.push_str(slice);
+            break;
+        };
+        redacted.push_str(&slice[..idx]);
+        redacted.push_str("[redacted-url]");
+        let tail = &slice[idx..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ','))
+            .unwrap_or(tail.len());
+        slice = &tail[end..];
+    }
+    redacted
+}
+
+/// Cancel-safe length-prefixed frame reader that preserves partial header/body progress across
+/// `tokio::select!` cancellations.
+pub(crate) struct FrameReader<R> {
+    inner: R,
+    len_buf: [u8; 4],
+    len_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            len_buf: [0u8; 4],
+            len_read: 0,
+            body: Vec::new(),
+            body_read: 0,
+        }
+    }
+
+    pub(crate) async fn read_blob(&mut self) -> io::Result<Option<Vec<u8>>> {
+        while self.len_read < 4 {
+            let n = self.inner.read(&mut self.len_buf[self.len_read..]).await?;
+            if n == 0 {
+                if self.len_read == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "remote stream ended mid-header",
+                ));
+            }
+            self.len_read += n;
+        }
+        let len = u32::from_be_bytes(self.len_buf) as usize;
+        if len > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "remote frame exceeds size limit",
+            ));
+        }
+        if self.body.len() != len {
+            self.body.resize(len, 0);
+            self.body_read = 0;
+        }
+        while self.body_read < len {
+            let n = self.inner.read(&mut self.body[self.body_read..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "remote stream ended mid-frame",
+                ));
+            }
+            self.body_read += n;
+        }
+        self.len_read = 0;
+        self.body_read = 0;
+        Ok(Some(std::mem::take(&mut self.body)))
+    }
+
+    pub(crate) async fn read_frame<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+        let Some(bytes) = self.read_blob().await? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+    }
+
+    /// Receive a chunked binary payload (sequence of non-empty blobs terminated by a 0-length blob)
+    /// and stream it directly to `dest_path`, returning total bytes written.
+    pub(crate) async fn read_chunked_file(&mut self, dest_path: &Path) -> io::Result<u64> {
+        let mut file = tokio::fs::File::create(dest_path).await?;
+        let mut total = 0u64;
+        loop {
+            let Some(chunk) = self.read_blob().await? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "remote chunked file truncated",
+                ));
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            file.write_all(&chunk).await?;
+            total = total.saturating_add(chunk.len() as u64);
+        }
+        file.flush().await?;
+        Ok(total)
+    }
+}
+
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
@@ -182,17 +401,6 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     let encoded = serde_json::to_vec(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     write_blob(writer, &encoded).await
-}
-
-pub(crate) async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
-    reader: &mut R,
-) -> io::Result<Option<T>> {
-    let Some(bytes) = read_blob(reader).await? else {
-        return Ok(None);
-    };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
 }
 
 pub(crate) async fn write_blob<W: AsyncWrite + Unpin>(
@@ -212,22 +420,91 @@ pub(crate) async fn write_blob<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
-pub(crate) async fn read_blob<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf[..1]).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
+/// Stream a file of arbitrary size as 1 MiB blobs terminated by a 0-length sentinel blob.
+pub(crate) async fn write_chunked_file<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    path: &Path,
+) -> io::Result<()> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        write_blob(writer, &buf[..n]).await?;
     }
-    reader.read_exact(&mut len_buf[1..]).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "remote frame exceeds size limit",
-        ));
+    write_blob(writer, &[]).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frame_reader_is_cancel_safe_across_select_mid_header_and_body() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut reader = FrameReader::new(server);
+        let payload = serde_json::json!({ "ok": true, "seq": 42 });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let len = (bytes.len() as u32).to_be_bytes();
+
+        // Drip only 2 header bytes, cancel select! early, then drip remaining header + partial body.
+        client.write_all(&len[..2]).await.unwrap();
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        tokio::select! {
+            biased;
+            _ = reader.read_frame::<serde_json::Value>() => panic!("incomplete header must not resolve"),
+            () = wake.notified() => {}
+        }
+
+        client.write_all(&len[2..]).await.unwrap();
+        client.write_all(&bytes[..4]).await.unwrap();
+        wake.notify_one();
+        tokio::select! {
+            biased;
+            _ = reader.read_frame::<serde_json::Value>() => panic!("incomplete body must not resolve"),
+            () = wake.notified() => {}
+        }
+
+        client.write_all(&bytes[4..]).await.unwrap();
+        let decoded: serde_json::Value = reader.read_frame().await.unwrap().unwrap();
+        assert_eq!(decoded, payload);
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
-    Ok(Some(buf))
+
+    #[tokio::test]
+    async fn chunked_file_roundtrips_multi_chunk_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        let data: Vec<u8> = (0..(STREAM_CHUNK_BYTES * 2 + 12345))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        tokio::fs::write(&src, &data).await.unwrap();
+
+        let (mut w, r) = tokio::io::duplex(128 * 1024);
+        let src_clone = src.clone();
+        let writer = tokio::spawn(async move { write_chunked_file(&mut w, &src_clone).await });
+        let mut reader = FrameReader::new(r);
+        let written = reader.read_chunked_file(&dst).await.unwrap();
+        writer.await.unwrap().unwrap();
+
+        assert_eq!(written as usize, data.len());
+        assert_eq!(tokio::fs::read(&dst).await.unwrap(), data);
+    }
+
+    #[test]
+    fn sanitize_remote_error_strips_upstream_urls() {
+        let raw = "error sending request for url (http://10.0.0.5:8080/v1/images/generations): connection refused";
+        let clean = sanitize_remote_error_message(raw);
+        assert!(!clean.contains("10.0.0.5"), "{clean}");
+        assert!(!clean.contains("http://"), "{clean}");
+        assert!(clean.contains("connection refused"), "{clean}");
+
+        let raw2 = "upstream failed at https://internal.corp.local/v1/chat?key=1";
+        let clean2 = sanitize_remote_error_message(raw2);
+        assert!(!clean2.contains("internal.corp.local"), "{clean2}");
+        assert!(clean2.contains("[redacted-url]"), "{clean2}");
+    }
 }
