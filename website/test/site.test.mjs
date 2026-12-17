@@ -238,7 +238,7 @@ test('browser connector privacy policy covers the extension, permissions and lim
       assert.ok(html.includes(`<code>${perm}</code>`), `${locale} ${perm}`);
     }
     assert.ok(
-      hrefs(html).has('https://developer.chrome.com/docs/webstore/program-policies/user-data-privacy/'),
+      hrefs(html).has('https://developer.chrome.com/docs/webstore/program-policies/limited-use/'),
       locale,
     );
   }

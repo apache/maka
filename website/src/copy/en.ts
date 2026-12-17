@@ -222,11 +222,11 @@ export const en: Copy = {
     data: {
       h2: 'Data the extension accesses',
       intro:
-        'Only while the extension is enabled and connected to a local Apache Maka runtime via Chrome Native Messaging, the extension may access the following data strictly in response to commands initiated through your local Maka session:',
+        'Only while the extension is enabled and connected to a local Apache Maka runtime via Chrome Native Messaging, the extension accesses the following browser data:',
       items: [
-        'Open tab metadata (tab IDs, titles, URLs, active/pinned state, and tab group membership) so Maka can list, select, or group tabs you authorize.',
+        'Open tab metadata (tab IDs, titles, URLs, active/pinned state, and tab group membership) when queried by your local Maka session, plus tab-removal events while connected so Maka can keep attached tab state accurate.',
         'Web page content of tabs explicitly attached by Maka, including visible DOM/accessibility structure, viewport screenshots, script evaluation results, and browser interaction events required to observe and control the page.',
-        'Download metadata (download ID, URL, state, and local file path) so Maka can detect completion of file downloads triggered during browser automation.',
+        'Browser download metadata (download ID, URL, final URL, local file path, MIME type, state, error, byte counts, and timestamps) both when queried and via browser download lifecycle events while connected, so Maka can track and locate completed downloads.',
       ],
     },
     flow: {
@@ -259,7 +259,7 @@ export const en: Copy = {
         },
         {
           name: 'downloads',
-          purpose: 'Tracks browser downloads initiated during automation so Maka can locate the downloaded file on disk.',
+          purpose: 'Queries browser downloads and forwards download lifecycle events over the active local Native Messaging connection so Maka can locate completed files on disk.',
         },
       ],
     },
@@ -279,7 +279,7 @@ export const en: Copy = {
       h2: 'Retention and user control',
       paragraphs: [
         'Maka Browser Connector holds active tab attachment state only in browser memory while a connection is active. It does not maintain a remote database or persistent browsing history.',
-        'You can disconnect the extension from the browser toolbar icon, disable it, or uninstall it from Chrome at any time to immediately stop all access.',
+        'You can click Cancel on Chrome’s debugging banner to detach an active tab immediately, or disable/uninstall the extension in Chrome (or exit your local Apache Maka process) at any time to stop all access.',
       ],
     },
     contact: {

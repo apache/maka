@@ -27,7 +27,7 @@ export const links = {
   releases: `${repo}/releases`,
   issues: `${repo}/issues`,
   discussions: `${repo}/discussions`,
-  chromeUserDataPolicy: 'https://developer.chrome.com/docs/webstore/program-policies/user-data-privacy/',
+  chromeUserDataPolicy: 'https://developer.chrome.com/docs/webstore/program-policies/limited-use/',
   devList: 'https://lists.apache.org/list.html?dev@maka.apache.org',
   cli: `${main}/packages/cli/README.md`,
   eventLog: `${main}/platform/event-log/README.md`,
