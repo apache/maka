@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { fileQuote } from './fileQuotes';
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import { fileQuote } from './fileQuotes';
 import {
   canSubmitInteraction,
   type InteractionQueue,
@@ -564,7 +564,7 @@ export function appendFileQuote(
   rootId: string,
   sessionId: string,
   path: string,
-  line: number,
+  line: number | string,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
   return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
@@ -722,41 +722,6 @@ export function parseUnifiedDiffFiles(fullPatch: string): ParsedDiffFile[] {
     files.push({ path: path ?? 'changes.diff', oldPath, status, added, deleted, patch });
   }
   return files;
-}
-
-export function extractPatchLineText(
-  patch: string,
-  side: 'old' | 'new',
-  targetLine: number,
-): string {
-  const lines = patch.split('\n');
-  let oldCur = 0;
-  let newCur = 0;
-  let inHunk = false;
-  for (const line of lines) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) {
-      oldCur = Number(hunk[1]);
-      newCur = Number(hunk[2]);
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) continue;
-    if (line.startsWith('+')) {
-      if (side === 'new' && newCur === targetLine) return line.slice(1);
-      newCur += 1;
-    } else if (line.startsWith('-')) {
-      if (side === 'old' && oldCur === targetLine) return line.slice(1);
-      oldCur += 1;
-    } else if (!line.startsWith('\\')) {
-      if ((side === 'new' && newCur === targetLine) || (side === 'old' && oldCur === targetLine)) {
-        return line.startsWith(' ') ? line.slice(1) : line;
-      }
-      oldCur += 1;
-      newCur += 1;
-    }
-  }
-  return '';
 }
 
 export async function fetchGitWorkspaceDiff(

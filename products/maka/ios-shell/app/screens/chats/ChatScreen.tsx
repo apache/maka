@@ -37,6 +37,7 @@ import {
   token,
   windowSize,
   type Accessor,
+  type GestureResponderEvent,
   type InputRef,
   type JSX,
   type ListRef,
@@ -202,6 +203,7 @@ import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
 import { chatDrag, dragScope } from './chatDrag';
+import { selectionStroke } from './selectionStroke';
 import { SwipeReply } from './SwipeReply';
 import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
@@ -716,6 +718,7 @@ let nextChatPage = 0;
 export function ChatScreen(
   props: {
     item: ScopedSession;
+    covered?: boolean;
     backToChat?: boolean;
     zoomSource?: string;
     active: Accessor<boolean>;
@@ -1567,12 +1570,10 @@ export function ChatScreen(
   );
   const computer = signal<RunTarget | null>(null);
   const closeComputer = () => computer.set(null);
-  const inlineAvailable = () =>
+  const chatUnobstructed = () =>
     !pending &&
     lifecycle() === 'active' &&
     !isPairingModalOpen() &&
-    network().online &&
-    !searching() &&
     composerAvailable() &&
     !codeBlockOpen() &&
     !attachmentPreview.state() &&
@@ -1585,6 +1586,7 @@ export function ChatScreen(
     !thinkingOpen() &&
     !composerSheet() &&
     moving() === null;
+  const inlineAvailable = () => chatUnobstructed() && network().online && !searching();
   const previewRun = () =>
     inlineAvailable() &&
     !hasInteractions() &&
@@ -2208,14 +2210,80 @@ export function ChatScreen(
   );
 
   let headSize: { key: string; height: number } | undefined;
-  const selectionPositions = computed(
-    () => new Map(turns().map((turn, index) => [turn.key, index + 1])),
-  );
+  const messageRows = new Map<string, ViewRef>();
+  const stroking = signal(false);
+  let firstDown: number | undefined;
+  let stroke: ReturnType<typeof selectionStroke>;
+  const endStroke = () => {
+    firstDown = undefined;
+    stroke = undefined;
+    stroking.set(false);
+  };
+  const strokeGeneration = computed(selectionGeneration);
+  effect(() => {
+    strokeGeneration();
+    cleanup(endStroke);
+  });
+  const canStroke = () =>
+    selection.active() ? selectionGeneration() !== undefined && !selection.busy() : canSelect();
+  const applyStroke = () => {
+    const keys = stroke?.crossed();
+    if (!keys?.length || !canStroke()) return;
+    batch(() => {
+      for (const key of keys) {
+        const index = selection.index(key);
+        if (index === undefined || !messageRows.has(key)) continue;
+        const turn = turns()[index];
+        if (!selection.active()) {
+          startSelecting(turn);
+          continue;
+        }
+        const message = selection.candidate(turn);
+        if (message && !selection.selected(message)) selection.toggle(message);
+      }
+    });
+  };
+  const captureStroke = ({ touches, changedTouches, timestamp }: GestureResponderEvent) => {
+    if (touches.length === 1) {
+      endStroke();
+      firstDown = timestamp;
+      return false;
+    }
+    if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
+      return false;
+    firstDown = undefined;
+    const next = selectionStroke(touches, windowSize().width);
+    const range = visibleRange();
+    if (!next || !range || !canStroke()) return false;
+    const rows = turns().slice(range[0], range[1] + 1);
+    if (rows.length < 2) return false;
+    stroke = next;
+    stroking.set(true);
+    void Promise.all(
+      rows.map(async ({ key }) => {
+        const frame = await messageRows.get(key)?.measure();
+        return (
+          frame && {
+            key,
+            top: frame.pagePosition.y,
+            bottom: frame.pagePosition.y + frame.bounds.size.height,
+          }
+        );
+      }),
+    ).then((frames) => {
+      if (next !== stroke) return;
+      next.layout(frames.filter((frame) => !!frame));
+      applyStroke();
+    });
+    return true;
+  };
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    const key = props.turn.key;
     const candidate = computed(() => selection.candidate(props.turn));
     let mounted = true;
     cleanup(() => {
       mounted = false;
+      messageRows.delete(key);
     });
     const share = computed(() => {
       if (ctrl.isRoom() || selection.active() || props.turn.role !== 'assistant') return;
@@ -2244,12 +2312,28 @@ export function ChatScreen(
       props.turn.bodies.length > 0 && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
     const actions = createReplyActions(() => props.turn, fullReply, quoteLimitReached);
     return (
-      <View style={{ flexDirection: 'row' }}>
+      <View
+        ref={(view) => messageRows.set(key, view)}
+        style={{ flexDirection: 'row' }}
+        onStartShouldSetResponderCapture={captureStroke}
+        onResponderGrant={() => true}
+        onResponderStart={({ touches }) => {
+          if (touches.length !== 2) endStroke();
+        }}
+        onResponderMove={({ touches }) => {
+          stroke?.move(touches);
+          applyStroke();
+        }}
+        onResponderEnd={endStroke}
+        onResponderReject={endStroke}
+        onResponderTerminate={endStroke}
+        onResponderTerminationRequest={() => !stroking()}
+      >
         <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
               sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
-              position={selectionPositions().get(props.turn.key)!}
+              position={selection.index(key)! + 1}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -2258,7 +2342,7 @@ export function ChatScreen(
         </If>
         <View style={{ flex: 1, minWidth: 0 }}>
           <SwipeReply
-            disabled={selection.active()}
+            disabled={selection.active() || stroking()}
             at={(props.turn.bodies.at(-1)?.first ?? props.turn.first).timestamp}
             canReply={(props.turn.role === 'user' || hasReply()) && actions.canQuote()}
             onReply={() => actions.quoteReply(appendQuote)}
@@ -2623,6 +2707,19 @@ export function ChatScreen(
             },
           ],
   }));
+  const searchKeysEnabled = () =>
+    chatUnobstructed() &&
+    !props.covered &&
+    !dictation.active() &&
+    !composing() &&
+    !suggestions.visible() &&
+    !mentionChoices().length;
+  effect(() => {
+    if (searching() || !searchKeysEnabled()) return;
+    const when = suggestions.focused() ? 'always' : 'notEditing';
+    cleanup(keymap.bind('mod+f', () => selectNavigationAction('search'), { when }));
+  });
+
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
       <Button
@@ -3569,6 +3666,7 @@ export function ChatScreen(
             folded.set(reading.contentHeight(folded(), size.height));
           }}
           onScrollDragStart={({ offset }) => {
+            endStroke();
             if (ctrl.isRoom()) openedTranscript = true;
             if (props.active() && showContext()) reading.start();
             sectionRequest++;
@@ -3876,6 +3974,7 @@ export function ChatScreen(
             }}
           >
             <ChatSearchBar
+              keysEnabled={searchKeysEnabled()}
               rows={transcript()}
               hasEarlier={hasMoreBefore()}
               busy={ctrl.loadingEarlier() || ctrl.loading() || ctrl.jumping()}

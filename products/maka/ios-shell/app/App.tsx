@@ -151,7 +151,7 @@ type ChatsRoute =
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession }
-  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
+  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
   | { name: 'serverSettings' }
@@ -594,6 +594,7 @@ function MainTabShell() {
     main,
   });
 
+  const runningOpen = signal(false);
   const chatsPage = (route: ChatsRoute) => {
     if (route.name === 'server') {
       return (
@@ -652,6 +653,7 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
+          covered={runningOpen()}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}
@@ -693,7 +695,9 @@ function MainTabShell() {
           }}
           item={route.item}
           onBack={() => chatsNav.pop()}
-          onOpenDiff={(file) => chatsNav.push({ name: 'diff', item: route.item, file })}
+          onOpenDiff={(file, zoomSource) =>
+            chatsNav.push({ name: 'diff', item: route.item, file, zoomSource })
+          }
           onQuotedBackToChat={() => chatsNav.pop()}
         />
       );
@@ -701,10 +705,12 @@ function MainTabShell() {
     if (route.name === 'diff') {
       return (
         <DiffScreen
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           rootId={route.item.rootId}
           sessionId={route.item.session.id}
           canQuote={route.item.session.kind !== 'room'}
           file={route.file}
+          zoomSource={route.zoomSource}
           onBack={() => chatsNav.pop()}
           onQuotedBackToChat={() => chatsNav.pop(2)}
         />
@@ -1034,7 +1040,6 @@ function MainTabShell() {
     const accessoryVisible = computed(
       () => runningChats().length > 0 && !keyboardFrame().height && !isPairingModalOpen(),
     );
-    const runningOpen = signal(false);
     effect(() => {
       if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
         runningOpen.set(false);

@@ -24,6 +24,7 @@ import {
   cleanup,
   effect,
   platform,
+  reduceMotion,
   safeAreaInsets,
   Scroll,
   signal,
@@ -78,11 +79,13 @@ function statusBadgeProps(status: ParsedDiffFile['status']): {
   }
 }
 
+let nextDiffSource = 0;
+
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
   active: () => boolean;
   onBack: () => void;
-  onOpenDiff: (file: ParsedDiffFile) => void;
+  onOpenDiff: (file: ParsedDiffFile, zoomSource: string | undefined) => void;
   onQuotedBackToChat: () => void;
 }) {
   const rootId = props.item.rootId;
@@ -450,6 +453,11 @@ export function ProjectFilesScreen(props: {
               <InsetGroup header={tr('Modified files')} headerTrailing={<SelectButton />}>
                 <Each of={diffFiles()} key={(f) => f.path}>
                   {(file, index) => {
+                    const source = 'diff-row-' + nextDiffSource++;
+                    const zoomSource = () =>
+                      Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()
+                        ? source
+                        : undefined;
                     const selectable = () => file().status !== 'deleted';
                     const b = () => statusBadgeProps(file().status);
                     const fileName = () => file().path.split('/').pop() || file().path;
@@ -460,6 +468,7 @@ export function ProjectFilesScreen(props: {
                     return (
                       <FileRow index={index()} path={selectable() ? file().path : undefined}>
                         <GroupRow
+                          sharedElement={zoomSource()}
                           selected={checked(file().path)}
                           disabled={editing() && !selectable()}
                           leading={
@@ -528,7 +537,7 @@ export function ProjectFilesScreen(props: {
                               return;
                             }
                             hapticSelection();
-                            props.onOpenDiff(file());
+                            props.onOpenDiff(file(), zoomSource());
                           }}
                         />
                       </FileRow>

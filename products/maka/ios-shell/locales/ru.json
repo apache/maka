@@ -566,6 +566,8 @@
   "Shadowed": "Перекрыто",
   "Share or export full reply…": "Поделиться ответом целиком или экспортировать…",
   "Select files": "Выбрать файлы",
+  "Extend selection up": "Расширить выделение вверх",
+  "Extend selection down": "Расширить выделение вниз",
   "Select messages": "Выбрать сообщения",
   "Select message": "Выбрать сообщение",
   "Deselect message": "Снять выбор с сообщения",

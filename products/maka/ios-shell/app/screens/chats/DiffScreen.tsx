@@ -17,61 +17,63 @@
  * under the License.
  */
 
-import { safeAreaInsets, signal, Text, View, token, type ViewRef } from 'nsh';
-import { DiffView, NavPage } from 'nsh/base';
-import { formatCount, tr } from '../../locale';
 import {
-  appendFileQuote,
-  extractPatchLineText,
-  getDraft,
-  quoteLimit,
-  type ParsedDiffFile,
-} from '../../state/chat';
+  computed,
+  effect,
+  keymap,
+  reduceMotion,
+  safeAreaInsets,
+  signal,
+  Text,
+  View,
+  token,
+} from 'nsh';
+import { DiffView, type DiffLineRange, type DiffViewRef, NavPage } from 'nsh/base';
+import { createTextCopy } from '../../copyText';
+import { diffLines, type Selection } from '../../diffSelection';
+import { formatCount, tr } from '../../locale';
+import { appendFileQuote, getDraft, quoteLimit, type ParsedDiffFile } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, ScreenHeader } from '../../ui';
+import { ActionButton, Button, Icon, ScreenHeader } from '../../ui';
 import { glassSurfaceStyle } from '../../ui/Glass';
 
 export function DiffScreen(props: {
   rootId: string;
   sessionId: string;
+  active: () => boolean;
   canQuote: boolean;
   file: ParsedDiffFile;
+  zoomSource?: string;
   onBack: () => void;
   onQuotedBackToChat: () => void;
 }) {
-  const selectedLine = signal<{ side: 'old' | 'new'; line: number; text: string } | null>(null);
-
+  const selected = signal<Selection | null>(null);
+  const lines = computed(() => diffLines(props.file.patch));
   const limitReached = () => getDraft(props.rootId, props.sessionId).quotes.length >= quoteLimit;
   const fileName = () => props.file.path.split('/').pop() || props.file.path;
   const normalizedPatch = () =>
     props.file.patch.endsWith('\n') ? props.file.patch : props.file.patch + '\n';
 
-  const firstChangedLine = (): { side: 'old' | 'new'; line: number; text: string } => {
-    const match = /^@@ -\d+(?:,\d+)? \+(\d+)/m.exec(props.file.patch);
-    const line = match ? Number(match[1]) : 1;
-    return {
-      side: 'new',
-      line,
-      text: extractPatchLineText(props.file.patch, 'new', line),
-    };
-  };
-
-  const quoteAndReturn = () => {
-    const picked = selectedLine() ?? firstChangedLine();
+  const quoteAndReturn = (picked: DiffLineRange) => {
+    if (!props.canQuote || limitReached()) return;
+    const line = lines().label(picked);
     if (
-      !props.canQuote ||
-      !appendFileQuote(props.rootId, props.sessionId, props.file.path, picked.line, picked)
+      !appendFileQuote(props.rootId, props.sessionId, props.file.path, line, {
+        side: picked.side,
+        text: lines().snippet(picked),
+      })
     )
       return;
     hapticNotification('success');
-    showToast(tr('Quoted {path}:{line}', { path: fileName(), line: String(picked.line) }));
+    showToast(tr('Quoted {path}:{line}', { path: fileName(), line }));
     props.onQuotedBackToChat();
   };
 
   return (
     <NavPage
+      ios={{ zoomTransition: reduceMotion() ? undefined : props.zoomSource }}
       style={{ flex: 1 }}
       title={fileName()}
       hidesBottomBarWhenPushed
@@ -86,14 +88,70 @@ export function DiffScreen(props: {
 
   function DiffContent() {
     const insets = safeAreaInsets();
-    const diffScroll = signal<ViewRef | undefined>(undefined);
+    const diffScroll = signal<DiffViewRef | undefined>(undefined);
+    const copy = createTextCopy();
+    function move(delta: -1 | 1, extend: boolean) {
+      const next = lines().move(selected(), delta, extend);
+      if (!next) return;
+      selected.set(next);
+      const { side, start, end } = next;
+      diffScroll()?.setSelectedLines({ side, start, end });
+    }
+    effect(() => {
+      if (!props.canQuote || !props.active()) return;
+      return keymap.bind(
+        {
+          up: () => move(-1, false),
+          down: () => move(1, false),
+          'shift+up': () => move(-1, true),
+          'shift+down': () => move(1, true),
+        },
+        { repeat: true, when: 'notEditing' },
+      );
+    });
+    const hasSelection = computed(() => selected() !== null);
+    effect(() => {
+      if (!props.canQuote || !props.active() || !hasSelection()) return;
+      return keymap.bind(
+        {
+          'mod+c': () => {
+            const range = selected();
+            if (range) void copy(lines().snippet(range), tr('Copied'));
+          },
+          'mod+enter': () => {
+            const range = selected();
+            if (range) quoteAndReturn(range);
+          },
+        },
+        { when: 'notEditing' },
+      );
+    });
+    const extendButton = (delta: -1 | 1) => (
+      <Button
+        accessibilityLabel={delta < 0 ? tr('Extend selection up') : tr('Extend selection down')}
+        disabled={!lines().move(selected(), delta, true)}
+        style={{
+          width: spacing.rowMinHeight,
+          height: spacing.rowMinHeight,
+          alignItems: 'center',
+          justifyContent: 'center',
+          borderRadius: spacing.pillRadius,
+        }}
+        onPress={() => {
+          hapticSelection();
+          move(delta, true);
+        }}
+      >
+        <Text style={{ ...type.headline, color: token('primary') }}>{delta < 0 ? '↑' : '↓'}</Text>
+      </Button>
+    );
     const quoteBarHeight = signal(0);
     const bottom = () => insets().bottom + 8;
     return (
       <View style={{ flex: 1, backgroundColor: token('canvas') }}>
         <DiffView
           testID="diff-code"
-          ref={(ref) => diffScroll.set(ref.node)}
+          ref={(ref) => diffScroll.set(ref)}
           patch={normalizedPatch()}
           layout="unified"
           softWrap
@@ -111,20 +169,41 @@ export function DiffScreen(props: {
             separator: { backgroundColor: token('grouped-bg') },
           }}
           selectLineOnPress={props.canQuote}
-          onLineNumberPress={
+          onLineSelectionChange={
             props.canQuote
-              ? ({ line }) => {
-                  const lineNum = line.number;
-                  const side: 'old' | 'new' = line.side === 'old' ? 'old' : 'new';
-                  const current = selectedLine();
-                  if (current?.side === side && current.line === lineNum) return;
-                  hapticSelection();
-                  selectedLine.set({
-                    side,
-                    line: lineNum,
-                    text: extractPatchLineText(props.file.patch, side, lineNum),
-                  });
+              ? ({ range }) => {
+                  if (!range) return selected.set(null);
+                  const previous = selected();
+                  const anchor =
+                    previous?.side === range.side && previous.anchor === range.end
+                      ? range.end
+                      : range.start;
+                  selected.set({ ...range, anchor });
+                  if (range.start === range.end) hapticSelection();
                 }
+              : undefined
+          }
+          renderAddAnnotation={
+            props.canQuote
+              ? (range) => (
+                  <Button
+                    accessibilityLabel={tr('Quote line {line} to chat', {
+                      line: lines().label(range, true),
+                    })}
+                    disabled={limitReached()}
+                    onPress={() => quoteAndReturn(range)}
+                    style={{
+                      width: 20,
+                      height: 20,
+                      borderRadius: 5,
+                      backgroundColor: token('primary'),
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon name="plus" size={16} color={token('primary-foreground')} />
+                  </Button>
+                )
               : undefined
           }
           renderFileHeader={() => (
@@ -203,28 +282,42 @@ export function DiffScreen(props: {
               testID="diff-quote-bar"
               ios={{
                 scrollEdgeElement: diffScroll()
-                  ? { scrollView: diffScroll()!, edge: 'bottom' }
+                  ? { scrollView: diffScroll()!.node, edge: 'bottom' }
                   : undefined,
               }}
               onLayout={({ bounds }) => quoteBarHeight.set(Math.ceil(bounds.size.height))}
-              style={{ ...glassSurfaceStyle(spacing.pillRadius), padding: 4, maxWidth: '100%' }}
+              style={{
+                ...glassSurfaceStyle(spacing.pillRadius),
+                padding: 4,
+                maxWidth: '100%',
+                flexDirection: 'row',
+                alignItems: 'center',
+              }}
             >
-              <ActionButton
-                title={
-                  limitReached()
-                    ? tr('Quote limit reached ({count})', { count: quoteLimit })
-                    : selectedLine()
-                      ? tr('Quote line {line} to chat', { line: String(selectedLine()!.line) })
-                      : tr('Quote line to chat')
-                }
-                variant="glassPrimary"
-                icon="quote"
-                compact
-                pill
-                minHeight={spacing.rowMinHeight}
-                disabled={limitReached()}
-                onPress={quoteAndReturn}
-              />
+              <If when={!!selected() && !limitReached()}>
+                {extendButton(-1)}
+                {extendButton(1)}
+              </If>
+              <View style={{ flexShrink: 1 }}>
+                <ActionButton
+                  title={
+                    limitReached()
+                      ? tr('Quote limit reached ({count})', { count: quoteLimit })
+                      : selected()
+                        ? tr('Quote line {line} to chat', {
+                            line: lines().label(selected()!, true),
+                          })
+                        : tr('Quote line to chat')
+                  }
+                  variant="glassPrimary"
+                  icon="quote"
+                  compact
+                  pill
+                  minHeight={spacing.rowMinHeight}
+                  disabled={limitReached() || !lines().first}
+                  onPress={() => quoteAndReturn(selected() ?? lines().first)}
+                />
+              </View>
             </View>
           </View>
         </If>

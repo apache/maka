@@ -20,7 +20,11 @@
 import { trimHostWhitespace } from '../hostText.ts';
 import type { DraftQuote } from './chat';
 
-export function fileQuote(path: string, line = 1, snippet?: { side: 'old' | 'new'; text: string }) {
+export function fileQuote(
+  path: string,
+  line: number | string = 1,
+  snippet?: { side: 'old' | 'new'; text: string },
+) {
   const label = path + ':' + String(line);
   return {
     sourceKey: 'file:' + (snippet?.side ?? '') + ':' + label,

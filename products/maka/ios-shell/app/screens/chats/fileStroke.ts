@@ -19,7 +19,7 @@
 
 import { cleanup, windowSize, type GestureResponderEvent, type ViewRef } from 'nsh';
 import { spacing } from '../../theme/tokens';
-import { selectionStroke } from './chatRowGestures';
+import { selectionStroke } from './selectionStroke';
 
 export function fileStroke(enabled: () => boolean, select: (paths: string[]) => void) {
   const rows = new Map<number, { view: ViewRef; path: string }>();
