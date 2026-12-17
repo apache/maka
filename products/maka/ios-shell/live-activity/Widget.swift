@@ -25,17 +25,25 @@ import WidgetKit
 struct MakaLiveWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MakaActivity.self) { context in
+            let phase = ActivityPhase(context.state)
+            let fresh = !isStale(context) && !historicalWaiting(context)
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
-                    MakaSignature(phase: ActivityPhase(context.state))
+                    MakaSignature(phase: phase)
                     ActivityDetails(state: context.state, stale: isStale(context),
                                     historicalWaiting: historicalWaiting(context))
                 }
                 Spacer(minLength: 0)
-                ThinkingMark(phase: ActivityPhase(context.state), fresh: !isStale(context) && !historicalWaiting(context))
+                ThinkingMark(phase: phase, fresh: fresh)
                     .frame(width: 42, height: 42).privacySensitive()
             }
             .padding()
+            .foregroundStyle(.white)
+            .background(alignment: .trailing) {
+                MakaGlow(tint: phase.tint(fresh: fresh)).privacySensitive()
+            }
+            .clipped()
+            .activityBackgroundTint(ActivityPhase.surface)
             .widgetURL(URL(string: "maka://activity"))
         } dynamicIsland: { context in
             DynamicIsland {
@@ -56,6 +64,7 @@ struct MakaLiveWidget: Widget {
                     .frame(width: 17, height: 17).privacySensitive()
             } compactTrailing: {
                 MiniCount(state: context.state, fresh: miniFresh(context))
+                    .foregroundStyle(ActivityPhase(context.state).tint(fresh: miniFresh(context)))
                     .privacySensitive()
             } minimal: {
                 MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
@@ -120,8 +129,48 @@ private struct ActivityMessageText: View {
     }
 }
 
+private struct MakaGlow: View {
+    @Environment(\.isLuminanceReduced) private var reducedLuminance
+    @Environment(\.redactionReasons) private var redaction
+    let tint: Color
+
+    var body: some View {
+        if !reducedLuminance && redaction.isEmpty {
+            // Match the two diagonals of the mark, independent of card aspect ratio.
+            let fold = Gradient(stops: [
+                .init(color: .clear, location: 0.30),
+                .init(color: tint.opacity(0.16), location: 0.49),
+                .init(color: .clear, location: 0.53),
+            ])
+            ZStack {
+                LinearGradient(gradient: fold, startPoint: UnitPoint(x: 0, y: 0.19),
+                               endPoint: UnitPoint(x: 1, y: 0.81))
+                LinearGradient(gradient: fold, startPoint: UnitPoint(x: 0.24, y: 0.81),
+                               endPoint: UnitPoint(x: 1.24, y: 0.19))
+                    .opacity(0.55)
+                RadialGradient(colors: [tint.opacity(0.32), tint.opacity(0.12), .clear],
+                               center: UnitPoint(x: 0.78, y: 0.5), startRadius: 0, endRadius: 68)
+            }
+            .frame(width: 168, height: 168)
+            .mask(LinearGradient(colors: [.clear, .white, .white], startPoint: .leading, endPoint: .trailing))
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 private enum ActivityPhase: Hashable {
     case running, waiting, finished
+
+    static let surface = Color(red: 0.035, green: 0.045, blue: 0.065)
+
+    func tint(fresh: Bool) -> Color {
+        guard fresh || self == .finished else { return Color(white: 0.77) }
+        switch self {
+        case .running: return Color(red: 0.40, green: 0.94, blue: 0.81)
+        case .waiting: return Color(red: 1, green: 0.77, blue: 0.40)
+        case .finished: return Color(red: 0.56, green: 0.77, blue: 1)
+        }
+    }
 
     init(_ state: MakaActivity.ContentState) {
         self = state.finished ? .finished : state.waiting > 0 ? .waiting : .running
@@ -238,11 +287,11 @@ private struct MiniExpression: View {
             let size = min(proxy.size.width, proxy.size.height)
             ZStack {
                 MiniOutline(waiting: phase == .waiting)
-                    .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
+                    .stroke(style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
                     .id(phase == .waiting)
                     .transition(motion ? .opacity : .identity)
                 MiniDetails(phase: phase, fresh: fresh)
-                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
+                    .stroke(style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
                     .id(phase)
                     .transition(motion ? .opacity : .identity)
                 if phase == .waiting {
@@ -253,6 +302,7 @@ private struct MiniExpression: View {
             }
             .animation(motion ? .easeInOut(duration: 0.25) : nil, value: phase)
         }
+        .foregroundStyle(phase.tint(fresh: fresh))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(NSLocalizedString(accessibilityKey(phase: phase, fresh: fresh), comment: "")))
     }
@@ -307,7 +357,7 @@ private struct WaitingDots: View {
     var body: some View {
         HStack(spacing: spacing) {
             ForEach(0..<3) { _ in
-                Circle().fill(.white).frame(width: diameter, height: diameter)
+                Circle().frame(width: diameter, height: diameter)
             }
         }
     }
@@ -330,7 +380,7 @@ private struct ThinkingMark: View {
             ZStack {
                 let stroke = StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round)
                 ThinkingOutline(waiting: phase == .waiting)
-                    .stroke(.white, style: stroke)
+                    .stroke(style: stroke)
                     .id(phase == .waiting)
                     .transition(motion ? .opacity : .identity)
                 if phase == .waiting {
@@ -343,7 +393,7 @@ private struct ThinkingMark: View {
                                 path.move(to: CGPoint(x: 0, y: 0))
                                 path.addQuadCurve(to: CGPoint(x: size * 0.17, y: 0), control: CGPoint(x: size * 0.085, y: size * 0.14))
                             }
-                            .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
+                            .stroke(style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
                             .frame(width: size * 0.17, height: size * 0.1)
                         }
                     }
@@ -351,7 +401,7 @@ private struct ThinkingMark: View {
                 } else {
                     HStack(spacing: size * 0.12) {
                         ForEach(0..<2) { _ in
-                            Capsule().fill(.white).frame(width: size * 0.06, height: size * 0.12)
+                            Capsule().frame(width: size * 0.06, height: size * 0.12)
                         }
                     }
                     .offset(x: -size * 0.04)
@@ -360,6 +410,7 @@ private struct ThinkingMark: View {
             }
             .animation(motion ? .easeInOut(duration: 0.25) : nil, value: phase)
         }
+        .foregroundStyle(phase.tint(fresh: fresh))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(NSLocalizedString(accessibilityKey(phase: phase, fresh: fresh), comment: "")))
     }
