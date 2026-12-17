@@ -22,6 +22,7 @@ import {
   cleanup,
   Clipboard,
   Keyboard,
+  platform,
   reduceMotion,
   signal,
   Text,
@@ -43,7 +44,7 @@ import { spacing, type } from './theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from './ui';
 
 type Reader = ReturnType<typeof codeBlockReader>;
-const reading = signal<Reader | null>(null);
+const reading = signal<(Reader & { zoomSource?: string }) | null>(null);
 export const codeBlockOpen = () => reading() !== null;
 const copying = signal(false);
 
@@ -64,12 +65,12 @@ async function copyCode(code: string): Promise<CopyResult | undefined> {
   return 'Copied';
 }
 
-function codeAction({ id, code }: TextViewCodeActionEvent) {
+function codeAction({ id, code, zoomSource }: TextViewCodeActionEvent) {
   if (codeBlockOpen()) return;
   if (id === 'expand') {
     Keyboard.dismiss();
     hapticSelection();
-    reading.set(codeBlockReader(code));
+    reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
   } else if (id === 'copyCode') {
     void copyCode(code.code).then((result) => {
       if (result) showToast(tr(result));
@@ -82,6 +83,7 @@ export function Markdown(props: TextViewProps) {
   return (
     <TextView
       {...props}
+      codeBlockZoom={Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()}
       classes={{ codeBlockHeader: 'px-3 py-3 text-foreground' }}
       codeBlockActions={
         props.codeBlockActions ?? [
@@ -111,6 +113,7 @@ export function CodeBlockModal() {
       {(block) => (
         <Dialog
           presentation="fullScreen"
+          ios={{ zoomTransition: reduceMotion() ? undefined : block().zoomSource }}
           closeOnEscape
           animation={reduceMotion() ? 'none' : 'fade'}
           accessibilityLabel={tr('Code block')}

@@ -120,6 +120,7 @@ export function InsetGroup(props: {
 }
 
 export function GroupRow(props: {
+  sharedElement?: string;
   leading?: JSX.Element;
   title: string;
   subtitle?: string;
@@ -154,6 +155,7 @@ export function GroupRow(props: {
 
   const rowContent = (
     <View
+      sharedElement={props.sharedElement}
       style={{
         flexDirection: 'row',
         alignItems: 'center',

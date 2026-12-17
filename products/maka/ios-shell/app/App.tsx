@@ -150,7 +150,7 @@ type ChatsRoute =
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession }
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession }
-  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
+  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
   | { name: 'serverSettings' }
@@ -698,7 +698,9 @@ function MainTabShell() {
         <ProjectFilesScreen
           item={route.item}
           onBack={() => chatsNav.pop()}
-          onOpenDiff={(file) => chatsNav.push({ name: 'diff', item: route.item, file })}
+          onOpenDiff={(file, zoomSource) =>
+            chatsNav.push({ name: 'diff', item: route.item, file, zoomSource })
+          }
           onQuotedBackToChat={() => chatsNav.pop()}
         />
       );
@@ -710,6 +712,7 @@ function MainTabShell() {
           sessionId={route.item.session.id}
           canQuote={route.item.session.kind !== 'room'}
           file={route.file}
+          zoomSource={route.zoomSource}
           onBack={() => chatsNav.pop()}
           onQuotedBackToChat={() => chatsNav.pop(2)}
         />

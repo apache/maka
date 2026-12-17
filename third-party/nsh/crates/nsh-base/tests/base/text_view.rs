@@ -42,6 +42,7 @@ fn AnnotatedCode() -> impl IntoElement {
     fallback.id = Some("fallback".into());
     fallback.content = vec![Inline::text("replacement")];
     let pressed = signal(String::new());
+    let first_source = signal(None);
     view()
         .child(
             text_view()
@@ -49,8 +50,15 @@ fn AnnotatedCode() -> impl IntoElement {
                     Block::CodeBlock(code),
                     Block::CodeBlock(fallback),
                 ]))
+                .code_block_zoom(true)
                 .code_block_actions(vec![TextViewCodeAction::new("export").with_label("Export")])
                 .on_code_block_action(move |e: &TextViewCodeActionEvent| {
+                    let source = e.zoom_source.clone().expect("code block zoom source");
+                    if let Some(first) = first_source.get() {
+                        assert_ne!(source, first);
+                    } else {
+                        first_source.set(Some(source));
+                    }
                     pressed.set(format!(
                         "{} {}: {}",
                         e.id,
@@ -79,6 +87,9 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
     );
     app.press("label:Export >> nth=0").unwrap();
     app.wait_for("Pressed export annotated: prefix 日本語 suffix")
+        .unwrap();
+    app.press("label:Export >> nth=1").unwrap();
+    app.wait_for("Pressed export fallback: literal <tag>")
         .unwrap();
 }
 
