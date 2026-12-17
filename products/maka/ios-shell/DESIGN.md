@@ -49,6 +49,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
+| Catalog search | UIKit reveals stacked search on pull and owns focus, dismissal and Reduce Motion. Reflect computer and project filters as non-copyable tokens; change scope with the existing controls. Keep mirror search explicit and separate. |
 | Chat search | Replace the context pill in place, focus the field and use native keyboard dismissal. Keep one row visible above the keyboard by hiding the dock in place when needed. Update the count and row outline without animation. Scroll to a selected result natively, instantly under Reduce Motion; keep the reading position as history arrives. |
 | Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
 | Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
