@@ -852,6 +852,7 @@ impl Bridge {
                     "hostName": host.host_name(),
                     "platform": host.platform(),
                     "peerId": host.host_peer_id(),
+                    "pairingId": host.pairing_id(),
                     "endpoints": host.direct_endpoints(),
                     "relays": host.relays().iter().map(|relay| json!({
                         "url": relay.url, "quicPort": relay.quic_port,
@@ -860,13 +861,22 @@ impl Bridge {
                 })
             })
             .collect();
-        if let Some(directory) = state.directory() {
+        if let (Some(server), Some(directory)) = (&state.server, state.directory()) {
             for host in &directory.hosts {
                 let root = host.root_id.as_str();
                 let status = connections.entry(root.to_owned()).or_insert_with(|| {
                     json!({"status": "offline", "autoReconnect": !state.reconnect_paused(root, host.peer_id.as_str())})
                 });
+                // A same-peer independent connection can outlive a directory refresh.
+                let binding = match state.connections.get(root) {
+                    Some(active) if active.authority != Authority::Server => None,
+                    _ => consent::Scope::notification_binding(
+                        server.connection.enrollment_id(),
+                        host,
+                    ),
+                };
                 hosts.push(json!({
+                    "serverBinding": binding,
                     "rootId": root, "hostName": host.display_name, "peerId": host.peer_id,
                     "endpoints": [], "mirrored": true, "status": status["status"],
                 }));

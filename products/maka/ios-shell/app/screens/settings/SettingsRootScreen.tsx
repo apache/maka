@@ -87,6 +87,7 @@ const DOMAIN_ORDER = [
 export function SettingsRootScreen(props: {
   bottomPadding: number;
   modelSettingsRevision: number;
+  onOpenNotifications(): void;
   onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
   onOpenDevice: (rootId: string) => void;
@@ -261,6 +262,16 @@ export function SettingsRootScreen(props: {
                 divider
               />
             </MenuButton>
+
+            <GroupRow
+              leading={
+                <IconBadge name="inbox" background={token('primary')} size={28} iconSize={16} />
+              }
+              title={tr('Notifications')}
+              chevron
+              divider
+              onPress={props.onOpenNotifications}
+            />
 
             <GroupRow
               leading={
