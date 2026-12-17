@@ -54,6 +54,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
 | Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
 | Quote return and latest controls | Shift the return button toward the unbadged arrow with the normal ease-out timing; place it immediately under Reduce Motion. Reserve a separate row below the floating computer preview. |
+| Feedback symbols | Replace the copy glyph with a check on success (iOS 17+). Rotate chat disclosure chevrons in place. Set the final state immediately on mount and under Reduce Motion. |
 | Code blocks | Present the reader full screen with a fade, immediately under Reduce Motion. Keep wrap, line numbers and copy feedback in place; the editor owns scrolling. |
 | Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |
 | Inline requests | Preserve the focused request across reorder. On replacement, keep actions disabled through handoff, including under Reduce Motion. Update the position and result in place; never animate a decision into the next button. |

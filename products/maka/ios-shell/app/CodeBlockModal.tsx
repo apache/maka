@@ -35,12 +35,13 @@ import {
   type TextViewCodeActionEvent,
   type TextViewProps,
 } from 'nsh/base';
-import { codeBlockReader } from './codeBlockReader';
+import { codeBlockReader, writeCode } from './codeBlockReader';
 import { tr } from './locale';
 import { showToast } from './state/hostPool';
 import { hapticImpact, hapticSelection } from './state/preferences';
 import { spacing, type } from './theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from './ui';
+import { CopySymbol } from './ui/FeedbackSymbol';
 
 type Reader = ReturnType<typeof codeBlockReader>;
 const reading = signal<Reader | null>(null);
@@ -53,15 +54,10 @@ async function copyCode(code: string): Promise<CopyResult | undefined> {
   if (!code || copying()) return;
   copying.set(true);
   try {
-    await Clipboard.writeText(code);
-  } catch (cause) {
-    console.warn('Could not copy code block', cause);
-    return 'Copy failed';
+    return await writeCode(code, Clipboard.writeText, hapticImpact);
   } finally {
     copying.set(false);
   }
-  hapticImpact('light');
-  return 'Copied';
 }
 
 function codeAction({ id, code }: TextViewCodeActionEvent) {
@@ -276,10 +272,7 @@ function ReaderBody(props: { block: Reader }) {
             gap: 8,
           }}
         >
-          <Icon
-            name={feedback() === 'Copied' ? 'check' : 'copy'}
-            color={token('glass-foreground')}
-          />
+          <CopySymbol copied={feedback() === 'Copied'} />
           <Text
             style={{
               ...type.bodyMedium,
