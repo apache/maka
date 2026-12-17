@@ -43,6 +43,7 @@ import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
 import {
+  canonicalCallForTool,
   groupLatestIsThought,
   groupLatestToolPresentation,
   groupThought,
@@ -65,7 +66,7 @@ import {
 import { ToolImageStrip, type ImagePreview, type ToolImageRef } from './ToolImage';
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import { LiveToolRow } from './ToolCard';
-import { toolActivitySummary, type ToolActivity } from './toolActivity';
+import { runningToolActivityTitle, type RunningToolCall, type ToolActivity } from './toolActivity';
 import { viewRuntimeContext } from './plugins/viewContext';
 import {
   activityIcon,
@@ -189,43 +190,21 @@ function activityCountLabel({
     .join(' · ');
 }
 
-export function canonicalCallForTool(
-  tool: ToolActivity,
-  groups: readonly ProcessGroup[],
-  row: (id: string) => Row | undefined,
-) {
-  for (let g = groups.length - 1; g >= 0; g -= 1) {
-    const rowIds = groups[g].rowIds;
-    for (let i = rowIds.length - 1; i >= 0; i -= 1) {
-      const candidate = row(rowIds[i])?.tool;
-      if (candidate?.toolUseId === tool.toolUseId && candidate.call) return candidate.call;
-    }
-  }
-  return undefined;
-}
+export { canonicalCallForTool };
 
-type CanonicalCall =
-  | (NonNullable<Parameters<typeof activityTitle>[0]> & {
-      dispatched?: boolean;
-    })
-  | null
-  | undefined;
+type CanonicalCall = RunningToolCall | null | undefined;
 
 function runningToolTitle(
   tool: ToolActivity,
   call: CanonicalCall,
   plugins?: ToolRendererLookup | null,
 ): string {
-  const phase =
-    tool.phase === 'preparing' && !call?.dispatched ? tr('Preparing tool') : tr('Running tool');
-  const title = tool.title
-    ? displayText(tool.title)
-    : call?.presentation
-      ? activityTitle(call, plugins)
-      : tool.source === 'native'
-        ? ''
-        : undefined;
-  return toolActivitySummary(tool, phase, title);
+  return runningToolActivityTitle(tool, call, {
+    preparing: tr('Preparing tool'),
+    running: tr('Running tool'),
+    displayText,
+    activityTitle: (value) => activityTitle(value, plugins),
+  });
 }
 
 /** What a turn at work is doing: its wait, its tool, or its thinking. */

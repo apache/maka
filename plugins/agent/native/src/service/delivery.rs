@@ -148,10 +148,13 @@ pub(super) fn recorded_settlement(
     })
 }
 
+pub(super) type DispatchedTool = (String, Option<maka_agent_facts::display::Text>);
+
 pub(super) fn project(
     item: &HistoryItem,
     turn_id: String,
     external_settlement: Option<ToolSettlement>,
+    dispatched: Option<DispatchedTool>,
 ) -> Result<Delivery, String> {
     let run = item.recorded.run;
     let fact = match &item.recorded.fact {
@@ -215,6 +218,14 @@ pub(super) fn project(
         }
         | Fact::ToolPreventedBeforeHostAdmission { tool, .. } => DeliveryFact::ToolRejected {
             tool_use_id: tool_id(run, tool),
+        },
+        Fact::ToolAdmitted { tool } => match dispatched {
+            Some((name, title)) => DeliveryFact::ToolDispatched {
+                tool_use_id: tool_id(run, tool),
+                name,
+                title,
+            },
+            None => DeliveryFact::TranscriptChanged,
         },
         Fact::OperationObserved { tool, reply } => match recorded_settlement(reply) {
             Some(settlement) => DeliveryFact::ToolSettled {
@@ -381,6 +392,7 @@ pub(super) async fn watch(
                     .map_err(|e| e.to_string())?;
                 preview.committed(&page.items);
                 let mut events: Vec<Delivery> = Vec::with_capacity(page.items.len());
+                let mut views = std::collections::HashMap::new();
                 for item in page.items {
                     let run = item.recorded.run;
                     let turn_id = match events.last() {
@@ -409,7 +421,32 @@ pub(super) async fn watch(
                     } else {
                         None
                     };
-                    events.push(project(&item, turn_id, external_settlement)?);
+                    let dispatched = if let Fact::ToolAdmitted { tool } = &item.recorded.fact {
+                        let view = match views.entry(run) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                                history
+                                    .view_at(&cut, run)
+                                    .await
+                                    .map_err(|e| e.to_string())?,
+                            ),
+                        };
+                        view.tools
+                            .get(&maka_agent_state::fold::tool_key(tool))
+                            .map(|state| {
+                                let title = state
+                                    .decision
+                                    .as_ref()
+                                    .and_then(|decision| decision.display().title.as_deref())
+                                    .map(|title| {
+                                        maka_agent_facts::display::Text::plain(title.to_owned())
+                                    });
+                                (state.call.name.clone(), title)
+                            })
+                    } else {
+                        None
+                    };
+                    events.push(project(&item, turn_id, external_settlement, dispatched)?);
                 }
                 after = page.next.unwrap_or(cut.through_sequence);
                 stale = page.next.is_some();
@@ -509,5 +546,100 @@ async fn watch_room(
                 changed.expect("room has watched members").map_err(|_| "agent_observation_closed")?;
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        display::Text,
+        durable::{
+            ContentRef, FactId, ModelAttemptId, RecordedFact, SCHEMA_VERSION, ToolDecision,
+            ToolDisplay, UnixMillis,
+        },
+        tools::ToolSemantics,
+    };
+    use maka_agent_state::session_history::HistoryScope;
+
+    fn history_item(run: RunId, sequence: u64, fact: Fact) -> HistoryItem {
+        HistoryItem {
+            sequence,
+            admission_sequence: 1,
+            scope: HistoryScope {
+                step: None,
+                attempt: None,
+            },
+            recorded: RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: sequence,
+                at: UnixMillis(sequence as i64),
+                fact,
+            },
+        }
+    }
+
+    #[test]
+    fn project_tool_admitted_emits_tool_dispatched_and_preserves_approved_decision_transcript_changed()
+     {
+        let run = RunId::new();
+        let tool = ToolKey {
+            attempt: ModelAttemptId::new(),
+            call: "call-1".into(),
+        };
+        let admitted = history_item(run, 12, Fact::ToolAdmitted { tool: tool.clone() });
+
+        let dispatched = project(
+            &admitted,
+            "turn-1".into(),
+            None,
+            Some(("Shell".into(), Some(Text::plain("Run cargo test")))),
+        )
+        .expect("project ToolAdmitted with display");
+        match dispatched.fact {
+            DeliveryFact::ToolDispatched {
+                tool_use_id,
+                name,
+                title,
+            } => {
+                assert_eq!(tool_use_id, tool_id(run, &tool));
+                assert_eq!(name, "Shell");
+                assert_eq!(title, Some(Text::plain("Run cargo test")));
+            }
+            _ => panic!("expected DeliveryFact::ToolDispatched"),
+        }
+
+        let fallback = project(&admitted, "turn-1".into(), None, None)
+            .expect("project ToolAdmitted without folded call metadata");
+        assert!(matches!(fallback.fact, DeliveryFact::TranscriptChanged));
+
+        let decided = history_item(
+            run,
+            11,
+            Fact::ToolDecided {
+                tool,
+                decision: ToolDecision::Approved {
+                    input: ContentRef {
+                        digest: "sha256:00".into(),
+                        bytes: 2,
+                    },
+                    resources: Vec::new(),
+                    approval: None,
+                    display: ToolDisplay {
+                        title: Some("Run cargo test".into()),
+                        presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                    },
+                    semantics: ToolSemantics::Parallel,
+                },
+            },
+        );
+        let decision_delivery =
+            project(&decided, "turn-1".into(), None, None).expect("project ToolDecided Approved");
+        assert!(matches!(
+            decision_delivery.fact,
+            DeliveryFact::TranscriptChanged
+        ));
     }
 }

@@ -1664,6 +1664,13 @@ mod readable_context_tail_tests {
                 .unwrap();
             run
         }
+
+        async fn admit_message_with_head(&mut self, text: &str) -> (RunId, maka_agent_state::Head) {
+            let run = self.admit_message(text, None).await;
+            let cut = self.history.capture().await.unwrap();
+            let view = self.history.view_at(&cut, run).await.unwrap();
+            (run, maka_agent_state::Head::from(&view))
+        }
     }
 
     #[tokio::test]
@@ -1781,5 +1788,394 @@ mod readable_context_tail_tests {
         assert!(tail2.text.starts_with(&header));
         assert!(tail2.text.ends_with(ENTRY_BODY_TRUNCATED_SUFFIX));
         assert!(tail2.text.len() <= budget);
+    }
+
+    #[tokio::test]
+    async fn chat_workgroup_populates_last_tool_use_id_for_direct_and_code_mode_calls() {
+        use crate::service::delivery;
+        use maka_agent_facts::{
+            accounting::{ModelEvidence, Outcome},
+            cells::{CellEvent, CellId, CellOwner},
+            composition::{CompositionSurface, RequestComposition},
+            context::ModelPurpose,
+            durable::{
+                AgentStepLink, Fact, ModelAttemptId, RequestSpec, SCHEMA_VERSION, StepId,
+                ToolDecision, ToolDisplay, ToolKey,
+            },
+            model::{ModelPart, ModelToolCall, ModelUsage, ToolInput},
+            tools::ToolSemantics,
+        };
+        use maka_agent_state::{Change, session_history::source_tree::SourceTree};
+
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+        let surface = ContentBlob::json(&CompositionSurface {
+            system_prompt: None,
+            tools: Vec::new(),
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let dummy_ref = fx.dummy.reference().clone();
+        let make_req = |step: StepId| {
+            let dummy = dummy_ref.clone();
+            ContentBlob::json(&RequestSpec {
+                schema_version: SCHEMA_VERSION,
+                step,
+                composition: RequestComposition {
+                    surface: surface.reference().clone(),
+                    dynamic_context: Vec::new(),
+                    tool_catalog_digest: dummy.digest.clone(),
+                    provider_options: None,
+                    max_output_tokens: None,
+                },
+                summary_repair_of: None,
+                compaction_recovery: None,
+                source_capture: dummy.clone(),
+                source_digest: dummy.digest.clone(),
+                effective_source_digest: dummy.digest.clone(),
+                provenance: dummy.clone(),
+                tool_contracts: None,
+                projection: None,
+                adjudications: Vec::new(),
+                steering: Vec::new(),
+                request: dummy.clone(),
+                protocol: "maka.agent.native.model/v1".into(),
+                protocol_version: 1,
+                recovery_contract: dummy.clone(),
+                request_contents: vec![dummy],
+                accounting: ModelEvidence {
+                    binding: ModelBinding {
+                        connection_id: "c1".into(),
+                        connection_slug: "test".into(),
+                        model: "test".into(),
+                    },
+                    model_id: "test".into(),
+                    purpose: ModelPurpose::Main,
+                    quote: None,
+                },
+            })
+            .unwrap()
+        };
+
+        // Case 1: direct Shell call admitted in a folded Chat WorkGroup.
+        let (run1, head1) = fx.admit_message_with_head("run tests").await;
+        let step1 = StepId::new();
+        let attempt1 = ModelAttemptId::new();
+        let shell_key = ToolKey {
+            attempt: attempt1,
+            call: "call-shell".into(),
+        };
+        let req1 = make_req(step1);
+        let claim1 = fx.store.claim(run1).await.unwrap();
+        fx.store
+            .append(
+                &claim1,
+                head1,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step1,
+                            request: req1.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(100),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt1,
+                            step: step1,
+                        },
+                        UnixMillis(101),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt1,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(102),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt1,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: shell_key.call.clone(),
+                                    name: "Shell".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "command": "git status" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(103),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt1,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(104),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: shell_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: Some("Check git status".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(105),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: shell_key.clone(),
+                        },
+                        UnixMillis(106),
+                    ),
+                ],
+                vec![surface.clone(), req1],
+            )
+            .await
+            .unwrap();
+
+        let cut1 = fx.history.capture().await.unwrap();
+        let tree1 = SourceTree::live(&fx.history, &cut1).await.unwrap();
+        let page1 = tree_window(
+            &tree1,
+            Some(cut1.through_sequence),
+            wire::Position::Tail,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_shell_id = delivery::tool_id(run1, &shell_key);
+        let wire::Page::Ready {
+            chunks: chunks1, ..
+        } = page1;
+        let work1 = chunks1
+            .iter()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("direct Shell WorkGroup");
+        assert_eq!(
+            work1.first_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        assert_eq!(
+            work1.last_tool_use_id.as_deref(),
+            Some(expected_shell_id.as_str())
+        );
+        let last_call1 = work1.last_call.as_ref().expect("direct Shell last_call");
+        assert!(last_call1.dispatched);
+        assert_eq!(
+            last_call1.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("Check git status"))
+        );
+
+        // Case 2: Code Mode exec invoking nested Shell child inside a folded Chat WorkGroup.
+        let (run2, head2) = fx.admit_message_with_head("run via exec").await;
+        let step2 = StepId::new();
+        let attempt2 = ModelAttemptId::new();
+        let exec_key = ToolKey {
+            attempt: attempt2,
+            call: "call-exec".into(),
+        };
+        let link = AgentStepLink {
+            run: run2,
+            step: step2,
+            attempt: attempt2,
+        };
+        let cell = CellId::for_agent(link, &exec_key.call);
+        let child_op = uuid::Uuid::new_v4();
+        let req2 = make_req(step2);
+        let claim2 = fx.store.claim(run2).await.unwrap();
+        fx.store
+            .append(
+                &claim2,
+                head2,
+                vec![
+                    Change::new(
+                        Fact::StepPrepared {
+                            step: step2,
+                            request: req2.reference().clone(),
+                            adjudications: Vec::new(),
+                        },
+                        UnixMillis(200),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptPrepared {
+                            attempt: attempt2,
+                            step: step2,
+                        },
+                        UnixMillis(201),
+                    ),
+                    Change::new(
+                        Fact::ModelAttemptAdmitted {
+                            attempt: attempt2,
+                            upstream: serde_json::json!({}),
+                        },
+                        UnixMillis(202),
+                    ),
+                    Change::new(
+                        Fact::ModelObserved {
+                            attempt: attempt2,
+                            index: 0,
+                            continuation: None,
+                            part: ModelPart::ToolCall {
+                                call: ModelToolCall {
+                                    id: exec_key.call.clone(),
+                                    name: "exec".into(),
+                                    input: ToolInput::Json(
+                                        serde_json::json!({ "code": "await tools.Shell({ command: 'ls' })" }),
+                                    ),
+                                    provider_options: None,
+                                    provider_executed: false,
+                                },
+                            },
+                        },
+                        UnixMillis(203),
+                    ),
+                    Change::new(
+                        Fact::ModelClosed {
+                            attempt: attempt2,
+                            outcome: Outcome::Success,
+                            diagnostic: None,
+                            usage: ModelUsage::default(),
+                            protocol: serde_json::json!({ "finishReason": "tool-calls" }),
+                        },
+                        UnixMillis(204),
+                    ),
+                    Change::new(
+                        Fact::ToolDecided {
+                            tool: exec_key.clone(),
+                            decision: ToolDecision::Approved {
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                                approval: None,
+                                display: ToolDisplay {
+                                    title: None,
+                                    presentation: None,
+                                },
+                                semantics: ToolSemantics::Parallel,
+                            },
+                        },
+                        UnixMillis(205),
+                    ),
+                    Change::new(
+                        Fact::ToolAdmitted {
+                            tool: exec_key.clone(),
+                        },
+                        UnixMillis(206),
+                    ),
+                    Change {
+                        id: cell.started_fact_id(),
+                        at: UnixMillis(207),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell,
+                                owner: CellOwner::Agent {
+                                    link,
+                                    call: exec_key.call.clone(),
+                                },
+                                source: fx.dummy.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildPrepared {
+                                cell,
+                                operation: child_op,
+                                name: "Shell".into(),
+                                semantics: ToolSemantics::Parallel,
+                                input: fx.dummy.reference().clone(),
+                                resources: Vec::new(),
+                            },
+                        },
+                        UnixMillis(208),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildDisplayRecorded {
+                                cell,
+                                operation: child_op,
+                                display: ToolDisplay {
+                                    title: Some("List workspace".into()),
+                                    presentation: Some("maka.workspace.Shell@1/Shell".into()),
+                                },
+                            },
+                        },
+                        UnixMillis(209),
+                    ),
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::ChildAdmitted {
+                                cell,
+                                operation: child_op,
+                            },
+                        },
+                        UnixMillis(210),
+                    ),
+                ],
+                vec![surface, req2],
+            )
+            .await
+            .unwrap();
+
+        let cut2 = fx.history.capture().await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let page2 = tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::Tail,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        )
+        .await
+        .unwrap();
+        let expected_exec_id = delivery::tool_id(run2, &exec_key);
+        let expected_child_id =
+            maka_agent_facts::tool_call::tool_use_id(run2, &format!("cell:{cell}:{child_op}"));
+        let wire::Page::Ready {
+            chunks: chunks2, ..
+        } = page2;
+        let work2 = chunks2
+            .iter()
+            .rev()
+            .find_map(|chunk| chunk.work.as_ref())
+            .expect("Code Mode WorkGroup");
+        assert_eq!(
+            work2.first_tool_use_id.as_deref(),
+            Some(expected_exec_id.as_str())
+        );
+        assert_eq!(
+            work2.last_tool_use_id.as_deref(),
+            Some(expected_child_id.as_str())
+        );
+        let last_call2 = work2.last_call.as_ref().expect("nested Shell last_call");
+        assert_eq!(last_call2.origin, wire::ToolCallOrigin::CodeMode);
+        assert_eq!(last_call2.ancestor_tool_use_ids, vec![expected_exec_id]);
+        assert!(last_call2.dispatched);
+        assert_eq!(
+            last_call2.title.as_deref(),
+            Some(&maka_agent_facts::display::Text::plain("List workspace"))
+        );
     }
 }

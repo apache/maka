@@ -165,3 +165,39 @@ export function toolActivitySummary(
     .filter(Boolean)
     .join(' · ');
 }
+
+export type RunningToolCall = {
+  dispatched?: boolean;
+  origin?: string;
+  ancestorToolUseIds?: readonly string[];
+  title?: DisplayText | null;
+  presentation?: string | null;
+  name?: string;
+};
+
+export function runningToolActivityTitle(
+  tool: ToolActivity,
+  call: RunningToolCall | null | undefined,
+  labels: {
+    preparing: string;
+    running: string;
+    displayText(text: DisplayText): string;
+    activityTitle(call: RunningToolCall): string;
+  },
+): string {
+  const phase = tool.phase === 'preparing' && !call?.dispatched ? labels.preparing : labels.running;
+  // Code Mode child calls supersede the outer exec wrapper's title.
+  const nested =
+    call?.origin === 'code_mode' && Boolean(call.ancestorToolUseIds?.includes(tool.toolUseId));
+  const title =
+    !nested && tool.title
+      ? labels.displayText(tool.title)
+      : call?.title || call?.presentation
+        ? labels.activityTitle(call)
+        : tool.title
+          ? labels.displayText(tool.title)
+          : tool.source === 'native'
+            ? ''
+            : undefined;
+  return toolActivitySummary(tool, phase, title);
+}

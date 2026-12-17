@@ -208,6 +208,38 @@ export function groupLatestToolPresentation(
   return undefined;
 }
 
+export function canonicalCallForTool(
+  tool: Pick<ToolActivity, 'toolUseId'>,
+  groups: readonly ProcessGroup[],
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+) {
+  for (let g = groups.length - 1; g >= 0; g -= 1) {
+    const group = groups[g];
+    const rowIds = group.rowIds;
+    for (let i = rowIds.length - 1; i >= 0; i -= 1) {
+      const candidate = row(rowIds[i])?.tool;
+      if (
+        candidate?.call &&
+        (candidate.toolUseId === tool.toolUseId ||
+          (candidate.call.origin === 'code_mode' &&
+            candidate.call.ancestorToolUseIds.includes(tool.toolUseId)))
+      )
+        return candidate.call;
+    }
+    // Folded groups hold no step rows until expanded; fall back to the WorkGroup
+    // summary only when its latest call matches this tool or a Code Mode child of it.
+    const work = group.workRowId ? row(group.workRowId)?.work : undefined;
+    const lastCall = work?.lastCall;
+    if (
+      lastCall &&
+      (work.lastToolUseId === tool.toolUseId ||
+        lastCall.ancestorToolUseIds.includes(tool.toolUseId))
+    )
+      return lastCall;
+  }
+  return undefined;
+}
+
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {
   if (row.order) return row.order;
   const sequence = row.startSequence ?? row.sequence;

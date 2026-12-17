@@ -9776,6 +9776,10 @@ export interface HistoryWorkGroup {
    */
   firstToolUseId?: string | null;
   /**
+   * The latest shown step's tool, when it is one (matches `last_call`).
+   */
+  lastToolUseId?: string | null;
+  /**
    * Presentation key of the group's latest shown tool call, when that tool has one.
    */
   lastToolPresentation?: string | null;

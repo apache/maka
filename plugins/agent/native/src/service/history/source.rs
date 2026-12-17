@@ -1003,6 +1003,10 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             .tool
             .as_ref()
             .map(|tool| tool.tool_use_id.clone()),
+        last_tool_use_id: match last {
+            Seat::Tool(index) => Some(tools[*index].0.tool_use_id.clone()),
+            _ => None,
+        },
         last_tool_presentation,
         last_call: match last {
             Seat::Tool(index) => tools[*index].0.call.clone().map(Box::new),

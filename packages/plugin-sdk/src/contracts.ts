@@ -22287,6 +22287,11 @@ export const contracts: {
                     description: "The first step's tool, when it is one.",
                     type: ['string', 'null'],
                   },
+                  lastToolUseId: {
+                    description:
+                      "The latest shown step's tool, when it is one (matches `last_call`).",
+                    type: ['string', 'null'],
+                  },
                   lastToolPresentation: {
                     description:
                       "Presentation key of the group's latest shown tool call, when that tool has one.",
@@ -33192,6 +33197,11 @@ export const contracts: {
                   },
                   firstToolUseId: {
                     description: "The first step's tool, when it is one.",
+                    type: ['string', 'null'],
+                  },
+                  lastToolUseId: {
+                    description:
+                      "The latest shown step's tool, when it is one (matches `last_call`).",
                     type: ['string', 'null'],
                   },
                   lastToolPresentation: {
