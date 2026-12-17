@@ -4753,5 +4753,14 @@
   "Extra high": "Muito alto",
   "Max": "Máximo",
   "Minimal": "Mínimo",
-  "Ultra": "Ultra"
+  "Ultra": "Ultra",
+  "Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.": "Permite que outros computadores executem solicitações de modelos e agentes externos por meio deste computador, mantendo os arquivos do espaço de trabalho e as ferramentas no computador solicitante.",
+  "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.": "Permite que Hosts pares locais colocalizados, como o WSL, usem as conexões de modelo e os agentes externos deste computador.",
+  "Could not update model sharing settings.": "Não foi possível atualizar as configurações de compartilhamento de modelos.",
+  "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.": "Permite que pares autorizados invoquem os agentes externos deste computador (Claude, AGY, Codex, ACP) em seu próprio espaço de trabalho Maka MCP.",
+  "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.": "Permite que computadores registrados no Maka Server usem as conexões de modelo deste computador sem copiar credenciais.",
+  "Model & external agent sharing": "Compartilhamento de modelos e agentes externos",
+  "Share external agents": "Compartilhar agentes externos",
+  "Share models with peer computers": "Compartilhar modelos com computadores pares",
+  "Share with co-located local peers (WSL)": "Compartilhar com pares locais colocalizados (WSL)"
 }

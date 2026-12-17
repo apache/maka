@@ -26,7 +26,7 @@ mod lifecycle;
 mod local_peers;
 pub mod startup;
 pub mod update;
-pub use local_peers::call_root_client;
+pub use local_peers::{call_root_client, open_root_stream};
 pub mod websocket;
 pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
 pub mod protocol;
@@ -38,7 +38,10 @@ pub use protocol::{Configuration, LifecycleMode, Publication, Status, VERSION};
 use super::transport::{
     Catalogue, Endpoints, HostEndpoint, Peer, PeerPolicy, Peers, Server, wire, with_gateway,
 };
-use super::{Application, NativeRegistry, Result, RootIngressGrant};
+use super::{
+    Application, NativeRegistry, Result, RootIngressGrant, RootStream, RootStreamPeer,
+    RootStreamRegistry,
+};
 use crate::ipc::{LocalListener, LocalStream};
 pub use access::DirectoryPeerAccess;
 use access::{Authority, Principal};
@@ -137,6 +140,7 @@ pub struct Host {
     access_grant: Mutex<String>,
     device_grant: String,
     root_ingress_grant: Option<RootIngressGrant>,
+    root_streams: Arc<RootStreamRegistry>,
     local_peers: Arc<local_peers::LocalPeerRouter>,
     access_gate: tokio::sync::Mutex<()>,
     native_relays: Mutex<Vec<RelayEndpoint>>,
@@ -287,6 +291,8 @@ impl Host {
             let access_grant = publication_grant(&source, &configuration)?;
             let device_grant = device_grant(&source);
             let local_peers = Arc::new(local_peers::LocalPeerRouter::new());
+            let root_streams = Arc::new(RootStreamRegistry::default());
+            native.root_streams = Some(root_streams.clone());
             if let Some(inner) = native.root_router.take() {
                 native.root_router = Some(local_peers::CombinedRootRouter::new(
                     local_peers.clone(),
@@ -400,6 +406,7 @@ impl Host {
                 access_grant: Mutex::new(access_grant),
                 device_grant,
                 root_ingress_grant,
+                root_streams,
                 local_peers,
                 access_gate: tokio::sync::Mutex::new(()),
                 native_relays: Mutex::new(Vec::new()),
@@ -1107,6 +1114,120 @@ impl Host {
                     .clone()
                     .run_link(self.clone(), root_id, name, initiator, stream)
                     .await;
+                Ok(())
+            }
+            Request::OpenRootStream { channel } => {
+                let mut gate = Some(self.access_gate.lock().await);
+                let principal = match &authority {
+                    Authority::AuthenticatedPeer { peer_id } => {
+                        let Some(grant) = self.peer_grant(peer_id).await? else {
+                            drop(gate.take());
+                            return wire::write(&mut output, &Response::PeerAccessRevoked).await;
+                        };
+                        Principal::AuthenticatedPeer {
+                            id: peer_id.clone(),
+                            grant,
+                        }
+                    }
+                    Authority::CoLocatedRoot { .. } => {
+                        self.identify(&authority, opening.client_instance.as_deref())
+                            .await?
+                    }
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires an authenticated peer Root".into(),
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let (peer, peer_id_for_revoke) = match principal {
+                    Principal::AuthenticatedPeer {
+                        id,
+                        grant: PeerGrant::Root(root_id),
+                    } => (
+                        RootStreamPeer {
+                            root_id,
+                            co_located: false,
+                        },
+                        Some(id),
+                    ),
+                    Principal::CoLocatedRoot { root_id, .. } => (
+                        RootStreamPeer {
+                            root_id,
+                            co_located: true,
+                        },
+                        None,
+                    ),
+                    _ => {
+                        drop(gate.take());
+                        return wire::write(
+                            &mut output,
+                            &Response::RootStream(Err(
+                                "Root stream requires a Root peer grant".into()
+                            )),
+                        )
+                        .await;
+                    }
+                };
+                let mut revoked_rx = peer_id_for_revoke
+                    .as_ref()
+                    .map(|_| self.revoked_peers.subscribe());
+                drop(gate.take());
+                let Some(handler) = self.root_streams.get(&channel) else {
+                    return wire::write(
+                        &mut output,
+                        &Response::RootStream(Err(format!(
+                            "Root stream channel '{channel}' is unavailable"
+                        ))),
+                    )
+                    .await;
+                };
+                wire::write(
+                    &mut output,
+                    &Response::RootStream(Ok(self.source.state_domain.clone())),
+                )
+                .await?;
+                tokio::io::AsyncWriteExt::flush(&mut output)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let cancel = self.stop.child_token();
+                let revoke_task = if let (Some(peer_id), Some(mut rx)) =
+                    (peer_id_for_revoke, revoked_rx.take())
+                {
+                    let cancel = cancel.clone();
+                    Some(tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => break,
+                                msg = rx.recv() => match msg {
+                                    Ok(revoked) if revoked == peer_id => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Ok(_) => continue,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let stream: RootStream = Box::new(tokio::io::join(input.inner, output));
+                handler(peer, stream, cancel.clone()).await;
+                cancel.cancel();
+                if let Some(task) = revoke_task {
+                    task.abort();
+                }
                 Ok(())
             }
             Request::Retire {

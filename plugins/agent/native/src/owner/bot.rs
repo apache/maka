@@ -2711,6 +2711,7 @@ mod prompt_tests {
         // Append one human turn and one async session_completion turn to Bot A's history.
         let empty = ContentBlob::json(&json!({})).unwrap();
         let model_binding = ModelBinding {
+            host_root_id: None,
             connection_id: "conn-1".into(),
             connection_slug: "fixture".into(),
             model: "fixture".into(),

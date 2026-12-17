@@ -4753,5 +4753,14 @@
   "Extra high": "極高",
   "Max": "最大",
   "Minimal": "極低",
-  "Ultra": "極致"
+  "Ultra": "極致",
+  "Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.": "允許其他電腦透過本機發起模型請求與外部 Agent 推論，工作區檔案與工具執行仍保留在發起請求的電腦上。",
+  "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.": "允許同機本機對等 Host（例如 WSL）使用本機的模型連線與外部 Agent。",
+  "Could not update model sharing settings.": "無法更新模型共享設定。",
+  "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.": "允許已授權的對等主機呼叫本機的外部 Agent（Claude、AGY、Codex、ACP），並透過對方自己的 Maka MCP 操作其工作區。",
+  "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.": "允許同一 Maka Server 下已接入的電腦使用本機的模型連線，無需複製憑證。",
+  "Model & external agent sharing": "模型與外部 Agent 共享",
+  "Share external agents": "共享外部 Agent",
+  "Share models with peer computers": "向對等電腦共享模型連線",
+  "Share with co-located local peers (WSL)": "向同機本機節點（如 WSL）共享"
 }

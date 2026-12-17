@@ -6630,6 +6630,7 @@ mod policy_tests {
         media_transport: MediaTransportCapabilities,
     ) -> ProviderConfig {
         ProviderConfig {
+            remote: None,
             adapter: None,
             connection_id: Some("conn-1".into()),
             kind: ProviderKind::OpenaiResponses,

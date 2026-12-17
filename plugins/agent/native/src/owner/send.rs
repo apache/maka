@@ -393,6 +393,7 @@ impl Owner {
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
         let (model, executor, input_modalities) = match selection {
             BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 service_tier,
@@ -403,6 +404,7 @@ impl Owner {
                     self.catalog.clone(),
                     self.credentials.clone(),
                     ModelSelection {
+                        host_root_id,
                         connection_id,
                         model_id,
                         service_tier,

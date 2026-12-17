@@ -4753,5 +4753,14 @@
   "Extra high": "매우 높음",
   "Max": "최대",
   "Minimal": "최소",
-  "Ultra": "초고도"
+  "Ultra": "초고도",
+  "Allow other computers to run model requests and external agents through this computer while keeping workspace files and tools on the requesting computer.": "작업 공간 파일과 도구 실행은 요청한 컴퓨터에 유지한 채, 다른 컴퓨터가 이 컴퓨터를 통해 모델 요청과 외부 에이전트를 실행하도록 허용합니다.",
+  "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.": "WSL과 같은 동일 기기 로컬 피어 Host가 이 컴퓨터의 모델 연결 및 외부 에이전트를 사용할 수 있도록 허용합니다.",
+  "Could not update model sharing settings.": "모델 공유 설정을 업데이트할 수 없습니다.",
+  "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.": "승인된 피어가 자체 Maka MCP 작업 공간에서 이 컴퓨터의 외부 에이전트(Claude, AGY, Codex, ACP)를 호출할 수 있도록 허용합니다.",
+  "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.": "자격 증명을 복사하지 않고 등록된 Maka Server 컴퓨터가 이 컴퓨터의 모델 연결을 사용할 수 있도록 허용합니다.",
+  "Model & external agent sharing": "모델 및 외부 에이전트 공유",
+  "Share external agents": "외부 에이전트 공유",
+  "Share models with peer computers": "피어 컴퓨터와 모델 공유",
+  "Share with co-located local peers (WSL)": "동일 기기 로컬 피어(WSL)와 공유"
 }

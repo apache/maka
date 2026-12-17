@@ -93,6 +93,7 @@ impl Owner {
             && is_usable(&target.connection_id, &target.model_id)
         {
             return Ok(ModelSelection {
+                host_root_id: None,
                 service_tier: None,
                 connection_id: target.connection_id.clone(),
                 model_id: target.model_id.clone(),
@@ -104,6 +105,7 @@ impl Owner {
             }
             if let Some(model_id) = row.enabled_model_ids.first() {
                 return Ok(ModelSelection {
+                    host_root_id: None,
                     service_tier: None,
                     connection_id: row.connection_id.clone(),
                     model_id: model_id.clone(),
@@ -145,6 +147,7 @@ impl Owner {
                 None => self.remembered_backend(&session.id).await?,
             };
             if let Some(BackendPreference::Model {
+                host_root_id,
                 connection_id,
                 model_id,
                 thinking_level,
@@ -153,6 +156,7 @@ impl Owner {
             {
                 return Ok((
                     ModelSelection {
+                        host_root_id,
                         service_tier,
                         connection_id,
                         model_id,
