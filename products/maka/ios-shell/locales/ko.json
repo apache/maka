@@ -1,4 +1,9 @@
 {
+  "Show message details": "메시지 세부 정보 보기",
+  "Hide message details": "메시지 세부 정보 가리기",
+  "{count} input tokens": "입력 토큰 {count}개",
+  "{count} output tokens": "출력 토큰 {count}개",
+  "Cache hit {rate}": "캐시 적중 {rate}",
   "A name cannot be empty.": "이름은 비워 둘 수 없습니다.",
   "A name cannot contain control characters.": "이름에 제어 문자를 사용할 수 없습니다.",
   "A server with this name already exists at this location.": "이 위치에 같은 이름의 서버가 이미 있습니다.",
@@ -672,6 +677,7 @@
   "Update": "업데이트",
   "Updating goal…": "목표 업데이트 중…",
   "Usage": "사용량",
+  "Resets {time}": "초기화: {time}",
   "Usage & Details": "사용량 및 세부 정보",
   "Usage credential": "사용량 인증 정보",
   "Usage is incomplete. To resume now, remove the limit.": "사용량이 완전히 집계되지 않았습니다. 지금 재개하려면 제한을 해제하세요.",
