@@ -402,6 +402,36 @@ fn inline_images(batch: &MountBatch) -> Vec<(String, Option<Vec<u8>>)> {
         .collect()
 }
 
+#[test]
+fn video_src_snapshots_live_blob_bytes_only() {
+    const APP: &str = r#"import { mount, View, Video } from "nsh";
+const bytes = new Blob([new Uint8Array([0, 1, 2, 3])]);
+const url = URL.createObjectURL(bytes.slice(1, 3, "video/mp4"));
+const revoked = URL.createObjectURL(bytes);
+URL.revokeObjectURL(revoked);
+mount(() => <View><Video src={url} /><Video src={revoked} /></View>);
+URL.revokeObjectURL(url);
+"#;
+    let (_engine, rx) = start(APP, 1.0);
+    let videos: Vec<_> = sent(&rx)
+        .into_iter()
+        .flat_map(|batch| batch.items)
+        .filter_map(|item| match item {
+            MountItem::NativeProps {
+                props: nsh_core::NativeProps::Video(v),
+                ..
+            } if v.source.is_some() => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(videos.len(), 2);
+    let (mime, data) = videos[0].blob.as_ref().unwrap();
+    assert_eq!(&**mime, "video/mp4");
+    assert_eq!(data.bytes(), &[1, 2]);
+    assert!(videos[1].source.as_deref().unwrap().starts_with("blob:"));
+    assert!(videos[1].blob.is_none());
+}
+
 /// `blob:` URLs hand the platform their blob's bytes, shared, and keep
 /// them after the URL is revoked; `data:` URIs are decoded by the core and
 /// go by a short key, a digest of their bytes.
