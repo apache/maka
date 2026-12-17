@@ -65,7 +65,7 @@ export function filePathKey(path: FileReadPath): string {
 }
 
 export function externalBasename(absolute: string): string {
-  const trimmed = absolute.replace(/[\/]+$/, '');
+  const trimmed = absolute.replace(/[\\/]+$/, '');
   if (!trimmed) return absolute;
   const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
   return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;

@@ -2498,3 +2498,53 @@ test('upsertSource with new ref producing identical mentions skips rebuild and d
   assert.equal(index.size(), 2);
   assert.equal(index.list()[0].label, 'Updated Spec');
 });
+
+test('normalizeAssetTarget preserves Windows UNC paths and deduplicates Windows workspace paths case-insensitively', () => {
+  const winOpts = {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: 'C:\\Users\\ELAINA\\proj',
+  };
+  const rel = normalizeAssetTarget('src/app.ts', winOpts);
+  const mixedAbs = normalizeAssetTarget('C:\\Users\\elaina\\proj\\src\\app.ts', winOpts);
+  const fileUrl = normalizeAssetTarget('file:///c:/users/elaina/proj/src/app.ts', winOpts);
+  const verbatimAbs = normalizeAssetTarget('\\\\?\\C:\\Users\\elaina\\proj\\src\\app.ts', winOpts);
+  assert.ok(rel && mixedAbs && fileUrl && verbatimAbs);
+  assert.equal(rel.canonicalPath, 'src/app.ts');
+  assert.equal(mixedAbs.canonicalPath, 'src/app.ts');
+  assert.equal(fileUrl.canonicalPath, 'src/app.ts');
+  assert.equal(verbatimAbs.canonicalPath, 'src/app.ts');
+  assert.equal(mixedAbs.key, rel.key);
+  assert.equal(fileUrl.key, rel.key);
+  assert.equal(verbatimAbs.key, rel.key);
+
+  const unc = normalizeAssetTarget('\\\\server\\share\\docs\\spec.pdf', winOpts);
+  const verbatimUnc = normalizeAssetTarget('\\\\?\\UNC\\server\\share\\docs\\spec.pdf', winOpts);
+  assert.ok(unc && verbatimUnc);
+  assert.equal(unc.canonicalPath, '//server/share/docs/spec.pdf');
+  assert.equal(verbatimUnc.canonicalPath, '//server/share/docs/spec.pdf');
+  assert.equal(unc.openTarget, '\\\\server\\share\\docs\\spec.pdf');
+  assert.equal(unc.key, verbatimUnc.key);
+
+  const uncWsOpts = {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: '\\\\SERVER\\Share\\repo\\',
+  };
+  const uncWsFile = normalizeAssetTarget('\\\\server\\share\\repo\\src\\app.ts', uncWsOpts);
+  assert.ok(uncWsFile);
+  assert.equal(uncWsFile.canonicalPath, 'src/app.ts');
+
+  // Protocol-relative URLs remain rejected.
+  assert.equal(normalizeAssetTarget('//cdn.example.com/spec.pdf', winOpts), null);
+
+  // POSIX workspace paths remain case-sensitive.
+  const posixOpts = {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: '/Users/alice/proj',
+  };
+  const posixDifferentCase = normalizeAssetTarget('/Users/Alice/proj/src/app.ts', posixOpts);
+  assert.ok(posixDifferentCase);
+  assert.equal(posixDifferentCase.canonicalPath, '/Users/Alice/proj/src/app.ts');
+});
