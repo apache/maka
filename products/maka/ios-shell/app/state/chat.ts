@@ -18,6 +18,7 @@
  */
 
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import { fileQuote } from './fileQuotes';
 import {
   canSubmitInteraction,
   type InteractionQueue,
@@ -566,11 +567,7 @@ export function appendFileQuote(
   line: number | string,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
-  const label = path + ':' + String(line);
-  return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
-    label,
-    text: trimHostWhitespace(snippet?.text ?? '') || label,
-  });
+  return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
 }
 
 export interface ParsedDiffFile {

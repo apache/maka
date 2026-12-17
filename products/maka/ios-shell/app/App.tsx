@@ -682,6 +682,17 @@ function MainTabShell() {
     if (route.name === 'files') {
       return (
         <ProjectFilesScreen
+          active={() => {
+            const routes = chatsNav.routes();
+            const chat = routes.at(-2);
+            return (
+              activeTab() === 0 &&
+              routes.at(-1) === route &&
+              chat?.name === 'chat' &&
+              chat.item.rootId === route.item.rootId &&
+              chat.item.session.id === route.item.session.id
+            );
+          }}
           item={route.item}
           onBack={() => chatsNav.pop()}
           onOpenDiff={(file, zoomSource) =>
