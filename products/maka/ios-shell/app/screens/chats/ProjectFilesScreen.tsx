@@ -17,12 +17,26 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
+import {
+  computed,
+  type JSX,
+  type ViewRef,
+  cleanup,
+  effect,
+  platform,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  View,
+  token,
+} from 'nsh';
 import { NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
 import { formatCount, tr } from '../../locale';
 import {
   appendFileQuote,
+  appendDraftQuotes,
   formatFilePath,
   getDraft,
   quoteLimit,
@@ -30,12 +44,22 @@ import {
   parseUnifiedDiffFiles,
   type ParsedDiffFile,
 } from '../../state/chat';
+import { fileQuote, selectFiles } from '../../state/fileQuotes';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
-import { listHostFiles, type ScopedSession } from '../../state/sessions';
+import { findScopedSession, listHostFiles, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
-import { BannerNotice, EmptyState, GroupRow, Icon, InsetGroup, ScreenHeader } from '../../ui';
+import {
+  ActionButton,
+  BannerNotice,
+  EmptyState,
+  GroupRow,
+  Icon,
+  InsetGroup,
+  ScreenHeader,
+} from '../../ui';
 import { chatDrag, dragScope } from './chatDrag';
+import { fileStroke } from './fileStroke';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
   letter: string;
@@ -56,16 +80,29 @@ function statusBadgeProps(status: ParsedDiffFile['status']): {
 
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
+  active: () => boolean;
   onBack: () => void;
   onOpenDiff: (file: ParsedDiffFile) => void;
   onQuotedBackToChat: () => void;
 }) {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
-  const canQuote = props.item.session.kind !== 'room';
-  const limitReached = () => getDraft(rootId, sessionId).quotes.length >= quoteLimit;
-  const rootPath = props.item.session.workspace?.path || '';
-  const workspaceName = rootPath.split('/').filter(Boolean).pop();
+  const canQuote = props.item.session.kind !== 'room' && !props.item.session.archived;
+  const scope = dragScope(rootId, sessionId);
+  // Chats opened from a link need not be in the paged session list.
+  const listed = !!findScopedSession(rootId, sessionId);
+  const current = computed(() => {
+    if (!scope || scope !== dragScope(rootId, sessionId)) return false;
+    const latest = findScopedSession(rootId, sessionId)?.session;
+    if (!latest) return !listed;
+    return (
+      !latest.archived &&
+      latest.workspace.path === props.item.session.workspace.path &&
+      latest.kind !== 'room' &&
+      latest.boundaryRevision === props.item.session.boundaryRevision
+    );
+  });
+  const draft = () => getDraft(rootId, sessionId);
 
   const segment = signal(0); // 0 = Changes, 1 = Files
   const diffFiles = signal<ParsedDiffFile[]>([]);
@@ -76,9 +113,70 @@ export function ProjectFilesScreen(props: {
   const currentDir = signal<string>('');
   const currentDirName = () => formatFilePath(Buffer.from(currentDir(), 'base64'));
   const dirStack = signal<string[]>([]);
-  const dirEntries = signal<{ name: string; path: string; kind: string }[]>([]);
+  const dirEntries = signal<{ path: string; kind: string; displayPath: string }[]>([]);
   const dirLoading = signal(false);
   const dirError = signal<string | null>(null);
+
+  const available = computed(
+    () =>
+      canQuote &&
+      props.active() &&
+      current() &&
+      !draft().sending &&
+      !(segment() === 1 && dirError()),
+  );
+  const limitReached = () => draft().quotes.length >= quoteLimit;
+  const hasFiles = computed(() =>
+    segment() === 0
+      ? diffFiles().some((file) => file.status !== 'deleted')
+      : dirEntries().some((entry) => entry.kind === 'file'),
+  );
+  const selected = signal<string[] | null>(null);
+  const editing = computed(() => selected() !== null);
+  const checked = (path: string) => selected()?.includes(path) ?? false;
+  const full = () => (selected()?.length ?? 0) + draft().quotes.length >= quoteLimit;
+  const add = (paths: string[]) => {
+    if (!available()) return;
+    const prev = selected() ?? [];
+    const next = selectFiles(prev, paths, draft().quotes, quoteLimit);
+    if (next.length === prev.length) {
+      if (paths.every(checked)) return;
+      showToast(
+        full() ? tr('Quote limit reached ({count})', { count: quoteLimit }) : tr('Already quoted'),
+      );
+      return;
+    }
+    selected.set(next);
+    hapticSelection();
+  };
+  const stroke = fileStroke(() => available() && !full(), add);
+  const cancel = () => {
+    stroke.cancel();
+    selected.set(null);
+  };
+  const toggle = (path: string) => {
+    if (!checked(path)) return add([path]);
+    selected.set(selected()!.filter((item) => item !== path));
+    hapticSelection();
+  };
+  const quoteSelected = () => {
+    const paths = selected();
+    if (!available() || !paths?.length) return;
+    const additions = paths.map((path) => fileQuote(path));
+    if (!appendDraftQuotes(rootId, sessionId, additions)) return;
+    cancel();
+    hapticNotification('success');
+    props.onQuotedBackToChat();
+  };
+  const rootPath = props.item.session.workspace?.path || '';
+  const workspaceName = rootPath.split('/').filter(Boolean).pop();
+
+  effect(() => {
+    segment();
+    currentDir();
+    available();
+    cancel();
+  });
 
   const loadDiff = async () => {
     diffLoading.set(true);
@@ -125,7 +223,7 @@ export function ProjectFilesScreen(props: {
           ...page.entries.map(({ path, kind }) => ({
             path: path.bytesBase64,
             kind,
-            name: formatFilePath(Buffer.from(path.bytesBase64, 'base64')).split('/').at(-1) ?? '',
+            displayPath: formatFilePath(Buffer.from(path.bytesBase64, 'base64')),
           })),
         ]);
         after = page.next;
@@ -149,15 +247,16 @@ export function ProjectFilesScreen(props: {
   const changesLabel = () =>
     diffFiles().length > 0 ? tr('Changes ({count})', { count: diffFiles().length }) : tr('Changes');
 
-  const enterDir = (entry: { name: string; path: string; kind: string }) => {
+  const enterDir = (entry: ReturnType<typeof dirEntries>[number]) => {
+    if (stroke.suppressPress() || !props.active()) return;
+    if (editing()) {
+      if (entry.kind === 'file') toggle(entry.displayPath);
+      return;
+    }
     if (entry.kind !== 'directory') {
-      if (
-        !canQuote ||
-        !appendFileQuote(rootId, sessionId, formatFilePath(Buffer.from(entry.path, 'base64')), 1)
-      )
-        return;
+      if (!available() || !appendFileQuote(rootId, sessionId, entry.displayPath, 1)) return;
       hapticNotification('success');
-      showToast(tr('Quoted {path}', { path: entry.name }));
+      showToast(tr('Quoted {path}', { path: entry.displayPath.split('/').at(-1)! }));
       props.onQuotedBackToChat();
       return;
     }
@@ -195,6 +294,52 @@ export function ProjectFilesScreen(props: {
       <ProjectContent />
     </NavPage>
   );
+
+  function FileRow(row: {
+    index: number;
+    path?: string;
+    drag?: (view: ViewRef) => void;
+    children?: JSX.Element;
+  }) {
+    const index = row.index;
+    cleanup(() => stroke.rows.delete(index));
+    return (
+      <View
+        ref={(view) => {
+          row.drag?.(view);
+          if (row.path) stroke.rows.set(index, { view, path: row.path });
+        }}
+        onStartShouldSetResponderCapture={(event) => stroke.capture(index, event)}
+        onResponderGrant={() => true}
+        onResponderMove={stroke.move}
+        onResponderStart={({ touches }) => {
+          if (touches.length !== 2) stroke.cancel();
+        }}
+        onResponderEnd={stroke.cancel}
+        onResponderReject={stroke.cancel}
+        onResponderTerminate={stroke.cancel}
+        onResponderTerminationRequest={() => false}
+      >
+        {row.children}
+      </View>
+    );
+  }
+
+  function SelectButton() {
+    return (
+      <If when={canQuote && hasFiles()}>
+        <ActionButton
+          title={tr('Select files')}
+          variant="quiet"
+          icon="checkCircle"
+          disabled={!available() || limitReached() || editing()}
+          onPress={() => {
+            if (available() && !editing() && !limitReached()) selected.set([]);
+          }}
+        />
+      </If>
+    );
+  }
 
   function ProjectContent() {
     const insets = safeAreaInsets();
@@ -302,9 +447,10 @@ export function ProjectFilesScreen(props: {
                 </If>
               }
             >
-              <InsetGroup header={tr('Modified files')}>
+              <InsetGroup header={tr('Modified files')} headerTrailing={<SelectButton />}>
                 <Each of={diffFiles()} key={(f) => f.path}>
                   {(file, index) => {
+                    const selectable = () => file().status !== 'deleted';
                     const b = () => statusBadgeProps(file().status);
                     const fileName = () => file().path.split('/').pop() || file().path;
                     const dirPart = () => {
@@ -312,68 +458,80 @@ export function ProjectFilesScreen(props: {
                       return parts.length > 1 ? parts.slice(0, -1).join('/') : '';
                     };
                     return (
-                      <GroupRow
-                        leading={
-                          <View
-                            style={{
-                              width: 24,
-                              height: 24,
-                              borderRadius: 6,
-                              borderCurve: 'continuous',
-                              backgroundColor: b().bg,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            <Text
+                      <FileRow index={index()} path={selectable() ? file().path : undefined}>
+                        <GroupRow
+                          selected={checked(file().path)}
+                          disabled={editing() && !selectable()}
+                          leading={
+                            <View
                               style={{
-                                ...type.caption,
-                                fontWeight: '700',
-                                color: b().color,
+                                width: 24,
+                                height: 24,
+                                borderRadius: 6,
+                                borderCurve: 'continuous',
+                                backgroundColor: b().bg,
+                                alignItems: 'center',
+                                justifyContent: 'center',
                               }}
                             >
-                              {b().letter}
-                            </Text>
-                          </View>
-                        }
-                        title={fileName()}
-                        subtitle={dirPart() || undefined}
-                        trailing={
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                            <If when={file().added > 0}>
                               <Text
                                 style={{
                                   ...type.caption,
-                                  fontWeight: '600',
-                                  fontVariant: ['tabular-nums'],
-                                  color: token('diff-add-fg'),
+                                  fontWeight: '700',
+                                  color: b().color,
                                 }}
                               >
-                                {'+' + formatCount(file().added)}
+                                {b().letter}
                               </Text>
-                            </If>
-                            <If when={file().deleted > 0}>
-                              <Text
-                                style={{
-                                  ...type.caption,
-                                  fontWeight: '600',
-                                  fontVariant: ['tabular-nums'],
-                                  color: token('diff-del-fg'),
-                                }}
-                              >
-                                {'-' + formatCount(file().deleted)}
-                              </Text>
-                            </If>
-                          </View>
-                        }
-                        chevron
-                        divider={index() < diffFiles().length - 1}
-                        accessibilityLabel={tr('Diff: {path}', { path: file().path })}
-                        onPress={() => {
-                          hapticSelection();
-                          props.onOpenDiff(file());
-                        }}
-                      />
+                            </View>
+                          }
+                          title={fileName()}
+                          subtitle={dirPart() || undefined}
+                          trailing={
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <If when={checked(file().path)}>
+                                <Icon name="checkCircle" color={token('primary')} size={20} />
+                              </If>
+                              <If when={file().added > 0}>
+                                <Text
+                                  style={{
+                                    ...type.caption,
+                                    fontWeight: '600',
+                                    fontVariant: ['tabular-nums'],
+                                    color: token('diff-add-fg'),
+                                  }}
+                                >
+                                  {'+' + formatCount(file().added)}
+                                </Text>
+                              </If>
+                              <If when={file().deleted > 0}>
+                                <Text
+                                  style={{
+                                    ...type.caption,
+                                    fontWeight: '600',
+                                    fontVariant: ['tabular-nums'],
+                                    color: token('diff-del-fg'),
+                                  }}
+                                >
+                                  {'-' + formatCount(file().deleted)}
+                                </Text>
+                              </If>
+                            </View>
+                          }
+                          chevron={!editing()}
+                          divider={index() < diffFiles().length - 1}
+                          accessibilityLabel={tr('Diff: {path}', { path: file().path })}
+                          onPress={() => {
+                            if (!props.active() || stroke.suppressPress()) return;
+                            if (editing()) {
+                              if (selectable()) toggle(file().path);
+                              return;
+                            }
+                            hapticSelection();
+                            props.onOpenDiff(file());
+                          }}
+                        />
+                      </FileRow>
                     );
                   }}
                 </Each>
@@ -394,6 +552,7 @@ export function ProjectFilesScreen(props: {
                   title={tr('Parent directory')}
                   subtitle={currentDirName()}
                   tone="primary"
+                  disabled={editing()}
                   onPress={goUpDir}
                 />
               </InsetGroup>
@@ -420,8 +579,9 @@ export function ProjectFilesScreen(props: {
             >
               <InsetGroup
                 header={currentDir() ? currentDirName() : tr('Files')}
+                headerTrailing={<SelectButton />}
                 footer={
-                  !canQuote
+                  !canQuote || editing()
                     ? undefined
                     : limitReached()
                       ? tr('Quote limit reached ({count})', { count: quoteLimit })
@@ -432,16 +592,21 @@ export function ProjectFilesScreen(props: {
                   {(entry, index) => {
                     const isFile = () => entry().kind !== 'directory';
                     const drag = chatDrag(() => {
-                      const scope = dragScope(rootId, sessionId);
-                      if (scope && isFile() && canQuote && !limitReached())
+                      if (scope && isFile() && available() && !editing() && !limitReached())
                         return {
                           scope,
                           key: 'file:' + entry().path,
-                          event: props.onQuotedBackToChat,
+                          event: () => {
+                            if (available() && !editing()) props.onQuotedBackToChat();
+                          },
                         };
                     });
                     return (
-                      <View ref={drag}>
+                      <FileRow
+                        index={index()}
+                        path={entry().kind === 'file' ? entry().displayPath : undefined}
+                        drag={drag}
+                      >
                         <GroupRow
                           leading={
                             <Icon
@@ -450,13 +615,23 @@ export function ProjectFilesScreen(props: {
                               size={18}
                             />
                           }
-                          title={entry().name}
+                          title={entry().displayPath.split('/').at(-1)!}
+                          selected={checked(entry().displayPath)}
+                          trailing={
+                            <If when={checked(entry().displayPath)}>
+                              <Icon name="checkCircle" color={token('primary')} size={20} />
+                            </If>
+                          }
                           chevron={!isFile()}
                           divider={index() < dirEntries().length - 1}
                           onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
-                          disabled={isFile() && canQuote && limitReached()}
+                          disabled={
+                            editing()
+                              ? entry().kind !== 'file'
+                              : isFile() && canQuote && (!available() || limitReached())
+                          }
                         />
-                      </View>
+                      </FileRow>
                     );
                   }}
                 </Each>
@@ -464,6 +639,43 @@ export function ProjectFilesScreen(props: {
             </If>
           </If>
         </Scroll>
+        <If when={canQuote && !current()}>
+          <BannerNotice tone="info" title={tr('Source unavailable')} />
+        </If>
+        <If when={editing()}>
+          <View
+            style={{
+              paddingLeft: Math.max(spacing.pageX, insets().left),
+              paddingRight: Math.max(spacing.pageX, insets().right),
+              paddingBottom: insets().bottom,
+              gap: 8,
+            }}
+          >
+            <If when={full()}>
+              <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                {tr('Quote limit reached ({count})', { count: quoteLimit })}
+              </Text>
+            </If>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <ActionButton title={tr('Cancel')} variant="quiet" onPress={cancel} />
+              <Text
+                style={{
+                  flex: 1,
+                  textAlign: 'center',
+                  ...type.footnote,
+                  color: token('foreground'),
+                }}
+              >
+                {tr('{count} selected', { count: selected()?.length ?? 0 })}
+              </Text>
+              <ActionButton
+                title={tr('Quote')}
+                disabled={!available() || !selected()?.length}
+                onPress={quoteSelected}
+              />
+            </View>
+          </View>
+        </If>
       </View>
     );
   }

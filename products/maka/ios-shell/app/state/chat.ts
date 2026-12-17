@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { fileQuote } from './fileQuotes';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
   canSubmitInteraction,
@@ -566,11 +567,7 @@ export function appendFileQuote(
   line: number,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
-  const label = path + ':' + String(line);
-  return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
-    label,
-    text: trimHostWhitespace(snippet?.text ?? '') || label,
-  });
+  return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
 }
 
 export interface ParsedDiffFile {
