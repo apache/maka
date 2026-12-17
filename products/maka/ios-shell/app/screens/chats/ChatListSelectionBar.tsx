@@ -114,10 +114,19 @@ export function createChatSelection(
     });
   });
 
-  const begin = () => {
+  const begin = (keys?: readonly string[]) => {
     if (!active() || !canBegin()) return false;
+    const initial = new Map<string, Target>();
+    if (keys) {
+      const available = readChoices();
+      for (const key of keys) {
+        const target = available.get(key);
+        if (target) initial.set(key, target);
+      }
+      if (!initial.size) return false;
+    }
     animateEditing();
-    selected.set(new Map());
+    selected.set(initial);
     return true;
   };
   const done = () => {

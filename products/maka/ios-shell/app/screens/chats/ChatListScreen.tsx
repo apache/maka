@@ -19,6 +19,8 @@
 
 import {
   type AnimatedValue,
+  type GestureResponderEvent,
+  type ViewRef,
   cleanup,
   createAnimatedValue,
   fontScale,
@@ -40,7 +42,7 @@ import {
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
-import { AlertDialog, ContextMenu, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
+import { AlertDialog, ContextMenu, MenuButton, Input, NavPage, Sheet, Tab, Tabs } from 'nsh/base';
 import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import {
@@ -112,6 +114,7 @@ import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { recentMessages, type PreviewMessage } from './chatPreview';
+import { actionWidth, revealOffset, selectionStroke } from './chatRowGestures';
 import { selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
@@ -367,8 +370,109 @@ function ChatPreview(props: { item: ScopedSession; held: boolean }) {
   );
 }
 
+const rowMinHeight = 70;
+
+function rowGestures(
+  selection: ChatSelection,
+  visible: () => Iterable<ScopedSession>,
+  begin: (keys: string[]) => void,
+) {
+  const refs = new Map<string, ViewRef>();
+  const multi = signal(false);
+  // Press can arrive after the last touch ends. Only the next single touch re-arms it.
+  let suppressPress = false;
+  let firstDown: number | undefined;
+  let stroke: ReturnType<typeof selectionStroke>;
+  let close: (() => void) | undefined;
+  const dismiss = () => {
+    close?.();
+    close = undefined;
+  };
+  const cancelStroke = () => {
+    stroke = undefined;
+    multi.set(false);
+  };
+  const reset = () => {
+    cancelStroke();
+    suppressPress = false;
+    firstDown = undefined;
+    dismiss();
+  };
+  const apply = () => {
+    const keys = stroke?.crossed();
+    if (!keys?.length || selection.busy()) return;
+    if (!selection.editing()) return begin(keys);
+    for (const key of keys) {
+      if (selection.selectable(key) && !selection.checked(key)) selection.toggle(key);
+    }
+  };
+  return {
+    refs,
+    multi,
+    dismiss,
+    resetGestures: reset,
+    cancelStroke,
+    suppressPress: () => suppressPress,
+    reveal(hide: () => void) {
+      if (close !== hide) dismiss();
+      close = hide;
+    },
+    capture(key: string, { touches, timestamp, changedTouches }: GestureResponderEvent) {
+      if (touches.length === 1) {
+        firstDown = timestamp;
+        suppressPress = false;
+        cancelStroke();
+        return false;
+      }
+      suppressPress = true;
+      dismiss();
+      // A second finger resting on an existing scroll or held preview is not a stroke.
+      if (changedTouches.length !== 2 && (firstDown === undefined || timestamp - firstDown > 180))
+        return false;
+      firstDown = undefined;
+      const size = windowSize();
+      const next = selectionStroke(touches, size.width);
+      if (!next || selection.busy()) return false;
+      // Bound measurement to the possible viewport, even for a deep catalog.
+      const radius = Math.ceil(size.height / rowMinHeight) + 1;
+      const keys: string[] = [];
+      let at = -1;
+      for (const item of visible()) {
+        if (item.key === key) at = keys.length;
+        keys.push(item.key);
+        if (at >= 0 && keys.length > at + radius) break;
+      }
+      if (at < 0) return false;
+      multi.set(true);
+      stroke = next;
+      const nearby = keys.slice(Math.max(0, at - radius));
+      void Promise.all(
+        nearby.map(async (key) => {
+          const frame = await refs.get(key)?.measure();
+          return (
+            frame && {
+              key,
+              top: frame.pagePosition.y,
+              bottom: frame.pagePosition.y + frame.bounds.size.height,
+            }
+          );
+        }),
+      ).then((frames) => {
+        if (stroke !== next) return;
+        next.layout(frames.filter((frame) => !!frame));
+        apply();
+      });
+      return true;
+    },
+    move({ touches }: GestureResponderEvent) {
+      stroke?.move(touches);
+      apply();
+    },
+  };
+}
+
 function SessionRow(props: {
-  selection: ChatSelection;
+  selection: ChatSelection & ReturnType<typeof rowGestures>;
   item: ScopedSession;
   divider: boolean;
   onOpen: (item: ScopedSession) => void;
@@ -430,7 +534,8 @@ function SessionRow(props: {
   });
 
   const selectAction = (id: string) => {
-    if (selection.editing() || selection.busy()) return;
+    selection.dismiss();
+    if (selection.editing() || selection.busy() || selection.multi()) return;
     if (id === 'pin') void togglePinSession(props.item);
     else if (id === 'rename') props.onRequestRename(props.item);
     else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
@@ -444,7 +549,32 @@ function SessionRow(props: {
   };
 
   const held = signal(false);
-  const menuDisabled = () => selection.editing() || selection.busy();
+  // null: closed; zero: under the finger or returning; signed width: revealed.
+  const reveal = signal<number | null>(null);
+  const sliding = () => reveal() !== null;
+  const edge = signal(false);
+  const offset = createAnimatedValue(0);
+  const translation = computed(() => {
+    const range = [-2 * actionWidth, s().archived ? 0 : actionWidth];
+    return offset.interpolate({ inputRange: range, outputRange: range, extrapolate: 'clamp' });
+  });
+  const swipeDisabled = () => selection.editing() || selection.busy() || selection.multi();
+  const panDisabled = () => swipeDisabled() || edge();
+  const menuDisabled = () => swipeDisabled() || sliding();
+  const hide = () => {
+    reveal.set(null);
+    offset.set(0);
+  };
+  const actionStyle = {
+    width: actionWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  } as const;
+  const key = props.item.key;
+  cleanup(() => {
+    selection.refs.delete(key);
+    if (sliding()) selection.dismiss();
+  });
   const rowTrigger = (
     <View
       role="button"
@@ -462,11 +592,16 @@ function SessionRow(props: {
         selection.editing() ? [] : actions().map(({ id, label }) => ({ name: id, label }))
       }
       onAccessibilityAction={({ actionName }) => selectAction(actionName)}
-      onTouchStart={() => held.set(true)}
+      onTouchStart={({ touches }) => held.set(touches.length === 1)}
       onTouchEnd={() => held.set(false)}
       onTouchCancel={() => held.set(false)}
       onPress={() => {
-        if (disabled()) return;
+        if (disabled() || selection.suppressPress()) return;
+        if (sliding()) {
+          selection.dismiss();
+          return;
+        }
+        selection.dismiss();
         if (selection.editing()) selection.toggle(props.item.key);
         else props.onOpen(props.item);
       }}
@@ -476,7 +611,7 @@ function SessionRow(props: {
           : 'active:bg-row-pressed transition-colors duration-150 motion-reduce:transition-none'
       }
       style={{
-        minHeight: 70,
+        minHeight: rowMinHeight,
         paddingHorizontal: 16,
         paddingVertical: 12,
         flexDirection: 'row',
@@ -608,17 +743,128 @@ function SessionRow(props: {
 
   return (
     <View>
-      <ContextMenu
-        disabled={menuDisabled()}
-        preview={<ChatPreview item={props.item} held={held() && !menuDisabled()} />}
-        onPreviewPress={() => {
-          if (!menuDisabled()) props.onOpen(props.item);
+      <View
+        ref={(ref) => selection.refs.set(key, ref)}
+        class="overflow-hidden"
+        onTouchStartCapture={({ touches }) => {
+          const x = touches[0].pageX;
+          edge.set(x < 24 || x > windowSize().width - 24);
         }}
-        title={s().title}
-        items={actions()}
-        onSelect={({ id }) => selectAction(id)}
-        trigger={rowTrigger}
-      />
+        onTouchEndCapture={() => edge.set(false)}
+        onTouchCancelCapture={() => edge.set(false)}
+        onStartShouldSetResponderCapture={(event) => selection.capture(key, event)}
+        onResponderGrant={() => true}
+        onResponderMove={selection.move}
+        onResponderStart={({ touches }) => {
+          if (touches.length !== 2) selection.cancelStroke();
+        }}
+        onResponderEnd={selection.cancelStroke}
+        onResponderReject={selection.cancelStroke}
+        onResponderTerminate={selection.cancelStroke}
+        onResponderTerminationRequest={() => false}
+      >
+        <If when={sliding()}>
+          <If when={!s().archived}>
+            <Button
+              disabled={(reveal() ?? 0) <= 0}
+              activeStyle={{ opacity: 0.65 }}
+              disabledStyle={{ opacity: 1 }}
+              accessibilityElementsHidden={(reveal() ?? 0) <= 0}
+              accessibilityLabel={s().pinned ? tr('Unpin') : tr('Pin')}
+              onPress={() => selectAction('pin')}
+              style={{
+                ...actionStyle,
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                bottom: 0,
+                backgroundColor: token('primary'),
+              }}
+            >
+              <Text style={{ ...type.footnote, color: token('primary-foreground') }}>
+                {s().pinned ? tr('Unpin') : tr('Pin')}
+              </Text>
+            </Button>
+          </If>
+          <View
+            accessibilityElementsHidden={(reveal() ?? 0) >= 0}
+            class="absolute right-0 top-0 bottom-0 flex-row"
+          >
+            <MenuButton
+              disabled={(reveal() ?? 0) >= 0}
+              accessibilityLabel={tr('More') + ' · ' + s().title}
+              items={actions()}
+              onSelect={({ id }) => selectAction(id)}
+              style={{ ...actionStyle, backgroundColor: token('surface-muted') }}
+            >
+              <Icon name="more" size={20} color={token('foreground')} />
+            </MenuButton>
+            <Button
+              disabled={(reveal() ?? 0) >= 0}
+              activeStyle={{ opacity: 0.65 }}
+              disabledStyle={{ opacity: 1 }}
+              accessibilityLabel={s().archived ? tr('Restore') : tr('Archive')}
+              onPress={() => selectAction(archiveId())}
+              style={{ ...actionStyle, backgroundColor: token('primary') }}
+            >
+              <Icon
+                name={s().archived ? 'restore' : 'archive'}
+                size={20}
+                color={token('primary-foreground')}
+              />
+            </Button>
+          </View>
+        </If>
+        <View
+          pan={panDisabled() ? undefined : { x: offset }}
+          panActivation={{ activeOffsetX: 12, failOffsetY: 8 }}
+          onPanStart={
+            panDisabled()
+              ? undefined
+              : () => {
+                  held.set(false);
+                  selection.reveal(hide);
+                  reveal.set(0);
+                }
+          }
+          onPanEnd={
+            panDisabled()
+              ? undefined
+              : ({ cancelled, value, velocity }) => {
+                  if (!sliding()) return;
+                  const x = cancelled ? 0 : revealOffset(value?.x ?? 0, s().archived);
+                  reveal.set(x);
+                  if (reduceMotion()) {
+                    offset.set(x);
+                    if (!x) hide();
+                  } else {
+                    void offset
+                      .spring(x, {
+                        velocity: Math.max(-600, Math.min(600, velocity.x)),
+                        stiffness: 400,
+                        damping: 40,
+                      })
+                      .then(({ finished }) => {
+                        if (finished && !x) hide();
+                      });
+                  }
+                }
+          }
+          style={{ backgroundColor: token('surface'), transform: [{ translateX: translation() }] }}
+        >
+          <ContextMenu
+            disabled={menuDisabled()}
+            preview={<ChatPreview item={props.item} held={held() && !menuDisabled()} />}
+            onPreviewPress={() => {
+              if (!menuDisabled()) props.onOpen(props.item);
+            }}
+            title={s().title}
+            items={actions()}
+            onSelect={({ id }) => selectAction(id)}
+            trigger={rowTrigger}
+          />
+        </View>
+      </View>
       <If when={props.divider}>
         <GroupDivider inset={16} />
       </If>
@@ -636,7 +882,7 @@ function projectPreview(items: readonly ScopedSession[], project?: ProjectDisclo
 }
 
 function SessionSection(props: {
-  selection: ChatSelection;
+  selection: ChatSelection & ReturnType<typeof rowGestures>;
   title: string;
   items: readonly ScopedSession[];
   project?: ProjectDisclosure;
@@ -861,12 +1107,12 @@ export function ChatListScreen(props: {
     yield* attention;
     yield* working;
     yield* pinned;
-    yield* recent;
     for (const { group, items } of groups) {
       const state = disclosure(group);
       if (state?.collapsed()) continue;
       yield* state?.expanded() ? items : projectPreview(items, state);
     }
+    yield* recent;
   }
   const choices = (limit?: number) => {
     const generations = new Map(
@@ -876,20 +1122,27 @@ export function ChatListScreen(props: {
     );
     return selectableChats(visibleRows(), generations, showingArchivedSessions(), limit);
   };
-  const selection = createChatSelection(
+  const batch = createChatSelection(
     props.selectedChats,
     choices,
     props.active,
     () => selectionEpoch,
   );
+  const begin = (keys?: string[]) => {
+    if (batch.begin(keys)) selectionEpoch++;
+  };
+  const selection = { ...batch, ...rowGestures(batch, visibleRows, begin) };
+  cleanup(selection.resetGestures);
   effect(() => {
     catalogScope();
+    selection.resetGestures();
     props.active();
     selectionEpoch++;
     selection.reset();
   });
   const beginSelection = () => {
-    if (selection.begin()) selectionEpoch++;
+    selection.dismiss();
+    begin();
   };
   const title = () =>
     selection.editing()
@@ -1151,6 +1404,7 @@ export function ChatListScreen(props: {
           style={{ flex: 1 }}
           onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
           onScrollDragStart={() => {
+            selection.dismiss();
             pagingDrag = canLoadMoreSessions() ? pagingScope() : undefined;
           }}
           onScroll={({ offset, delta, size, contentSize }) => {
