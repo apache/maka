@@ -43,7 +43,7 @@ import {
   type TextViewImageContext,
 } from 'nsh/base';
 import { hasLiquidGlass } from 'nsh/mobile';
-import { Markdown } from '../../CodeBlockModal';
+import { ChatMarkdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { formatCount, tr } from '../../locale';
@@ -58,6 +58,7 @@ import { openChatLink, showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import { AttachmentMenu } from './AttachmentStrip';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
@@ -65,6 +66,10 @@ function isQuotable(row: HistoryRow) {
 }
 
 type ReplyImages = {
+  imageActions?: (
+    id: string,
+    url: string,
+  ) => { name: string; draft?: { issue?: string; add(): void } } | undefined;
   inlineImage: AttachmentPreview['inlineImage'];
   onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
 };
@@ -93,6 +98,17 @@ function ReplyImage(
     loaded()?.url && loaded()?.url !== failed() && !linked()
       ? 'reply-image-' + instance + ':' + props.id
       : undefined;
+  const open = () =>
+    props.onPreviewImage({
+      zoomSource: zoomSource(),
+      location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
+    });
+  const file = () => {
+    const url = loaded()?.url;
+    if (!url || failed() === url) return;
+    const actions = props.imageActions?.(props.id, url);
+    if (actions) return { url, ...actions };
+  };
   const content = () => (
     <If
       when={loaded()?.url !== failed() ? loaded()?.url : undefined}
@@ -138,22 +154,15 @@ function ReplyImage(
       }}
     >
       <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
-        <Button
-          accessibilityLabel={tr('Preview {name}', { name: props.name })}
-          style={{
-            ...frame(),
-            minHeight: spacing.rowMinHeight,
-            alignItems: 'flex-start',
-          }}
-          onPress={() =>
-            props.onPreviewImage({
-              zoomSource: zoomSource(),
-              location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
-            })
-          }
-        >
-          {content()}
-        </Button>
+        <AttachmentMenu name={props.name} image={file()?.url} file={file()} open={open}>
+          <Button
+            accessibilityLabel={tr('Preview {name}', { name: props.name })}
+            style={{ ...frame(), minHeight: spacing.rowMinHeight, alignItems: 'flex-start' }}
+            onPress={open}
+          >
+            {content()}
+          </Button>
+        </AttachmentMenu>
       </If>
     </View>
   );
@@ -180,6 +189,7 @@ function replyImage(
       id={id}
       name={image.alt?.trim() || tr('Original image')}
       context={context}
+      imageActions={props.imageActions}
       inlineImage={props.inlineImage}
       onPreviewImage={props.onPreviewImage}
     />
@@ -196,6 +206,7 @@ export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
   rootId: string;
   row: HistoryRow;
+  imageActions?: ReplyImages['imageActions'];
   inlineImage?: ReplyImages['inlineImage'];
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
@@ -298,7 +309,7 @@ export function MessageBody(props: {
         <If
           when={props.row.first.role === 'user'}
           else={
-            <Markdown
+            <ChatMarkdown
               codeBlockActions={props.selecting ? [] : undefined}
               ref={(view) => document.set(view)}
               onHeadingsChange={({ headings }) =>
