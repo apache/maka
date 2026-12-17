@@ -376,12 +376,13 @@ export function createReplyActions(
     bodies: readonly HistoryRow[],
   ) => Promise<HistoryRow[] | undefined>,
   limitReached: () => boolean,
+  canLoad: () => boolean,
 ) {
   const sources = computed(() => turn().bodies.filter(isQuotable));
   const canQuote = () =>
     sources().length > 0 &&
     !limitReached() &&
-    (turn().folded !== undefined || sources().every(isCompleteHistoryRow));
+    (turn().folded !== undefined ? canLoad() : sources().every(isCompleteHistoryRow));
   const withReply = async (action: (bodies: readonly HistoryRow[]) => void | Promise<void>) => {
     try {
       const { bodies, folded } = turn();

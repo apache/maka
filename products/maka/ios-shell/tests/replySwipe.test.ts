@@ -21,52 +21,68 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReplySwipe } from '../app/screens/chats/replySwipe.ts';
 
-test('the threshold ticks once, but only the release commits a reply', () => {
+test('impact and release use the displayed pan value, including a re-grab mid-spring', async () => {
   let ticks = 0;
+  let offset = -68;
   const swipe = createReplySwipe(
     () => true,
     () => ticks++,
+    async () => offset,
   );
-  swipe.start(250, -12);
-  swipe.move(200);
+  swipe.start();
+  await swipe.move();
   assert.equal(ticks, 0);
-  swipe.move(170);
+  assert.equal(swipe.end(offset, false), false);
+
+  // Re-grabbing at -68 only needs another 12 points, not 80.
+  swipe.start();
+  offset -= 12;
+  await swipe.move();
   assert.equal(ticks, 1);
-  swipe.move(220);
-  swipe.move(150);
-  assert.equal(swipe.end(-100, false), true);
+  offset = -30;
+  await swipe.move();
+  offset = -100;
+  await swipe.move();
+  assert.equal(swipe.end(offset, false), true);
   assert.equal(ticks, 1);
-  assert.equal(swipe.end(-100, false), false);
+  assert.equal(swipe.end(offset, false), false);
 });
 
-test('time peeks, retreat and cancellation do not reply', () => {
+test('retreat and cancellation do not reply; late reads never tick the next drag', async () => {
   let ticks = 0;
+  const pending = Promise.withResolvers<number>();
   const swipe = createReplySwipe(
     () => true,
     () => ticks++,
+    () => pending.promise,
   );
-  swipe.start(250, -14);
-  assert.equal(swipe.end(-54, false), false);
-  assert.equal(ticks, 0);
-  swipe.start(250, -12);
-  swipe.move(120);
-  assert.equal(swipe.end(-25, false), false);
-  swipe.start(250, -90);
+  swipe.start();
+  const move = swipe.move();
   assert.equal(swipe.end(-90, true), false);
+  swipe.start();
+  pending.resolve(-90);
+  await move;
+  assert.equal(ticks, 0);
+  await swipe.move();
+  assert.equal(ticks, 1);
+  assert.equal(swipe.end(-25, false), false);
+  swipe.start();
+  assert.equal(swipe.end(-90, false), true);
   assert.equal(ticks, 2);
 });
 
-test('time-only swipes never tick or reply; release rechecks eligibility', () => {
+test('time-only swipes never tick or reply; release rechecks eligibility', async () => {
   let allowed = false;
   const swipe = createReplySwipe(
     () => allowed,
     () => assert.fail('unexpected impact'),
+    async () => -100,
   );
-  swipe.start(200, -15);
-  swipe.move(100);
+  swipe.start();
+  await swipe.move();
   assert.equal(swipe.end(-100, false), false);
   allowed = true;
-  swipe.start(200, -15);
+  swipe.start();
   allowed = false;
   assert.equal(swipe.end(-90, false), false);
 });

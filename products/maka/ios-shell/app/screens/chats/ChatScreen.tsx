@@ -928,6 +928,7 @@ export function ChatScreen(
   };
   const roomDisabled = () => !hostOnline() || ctrl.roomBusy() || session().archived;
   const startReply = (message: AgentRoomMessage) => {
+    closeSearch();
     ctrl.replyTo(message);
     inputRef?.focus();
   };
@@ -2176,7 +2177,12 @@ export function ChatScreen(
     const select = () => startSelecting(props.turn);
     const hasReply = () =>
       props.turn.bodies.length > 0 && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
-    const actions = createReplyActions(() => props.turn, fullReply, quoteLimitReached);
+    const actions = createReplyActions(
+      () => props.turn,
+      fullReply,
+      quoteLimitReached,
+      () => liveFence() !== undefined,
+    );
     return (
       <View style={{ flexDirection: 'row' }}>
         <If when={selection.active() ? candidate() : undefined}>
