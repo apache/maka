@@ -106,6 +106,7 @@ import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
+import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { selectableChats, type Selection } from './chatListSelection';
 import {
@@ -115,7 +116,6 @@ import {
 } from './ChatListSelectionBar';
 import { NewChatSheet } from './NewChatSheet';
 
-const catalogEdge = 160;
 const projectPreviewLimit = 6;
 
 const categories = [
@@ -681,15 +681,11 @@ export function ChatListScreen(props: {
       connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
     ]),
   );
-  let pagingDrag: string | undefined;
+  const pager = catalogPager(pagingScope, canLoadMoreSessions, loadMoreSessions);
   let selectionEpoch = 0;
   effect(() => {
     listScope();
     positions.clear();
-  });
-  effect(() => {
-    pagingScope();
-    pagingDrag = undefined;
   });
   // Restore only after the new content extent has been applied. Otherwise the
   // native shrink clamp and scrollTo can both subtract the old offset.
@@ -714,7 +710,6 @@ export function ChatListScreen(props: {
     const epoch = selectionEpoch;
     props.onOpenSession(item, () => selectionEpoch === epoch);
   };
-  let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
   const barHeight = signal(spacing.rowMinHeight + 8);
@@ -1043,41 +1038,13 @@ export function ChatListScreen(props: {
           onRefresh={handleRefresh}
           style={{ flex: 1 }}
           onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
-          onScrollDragStart={() => {
-            pagingDrag = canLoadMoreSessions() ? pagingScope() : undefined;
+          onScrollDragStart={pager.start}
+          onScroll={(event) => {
+            positions.set(category(), event.offset.y);
+            setCatalogBrowsing(event.offset.y > 1);
+            pager.scroll(event);
           }}
-          onScroll={({ offset, delta, size, contentSize }) => {
-            positions.set(category(), offset.y);
-            setCatalogBrowsing(offset.y > 1);
-            const scope = pagingScope();
-            const height = contentSize.height;
-            const distance = height - size.height - offset.y;
-            const previous = lastCatalogScroll;
-            lastCatalogScroll = { scope, height, viewport: size.height, y: offset.y };
-            const sameLayout =
-              previous?.scope === scope &&
-              previous.height === height &&
-              previous.viewport === size.height;
-            const crossedEdge = sameLayout && height - size.height - previous.y > catalogEdge;
-            // A resize invalidates the old distance, not the user's offset movement.
-            const reachedBottom =
-              previous?.scope === scope &&
-              offset.y > previous.y &&
-              height - size.height > 1 &&
-              distance <= 1 &&
-              distance + delta.y > 1;
-            if (
-              delta.y > 0 &&
-              distance <= catalogEdge &&
-              (pagingDrag === scope || (pagingDrag === undefined && (crossedEdge || reachedBottom)))
-            ) {
-              pagingDrag = undefined;
-              void loadMoreSessions();
-            }
-          }}
-          onScrollEnd={() => {
-            pagingDrag = undefined;
-          }}
+          onScrollEnd={pager.end}
           contentStyle={{
             flexGrow: 1,
             paddingTop: 8,
@@ -1099,7 +1066,7 @@ export function ChatListScreen(props: {
               category.set(next);
             }}
           />
-          <ProjectFilter projects={projects} />
+          <ProjectFilter projects={projects} pagingScope={pagingScope} />
 
           <If when={savedHosts().length > 1}>
             <ScopePills
@@ -1437,22 +1404,6 @@ export function ChatListScreen(props: {
             >
               {tr('Loading…')}
             </Text>
-          </If>
-          <If
-            when={
-              canLoadMoreSessions() &&
-              (projects.selectionKey() !== undefined ||
-                !hasAnySessions() ||
-                (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
-            }
-          >
-            <View style={{ alignItems: 'center', paddingHorizontal: spacing.pageX }}>
-              <ActionButton
-                variant="quiet"
-                title={tr('Load more chats')}
-                onPress={() => void loadMoreSessions()}
-              />
-            </View>
           </If>
         </Scroll>
 

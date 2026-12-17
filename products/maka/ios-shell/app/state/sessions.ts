@@ -538,7 +538,7 @@ export const canLoadMoreSessions = () =>
   scopedWindows().some(({ window }) => extendableSnapshot(window) !== undefined);
 export const loadingMoreSessions = () =>
   scopedWindows().some(
-    ({ window }) => window.kind === 'extending' || window.kind === 'loadingHead',
+    ({ window }) => window.kind === 'extending' || (window.kind === 'loadingHead' && window.extend),
   );
 export const sessionPaginationFailed = () =>
   scopedWindows().some(({ window }) => window.kind === 'failed' || window.kind === 'interrupted');
