@@ -149,7 +149,9 @@ export function createPreviewActions(preview: AttachmentPreview) {
       route.set('viewer');
       return;
     }
-    if (document() === handle) preview.close();
+    if (document() !== handle) return;
+    if (preview.state()?.request.draftKey !== undefined) action.set(null);
+    else preview.close();
   };
   const quickLook = (source: string) => {
     const handle = document();
@@ -175,6 +177,10 @@ export function createPreviewActions(preview: AttachmentPreview) {
       document.set(null);
       handle.dispose();
     });
+    if (state.request.draftKey !== undefined) {
+      route.set('viewer');
+      return;
+    }
     if (state.kind !== 'ready') {
       route.set('download');
       return;

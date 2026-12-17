@@ -39,7 +39,7 @@ function signal(value) {
   return read;
 }
 
-function documentPreview(t, mimeType = 'application/pdf', kind = 'ready') {
+function documentPreview(t, mimeType = 'application/pdf', kind = 'ready', draftKey) {
   const modal = new URL('../screens/chats/AttachmentPreviewModal.tsx', file);
   const { code } = transformSync(readFileSync(modal, 'utf8'), { loader: 'tsx', format: 'cjs' });
   const pending = Promise.withResolvers();
@@ -48,7 +48,7 @@ function documentPreview(t, mimeType = 'application/pdf', kind = 'ready') {
   const open = t.mock.fn((mime) => (mime === 'application/pdf' ? { present, dispose } : null));
   const close = t.mock.fn();
   const warn = t.mock.fn();
-  const request = { info: { mimeType, name: 'Report.pdf' } };
+  const request = { draftKey, info: { mimeType, name: 'Report.pdf' } };
   const state = signal({ request, kind, url: kind === 'ready' ? 'blob:report' : undefined });
   let refresh;
   let unmount;
@@ -91,6 +91,18 @@ test('Quick Look opens once on a ready blob and dismissal closes the preview', a
   preview.pending.resolve();
   await setImmediate();
   assert.equal(preview.close.mock.callCount(), 1);
+});
+
+test('draft PDFs keep the viewer and return to it after manual Quick Look', async (t) => {
+  const preview = documentPreview(t, 'application/pdf', 'ready', 0);
+  assert.equal(preview.route(), 'viewer');
+  assert.equal(preview.present.mock.callCount(), 0);
+  preview.quickLook('blob:report');
+  assert.equal(preview.present.mock.callCount(), 1);
+  preview.pending.resolve();
+  await setImmediate();
+  assert.equal(preview.close.mock.callCount(), 0);
+  assert.equal(preview.sharing(), false);
 });
 
 test('Quick Look waits for the verified remote blob and exposes presentation failure', async (t) => {
