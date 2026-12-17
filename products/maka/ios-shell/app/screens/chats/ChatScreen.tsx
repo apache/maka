@@ -105,7 +105,8 @@ import {
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
-import { watchSideQuestions, type ScopedSession } from '../../state/sessions';
+import { createTextCopy } from '../../copyText';
+import { markSessionRead, watchSideQuestions, type ScopedSession } from '../../state/sessions';
 import {
   createSideDraft,
   sideDraftAnchor,
@@ -221,6 +222,7 @@ interface DisplayTurn {
   activityKey: string;
   activity: HistoryRow[];
   bodies: HistoryRow[];
+  failures?: HistoryRow[];
   folded?: AgentHistoryChunk;
   groups: AgentHistoryChunk[];
   quotes?: AgentHistoryChunk['quotes'];
@@ -235,6 +237,65 @@ interface RoomTranscriptRow {
   kind: 'room';
   key: string;
   message: AgentRoomMessage;
+}
+
+function TurnFailure(props: { text: string }) {
+  const expanded = signal(false);
+  const copy = createTextCopy();
+  const error = computed(() => {
+    const http = /^model HTTP request failed \(status (\d{3})\)(?:: )?/.exec(props.text);
+    const reason = props.text.slice(http?.[0].length ?? 0).trim();
+    const summary = reason.split('\n', 1)[0];
+    return { status: http?.[1], summary, canExpand: summary.length > 80 || summary !== props.text };
+  });
+  return (
+    <View
+      style={{
+        backgroundColor: token('destructive-tint'),
+        borderRadius: 12,
+        paddingHorizontal: 12,
+        paddingBottom: 10,
+      }}
+    >
+      <View class="flex-row items-center gap-2">
+        <Icon name="warning" size={16} color={token('destructive')} />
+        <Text style={{ ...type.subheadlineMedium, flex: 1, color: token('foreground') }}>
+          {error().status === '429' ? tr('Rate limited') : tr('Turn failed')}
+          {error().status ? ' · HTTP ' + error().status : ''}
+        </Text>
+        <If when={error().canExpand}>
+          <Button
+            class="active:opacity-60"
+            style={{ minHeight: 44, justifyContent: 'center' }}
+            onPress={() => expanded.update((value) => !value)}
+          >
+            <Text style={{ ...type.footnote, color: token('primary') }}>
+              {expanded() ? tr('Show less') : tr('Show more')}
+            </Text>
+          </Button>
+        </If>
+        <Button
+          accessibilityLabel={tr('Copy')}
+          style={{ minHeight: 44, minWidth: 44, alignItems: 'center', justifyContent: 'center' }}
+          onPress={() => void copy(props.text, tr('Copied'))}
+        >
+          <Icon name="copy" size={16} color={token('primary')} />
+        </Button>
+      </View>
+      <If when={expanded() || error().summary}>
+        <Text
+          style={{
+            ...type.subheadline,
+            color: token('foreground'),
+            numberOfLines: !expanded() && error().canExpand ? 3 : undefined,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {expanded() ? props.text : error().summary}
+        </Text>
+      </If>
+    </View>
+  );
 }
 
 function isToolCall({ first }: HistoryRow) {
@@ -389,7 +450,8 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
     }
     lastTurn = turn;
     if (ch.foldedWork) target.folded ??= ch;
-    if (ch.work) target.groups.push(ch);
+    if (ch.role === 'failure') (target.failures ??= []).push(row);
+    else if (ch.work) target.groups.push(ch);
     else if (!ch.tool && ch.field !== 'thinking') {
       if (row.text) target.bodies.push(row);
     } else target.activity.push(row);
@@ -641,6 +703,7 @@ export function ChatScreen(
     item: ScopedSession;
     backToChat?: boolean;
     active: Accessor<boolean>;
+    covered?: boolean;
     onBack: () => void;
   } & (
     | {
@@ -2146,6 +2209,9 @@ export function ChatScreen(
                 />
               )}
             </Each>
+            <Each of={props.turn.failures ?? []} key={(row) => row.key}>
+              {(row) => <TurnFailure text={row().text} />}
+            </Each>
           </View>
         }
       >
@@ -2658,6 +2724,43 @@ export function ChatScreen(
         };
         placement.schedule(() => untracked(place));
       });
+    });
+
+    let lastRead: { generation: number; messageId: string } | undefined;
+    effect(() => {
+      if (
+        !inlineAvailable() ||
+        props.covered ||
+        ctrl.roomWindow() ||
+        !followLatest() ||
+        awaySince() !== null ||
+        visibleRange()?.[1] !== transcript().length - 1
+      )
+        return;
+      const fence = liveFence();
+      const observed = ctrl.observation();
+      if (!observed || fence?.through == null || observed.session.id !== sessionId) return;
+      const { session } = observed;
+      // Observe and history race. Never acknowledge a newer tail than the one loaded.
+      const messageId = ctrl.isRoom()
+        ? ctrl.roomMessages().at(-1)?.id
+        : observed.through <= fence.through && session.hasUnread
+          ? session.tailMessageId
+          : null;
+      if (
+        !messageId ||
+        messageId === session.lastReadMessageId ||
+        (lastRead?.generation === fence.generation && lastRead.messageId === messageId)
+      )
+        return;
+      const request = { generation: fence.generation, messageId };
+      lastRead = request;
+      void untracked(() => markSessionRead(rootId, fence.generation, sessionId, messageId)).catch(
+        (cause) => {
+          if (lastRead === request) lastRead = undefined;
+          console.warn('Could not mark conversation as read', cause);
+        },
+      );
     });
 
     const jumpToIndex = (index: number, animated = !reduceMotion()) => {

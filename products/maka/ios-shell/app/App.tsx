@@ -289,6 +289,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
 function MainTabShell() {
   const activeTab = signal(0);
+  const runningOpen = signal(false);
   const chatSelection = signal<Selection | null>(null);
   const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
@@ -672,6 +673,7 @@ function MainTabShell() {
           when={!activeHostInfo(ref.rootId) && hostById(ref.rootId)?.mirrored}
           else={
             <ChatScreen
+              covered={runningOpen()}
               item={route.item}
               backToChat={chatsNav.routes().indexOf(route) > 1}
               mainChat={route.main}
@@ -1065,7 +1067,6 @@ function MainTabShell() {
     const accessoryVisible = computed(
       () => runningChats().length > 0 && !keyboardFrame().height && !isPairingModalOpen(),
     );
-    const runningOpen = signal(false);
     effect(() => {
       if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
         runningOpen.set(false);

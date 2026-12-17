@@ -153,6 +153,7 @@ function sessions(...rootIds) {
   store.startSessionsStore();
   return {
     store,
+    bridge,
     resume(sample) {
       nsh.lifecycle.set('background');
       bridge.takeSessionHead = async () => (Array.isArray(sample) ? sample : [sample]);
@@ -165,6 +166,42 @@ function sessions(...rootIds) {
     running: () => store.runningChats().map(({ rootId, session }) => [rootId, session.id]),
   };
 }
+
+test('reading a chat acknowledges only the visible tail, including in a frozen catalog', async () => {
+  const { connect, catalog, store, bridge } = sessions('B');
+  connect(1);
+  const unread = { ...shared, hasUnread: true, tailMessageId: 'm1' };
+  catalog.get('B')({ revision: '1', sessions: [unread] });
+  store.setCatalogBrowsing(true);
+  const receipt = Promise.withResolvers();
+  bridge.hostMutate = async (endpoint, method, input, target) => {
+    assert.deepEqual(
+      [endpoint, method, input, target],
+      [
+        'agent',
+        'markRead',
+        { sessionId: shared.id, messageId: 'm1' },
+        { rootId: 'B', generation: 1 },
+      ],
+    );
+    return receipt.promise;
+  };
+  const read = store.markSessionRead('B', 1, shared.id, 'm1');
+  const current = () => store.findScopedSession('B', shared.id).session;
+  assert.equal(current().hasUnread, true);
+  catalog.get('B')({ revision: '2', sessions: [{ ...unread, tailMessageId: 'm2' }] });
+  receipt.resolve({
+    kind: 'observed',
+    session: { ...unread, hasUnread: false, lastReadMessageId: 'm1' },
+  });
+  await read;
+  assert.equal(current().hasUnread, false);
+  store.setCatalogBrowsing(false);
+  assert.equal(current().tailMessageId, 'm2');
+  assert.equal(current().hasUnread, true);
+  await store.markSessionRead('B', 1, shared.id, 'm1');
+  assert.equal(current().hasUnread, true);
+});
 
 test('running chats react to the first catalog head on connect and reconnect', async () => {
   const { connect, running, lists, catalog, store } = sessions('B');
