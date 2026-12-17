@@ -101,4 +101,38 @@ export interface Copy {
     nightly: { h2: string; note: string; p: string; windows: string };
     source: { h2: string; prerequisites: string[]; clone: string; build: string; after: string };
   };
+  browserConnectorPrivacy: {
+    title: string;
+    lede: string;
+    onThisPage: string;
+    meta: {
+      h3: string;
+      extension: { label: string; value: string };
+      itemId: { label: string; value: string };
+      updated: { label: string; value: string };
+    };
+    overview: { h2: string; paragraphs: string[] };
+    data: { h2: string; intro: string; items: string[] };
+    flow: { h2: string; paragraphs: string[] };
+    permissions: { h2: string; intro: string; items: Array<{ name: string; purpose: string }> };
+    limitedUse: {
+      h2: string;
+      introBefore: string;
+      policyLinkLabel: string;
+      introAfter: string;
+      items: string[];
+    };
+    control: { h2: string; paragraphs: string[] };
+    contact: {
+      h2: string;
+      pBefore: string;
+      devListLabel: string;
+      pMid: string;
+      issuesLabel: string;
+      pAfter: string;
+      asfBefore: string;
+      asfLinkLabel: string;
+      asfAfter: string;
+    };
+  };
 }

@@ -25,7 +25,9 @@ const main = `${repo}/blob/main`;
 export const links = {
   repo,
   releases: `${repo}/releases`,
+  issues: `${repo}/issues`,
   discussions: `${repo}/discussions`,
+  chromeUserDataPolicy: 'https://developer.chrome.com/docs/webstore/program-policies/user-data-privacy/',
   devList: 'https://lists.apache.org/list.html?dev@maka.apache.org',
   cli: `${main}/packages/cli/README.md`,
   eventLog: `${main}/platform/event-log/README.md`,

@@ -196,6 +196,97 @@ export const zhCN: Copy = {
       after: '贡献指南介绍构建、验证和插件开发。',
     },
   },
+  browserConnectorPrivacy: {
+    title: 'Maka Browser Connector 隐私政策',
+    lede: '说明 Maka Browser Connector Chrome 扩展如何在本地与 Apache Maka (Incubating) 协作并处理浏览器数据。',
+    onThisPage: '本页目录',
+    meta: {
+      h3: '适用范围',
+      extension: { label: '扩展名称', value: 'Maka Browser Connector' },
+      itemId: { label: 'Chrome 商店 ID', value: 'hpmobaogfkdhjgnhgollmjijdopkepni' },
+      updated: { label: '更新日期', value: '2026-12-17' },
+    },
+    overview: {
+      h2: '概述',
+      paragraphs: [
+        '本隐私政策专门适用于配合 Apache Maka (Incubating) 使用的 Maka Browser Connector 浏览器扩展（Chrome Web Store ID：hpmobaogfkdhjgnhgollmjijdopkepni）。',
+        'Maka Browser Connector 仅作为同一台计算机上 Chromium 内核浏览器与本地安装的 Apache Maka 桌面端/CLI 运行时之间的本地通信桥。本扩展自身不运营任何云端后端、账号系统、统计分析或遥测服务。',
+      ],
+    },
+    data: {
+      h2: '扩展访问的数据',
+      intro:
+        '仅当扩展处于启用状态且通过 Chrome Native Messaging 与本机运行的 Apache Maka 进程建立连接时，扩展才会严格响应本地 Maka 会话发起的指令，按需访问以下数据：',
+      items: [
+        '已打开标签页的元数据（标签页 ID、标题、URL、激活/固定状态及所属标签页分组），用于列出、选择或分组你授权操作的标签页。',
+        '仅限被 Maka 明确附着（attach）的标签页的页面内容，包括可见 DOM/可访问性结构、视口截图、脚本执行结果及用于观察和控制页面的交互事件。',
+        '下载元数据（下载 ID、URL、状态与本机保存路径），用于识别自动化操作触发的浏览器下载何时完成并定位本地文件。',
+      ],
+    },
+    flow: {
+      h2: '纯本地处理与存储',
+      paragraphs: [
+        'Maka Browser Connector 访问的全部数据均仅通过 Chrome Native Messaging（宿主名：org.apache.maka.browser_connector）在本机传递给同一台设备上运行的 Apache Maka 进程。',
+        '本扩展不发起任何外部 HTTP、WebSocket 或第三方网络请求，不包含广告或统计分析 SDK，也不会将你的浏览数据发送、记录或存储到开发者或任何第三方控制的服务器。',
+        '如果你在本地 Apache Maka 应用中自行配置并调用第三方 AI 模型提供商，相关上下文是否发送受你本地 Maka 应用中的配置、权限与对应模型提供商条款约束，而非由本扩展直接上传。',
+      ],
+    },
+    permissions: {
+      h2: '各项权限用途说明',
+      intro: 'Maka Browser Connector 仅申请本地浏览器自动化所必需的最小权限集合：',
+      items: [
+        {
+          name: 'nativeMessaging',
+          purpose: '与本机安装的 Apache Maka 可执行文件（org.apache.maka.browser_connector）建立本地点对点通信通道。',
+        },
+        {
+          name: 'tabs',
+          purpose: '列出当前打开的标签页、打开或切换标签页，并附着到用户选定的标签页。',
+        },
+        {
+          name: 'tabGroups',
+          purpose: '将由 Maka 打开或控制的标签页归入清晰标识的浏览器标签页分组。',
+        },
+        {
+          name: 'debugger',
+          purpose: '在已附着的标签页上通过 Chrome DevTools Protocol (CDP) 获取截图、读取可见 DOM 结构并派发用户请求的交互输入。',
+        },
+        {
+          name: 'downloads',
+          purpose: '跟踪自动化过程中触发的文件下载状态，使 Maka 能获知下载完成后的本地路径。',
+        },
+      ],
+    },
+    limitedUse: {
+      h2: '数据共享与 Chrome Web Store 有限使用声明',
+      introBefore: 'Maka Browser Connector 对从浏览器 API 获取信息的使用严格遵守 ',
+      policyLinkLabel: 'Chrome Web Store 用户数据政策',
+      introAfter: '（包含有限使用 Limited Use 要求）：',
+      items: [
+        '我们不会向任何人出售用户数据。',
+        '我们不会向第三方、数据经纪商或广告平台传输或披露用户数据。',
+        '我们不会将用户数据用于定向广告、用户画像、信用评估，或任何与“配合本地 Apache Maka 进行浏览器自动化”这一单一核心用途无关的场景。',
+      ],
+    },
+    control: {
+      h2: '数据留存与用户控制',
+      paragraphs: [
+        'Maka Browser Connector 仅在连接活跃期间于浏览器内存中维护当前的标签页附着状态，不维护任何远程数据库或持久化浏览历史。',
+        '你可随时通过浏览器工具栏中的扩展图标断开连接，或在 Chrome 扩展管理页停用或卸载本扩展，以立即终止所有数据访问。',
+      ],
+    },
+    contact: {
+      h2: '联系方式与 Apache 基金会政策',
+      pBefore: '如对 Maka Browser Connector 的隐私实践有任何疑问或请求，欢迎通过 ',
+      devListLabel: 'Apache Maka 开发者邮件列表（dev@maka.apache.org）',
+      pMid: ' 或 ',
+      issuesLabel: 'GitHub Issues',
+      pAfter: ' 联系我们。',
+      asfBefore: '关于 Apache 软件基金会网站整体的隐私政策，请参阅 ',
+      asfLinkLabel: 'ASF 公共隐私政策',
+      asfAfter: '。',
+    },
+  },
   features: {
     h2: '一个原生运行时',
     p: '执行、权限与持久状态由同一个 Rust Runtime Host 管理。',

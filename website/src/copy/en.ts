@@ -202,6 +202,98 @@ export const en: Copy = {
       after: 'The contribution guide covers builds, validation and plugin development.',
     },
   },
+  browserConnectorPrivacy: {
+    title: 'Maka Browser Connector Privacy Policy',
+    lede: 'How the Maka Browser Connector Chrome extension handles browser data locally with Apache Maka (Incubating).',
+    onThisPage: 'On this page',
+    meta: {
+      h3: 'Scope',
+      extension: { label: 'Extension', value: 'Maka Browser Connector' },
+      itemId: { label: 'Chrome Web Store ID', value: 'hpmobaogfkdhjgnhgollmjijdopkepni' },
+      updated: { label: 'Last updated', value: '2026-12-17' },
+    },
+    overview: {
+      h2: 'Overview',
+      paragraphs: [
+        'This privacy policy applies specifically to the Maka Browser Connector browser extension (Chrome Web Store ID: hpmobaogfkdhjgnhgollmjijdopkepni), distributed for use with Apache Maka (Incubating).',
+        'Maka Browser Connector acts solely as a local transport bridge between your Chromium-based browser and the Apache Maka desktop or CLI runtime installed on the same machine. The extension itself does not operate any cloud backend, account system, analytics, or telemetry service.',
+      ],
+    },
+    data: {
+      h2: 'Data the extension accesses',
+      intro:
+        'Only while the extension is enabled and connected to a local Apache Maka runtime via Chrome Native Messaging, the extension may access the following data strictly in response to commands initiated through your local Maka session:',
+      items: [
+        'Open tab metadata (tab IDs, titles, URLs, active/pinned state, and tab group membership) so Maka can list, select, or group tabs you authorize.',
+        'Web page content of tabs explicitly attached by Maka, including visible DOM/accessibility structure, viewport screenshots, script evaluation results, and browser interaction events required to observe and control the page.',
+        'Download metadata (download ID, URL, state, and local file path) so Maka can detect completion of file downloads triggered during browser automation.',
+      ],
+    },
+    flow: {
+      h2: 'Local-only processing and storage',
+      paragraphs: [
+        'All data accessed by Maka Browser Connector is transmitted exclusively over Chrome Native Messaging (host name: org.apache.maka.browser_connector) to the Apache Maka process running locally on your computer.',
+        'The extension makes no external HTTP, WebSocket, or third-party network requests, contains no advertising or analytics SDKs, and does not send, log, or store your browsing data on servers controlled by the developers or any third party.',
+        'If you configure your local Apache Maka application to connect to an external AI model provider, any data sent to that provider is governed by your local Maka settings, permissions, and that provider’s own terms — not transmitted by this extension.',
+      ],
+    },
+    permissions: {
+      h2: 'Why each permission is requested',
+      intro: 'Maka Browser Connector requests only the browser permissions required for local automation:',
+      items: [
+        {
+          name: 'nativeMessaging',
+          purpose: 'Connects directly to the locally installed Apache Maka executable (org.apache.maka.browser_connector).',
+        },
+        {
+          name: 'tabs',
+          purpose: 'Lists open tabs, opens or switches tabs, and attaches to user-selected tabs.',
+        },
+        {
+          name: 'tabGroups',
+          purpose: 'Organizes tabs opened or controlled by Maka into a clearly labeled tab group.',
+        },
+        {
+          name: 'debugger',
+          purpose: 'Uses the Chrome DevTools Protocol (CDP) on attached tabs to capture screenshots, read visible DOM structure, and dispatch user-requested input.',
+        },
+        {
+          name: 'downloads',
+          purpose: 'Tracks browser downloads initiated during automation so Maka can locate the downloaded file on disk.',
+        },
+      ],
+    },
+    limitedUse: {
+      h2: 'Data sharing and Chrome Web Store Limited Use',
+      introBefore:
+        'The use of information received from browser APIs by Maka Browser Connector adheres to the ',
+      policyLinkLabel: 'Chrome Web Store User Data Policy',
+      introAfter: ', including the Limited Use requirements:',
+      items: [
+        'We do not sell user data to anyone.',
+        'We do not transfer or disclose user data to third parties, data brokers, or advertising platforms.',
+        'We do not use user data for targeted advertising, user profiling, creditworthiness checks, or any purpose unrelated to the extension’s single purpose of local browser automation with Apache Maka.',
+      ],
+    },
+    control: {
+      h2: 'Retention and user control',
+      paragraphs: [
+        'Maka Browser Connector holds active tab attachment state only in browser memory while a connection is active. It does not maintain a remote database or persistent browsing history.',
+        'You can disconnect the extension from the browser toolbar icon, disable it, or uninstall it from Chrome at any time to immediately stop all access.',
+      ],
+    },
+    contact: {
+      h2: 'Contact and Apache Software Foundation policy',
+      pBefore: 'Questions or privacy requests regarding Maka Browser Connector can be raised on the ',
+      devListLabel: 'Apache Maka dev mailing list (dev@maka.apache.org)',
+      pMid: ' or via ',
+      issuesLabel: 'GitHub Issues',
+      pAfter: '.',
+      asfBefore: 'For general Apache Software Foundation website privacy practices, see the ',
+      asfLinkLabel: 'ASF Public Privacy Policy',
+      asfAfter: '.',
+    },
+  },
   features: {
     h2: 'One native runtime',
     p: 'Execution, permissions and durable state belong to one Rust Runtime Host.',
