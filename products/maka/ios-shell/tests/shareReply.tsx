@@ -20,7 +20,7 @@
 import { Buffer } from 'buffer';
 import { mount, signal, Text, View } from 'nsh';
 import type { AgentHistoryChunk } from '../app/bridge';
-import { ReplyActions } from '../app/screens/chats/ChatQuotes';
+import { createReplyActions, ReplyActions } from '../app/screens/chats/ChatQuotes';
 import { createMessageSelection } from '../app/screens/chats/messageSelection';
 import { MessageSelectionBar } from '../app/screens/chats/MessageSelectionBar';
 import { finalReply, projectReply, replyShare } from '../app/screens/chats/replyShare';
@@ -92,6 +92,14 @@ mount(() => {
     ],
   } as const;
   const reply = { key: 'a', role: 'assistant', bodies } as const;
+  const actions = createReplyActions(
+    () => reply,
+    async () => {
+      throw new Error('The share fixture has no folded rows');
+    },
+    () => true,
+    () => false,
+  );
   const preview = signal('');
   let previews = 0;
   const previewImage = (rows: Parameters<typeof projectReply>[0]) =>
@@ -145,7 +153,8 @@ mount(() => {
       </Button>
       <ReplyActions
         bodies={bodies}
-        limitReached
+        details={{ label: 'Details', onSelect: () => status.set('details') }}
+        actions={actions}
         onQuote={() => false}
         share={{
           ...share,
