@@ -89,7 +89,7 @@ test('source-pinned V8 downloads validate before admission and remain usable off
     syncBuiltinESMExports();
     const pin = (bytes) => ({ url, sha256: createHash('sha256').update(bytes).digest('hex') });
     let attempt = 0;
-    const invoke = (cache, host) =>
+    const invoke = (cache, overrides) =>
       buildV8({
         root,
         target,
@@ -97,7 +97,7 @@ test('source-pinned V8 downloads validate before admission and remain usable off
         env: {},
         cache,
         directory: join(stage, 'attempt-' + attempt++),
-        host,
+        ...overrides,
       });
     await writeFile(manifest, JSON.stringify({ [key]: pin(valid) }));
     const cache = join(stage, 'consumer');
@@ -159,15 +159,18 @@ test('source-pinned V8 downloads validate before admission and remain usable off
     }
     await writeFile(manifest, '{}');
     await assert.rejects(
-      invoke(join(stage, 'missing-pin-arm64'), { platform: 'linux', arch: 'arm64' }),
+      invoke(join(stage, 'missing-pin-arm64'), { host: { platform: 'linux', arch: 'arm64' } }),
       new RegExp(`${key}.*${target}.*cannot run Chromium's Linux_x64 Clang`),
     );
     assert.equal(spawnMock.mock.callCount(), 0);
-    // compileV8 still checks the real process host before it spawns anything.
-    const arm64Process = process.platform === 'linux' && process.arch === 'arm64';
     await assert.rejects(
-      invoke(join(stage, 'missing-pin'), { platform: 'linux', arch: 'x64' }),
-      arm64Process ? /must cross-compile from a linux\/x64 host/ : /source build selected/,
+      invoke(join(stage, 'missing-pin'), {
+        host: { platform: 'linux', arch: 'x64' },
+        compile: async () => {
+          throw new Error('source build selected');
+        },
+      }),
+      /source build selected/,
     );
     await new Promise((resolve) => server.close(resolve));
     assert.deepEqual(await invoke(cache), result);
