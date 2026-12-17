@@ -17,12 +17,22 @@
  * under the License.
  */
 
-import { fontScale, Scroll, type ScrollRef, Text, token, View } from 'nsh';
+import {
+  createAnimatedValue,
+  effect,
+  fontScale,
+  reduceMotion,
+  Scroll,
+  type ScrollRef,
+  Text,
+  token,
+  View,
+} from 'nsh';
 import { MenuButton } from 'nsh/base';
 import { hostStatusKind, hostStatusText } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { tr } from '../../locale';
-import { spacing, type } from '../../theme/tokens';
+import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon, StatusDot } from '../../ui';
 
 export type ContextPin = {
@@ -41,6 +51,8 @@ export function ChatContext(props: {
   rootId: string;
   subtitle: string;
   pins: readonly ContextPin[];
+  working: number;
+  active: boolean;
   folded: boolean;
   status: string | null;
   selected?: ContextPin['id'];
@@ -127,6 +139,9 @@ export function ChatContext(props: {
                     accessibilityLabel={[
                       pin().title,
                       pin().detail,
+                      ...(pin().id !== 'family' && props.working
+                        ? [tr('Subagents'), tr('{count} running', { count: props.working })]
+                        : []),
                       ...(props.status && props.status !== hostStatusText(props.rootId)
                         ? [props.status]
                         : []),
@@ -188,6 +203,9 @@ export function ChatContext(props: {
           );
         }}
       </Each>
+      <If when={props.working > 0}>
+        <RunningChildren count={props.working} active={props.active} />
+      </If>
       <If when={multiple()}>
         <MenuButton
           accessibilityLabel={tr('Context')}
@@ -206,6 +224,74 @@ export function ChatContext(props: {
           </View>
         </MenuButton>
       </If>
+    </View>
+  );
+}
+
+function RunningChildren(props: { count: number; active: boolean }) {
+  const phase = createAnimatedValue(0);
+  const moving = () => props.active && !reduceMotion();
+  effect(() => {
+    if (!moving()) return;
+    void phase.keyframes([0, 1], {
+      duration: motion.skeletonPulse,
+      easing: 'linear',
+      iterations: 'infinite',
+      frameRate: 30,
+    });
+    return () => phase.set(0);
+  });
+  return (
+    <View
+      accessibilityElementsHidden
+      style={{ pointerEvents: 'none', flexDirection: 'row', alignItems: 'center', gap: 4 }}
+    >
+      <View
+        style={{
+          width: 24,
+          height: 16,
+          overflow: 'hidden',
+          justifyContent: 'center',
+          gap: 2,
+          transform: [{ rotate: '-25deg' }],
+        }}
+      >
+        <Each of={[0, 1, 2].slice(0, props.count)} key={(lane) => lane}>
+          {(lane) => {
+            const travel = phase.sub(lane() * 0.22).mod(1);
+            const x = travel.interpolate({ inputRange: [0, 1], outputRange: [-14, 24] });
+            return (
+              <View
+                style={{
+                  width: 14,
+                  height: 3,
+                  justifyContent: 'center',
+                  transform: [{ translateX: moving() ? x : 7 - lane() * 3 }],
+                }}
+              >
+                <View
+                  style={{
+                    height: 1,
+                    backgroundImage: `linear-gradient(90deg, transparent, ${token('glass-accent')})`,
+                  }}
+                />
+                <View
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 0,
+                    width: 3,
+                    height: 3,
+                    borderRadius: 1.5,
+                    backgroundColor: token('glass-accent'),
+                  }}
+                />
+              </View>
+            );
+          }}
+        </Each>
+      </View>
+      <Text style={{ ...type.caption, color: token('glass-foreground') }}>{props.count}</Text>
     </View>
   );
 }

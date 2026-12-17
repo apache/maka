@@ -2688,7 +2688,8 @@ export function ChatScreen(
     const selectedPin = signal<ContextPin['id']>();
     const contextPins = computed(() => {
       const items: ContextPin[] = [];
-      if (pending || ctrl.forking()) return items;
+      let working = 0;
+      if (pending || ctrl.forking()) return { items, working };
       const goal = ctrl.goal.current();
       if (goal && !goal.dismissed) {
         items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
@@ -2697,7 +2698,6 @@ export function ChatScreen(
       const children = supportsFamily() && !childrenCatalog.error() && childrenCatalog.sessions();
       if (children && children.length) {
         let waiting = 0;
-        let working = 0;
         for (const child of children) {
           if (child.activity === 'waiting') waiting++;
           if (child.activity === 'working') working++;
@@ -2724,12 +2724,12 @@ export function ChatScreen(
           detail: sides[0].title,
         });
       }
-      return items;
+      return { items, working };
     });
     const folded = signal(false);
     const pillHeight = signal(26);
     const contextHeight = () =>
-      contextPins().length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
+      contextPins().items.length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
@@ -3858,13 +3858,13 @@ export function ChatScreen(
               testID="chat-context"
               style={{
                 maxWidth: '100%',
-                width: !dropHint() && contextPins().length ? '100%' : 'auto',
+                width: !dropHint() && contextPins().items.length ? '100%' : 'auto',
                 alignItems: 'center',
                 pointerEvents: 'box-none',
               }}
             >
               <If
-                when={!dropHint() && contextPins().length}
+                when={!dropHint() && contextPins().items.length}
                 else={
                   <View
                     class="transition-opacity duration-150 motion-reduce:transition-none"
@@ -3908,7 +3908,9 @@ export function ChatScreen(
                 }
               >
                 <ChatContext
-                  pins={contextPins()}
+                  pins={contextPins().items}
+                  working={contextPins().working}
+                  active={props.active() && lifecycle() === 'active'}
                   folded={folded()}
                   subtitle={subtitleLine()}
                   status={foldedStatus()}
