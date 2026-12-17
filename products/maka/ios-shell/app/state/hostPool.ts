@@ -160,6 +160,12 @@ export function manualHostConnection(rootId: string) {
     : null;
 }
 
+export function hasOfflineMirror(host: SavedHostItem | undefined) {
+  if (!host?.mirrored) return false;
+  const { status } = hostConnectionState(host.rootId);
+  return status === 'offline' || status === 'error';
+}
+
 export function hostListStatus(hosts: SavedHostItem[]) {
   if (!hosts.length) return 'empty';
   if (hosts.some(({ rootId }) => isHostConnected(rootId))) return 'connected';
@@ -167,7 +173,8 @@ export function hostListStatus(hosts: SavedHostItem[]) {
   for (const { rootId, mirrored } of hosts) {
     const retry = reconnects().get(rootId);
     const state = hostConnectionState(rootId);
-    if (retry?.kind === 'manual' && state.status === 'connecting') return 'connecting';
+    if ((mirrored || retry?.kind === 'manual') && state.status === 'connecting')
+      return 'connecting';
     if (mirrored || state.status === 'error') continue;
     if (retry?.kind === 'scheduled' && reconnectAvailable()) return 'connecting';
     if (retry?.kind === 'dialing' && retry.error === undefined) return 'connecting';

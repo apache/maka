@@ -344,6 +344,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -392,6 +395,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -842,6 +848,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -890,6 +899,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -1473,6 +1485,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -1769,6 +1784,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -1849,6 +1867,9 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'model',
+                      },
+                      hostRootId: {
+                        type: ['string', 'null'],
                       },
                       connectionId: {
                         type: 'string',
@@ -3943,6 +3964,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -3991,6 +4015,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -4606,6 +4633,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -4654,6 +4684,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -5171,6 +5204,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -5766,6 +5802,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -5814,6 +5853,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -7859,6 +7901,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -9704,6 +9749,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -10585,6 +10633,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -10633,6 +10684,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -11080,6 +11134,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -11128,6 +11185,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -12110,6 +12170,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -12190,6 +12253,9 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'model',
+                      },
+                      hostRootId: {
+                        type: ['string', 'null'],
                       },
                       connectionId: {
                         type: 'string',
@@ -12741,6 +12807,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -12789,6 +12858,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -15423,6 +15495,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -16584,6 +16659,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -16632,6 +16710,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -17484,6 +17565,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -17532,6 +17616,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -25326,6 +25413,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -25374,6 +25464,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -25914,6 +26007,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -25962,6 +26058,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -27232,6 +27331,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -27280,6 +27382,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -29522,6 +29627,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -29570,6 +29678,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -30337,6 +30448,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -30385,6 +30499,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -35959,6 +36076,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -36007,6 +36127,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -38341,6 +38464,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -38389,6 +38515,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -38827,6 +38956,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -38875,6 +39007,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -38944,6 +39079,9 @@ export const contracts: {
                   message: {
                     type: 'string',
                   },
+                  temporary: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind', 'message'],
@@ -38953,6 +39091,12 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
+                  },
                   providerId: {
                     description:
                       'Provider preset behind this connection, independent of its editable display name.',
@@ -39017,6 +39161,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -39065,6 +39212,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -39222,6 +39372,12 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
+                  },
                   providerId: {
                     description:
                       'Provider preset behind this connection, independent of its editable display name.',
@@ -39286,6 +39442,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -39334,6 +39493,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -39801,6 +39963,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -39849,6 +40014,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -45860,6 +46028,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -45908,6 +46079,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -46693,6 +46867,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -49352,6 +49529,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -49400,6 +49580,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -49880,6 +50063,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -49960,6 +50146,9 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'model',
+                      },
+                      hostRootId: {
+                        type: ['string', 'null'],
                       },
                       connectionId: {
                         type: 'string',
@@ -50382,6 +50571,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -50462,6 +50654,9 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'model',
+                      },
+                      hostRootId: {
+                        type: ['string', 'null'],
                       },
                       connectionId: {
                         type: 'string',
@@ -52564,6 +52759,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -53079,6 +53277,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -53458,6 +53659,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -53538,6 +53742,9 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'model',
+                      },
+                      hostRootId: {
+                        type: ['string', 'null'],
                       },
                       connectionId: {
                         type: 'string',
@@ -54246,6 +54453,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -54267,6 +54477,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -54770,6 +54983,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -54791,6 +55007,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -55876,6 +56095,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -55897,6 +56119,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -56446,6 +56671,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -56494,6 +56722,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -56890,6 +57121,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -56938,6 +57172,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -57688,6 +57925,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -57736,6 +57976,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -58322,6 +58565,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -58370,6 +58616,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -59063,6 +59312,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -59111,6 +59363,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -59545,6 +59800,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -59593,6 +59851,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -60304,6 +60565,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -60352,6 +60616,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -60816,6 +61083,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -61090,6 +61360,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -61138,6 +61411,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -63209,6 +63485,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -63257,6 +63536,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -65422,6 +65704,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -65470,6 +65755,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -66695,6 +66983,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -66743,6 +67034,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -67642,6 +67936,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -67690,6 +67987,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -68249,6 +68549,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -68297,6 +68600,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -69673,6 +69979,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -69721,6 +70030,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -72430,6 +72742,12 @@ export const contracts: {
               AgentModelChoice: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
+                  },
                   providerId: {
                     description:
                       'Provider preset behind this connection, independent of its editable display name.',
@@ -72494,6 +72812,9 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                         minLength: 1,
@@ -72542,6 +72863,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -72903,6 +73227,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -72983,6 +73310,9 @@ export const contracts: {
                       kind: {
                         type: 'string',
                         const: 'model',
+                      },
+                      hostRootId: {
+                        type: ['string', 'null'],
                       },
                       connectionId: {
                         type: 'string',
@@ -73463,6 +73793,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -73484,6 +73817,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -74569,6 +74905,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -74590,6 +74929,9 @@ export const contracts: {
               AgentExecutorSelection: {
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   executor: {
                     type: 'string',
                     minLength: 1,
@@ -82552,6 +82894,11 @@ export const contracts: {
                 minimum: 1,
                 maximum: 9007199254740991,
               },
+              input: {
+                type: ['string', 'null'],
+                description: 'Raw UTF-8 terminal input, mutually exclusive with `actions`.',
+                default: null,
+              },
               actions: {
                 type: 'array',
                 items: {
@@ -86034,6 +86381,9 @@ export const contracts: {
               storageLifecycle: {
                 $ref: '#/$defs/StorageLifecyclePolicy',
               },
+              remoteModelSharing: {
+                $ref: '#/$defs/RemoteModelSharingPolicy',
+              },
             },
             additionalProperties: false,
             required: [
@@ -86056,6 +86406,7 @@ export const contracts: {
               'imageGenerationChoices',
               'imageGenerationResolved',
               'storageLifecycle',
+              'remoteModelSharing',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -86110,6 +86461,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -86266,6 +86620,9 @@ export const contracts: {
                         type: 'string',
                         const: 'target',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                       },
@@ -86323,6 +86680,25 @@ export const contracts: {
                   'archiveExplicitlyArchived',
                   'pruneStaleTracesAfterDays',
                 ],
+              },
+              RemoteModelSharingPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  allowCoLocated: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  shareExternalAgents: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                },
+                additionalProperties: false,
+                required: ['enabled', 'allowCoLocated', 'shareExternalAgents'],
               },
             },
           },
@@ -89138,6 +89514,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -90410,6 +90789,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -92914,6 +93296,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_model_sharing',
+                      },
+                      value: {
+                        $ref: '#/$defs/RemoteModelSharingPolicy',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -92967,6 +93363,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -93116,6 +93515,9 @@ export const contracts: {
                         type: 'string',
                         const: 'target',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                       },
@@ -93146,6 +93548,24 @@ export const contracts: {
                     format: 'uint32',
                     minimum: 0,
                     default: 90,
+                  },
+                },
+                additionalProperties: false,
+              },
+              RemoteModelSharingPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  allowCoLocated: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  shareExternalAgents: {
+                    type: 'boolean',
+                    default: true,
                   },
                 },
                 additionalProperties: false,
@@ -94591,6 +95011,9 @@ export const contracts: {
                   'Public model identity. Credentials and provider handles never belong here.',
                 type: 'object',
                 properties: {
+                  host_root_id: {
+                    type: ['string', 'null'],
+                  },
                   connection_id: {
                     type: 'string',
                   },
@@ -95773,6 +96196,9 @@ export const contracts: {
               storageLifecycle: {
                 $ref: '#/$defs/StorageLifecyclePolicy',
               },
+              remoteModelSharing: {
+                $ref: '#/$defs/RemoteModelSharingPolicy',
+              },
             },
             additionalProperties: false,
             required: [
@@ -95795,6 +96221,7 @@ export const contracts: {
               'imageGenerationChoices',
               'imageGenerationResolved',
               'storageLifecycle',
+              'remoteModelSharing',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -95849,6 +96276,9 @@ export const contracts: {
                   'Selected model and optional service tier, resolved from the connection at admission.',
                 type: 'object',
                 properties: {
+                  hostRootId: {
+                    type: ['string', 'null'],
+                  },
                   serviceTier: {
                     type: ['string', 'null'],
                   },
@@ -96005,6 +96435,9 @@ export const contracts: {
                         type: 'string',
                         const: 'target',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connectionId: {
                         type: 'string',
                       },
@@ -96062,6 +96495,25 @@ export const contracts: {
                   'archiveExplicitlyArchived',
                   'pruneStaleTracesAfterDays',
                 ],
+              },
+              RemoteModelSharingPolicy: {
+                type: 'object',
+                properties: {
+                  enabled: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  allowCoLocated: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                  shareExternalAgents: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                },
+                additionalProperties: false,
+                required: ['enabled', 'allowCoLocated', 'shareExternalAgents'],
               },
             },
           },

@@ -92,6 +92,7 @@ fn material(owner: &RunOwner, session: &str, trigger: Trigger) -> (RunSpec, Cont
         filesystem_approval_ceiling: None,
         backend: BackendSpec::Model {
             binding: ModelBinding {
+                host_root_id: None,
                 connection_id: "fixture".into(),
                 connection_slug: "fixture".into(),
                 model: "fixture".into(),

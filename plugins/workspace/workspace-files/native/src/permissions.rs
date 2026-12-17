@@ -290,9 +290,13 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
+            Self::in_dir(&std::env::temp_dir(), label)
+        }
+
+        fn in_dir(base: &Path, label: &str) -> Self {
             static COUNTER: AtomicUsize = AtomicUsize::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = base.join(format!(
                 "maka-files-native-{label}-{}-{id}",
                 std::process::id()
             ));
@@ -454,6 +458,111 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_aliases_pass_restricted_floor_and_preserve_state_and_workspace_boundaries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp_dir = TempDir::in_dir(Path::new("/tmp"), "macos-tmp");
+        let ws_alias = tmp_dir.path().join("workspace");
+        let external_alias = tmp_dir.path().join("external");
+        let var_state_dir = TempDir::new("macos-var");
+        let state_alias = var_state_dir.path().join("state");
+        for dir in [&ws_alias, &external_alias, &state_alias] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let ws_canonical = ws_alias.canonicalize().unwrap();
+        let state_canonical = state_alias.canonicalize().unwrap();
+        let external_canonical = external_alias.canonicalize().unwrap();
+        symlink(&external_canonical, ws_canonical.join("dir_link")).unwrap();
+        symlink(&external_canonical, state_canonical.join("out")).unwrap();
+
+        let workspace = workspace_at(&ws_canonical);
+        // Simulate a subagent/non-interactive WorkspaceWrite floor whose default
+        // is Read and whose write rules only list canonical /private/... paths.
+        let (floor, _) = maka_workspace_support::sandbox(
+            &workspace,
+            WorkspaceAccess::WorkspaceWrite,
+            &state_canonical,
+        )
+        .unwrap();
+        let context = AuthorizationContext {
+            workspace: &workspace,
+            state_root: &state_canonical,
+            floor: &floor,
+            can_ask: false,
+        };
+
+        for allowed in [
+            external_alias.join("note.txt"),
+            var_state_dir.path().join("var-allowed.txt"),
+            ws_alias.join("inside.txt"),
+        ] {
+            let captured = capture(
+                &workspace,
+                WorkspaceAccess::WorkspaceWrite,
+                &state_canonical,
+                &floor,
+            )
+            .unwrap();
+            let (_, required) = evaluate_authorization(
+                captured,
+                vec![],
+                maka_fs_tools::WRITE_NAME,
+                json!({"path": allowed, "content": "ok"}),
+                &context,
+            )
+            .unwrap();
+            assert!(required.filesystem.is_empty());
+        }
+
+        let captured = capture(
+            &workspace,
+            WorkspaceAccess::WorkspaceWrite,
+            &state_canonical,
+            &floor,
+        )
+        .unwrap();
+        let state_escape = evaluate_authorization(
+            captured,
+            vec![],
+            maka_fs_tools::WRITE_NAME,
+            json!({"path": state_alias.join("out/escape.txt"), "content": "no"}),
+            &context,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            state_escape
+                .to_string()
+                .contains("Host-private files cannot be granted"),
+            "{state_escape}"
+        );
+
+        let captured = capture(
+            &workspace,
+            WorkspaceAccess::WorkspaceWrite,
+            &state_canonical,
+            &floor,
+        )
+        .unwrap();
+        let ws_escape = evaluate_authorization(
+            captured,
+            vec![],
+            maka_fs_tools::WRITE_NAME,
+            json!({"path": ws_alias.join("dir_link/escape.txt"), "content": "no"}),
+            &context,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            ws_escape
+                .to_string()
+                .contains("Write does not support symlink targets"),
+            "{ws_escape}"
+        );
     }
 
     #[cfg(windows)]

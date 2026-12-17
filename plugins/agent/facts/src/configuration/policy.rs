@@ -68,6 +68,8 @@ pub struct RuntimePolicy {
     pub image_generation: ImageGenerationPolicy,
     #[serde(default, skip_serializing_if = "StorageLifecyclePolicy::is_default")]
     pub storage_lifecycle: StorageLifecyclePolicy,
+    #[serde(default, skip_serializing_if = "RemoteModelSharingPolicy::is_default")]
+    pub remote_model_sharing: RemoteModelSharingPolicy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +126,7 @@ impl Default for RuntimePolicy {
             prompt_templates: Vec::new(),
             image_generation: ImageGenerationPolicy::Auto,
             storage_lifecycle: StorageLifecyclePolicy::default(),
+            remote_model_sharing: RemoteModelSharingPolicy::default(),
         }
     }
 }
@@ -155,6 +158,7 @@ pub enum RuntimePolicyMutation {
     SetPromptTemplates { value: Vec<PromptTemplate> },
     SetImageGeneration { value: ImageGenerationPolicy },
     SetStorageLifecycle { value: StorageLifecyclePolicy },
+    SetRemoteModelSharing { value: RemoteModelSharingPolicy },
     PatchAgentSettings { value: AgentSettingsPatch },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

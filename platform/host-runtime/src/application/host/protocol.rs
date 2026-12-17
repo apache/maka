@@ -224,6 +224,10 @@ pub enum Request {
         name: String,
         initiator: bool,
     },
+    /// Authenticated peer Root opens a bidirectional channel registered by a native plugin.
+    OpenRootStream {
+        channel: String,
+    },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(
@@ -267,6 +271,7 @@ pub enum Response {
     PeerPairingReceipt(Result<super::PeerPairingReceipt>),
     Finalized(Result<()>),
     LocalPeerAttached,
+    RootStream(Result<String>),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

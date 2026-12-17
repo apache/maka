@@ -203,6 +203,7 @@ fn responses_request(
         operation: maka_agent_facts::context::ModelOperation::Inference,
         language: maka_agent_facts::language::Language::EN,
         provider: ProviderConfig {
+            remote: None,
             image_input: None,
             adapter: None,
             connection_id: Some("conn-1".into()),

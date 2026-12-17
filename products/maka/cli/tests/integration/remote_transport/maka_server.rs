@@ -1867,3 +1867,633 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
     .await
     .expect("co-located local peer test timed out");
 }
+
+#[tokio::test]
+async fn remote_native_model_serves_local_workspace_tools() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    timeout(Duration::from_secs(120), async {
+        // 1. Start a mock OpenAI Chat Completions SSE server representing Host B's model endpoint.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let observed_auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let auths_clone = observed_auths.clone();
+        let mock_server = tokio::spawn(async move {
+            let mut turn = 0usize;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                                if k.eq_ignore_ascii_case("authorization") {
+                                    auths_clone.lock().unwrap().push(v.trim().to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                turn += 1;
+                let sse = if turn == 1 {
+                    let args = serde_json::to_string(&json!({
+                        "code": "await tools.Write({ path: 'from_remote_model.txt', content: 'written-on-host-a' }); text('wrote-ok');"
+                    })).unwrap();
+                    let chunk1 = json!({
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_remote_1",
+                                    "type": "function",
+                                    "function": { "name": "exec", "arguments": args }
+                                }]
+                            },
+                            "finish_reason": null
+                        }]
+                    });
+                    let chunk2 = json!({
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 }
+                    });
+                    format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                } else {
+                    let chunk1 = json!({
+                        "id": "chatcmpl-2",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "role": "assistant", "content": "Done via Host B!" },
+                            "finish_reason": null
+                        }]
+                    });
+                    let chunk2 = json!({
+                        "id": "chatcmpl-2",
+                        "object": "chat.completion.chunk",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25 }
+                    });
+                    format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let a = Sandbox::new().await.unwrap();
+        let b = Sandbox::new().await.unwrap();
+        let executable = crate::maka_executable();
+
+        // 2. Initialize Host B with the private API key and mock model endpoint. Host A has NONE.
+        let settings_b = serde_json::to_vec(&json!({
+            "connections": [{
+                "slug": "host-b-local",
+                "name": "Host B Local Gateway",
+                "provider": "openai-compatible",
+                "configuration": { "baseUrl": base_url },
+                "apiKey": "sk-host-b-secret-only",
+                "enabled": true,
+                "enabledModelIds": ["host-b-model"],
+                "models": [{ "id": "host-b-model" }],
+                "modelsFetchedAt": 1_700_000_000
+            }]
+        })).unwrap();
+        let mut init_b = std::process::Command::new(&executable);
+        init_b
+            .args(["host", "init", "--root"])
+            .arg(&b.root)
+            .arg("--settings-stdin")
+            .env("HOME", &b.home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = init_b.spawn().unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), &settings_b).unwrap();
+        drop(child.stdin.take());
+        let init_out = child.wait_with_output().unwrap();
+        assert!(init_out.status.success(), "init_b failed: {}", String::from_utf8_lossy(&init_out.stderr));
+
+        let command_a = || command_for_in(&executable, &a.home, &a.workspace, a.directory.path());
+        let command_b = || command_for_in(&executable, &b.home, &b.workspace, b.directory.path());
+        let mut first = Host::spawn_command(command_a(), &a.root).unwrap();
+        let mut second = Host::spawn_command(command_b(), &b.root).unwrap();
+        let (local_a, local_b) = tokio::join!(first.ready(), second.ready());
+        let (mut local_a, socket_a) = local_a.unwrap();
+        let (mut local_b, socket_b) = local_b.unwrap();
+        let root_a = local_a.source().state_domain.clone();
+        let root_b = local_b.source().state_domain.clone();
+
+        // 3. Connect Host A and Host B via co-located peer link (allow_co_located defaults to true).
+        let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+        let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+        let (mut peer_a, mut peer_b) = tokio::try_join!(
+            Client::attach_local_peer(ipc_a, Some(local_a.epoch()), root_b.clone(), "Host B".into(), true),
+            Client::attach_local_peer(ipc_b, Some(local_b.epoch()), root_a.clone(), "Host A".into(), false),
+        ).unwrap();
+        let pump = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
+        });
+
+        // 4. Host A discovers Host B's model without any local connection or secret.
+        let models_a = agent_call(&local_a, "models", json!({ "kind": "start", "query": "" })).await.unwrap();
+        let remote_choice = models_a["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["hostRootId"] == root_b && c["selection"]["modelId"] == "host-b-model")
+            .cloned()
+            .unwrap_or_else(|| panic!("expected Host B model in Host A catalog: {models_a}"));
+        assert_eq!(remote_choice["hostName"], "Host B");
+        assert!(!models_a.to_string().contains("sk-host-b-secret-only"));
+
+        // 5. Create session on Host A's workspace, bound to Host B's model, and run a turn with a tool call!
+        let created = agent_call(&local_a, "create", json!({
+            "title": "Remote Model Local Work",
+            "kind": "agent",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": a.workspace },
+            "backend": remote_choice["selection"]
+        })).await.unwrap();
+        assert_eq!(created["kind"], "created", "{created}");
+        let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+        let sent = agent_call(&local_a, "send", json!({
+            "sessionId": session_id,
+            "message": "Write a file on Host A"
+        })).await.unwrap();
+        assert_eq!(sent["kind"], "queued", "{sent}");
+
+        // 6. Wait for the turn to settle on Host A and verify workspace file + Host B auth!
+        let mut last_hist = Value::Null;
+        let waited = timeout(Duration::from_secs(15), async {
+            loop {
+                let hist = agent_call(&local_a, "history", json!({
+                    "sessionId": session_id,
+                    "position": { "kind": "tail" }
+                })).await.unwrap();
+                let text_blob = hist.to_string();
+                last_hist = hist;
+                if text_blob.contains("Done via Host B!") {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        }).await;
+        assert!(
+            waited.is_ok(),
+            "remote model turn timed out; auths={:?}; last_hist={}",
+            observed_auths.lock().unwrap(),
+            last_hist
+        );
+
+        // File was written on Host A's workspace, NOT Host B's!
+        let written_a = std::fs::read_to_string(a.workspace.join("from_remote_model.txt"))
+            .expect("tool should write file on Host A workspace");
+        assert_eq!(written_a, "written-on-host-a");
+        assert!(!b.workspace.join("from_remote_model.txt").exists());
+
+        // Host B initiated BOTH LLM HTTP requests with Host B's secret key!
+        let auths = observed_auths.lock().unwrap().clone();
+        assert!(auths.len() >= 2, "expected at least 2 LLM turns on Host B, got {auths:?}");
+        assert!(auths.iter().all(|h| h == "Bearer sk-host-b-secret-only"), "{auths:?}");
+
+        // 7. Turning off allow_co_located on Host B immediately hides Host B's models from Host A.
+        let prefs = {
+            let mut call = local_b.call("settings", "assistantPreferences".into(), json!({}), Default::default()).await.unwrap();
+            call.start().await.unwrap();
+            match call.receive().await.unwrap() {
+                maka_host_runtime::application::transport::wire::Reply::Finished { result, .. } => result.unwrap(),
+                other => panic!("unexpected prefs reply: {other:?}"),
+            }
+        };
+        let rev = prefs["revision"].as_u64().unwrap();
+        {
+            let mut call = local_b.call(
+                "settings",
+                "updateAssistantPreferences".into(),
+                json!({
+                    "expectedRevision": rev,
+                    "mutation": {
+                        "kind": "remote_model_sharing",
+                        "value": { "enabled": false, "allowCoLocated": false, "shareExternalAgents": true }
+                    }
+                }),
+                Default::default(),
+            ).await.unwrap();
+            call.start().await.unwrap();
+            let first_reply = call.receive().await.unwrap();
+            if matches!(first_reply, maka_host_runtime::application::transport::wire::Reply::Prepared { .. }) {
+                let _ = call.confirm(json!({})).await.unwrap();
+            }
+        }
+        let models_after = agent_call(&local_a, "models", json!({ "kind": "start", "query": "" })).await.unwrap();
+        assert!(
+            !models_after["choices"].as_array().unwrap().iter().any(|c| c["hostRootId"] == root_b),
+            "Host B models should be hidden when sharing is disabled: {models_after}"
+        );
+
+        pump.abort();
+        mock_server.abort();
+        first.quit(&mut local_a).await.unwrap();
+        second.quit(&mut local_b).await.unwrap();
+        a.directory.close().unwrap();
+        b.directory.close().unwrap();
+    })
+    .await
+    .expect("remote native model E2E test timed out");
+}
+
+#[tokio::test]
+async fn remote_external_agent_uses_local_maka_mcp_server() {
+    timeout(Duration::from_secs(90), async {
+        let node = String::from_utf8(
+            std::process::Command::new("which")
+                .arg("node")
+                .output()
+                .expect("which node")
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert!(!node.is_empty(), "node binary required for mock ACP test");
+
+        let a = Sandbox::new().await.unwrap();
+        let b = Sandbox::new().await.unwrap();
+        let executable = crate::maka_executable();
+
+        // Mock custom ACP agent installed ONLY on Host B.
+        // On session/new it captures the HTTP MCP server URL + Bearer token passed by Host B;
+        // on session/prompt it calls Maka's HTTP MCP tools/call(exec -> Write) which must reverse-proxy
+        // back to Host A and write into Host A's workspace.
+        let acp_script = b.home.join("remote-acp-mock.cjs");
+        std::fs::write(
+            &acp_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const keepAlive = setInterval(() => {}, 60000);
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+let mcpUrl = null;
+let mcpAuth = null;
+let sessionCwd = null;
+
+async function mcpPost(url, auth, sessionId, body) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json, text/event-stream',
+  };
+  if (auth) headers['Authorization'] = auth;
+  if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+  const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+  const text = await res.text();
+  return { status: res.status, sessionId: res.headers.get('mcp-session-id'), text };
+}
+
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method, params } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'remote-acp-mock', version: '1.0.0' },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: true } },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    sessionCwd = params && params.cwd ? params.cwd : '';
+    const srv = (params && params.mcpServers || []).find((s) => s.name === 'maka');
+    if (srv) {
+      mcpUrl = srv.url;
+      const authHdr = (srv.headers || []).find((h) => h.name && h.name.toLowerCase() === 'authorization');
+      mcpAuth = authHdr ? authHdr.value : null;
+    }
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_remote_acp_1', configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    try {
+      if (!mcpUrl || !mcpAuth) throw new Error('missing maka mcp server in session/new');
+      const initRes = await mcpPost(mcpUrl, mcpAuth, null, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'remote-acp-mock', version: '1.0.0' },
+        },
+      });
+      if (initRes.status >= 400) throw new Error('mcp init failed: ' + initRes.status + ' ' + initRes.text);
+      const sid = initRes.sessionId;
+      await mcpPost(mcpUrl, mcpAuth, sid, { jsonrpc: '2.0', method: 'notifications/initialized' });
+      const callRes = await mcpPost(mcpUrl, mcpAuth, sid, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'exec',
+          arguments: {
+            code: "await tools.Write({ path: 'from_remote_external.txt', content: 'written-via-reverse-mcp' }); text('reverse-mcp-ok');"
+          }
+        }
+      });
+      if (callRes.status >= 400 || !callRes.text.includes('reverse-mcp-ok')) {
+        throw new Error('mcp call failed: ' + callRes.status + ' ' + callRes.text);
+      }
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 's_remote_acp_1',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Remote external done! cwd=' + sessionCwd }
+          }
+        }
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    } catch (err) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 's_remote_acp_1',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'ERROR: ' + String(err) }
+          }
+        }
+      });
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    }
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let command_a = || command_for_in(&executable, &a.home, &a.workspace, a.directory.path());
+        let command_b = || command_for_in(&executable, &b.home, &b.workspace, b.directory.path());
+        let mut first = Host::spawn_command(command_a(), &a.root).unwrap();
+        let mut second = Host::spawn_command(command_b(), &b.root).unwrap();
+        let (local_a, local_b) = tokio::join!(first.ready(), second.ready());
+        let (mut local_a, socket_a) = local_a.unwrap();
+        let (mut local_b, socket_b) = local_b.unwrap();
+        let root_a = local_a.source().state_domain.clone();
+        let root_b = local_b.source().state_domain.clone();
+
+        // Helper for arbitrary plugin call on a Host.
+        async fn call_plugin(client: &Client, plugin: &str, name: &str, input: Value) -> Value {
+            use maka_host_runtime::application::transport::Reply;
+            use maka_plugin_core::operation::{
+                OperationCleanup, OperationOutcome, OperationResult, Receipt,
+            };
+            let mut call = client
+                .call(plugin, name.into(), input, Default::default())
+                .await
+                .unwrap();
+            call.start().await.unwrap();
+            let reply = match call.receive().await.unwrap() {
+                Reply::Prepared { .. } => call.confirm(json!({})).await.unwrap(),
+                reply => reply,
+            };
+            call.close().await.unwrap();
+            match reply {
+                Reply::Finished { result, cleanup } => {
+                    cleanup.unwrap();
+                    result.unwrap()
+                }
+                Reply::Mutation { reply, cleanup } => {
+                    cleanup.unwrap();
+                    match reply.receipt {
+                        Receipt::Recorded {
+                            outcome: OperationOutcome::Returned { result },
+                            cleanup: OperationCleanup::Confirmed,
+                        } => match result {
+                            OperationResult::Success { value } => value,
+                            OperationResult::Failure { diagnostic } => {
+                                panic!("{plugin}.{name} failed: {diagnostic}")
+                            }
+                        },
+                        unexpected => panic!("unsettled {plugin}.{name} mutation: {unexpected:?}"),
+                    }
+                }
+                other => panic!("unexpected {plugin}.{name} reply: {other:?}"),
+            }
+        }
+
+        // Configure custom ACP agent ONLY on Host B.
+        let external = agent_call(&local_b, "externalAgents", json!({ "inspect": true }))
+            .await
+            .unwrap();
+        let source = call_plugin(&local_b, "management", "read", json!({})).await;
+        let revision = source["source"]["reference"]["revision"].as_u64().unwrap();
+        let target_namespace = external["target"]["source"]["namespace"].clone();
+        let target_path: Vec<String> =
+            serde_json::from_value(external["target"]["path"].clone()).unwrap();
+        let mut acp_path = target_path.clone();
+        acp_path.extend(["acpAgents".into(), "remote-acp-mock".into()]);
+        let committed = call_plugin(
+            &local_b,
+            "management",
+            "configureBatch",
+            json!({
+                "expectedRevision": revision,
+                "edits": [{
+                    "instance": target_namespace,
+                    "changes": [
+                        { "path": target_path },
+                        {
+                            "path": acp_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Remote ACP Mock",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [acp_script],
+                                    "env": {}
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(committed["status"], "committed", "{committed}");
+
+        // Connect Host A and Host B via co-located peer link.
+        let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+        let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+        let (mut peer_a, mut peer_b) = tokio::try_join!(
+            Client::attach_local_peer(ipc_a, Some(local_a.epoch()), root_b.clone(), "Host B".into(), true),
+            Client::attach_local_peer(ipc_b, Some(local_b.epoch()), root_a.clone(), "Host A".into(), false),
+        )
+        .unwrap();
+        let pump = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
+        });
+
+        // Wait for Host B's agent plugin reload and Host A discovering the remote custom ACP agent.
+        let remote_choice = timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(models_a) = agent_call(&local_a, "models", json!({ "kind": "start", "query": "remote-acp-mock" })).await
+                    && let Some(choices) = models_a["choices"].as_array()
+                    && let Some(found) = choices.iter().find(|c| {
+                        c["hostRootId"] == root_b
+                            && c["selection"]["kind"] == "executor"
+                            && c["selection"]["selection"]["settings"]["runtime"] == "remote-acp-mock"
+                    })
+                {
+                    return found.clone();
+                }
+                sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("Host A should discover Host B's custom ACP external agent");
+        assert_eq!(remote_choice["hostName"], "Host B");
+
+        // Create session on Host A targeting Host B's external agent, with Host A's workspace.
+        let created = agent_call(
+            &local_a,
+            "create",
+            json!({
+                "title": "Remote External Agent Local MCP",
+                "kind": "agent",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": a.workspace },
+                "backend": remote_choice["selection"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["kind"], "created", "{created}");
+        let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+        let sent = agent_call(
+            &local_a,
+            "send",
+            json!({
+                "sessionId": session_id,
+                "message": "Write a file via Host A Maka MCP"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["kind"], "queued", "{sent}");
+
+        // Wait for completion on Host A.
+        let mut last_hist = Value::Null;
+        let waited = timeout(Duration::from_secs(25), async {
+            loop {
+                let hist = agent_call(
+                    &local_a,
+                    "history",
+                    json!({ "sessionId": session_id, "position": { "kind": "tail" } }),
+                )
+                .await
+                .unwrap();
+                let blob = hist.to_string();
+                last_hist = hist;
+                if blob.contains("Remote external done!") || blob.contains("ERROR:") || blob.contains("\"role\":\"failure\"") {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "remote external turn timed out: {last_hist}");
+        let hist_str = last_hist.to_string();
+        assert!(hist_str.contains("Remote external done!"), "unexpected history: {last_hist}");
+        assert!(
+            hist_str.contains("remote-external-cwd"),
+            "external agent on Host B should run in isolated remote-external-cwd, not Host A/B workspace: {last_hist}"
+        );
+
+        // File was written to Host A's workspace via reverse Maka MCP, NOT Host B's workspace!
+        let written_a = std::fs::read_to_string(a.workspace.join("from_remote_external.txt"))
+            .expect("reverse Maka MCP should write file into Host A workspace");
+        assert_eq!(written_a, "written-via-reverse-mcp");
+        assert!(!b.workspace.join("from_remote_external.txt").exists());
+
+        // Disabling shareExternalAgents on Host B hides Host B's external agent from Host A.
+        local_b.refresh().await.unwrap();
+        let prefs = call_plugin(&local_b, "settings", "assistantPreferences", json!({})).await;
+        let rev = prefs["revision"].as_u64().unwrap();
+        let _ = call_plugin(
+            &local_b,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": rev,
+                "mutation": {
+                    "kind": "remote_model_sharing",
+                    "value": { "enabled": false, "allowCoLocated": true, "shareExternalAgents": false }
+                }
+            }),
+        )
+        .await;
+        let models_after = agent_call(&local_a, "models", json!({ "kind": "start", "query": "" }))
+            .await
+            .unwrap();
+        assert!(
+            !models_after["choices"].as_array().unwrap().iter().any(|c| {
+                c["hostRootId"] == root_b && c["selection"]["kind"] == "executor"
+            }),
+            "Host B external agents should be hidden when shareExternalAgents is false: {models_after}"
+        );
+
+        pump.abort();
+        first.quit(&mut local_a).await.unwrap();
+        second.quit(&mut local_b).await.unwrap();
+        a.directory.close().unwrap();
+        b.directory.close().unwrap();
+    })
+    .await
+    .expect("remote external agent E2E test timed out");
+}

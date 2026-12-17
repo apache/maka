@@ -26,6 +26,8 @@ use maka_plugin_core::terminal::input::encoded_actions_byte_len;
 use std::sync::Mutex;
 use uuid::Uuid;
 
+const MAX_RAW_INPUT_BYTES: usize = 32 * 1024;
+
 pub(in super::super) struct Lease {
     pub controller: Controller,
     pub cancellation: CancellationToken,
@@ -209,11 +211,25 @@ impl Processes {
         if input.controller.controller_id.is_nil()
             || input.sequence == 0
             || input.sequence > MAX_SEQUENCE
-            || (input.actions.is_empty() && input.size.is_none())
+            || (input.input.is_none() && input.actions.is_empty() && input.size.is_none())
         {
             return Err(failed("Invalid terminal control"));
         }
-        if !input.actions.is_empty() {
+        if let Some(raw) = &input.input {
+            if !input.actions.is_empty() {
+                return Err(failed(
+                    "Raw input and terminal actions are mutually exclusive",
+                ));
+            }
+            if raw.is_empty() {
+                return Err(failed("Raw input must be nonempty"));
+            }
+            if raw.len() > MAX_RAW_INPUT_BYTES {
+                return Err(failed(format!(
+                    "Raw input exceeds {MAX_RAW_INPUT_BYTES} bytes"
+                )));
+            }
+        } else if !input.actions.is_empty() {
             encoded_actions_byte_len(&input.actions).map_err(failed)?;
         }
         let handle = {
@@ -263,7 +279,9 @@ impl Processes {
             if input.sequence != next_sequence {
                 return Err(failed("Controller sequence is out of order"));
             }
-            let data = if input.actions.is_empty() {
+            let data = if let Some(raw) = &input.input {
+                ControlInput::Raw(raw.clone())
+            } else if input.actions.is_empty() {
                 ControlInput::Raw(String::new())
             } else {
                 ControlInput::Interactive(input.actions.clone())
@@ -292,10 +310,10 @@ impl Processes {
                     .iter_mut()
                     .find(|lease| matches(lease, &input.controller, caller))
                 {
-                    lease.replay = Some((input.clone(), receipt.clone()));
                     if input.sequence == MAX_SEQUENCE {
                         lease.cancellation.cancel();
                     }
+                    lease.replay = Some((input, receipt.clone()));
                 }
                 Ok(receipt)
             }

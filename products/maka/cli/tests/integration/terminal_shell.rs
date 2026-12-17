@@ -124,3 +124,142 @@ fn build_ui_execs_the_matching_shell_in_each_macos_layout() {
     fs::remove_file(&staged).unwrap();
     check(&bin.join("maka"), &sibling);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_terminal_control_is_bounded_and_replayed_once() -> Result<(), String> {
+    use crate::host_support::{Host, Sandbox};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use maka_app_client::{Client, Journal, Mutation, SubscriptionEvent};
+    use maka_host_runtime::application::host::Client as HostClient;
+    use maka_plugin_core::operation::{
+        OperationCleanup, OperationOutcome, OperationResult, Receipt,
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    async fn confirm(call: Mutation) -> Result<Value, String> {
+        call.prepare().await?;
+        match call.confirm().await?.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                cleanup: OperationCleanup::Confirmed,
+            } => Ok(value),
+            other => Err(format!("unexpected mutation receipt: {other:?}")),
+        }
+    }
+
+    let sandbox = Sandbox::new().await?;
+    let mut host = Host::spawn_with(
+        &crate::maka_executable(),
+        &sandbox.root,
+        &sandbox.home,
+        &sandbox.workspace,
+    )?;
+    let (mut owner, address) = host.ready().await?;
+    let client = Client::new(
+        HostClient::connect(&address, Some(owner.epoch())).await?,
+        Journal::open(&sandbox.journal).await?,
+        "receipts".into(),
+    )?;
+    let created = confirm(
+        client
+            .control(
+                Uuid::new_v4(),
+                "create",
+                json!({
+                    "title":"PTY input", "automaticTitle":false, "labels":[], "tools":[],
+                    "workspace":{"kind":"directory","path":sandbox.workspace}
+                }),
+            )
+            .await?,
+    )
+    .await?;
+    let session = created["session"]["id"]
+        .as_str()
+        .ok_or_else(|| format!("create: {created}"))?;
+    let terminal = async |method: &str, input: Value| {
+        confirm(
+            client
+                .terminal_mutation(Uuid::new_v4(), method, input, session)
+                .await?,
+        )
+        .await
+    };
+    let started = terminal("start", json!({"sessionId":session})).await?;
+    assert_eq!(started["kind"], "completed", "{started}");
+    let target = json!({"sessionId":session, "ref":started["value"]["result"]["ref"]});
+    let lease = client
+        .subscribe("terminal", "acquire", target.clone())
+        .await?;
+    let Some(SubscriptionEvent::Item(held)) = lease.next().await? else {
+        return Err("no terminal lease".into());
+    };
+    assert_eq!(held["value"]["held"], true, "{held}");
+    let controller = json!({"target":target,"controllerId":held["value"]["controllerId"]});
+    let control = async |mut payload: Value| {
+        payload["controller"] = controller.clone();
+        terminal("control", payload).await
+    };
+    let size = json!({"cols":81,"rows":25});
+    let too_large = format!("{}界", "a".repeat(32 * 1024 - 2));
+    for payload in [
+        json!({"sequence":1,"input":"","size":size}),
+        json!({"sequence":1,"input":"a","actions":[{"type":"text","text":"b"}],"size":size}),
+        json!({"sequence":1,"input":too_large,"size":size}),
+    ] {
+        let rejected = control(payload).await?;
+        assert_eq!(rejected["kind"], "failed", "{rejected}");
+    }
+    let raw = "maka_seen=${maka_seen}界\r";
+    let first = json!({"sequence":1,"input":raw});
+    let accepted = control(first.clone()).await?;
+    assert_eq!(
+        accepted["value"]["controllerId"],
+        controller["controllerId"]
+    );
+    assert_eq!(accepted["value"]["sequence"], 1);
+    assert_eq!(accepted["value"]["acceptedBytes"], raw.len(), "{accepted}");
+    assert_eq!(control(first).await?, accepted);
+    let changed = control(json!({"sequence":1,"input":"maka_seen=wrong\r"})).await?;
+    assert_eq!(changed["kind"], "failed", "{changed}");
+    let check = control(json!({"sequence":2,"input":"printf '<%s>' \"$maka_seen\"\r"})).await?;
+    assert_eq!(check["kind"], "completed", "{check}");
+
+    let output = client
+        .subscribe("terminal", "watchOutput", json!({"target":target}))
+        .await?;
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(SubscriptionEvent::Item(item)) = output.next().await? {
+            let event = &item["value"];
+            match event["kind"].as_str() {
+                Some("pending") => continue,
+                Some("data") => {
+                    bytes.extend(
+                        STANDARD
+                            .decode(event["dataBase64"].as_str().unwrap())
+                            .unwrap(),
+                    );
+                    if String::from_utf8_lossy(&bytes).contains("<界>") {
+                        return Ok(());
+                    }
+                }
+                _ => return Err(format!("unexpected PTY event: {item}")),
+            }
+        }
+        Err("PTY ended before command output".to_owned())
+    })
+    .await
+    .map_err(|_| format!("unexpected PTY output: {}", String::from_utf8_lossy(&bytes)))??;
+    output.close().await?;
+    lease.close().await?;
+    let stopped = terminal("stop", target).await?;
+    assert_eq!(stopped["kind"], "completed", "{stopped}");
+    client.close().await?;
+    host.quit(&mut owner).await
+}
