@@ -44,6 +44,20 @@ export type Target = Chat & { generation: number };
 export type Selection = ReadonlyMap<string, Target>;
 export type ChatAction = 'archive' | 'restore' | 'delete' | 'move';
 
+export function adjacentChatKey(
+  rows: Iterable<Pick<Chat, 'key'>>,
+  current: string | undefined,
+  step: -1 | 1,
+): string | undefined {
+  let previous: string | undefined;
+  for (const { key } of rows) {
+    if (step === 1 && previous === current) return key;
+    if (step === -1 && key === current) return previous ?? key;
+    previous = key;
+  }
+  return current === undefined || previous === current ? previous : undefined;
+}
+
 export function selectableChats(
   rows: Iterable<Chat>,
   generations: ReadonlyMap<string, number>,
