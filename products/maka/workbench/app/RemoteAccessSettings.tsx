@@ -106,7 +106,7 @@ function RemoteModelSharingSection() {
         const rev = revision();
         if (rev === null) return;
         const next: Required<RemoteModelSharingPolicy> = { ...policy(), ...patch };
-        const reply = await host.settingsMutation('settings', 'updateAssistantPreferences', {
+        const { reply } = await host.settingsMutation('settings', 'updateAssistantPreferences', {
           expectedRevision: rev,
           mutation: { kind: 'remote_model_sharing', value: next },
         });

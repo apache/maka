@@ -18,7 +18,7 @@
  */
 
 use super::{
-    EXTERNAL_CHANNEL, FrameReader, RemoteInference,
+    EXTERNAL_CHANNEL, FrameReader,
     protocol::{ExternalClientFrame, ExternalServerFrame, RemoteAttachmentManifest},
     spawn_policy_cancel_guard, write_chunked_file, write_frame,
 };
@@ -26,8 +26,8 @@ use crate::{
     executor::{
         RecoveryDescriptor, TaskBinding,
         external::{
-            HistoryDelivery, HostBoundTools, HostTools, Inputs, MaterializedFile, RemoteToolProxy,
-            append_file_summary, prepare_attachments, remove_materialized_dir,
+            HistoryDelivery, HostBoundTools, HostTools, Inputs, MaterializedFile, Materials,
+            RemoteToolProxy, append_file_summary, prepare_attachments, remove_materialized_dir,
         },
     },
     owner::Owner,
@@ -56,11 +56,30 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+struct OutboundFrame {
+    frame: ExternalClientFrame,
+    attachment_paths: Vec<PathBuf>,
+    // Field order matters: drop Materials first (clears read-only bits on Windows)
+    // before TempDir removes the outer directory, once writer_task finishes streaming.
+    _materials: Option<Materials>,
+    _temp_dir: Option<tempfile::TempDir>,
+}
+
+impl OutboundFrame {
+    fn control(frame: ExternalClientFrame) -> Self {
+        Self {
+            frame,
+            attachment_paths: Vec::new(),
+            _materials: None,
+            _temp_dir: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RemoteExternalBackend {
     pub host_root_id: String,
     pub router: Arc<dyn RootRouter>,
-    pub remote_inference: Arc<RemoteInference>,
     pub package_id: String,
     pub activation: String,
 }
@@ -209,8 +228,7 @@ impl RemoteExternalCall {
             .await?,
         );
         // Remote external agents run on a peer Host that cannot read a Work Host tempdir, so
-        // always deliver history inline bounded by INLINE_HISTORY_MAX_BYTES and incrementally
-        // from the last confirmed run on this (host_root_id, session_id, runtime).
+        // always deliver the bounded inline history tail.
         let temp_dir = tempfile::tempdir().map_err(|e| Error::Provider(e.to_string()))?;
         let (artifacts, scope) = self.inputs.artifacts();
         let mut materials = prepare_attachments(
@@ -245,16 +263,11 @@ impl RemoteExternalCall {
             });
             attachment_paths.push(PathBuf::from(&file.path));
         }
-        let last_delivered = self.backend.remote_inference.last_external_delivered(
-            &self.backend.host_root_id,
-            &self.request.execution.session_id,
-            &self.runtime,
-        );
         HistoryDelivery::Inline
             .apply(
                 self.inputs.as_ref(),
                 self.request.task_id,
-                last_delivered,
+                None,
                 temp_dir.path(),
                 &mut materials.message,
             )
@@ -279,21 +292,21 @@ impl RemoteExternalCall {
 
         let (reader, writer) = tokio::io::split(stream);
         let mut reader = FrameReader::new(reader);
-        let (tx, mut rx) = mpsc::channel::<(ExternalClientFrame, Vec<PathBuf>)>(64);
+        let (tx, mut rx) = mpsc::channel::<OutboundFrame>(64);
         let (writer_err_tx, mut writer_err_rx) = oneshot::channel::<String>();
         let writer_task = tokio::spawn(async move {
             let mut writer = writer;
             let mut writer_err_tx = Some(writer_err_tx);
-            while let Some((frame, paths)) = rx.recv().await {
-                if let Err(err) = write_frame(&mut writer, &frame).await {
+            while let Some(outbound) = rx.recv().await {
+                if let Err(err) = write_frame(&mut writer, &outbound.frame).await {
                     let _ = writer.shutdown().await;
                     if let Some(tx) = writer_err_tx.take() {
                         let _ = tx.send(format!("remote external write failed: {err}"));
                     }
                     return;
                 }
-                for path in paths {
-                    if let Err(err) = write_chunked_file(&mut writer, &path).await {
+                for path in &outbound.attachment_paths {
+                    if let Err(err) = write_chunked_file(&mut writer, path).await {
                         let _ = writer.shutdown().await;
                         if let Some(tx) = writer_err_tx.take() {
                             let _ = tx.send(format!("remote attachment transfer failed: {err}"));
@@ -305,23 +318,28 @@ impl RemoteExternalCall {
             let _ = writer.shutdown().await;
         });
 
-        let start = ExternalClientFrame::Start {
-            session_id: self.request.execution.session_id.clone(),
-            runtime: self.runtime.clone(),
-            model: self.request.settings.model.clone(),
-            effort: self
-                .request
-                .settings
-                .thinking_level
-                .as_ref()
-                .map(|e| e.as_str().to_owned()),
-            message: std::mem::take(&mut materials.message),
-            instructions: self.request.instructions.clone(),
-            workspace_path: self.request.cwd.clone(),
-            tool_definitions: tools.definitions(),
-            attachments: attachments_meta,
+        let start = OutboundFrame {
+            frame: ExternalClientFrame::Start {
+                session_id: self.request.execution.session_id.clone(),
+                runtime: self.runtime.clone(),
+                model: self.request.settings.model.clone(),
+                effort: self
+                    .request
+                    .settings
+                    .thinking_level
+                    .as_ref()
+                    .map(|e| e.as_str().to_owned()),
+                message: std::mem::take(&mut materials.message),
+                instructions: self.request.instructions.clone(),
+                workspace_path: self.request.cwd.clone(),
+                tool_definitions: tools.definitions(),
+                attachments: attachments_meta,
+            },
+            attachment_paths,
+            _materials: Some(materials),
+            _temp_dir: Some(temp_dir),
         };
-        if tx.send((start, attachment_paths)).await.is_err() {
+        if tx.send(start).await.is_err() {
             drop(tx);
             let _ = writer_task.await;
             self.binding.cleanup(OperationCleanup::Confirmed).await?;
@@ -336,21 +354,20 @@ impl RemoteExternalCall {
         let mut cancel_sent = false;
         let mut finish_sent = false;
         let mut steering_closed = false;
-        let mut steer_temp_dirs: Vec<tempfile::TempDir> = Vec::new();
 
         let outcome: Result<Outcome, Error> = loop {
             tokio::select! {
                 biased;
                 () = cancellation.cancelled(), if !cancel_sent => {
                     cancel_sent = true;
-                    let _ = tx.send((ExternalClientFrame::Cancel, Vec::new())).await;
+                    let _ = tx.send(OutboundFrame::control(ExternalClientFrame::Cancel)).await;
                     for tok in active_calls.lock().unwrap().values() {
                         tok.cancel();
                     }
                 }
                 () = finish_signal.cancelled(), if !finish_sent => {
                     finish_sent = true;
-                    let _ = tx.send((ExternalClientFrame::FinishTurn, Vec::new())).await;
+                    let _ = tx.send(OutboundFrame::control(ExternalClientFrame::FinishTurn)).await;
                 }
                 Ok(err_msg) = &mut writer_err_rx => {
                     break Ok(Outcome::Failed {
@@ -421,16 +438,17 @@ impl RemoteExternalCall {
                                     });
                                     paths.push(PathBuf::from(&file.path));
                                 }
-                                // Keep steer_dir alive until writer_task finishes streaming paths.
-                                steer_temp_dirs.push(steer_dir);
+                                let steer_message = std::mem::take(&mut steer_materials.message);
                                 if tx
-                                    .send((
-                                        ExternalClientFrame::Steer {
-                                            message: std::mem::take(&mut steer_materials.message),
+                                    .send(OutboundFrame {
+                                        frame: ExternalClientFrame::Steer {
+                                            message: steer_message,
                                             attachments: meta,
                                         },
-                                        paths,
-                                    ))
+                                        attachment_paths: paths,
+                                        _materials: Some(steer_materials),
+                                        _temp_dir: Some(steer_dir),
+                                    })
                                     .await
                                     .is_err()
                                 {
@@ -443,7 +461,9 @@ impl RemoteExternalCall {
                 frame = reader.read_frame::<ExternalServerFrame>() => {
                     match frame {
                         Ok(Some(ExternalServerFrame::Output(item))) => {
-                            output.emit(item).await?;
+                            if let Err(error) = output.emit(item).await {
+                                break Err(error);
+                            }
                         }
                         Ok(Some(ExternalServerFrame::ToolCall { call_id, name, arguments })) => {
                             let call_cancel = cancellation.child_token();
@@ -456,14 +476,13 @@ impl RemoteExternalCall {
                             tokio::spawn(async move {
                                 let (value, fatal) = tools.invoke(name, arguments, call_cancel).await;
                                 active_calls.lock().unwrap().remove(&call_id);
-                                let _ = tx.send((
-                                    ExternalClientFrame::ToolResult {
+                                let _ = tx
+                                    .send(OutboundFrame::control(ExternalClientFrame::ToolResult {
                                         call_id,
                                         value,
                                         fatal_error: fatal.map(|e| e.to_string()),
-                                    },
-                                    Vec::new(),
-                                )).await;
+                                    }))
+                                    .await;
                                 settlement.pending_tools.fetch_sub(1, Ordering::AcqRel);
                                 settlement.changed.notify_waiters();
                             });
@@ -508,6 +527,11 @@ impl RemoteExternalCall {
             }
         };
 
+        if outcome.is_err() && !cancel_sent {
+            let _ = tx
+                .send(OutboundFrame::control(ExternalClientFrame::Cancel))
+                .await;
+        }
         // Cancel any still in-flight reverse MCP tool calls before waiting for settlement drain
         // so disconnect/failure never hangs on a pending tool approval or long-running shell.
         for tok in active_calls.lock().unwrap().values() {
@@ -515,18 +539,8 @@ impl RemoteExternalCall {
         }
         drop(tx);
         let _ = writer_task.await;
-        drop(steer_temp_dirs);
-        drop(temp_dir);
         settlement.wait_drained().await;
         self.binding.cleanup(OperationCleanup::Confirmed).await?;
-        if let Ok(Outcome::Completed { .. }) = outcome {
-            self.backend.remote_inference.record_external_delivered(
-                &self.backend.host_root_id,
-                &self.request.execution.session_id,
-                &self.runtime,
-                self.request.execution.run_id,
-            );
-        }
         if let Ok(ref outcome) = outcome {
             tracing::debug!(?outcome, "Remote external agent turn settled");
         }
@@ -575,7 +589,14 @@ async fn receive_remote_attachments<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut FrameReader<R>,
     dest_dir: &Path,
     manifests: &[RemoteAttachmentManifest],
+    cancel: &CancellationToken,
 ) -> std::io::Result<(Vec<Value>, Vec<Value>, Vec<MaterializedFile>)> {
+    if cancel.is_cancelled() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "remote attachment transfer cancelled",
+        ));
+    }
     if !manifests.is_empty() {
         tokio::fs::create_dir_all(dest_dir).await?;
     }
@@ -591,7 +612,16 @@ async fn receive_remote_attachments<R: tokio::io::AsyncRead + Unpin>(
             format!("{idx:02}-{safe}")
         };
         let path = dest_dir.join(filename);
-        let bytes_written = reader.read_chunked_file(&path).await?;
+        let bytes_written = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "remote attachment transfer cancelled",
+                ));
+            }
+            res = reader.read_chunked_file(&path) => res?,
+        };
         let path_str = path.to_string_lossy().into_owned();
         if meta.is_image {
             images.push(serde_json::json!({
@@ -634,6 +664,44 @@ pub(crate) async fn handle_external_stream(
         let _ = writer.shutdown().await;
     });
 
+    let start = tokio::select! {
+        biased;
+        () = turn_cancel.cancelled() => {
+            drop(tx);
+            let _ = writer_task.await;
+            return;
+        }
+        frame = reader.read_frame::<ExternalClientFrame>() => match frame {
+            Ok(Some(ExternalClientFrame::Start {
+                session_id,
+                runtime,
+                model,
+                effort,
+                message,
+                instructions,
+                workspace_path,
+                tool_definitions,
+                attachments,
+            })) => (
+                session_id,
+                runtime,
+                model,
+                effort,
+                message,
+                instructions,
+                workspace_path,
+                tool_definitions,
+                attachments,
+            ),
+            _ => {
+                drop(tx);
+                let _ = writer_task.await;
+                return;
+            }
+        }
+    };
+
+    let policy_rx = owner.configuration.subscribe_runtime_policy();
     let policy = match owner.configuration.runtime_policy().await {
         Ok(snapshot) => snapshot.policy.remote_model_sharing,
         Err(error) => {
@@ -673,35 +741,6 @@ pub(crate) async fn handle_external_stream(
         return;
     };
 
-    let start = match reader.read_frame::<ExternalClientFrame>().await {
-        Ok(Some(ExternalClientFrame::Start {
-            session_id,
-            runtime,
-            model,
-            effort,
-            message,
-            instructions,
-            workspace_path,
-            tool_definitions,
-            attachments,
-        })) => (
-            session_id,
-            runtime,
-            model,
-            effort,
-            message,
-            instructions,
-            workspace_path,
-            tool_definitions,
-            attachments,
-        ),
-        _ => {
-            drop(tx);
-            let _ = writer_task.await;
-            return;
-        }
-    };
-
     let (
         session_id,
         runtime,
@@ -716,6 +755,7 @@ pub(crate) async fn handle_external_stream(
 
     let policy_guard = spawn_policy_cancel_guard(
         owner.configuration.clone(),
+        policy_rx,
         peer.co_located,
         true,
         turn_cancel.clone(),
@@ -755,24 +795,35 @@ pub(crate) async fn handle_external_stream(
     let turn_attachments_dir = state_root
         .join("remote-external-tmp")
         .join(Uuid::new_v4().to_string());
-    let (images, files, materialized_files) =
-        match receive_remote_attachments(&mut reader, &turn_attachments_dir, &attachments).await {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = tx
-                    .send(ExternalServerFrame::Failed {
-                        message: format!("failed to receive remote attachments: {error}"),
-                        cancelled: false,
-                    })
-                    .await;
-                let _ = remove_materialized_dir(&turn_attachments_dir);
-                turn_cancel.cancel();
-                drop(tx);
-                let _ = writer_task.await;
-                let _ = policy_guard.await;
-                return;
-            }
-        };
+    let (images, files, materialized_files) = match receive_remote_attachments(
+        &mut reader,
+        &turn_attachments_dir,
+        &attachments,
+        &turn_cancel,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let cancelled = turn_cancel.is_cancelled();
+            let _ = tx
+                .send(ExternalServerFrame::Failed {
+                    message: if cancelled {
+                        "remote external turn cancelled".into()
+                    } else {
+                        format!("failed to receive remote attachments: {error}")
+                    },
+                    cancelled,
+                })
+                .await;
+            let _ = remove_materialized_dir(&turn_attachments_dir);
+            turn_cancel.cancel();
+            drop(tx);
+            let _ = writer_task.await;
+            let _ = policy_guard.await;
+            return;
+        }
+    };
     append_file_summary(&mut message, &materialized_files);
 
     let isolated = match maka_process::isolated::TaskOwner::prepare_live(
@@ -843,7 +894,14 @@ pub(crate) async fn handle_external_stream(
                     let (imgs, fls, mat_files) = if !attachments.is_empty() {
                         steer_index += 1;
                         let dir = steer_tmp_root.join(format!("steer-{steer_index}"));
-                        match receive_remote_attachments(&mut reader, &dir, &attachments).await {
+                        match receive_remote_attachments(
+                            &mut reader,
+                            &dir,
+                            &attachments,
+                            &reader_cancel,
+                        )
+                        .await
+                        {
                             Ok(res) => res,
                             Err(error) => {
                                 tracing::warn!(%error, "Failed to receive remote steering attachments");

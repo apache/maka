@@ -51,7 +51,8 @@ const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
 const SESSION_TITLE_VERSION: u32 = 7;
 pub(crate) use attachments::{
-    MaterializedFile, append_file_summary, prepare as prepare_attachments, remove_materialized_dir,
+    MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
+    remove_materialized_dir,
 };
 pub(crate) use history::{HistoryDelivery, Inputs};
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};

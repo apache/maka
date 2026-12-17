@@ -23,7 +23,6 @@ pub(crate) mod protocol;
 
 use crate::owner::Owner;
 use maka_agent_api::contract::ModelChoice;
-use maka_agent_facts::durable::RunId;
 use maka_config::ConfigurationStore;
 use maka_host_runtime::application::{
     PeerRootSummary, RootRouter, RootStreamPeer, RootStreamRegistration,
@@ -48,7 +47,6 @@ const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
 const CONVERSATION_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_CACHED_CONVERSATIONS: usize = 64;
-const MAX_EXTERNAL_DELIVERED: usize = 256;
 
 #[derive(Clone)]
 pub(crate) struct CachedPeerCatalog {
@@ -62,7 +60,6 @@ pub(crate) struct RemoteInference {
     router: Option<Arc<dyn RootRouter>>,
     catalog_cache: Mutex<BTreeMap<String, CachedPeerCatalog>>,
     conversations: Mutex<BTreeMap<(String, Uuid), (Instant, maka_model::Conversation)>>,
-    external_delivered: Mutex<BTreeMap<(String, String, String), (Instant, RunId)>>,
     registrations: Mutex<Vec<RootStreamRegistration>>,
 }
 
@@ -72,7 +69,6 @@ impl RemoteInference {
             router,
             catalog_cache: Mutex::new(BTreeMap::new()),
             conversations: Mutex::new(BTreeMap::new()),
-            external_delivered: Mutex::new(BTreeMap::new()),
             registrations: Mutex::new(Vec::new()),
         })
     }
@@ -165,50 +161,6 @@ impl RemoteInference {
         conv
     }
 
-    pub(crate) fn last_external_delivered(
-        &self,
-        host_root_id: &str,
-        session_id: &str,
-        runtime: &str,
-    ) -> Option<RunId> {
-        self.external_delivered
-            .lock()
-            .unwrap()
-            .get(&(
-                host_root_id.to_owned(),
-                session_id.to_owned(),
-                runtime.to_owned(),
-            ))
-            .map(|(_, run_id)| *run_id)
-    }
-
-    pub(crate) fn record_external_delivered(
-        &self,
-        host_root_id: &str,
-        session_id: &str,
-        runtime: &str,
-        run_id: RunId,
-    ) {
-        let now = Instant::now();
-        let mut guard = self.external_delivered.lock().unwrap();
-        if guard.len() >= MAX_EXTERNAL_DELIVERED
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
-        }
-        guard.insert(
-            (
-                host_root_id.to_owned(),
-                session_id.to_owned(),
-                runtime.to_owned(),
-            ),
-            (now, run_id),
-        );
-    }
-
     pub(crate) fn cached_catalog_fresh(&self, root_id: &str) -> Option<CachedPeerCatalog> {
         let guard = self.catalog_cache.lock().unwrap();
         let entry = guard.get(root_id)?;
@@ -225,13 +177,14 @@ impl RemoteInference {
 }
 
 /// Cancel an active remote execution if RuntimePolicy disables sharing while it is in flight.
+/// Callers subscribe before reading the admission snapshot so updates between check and watch are never missed.
 pub(crate) fn spawn_policy_cancel_guard(
     configuration: Arc<ConfigurationStore>,
+    mut rx: tokio::sync::watch::Receiver<u64>,
     co_located: bool,
     is_external: bool,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let mut rx = configuration.subscribe_runtime_policy();
     tokio::spawn(async move {
         loop {
             tokio::select! {

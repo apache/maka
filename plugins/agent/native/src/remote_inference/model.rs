@@ -426,6 +426,15 @@ pub(crate) async fn handle_model_stream(
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(reader);
+    let request = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        frame = reader.read_frame::<ModelClientFrame>() => match frame {
+            Ok(Some(frame)) => frame,
+            _ => return,
+        }
+    };
+    let policy_rx = owner.configuration.subscribe_runtime_policy();
     let policy = match owner.configuration.runtime_policy().await {
         Ok(snapshot) => snapshot.policy.remote_model_sharing,
         Err(error) => {
@@ -439,10 +448,6 @@ pub(crate) async fn handle_model_stream(
             .await;
             return;
         }
-    };
-    let request = match reader.read_frame::<ModelClientFrame>().await {
-        Ok(Some(frame)) => frame,
-        _ => return,
     };
     match request {
         ModelClientFrame::ListCatalog { refresh } => {
@@ -525,21 +530,39 @@ pub(crate) async fn handle_model_stream(
                 .await;
                 return;
             }
-            let mut blobs = Vec::with_capacity(media_count as usize);
-            for _ in 0..media_count {
-                match reader.read_blob().await {
-                    Ok(Some(blob)) => blobs.push(blob),
-                    _ => return,
-                }
-            }
-            hydrate_message_blobs(&mut messages, &blobs);
             let exec_cancel = cancel.child_token();
             let policy_guard = spawn_policy_cancel_guard(
                 owner.configuration.clone(),
+                policy_rx,
                 peer.co_located,
                 false,
                 exec_cancel.clone(),
             );
+            let mut blobs = Vec::with_capacity(media_count as usize);
+            for _ in 0..media_count {
+                let blob = tokio::select! {
+                    biased;
+                    () = exec_cancel.cancelled() => {
+                        let _ = write_frame(
+                            &mut writer,
+                            &ModelServerFrame::Error(ModelError::Cancelled),
+                        )
+                        .await;
+                        let _ = policy_guard.await;
+                        return;
+                    }
+                    res = reader.read_blob() => match res {
+                        Ok(Some(blob)) => blob,
+                        _ => {
+                            exec_cancel.cancel();
+                            let _ = policy_guard.await;
+                            return;
+                        }
+                    }
+                };
+                blobs.push(blob);
+            }
+            hydrate_message_blobs(&mut messages, &blobs);
             let cancel_watcher = exec_cancel.clone();
             let reader_task = tokio::spawn(async move {
                 loop {
@@ -714,31 +737,70 @@ pub(crate) async fn handle_model_stream(
                 .await;
                 return;
             }
-            let mut reference_images = Vec::with_capacity(reference_mimes.len());
-            for mime_type in reference_mimes {
-                match reader.read_blob().await {
-                    Ok(Some(bytes)) => reference_images.push(ImageInputBytes { bytes, mime_type }),
-                    _ => return,
-                }
-            }
-            let mask = if has_mask {
-                match reader.read_blob().await {
-                    Ok(Some(bytes)) => Some(ImageInputBytes {
-                        bytes,
-                        mime_type: mask_mime.unwrap_or_else(|| "image/png".into()),
-                    }),
-                    _ => return,
-                }
-            } else {
-                None
-            };
             let exec_cancel = cancel.child_token();
             let policy_guard = spawn_policy_cancel_guard(
                 owner.configuration.clone(),
+                policy_rx,
                 peer.co_located,
                 false,
                 exec_cancel.clone(),
             );
+            let mut reference_images = Vec::with_capacity(reference_mimes.len());
+            for mime_type in reference_mimes {
+                let bytes = tokio::select! {
+                    biased;
+                    () = exec_cancel.cancelled() => {
+                        let _ = write_frame(
+                            &mut writer,
+                            &ModelServerFrame::GeneratedImages(Err(
+                                "remote image generation cancelled".into(),
+                            )),
+                        )
+                        .await;
+                        let _ = policy_guard.await;
+                        return;
+                    }
+                    res = reader.read_blob() => match res {
+                        Ok(Some(bytes)) => bytes,
+                        _ => {
+                            exec_cancel.cancel();
+                            let _ = policy_guard.await;
+                            return;
+                        }
+                    }
+                };
+                reference_images.push(ImageInputBytes { bytes, mime_type });
+            }
+            let mask = if has_mask {
+                let bytes = tokio::select! {
+                    biased;
+                    () = exec_cancel.cancelled() => {
+                        let _ = write_frame(
+                            &mut writer,
+                            &ModelServerFrame::GeneratedImages(Err(
+                                "remote image generation cancelled".into(),
+                            )),
+                        )
+                        .await;
+                        let _ = policy_guard.await;
+                        return;
+                    }
+                    res = reader.read_blob() => match res {
+                        Ok(Some(bytes)) => bytes,
+                        _ => {
+                            exec_cancel.cancel();
+                            let _ = policy_guard.await;
+                            return;
+                        }
+                    }
+                };
+                Some(ImageInputBytes {
+                    bytes,
+                    mime_type: mask_mime.unwrap_or_else(|| "image/png".into()),
+                })
+            } else {
+                None
+            };
             let cancel_watcher = exec_cancel.clone();
             let reader_task = tokio::spawn(async move {
                 loop {

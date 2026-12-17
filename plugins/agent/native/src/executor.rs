@@ -104,7 +104,6 @@ pub(crate) enum RestoreError {
 pub(crate) struct Executors {
     backends: BTreeMap<String, Backend>,
     root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
-    remote_inference: Arc<crate::remote_inference::RemoteInference>,
     package_id: String,
     activation: String,
 }
@@ -133,7 +132,6 @@ impl Executors {
         context: &NativeContext,
         selected: &[ServiceExecutor],
         external: Option<&maka_agent_api::executor::ExternalConfiguration>,
-        remote_inference: Arc<crate::remote_inference::RemoteInference>,
     ) -> Result<Self, String> {
         let mut result = BTreeMap::new();
         for selection in selected {
@@ -212,7 +210,6 @@ impl Executors {
         Ok(Self {
             backends: result,
             root_router: context.root_router(),
-            remote_inference,
             package_id: context.package().id.clone(),
             activation: context.activation().epoch().to_string(),
         })
@@ -336,7 +333,6 @@ impl Executors {
             let remote = Arc::new(crate::remote_inference::external::RemoteExternalBackend {
                 host_root_id: host_root_id.clone(),
                 router,
-                remote_inference: self.remote_inference.clone(),
                 package_id: self.package_id.clone(),
                 activation: self.activation.clone(),
             });

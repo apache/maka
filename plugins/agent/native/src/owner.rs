@@ -600,7 +600,6 @@ impl Owner {
             &context,
             &settings.executors,
             settings.external.as_ref(),
-            remote_inference.clone(),
         )?;
         let private_paths = resources.private_paths.into_iter().chain(
             resources
