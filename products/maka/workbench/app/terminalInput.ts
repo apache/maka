@@ -106,6 +106,16 @@ export function controlQueue() {
     return items.length - head <= 1024 && waiting <= 1024 * 1024;
   };
   return {
+    confirmSize(size: TerminalSize) {
+      const first = items[head];
+      if (
+        first &&
+        'size' in first &&
+        first.size.cols === size.cols &&
+        first.size.rows === size.rows
+      )
+        head++;
+    },
     resize(size: TerminalSize) {
       if (size.cols === lastSize?.cols && size.rows === lastSize.rows) return true;
       lastSize = size;

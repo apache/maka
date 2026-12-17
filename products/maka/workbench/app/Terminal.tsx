@@ -51,12 +51,12 @@ function terminalPalette() {
       C.accentText,
       dark ? '#cf9ee8' : '#803599',
       dark ? '#8dd7d2' : '#076865',
-      C.secondary,
+      dark ? C.secondary : C.pressed,
       C.muted,
       ...(dark
         ? ['#ff9999', '#b3e5b0', '#f2cf86', '#9cbdff', '#dfb6f4', '#a6e8e3']
         : ['#a82031', '#087342', '#885400', '#125fc0', '#9b3280', '#006e79']),
-      C.text,
+      dark ? C.text : C.surface,
     ],
   };
 }
@@ -67,7 +67,7 @@ export function Terminal(props: { model: TerminalModel; back(): void }) {
   const focused = signal(false);
   const palette = computed(terminalPalette);
   const result = () => model.entry().result;
-  const ready = () => model.controllable() && model.control() !== 'refused';
+  const ready = model.controllable;
   const message = () =>
     appUpdater.isInstalling()
       ? ''
@@ -149,6 +149,7 @@ export function Terminal(props: { model: TerminalModel; back(): void }) {
           palette={palette()}
           readOnly={!ready()}
           onData={({ data }) => model.data(data)}
+          onPaste={({ text }) => model.action({ type: 'paste', text })}
           onMouse={(mouse) => model.action(mouseAction(mouse))}
           onResize={model.resize}
           onFocus={() => {

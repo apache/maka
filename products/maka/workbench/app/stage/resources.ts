@@ -1471,7 +1471,6 @@ export function createResources(
   const terminals = createTerminals(host, {
     sessionId: session,
     sessions: options.sessions,
-    observe: () => shown() && session() !== null,
     active: () => {
       const section = active();
       return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;

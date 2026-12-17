@@ -98,13 +98,12 @@ export function createTerminals(
   options: {
     sessionId(): string | null;
     sessions(): readonly string[];
-    observe?(): boolean;
     active(): 'terminals' | 'agent-terminals' | null;
     empty(sessionId: string): void;
     report(reason: unknown): void;
   },
 ) {
-  const observe = () => (options.observe ? options.observe() : options.active() !== null);
+  const observe = () => options.active() !== null;
   let initialSize: TerminalSize = DEFAULT_SIZE;
   const setInitialSize = (size: TerminalSize) => {
     if (size.cols >= 2 && size.rows >= 1) initialSize = size;
@@ -119,7 +118,6 @@ export function createTerminals(
   const recovering = signal(false);
   const known = signal(false);
   const models = new Map<string, TerminalModel>();
-  const startedSizes = new Map<string, TerminalSize>();
   let scope: ScopedHost | null = null;
   let alive = true;
   type ListWatch = Watch<unknown> & { dismissed: Set<string> };
@@ -345,8 +343,6 @@ export function createTerminals(
     const ref = entry.result.ref;
     let model = models.get(ref);
     if (!model) {
-      const startedSize = startedSizes.get(ref);
-      if (startedSize) startedSizes.delete(ref);
       model = createTerminal(
         host,
         entry,
@@ -361,7 +357,7 @@ export function createTerminals(
           mutate,
           removed: () => models.delete(ref),
         },
-        startedSize,
+        initialSize,
       );
       models.set(ref, model);
     }
@@ -389,7 +385,6 @@ export function createTerminals(
     stopList();
     for (const model of [...models.values()]) model.dispose();
     models.clear();
-    startedSizes.clear();
     agent.set(null);
     selected.set(null);
     selectedShellRef.set(null);
@@ -420,15 +415,15 @@ export function createTerminals(
         ? shells().find((row) => row.value().result.ref === ref)
         : null;
     const command = section === 'agent-terminals' ? agent() : null;
+    const ready = !row || listState() === 'ready';
     untracked(() => {
       const current = row ? modelFor(row.value()) : command;
-      if (selected() === current) return;
-      selected()?.suspend();
-      selected.set(current);
-      if (current) {
-        if (row) current.focusRequested.set(true);
-        current.activate();
+      if (selected() !== current) {
+        selected()?.suspend();
+        selected.set(current);
+        if (row) current?.focusRequested.set(true);
       }
+      if (ready) current?.activate();
     });
   });
   effect(() => {
@@ -470,16 +465,15 @@ export function createTerminals(
     const list = inventory(sessionId);
     if (list.launch || list.all) return;
     wantShell.set(false);
-    error.set('');
+    if (!watch && observe()) follow(sessionId);
+    else error.set('');
     list.launch = (async () => {
       try {
-        const launchSize = initialSize;
-        const entry = completed(await mutate(owner, 'start', { sessionId, size: launchSize }));
+        const entry = completed(await mutate(owner, 'start', { sessionId, size: initialSize }));
         if (!owns(sessionId) || scope !== owner) return;
         if (entry.sessionId !== sessionId || !personal(entry))
           throw new UiError('Invalid terminal receipt.');
         if (!list.numbers.has(entry.result.ref)) list.numbers.set(entry.result.ref, list.next++);
-        startedSizes.set(entry.result.ref, launchSize);
         accept([entry], true);
         if (!list.all) open(entry);
       } catch (reason) {
@@ -692,7 +686,7 @@ function createTerminal(
     mutate: typeof terminalMutation;
     removed(): void;
   },
-  preferredSize?: TerminalSize,
+  startSize: TerminalSize,
 ) {
   const entry = signal(initial);
   let repaint: (() => void) | undefined;
@@ -713,9 +707,8 @@ function createTerminal(
   const focusRequested = signal(false);
   const state = signal<'idle' | 'loading' | 'live' | 'closed' | 'unavailable' | 'failed'>('idle');
   const error = signal<unknown>('');
-  const control = signal<'none' | 'acquiring' | 'held' | 'refused'>('none');
+  const refusal = signal<{ reason: unknown } | null>(null);
   const stopping = signal(false);
-  const startSize = preferredSize ?? DEFAULT_SIZE;
   const grid = nativeTerminal && initial.result.mode === 'pty' ? new TerminalGrid(startSize) : null;
   const target = { sessionId: initial.sessionId, ref: initial.result.ref };
   let alive = true;
@@ -733,25 +726,25 @@ function createTerminal(
       })
     | null = null;
   let size: TerminalSize = startSize;
-  let reportedSize: TerminalSize | null = preferredSize ?? null;
   let sending = false;
   const local = () => entry().ownership.kind === 'local';
   const agentOwned = () => initial.initiator === 'agent';
   const acquirable = () =>
     alive &&
     active &&
+    !refusal() &&
+    (state() === 'loading' || state() === 'live') &&
     !stopping() &&
     !agentOwned() &&
     hooks.admitted() &&
     local() &&
-    terminalRunning(entry()) &&
+    entry().result.status === 'running' &&
     entry().result.mode === 'pty';
-  const controllable = () => acquirable() && state() === 'live';
+  const controllable = () => state() === 'live' && acquirable();
   const release = () => {
     const previous = lease;
     lease = null;
     if (!previous) return;
-    control.set('none');
     previous.closed = true;
     // Closing acquire itself revokes its native controller, including if release fails.
     void (async () => {
@@ -759,18 +752,26 @@ function createTerminal(
         if (previous.held && previous.id)
           completed(await hooks.mutate(scope, 'release', { target, controllerId: previous.id }));
       } catch (reason) {
-        if (alive && !lease) error.set(reason);
+        if (acquirable() && !lease) refusal.set({ reason });
         else console.warn('Could not release terminal control:', reason);
       } finally {
         stop(previous);
       }
     })();
   };
+  const resetControl = () => {
+    release();
+    refusal.set(null);
+  };
+  const refuse = (reason: unknown) => {
+    release();
+    refusal.set({ reason });
+  };
   const fail = (reason: unknown) => {
     if (!alive || !active) return;
     error.set(reason);
     state.set('failed');
-    release();
+    resetControl();
   };
   const snapshot = () => {
     if (!alive || !active || terminalRunning(entry()) || retained) return;
@@ -837,7 +838,10 @@ function createTerminal(
               }
               reconnects = 0;
               entry.set(completed(value));
-              if (state() === 'unavailable' && !terminalRunning(entry())) snapshot();
+              if (!terminalRunning(entry())) {
+                resetControl();
+                if (state() === 'unavailable') snapshot();
+              }
             }
           } catch (reason) {
             if (run.closed || !alive || !active || observing !== run) return;
@@ -902,20 +906,19 @@ function createTerminal(
               }
               reconnects = 0;
               const event = completed(value);
-              if ('size' in event && event.size) reportedSize = event.size;
               const applied = grid.apply(event) as { after: number; status: string };
               after = applied.after;
               invalidate();
               if (event.kind === 'unavailable') {
                 state.set('unavailable');
-                release();
+                resetControl();
                 if (!observing) observe();
                 snapshot();
                 return;
               }
               state.set(event.kind === 'closed' ? 'closed' : 'live');
               if (event.kind === 'closed') {
-                release();
+                resetControl();
                 return;
               }
               if (lease?.held) void pump();
@@ -965,11 +968,7 @@ function createTerminal(
         owner.next++;
       }
     } catch (reason) {
-      if (lease === owner && !owner.closed) {
-        release();
-        control.set('refused');
-        error.set(reason);
-      }
+      if (lease === owner && !owner.closed) refuse(reason);
     } finally {
       sending = false;
       if (lease && lease !== owner && lease.held) void pump();
@@ -985,11 +984,8 @@ function createTerminal(
       held: false,
       queue: controlQueue(),
     };
-    if (!reportedSize || size.cols !== reportedSize.cols || size.rows !== reportedSize.rows) {
-      owner.queue.resize(size);
-    }
+    owner.queue.resize(size);
     lease = owner;
-    control.set('acquiring');
     error.set('');
     try {
       const opened = await host.subscribe('terminal', 'acquire', target);
@@ -1005,40 +1001,35 @@ function createTerminal(
         const held = completed(outcome);
         if (!held.held || held.nextSequence == null)
           throw new UiError('Another controller owns this terminal.');
+        const output = held.resource.result.output;
+        if (output?.mode !== 'pty') throw new UiError('Invalid terminal receipt.');
+        owner.queue.confirmSize(output);
         owner.id = held.controllerId;
         owner.next = held.nextSequence;
         owner.held = true;
-        control.set('held');
         void pump();
       }
     } catch (reason) {
-      if (lease === owner && !owner.closed) {
-        release();
-        control.set('refused');
-        error.set(reason);
-      }
+      if (lease === owner && !owner.closed) refuse(reason);
     } finally {
       stop(owner);
-      if (lease === owner) {
-        lease = null;
-        control.set('none');
-      }
+      if (lease === owner) lease = null;
     }
   };
-  const overflow = () => {
-    release();
-    control.set('refused');
-    error.set(new UiError('Terminal input queue is full. Reconnect to continue.'));
+  const acquireRequested = () => {
+    if (focusRequested()) void acquire();
   };
+  const overflow = () =>
+    refuse(new UiError('Terminal input queue is full. Reconnect to continue.'));
   const data = (bytes: string) => {
-    if (!bytes || !controllable() || control() === 'refused') return;
+    if (!bytes || !controllable()) return;
     if (!lease) void acquire();
     if (!lease) return;
     if (!lease.queue.addData(bytes)) overflow();
     else if (lease.held) void pump();
   };
   const action = (item: RawAction) => {
-    if (!controllable() || control() === 'refused') return;
+    if (!controllable()) return;
     if (!lease) {
       if (item.type === 'mouse' && item.event !== 'press') return;
       void acquire();
@@ -1058,7 +1049,7 @@ function createTerminal(
     stop(retained);
     retained = null;
     grid?.discardDisplay();
-    release();
+    resetControl();
   };
   const model = {
     target,
@@ -1066,8 +1057,8 @@ function createTerminal(
     present,
     grid,
     state,
-    error: () => renderText(errorText(error(), 'Could not control the terminal.')),
-    control,
+    error: () =>
+      renderText(errorText(refusal()?.reason ?? error(), 'Could not control the terminal.')),
     stopping,
     running: () => terminalRunning(entry()),
     agentOwned,
@@ -1077,9 +1068,13 @@ function createTerminal(
     update(value: ResourceUpdate) {
       if (alive && value.sessionId === target.sessionId && value.result.ref === target.ref) {
         if (value.result.revision < entry().result.revision) return;
+        const starting = entry().result.status === 'starting';
         if (grid || !observing) entry.set(value);
-        if (!terminalRunning(value)) release();
-        if (state() === 'unavailable' && !terminalRunning(value)) snapshot();
+        if (starting && value.result.status === 'running') acquireRequested();
+        if (!terminalRunning(value)) {
+          resetControl();
+          if (state() === 'unavailable') snapshot();
+        }
       }
     },
     activate() {
@@ -1087,7 +1082,7 @@ function createTerminal(
       active = true;
       if (!grid) observe();
       follow();
-      if (focusRequested() && acquirable()) void acquire();
+      acquireRequested();
     },
     suspend,
     data,
@@ -1100,7 +1095,6 @@ function createTerminal(
       else if (lease.held) void pump();
     },
     takeControl() {
-      if (control() === 'refused') control.set('none');
       void acquire();
     },
     release,
@@ -1120,7 +1114,7 @@ function createTerminal(
         } else {
           error.set('');
           if (!agentOwned()) {
-            control.set('none');
+            refusal.set(null);
             focusRequested.set(true);
           }
         }

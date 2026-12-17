@@ -111,6 +111,266 @@ fn gone(app: &mut nsh_testing::Headless, selector: &str) {
     app.wait_for_gone(selector, Duration::from_secs(3)).unwrap();
 }
 
+fn calls(
+    app: &mut nsh_testing::Headless,
+    method: &str,
+) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.host().handle(method, move |mut call| {
+        tx.send(call.take_data()).unwrap();
+    });
+    rx
+}
+
+#[test]
+fn a_starting_shell_waits_for_running_before_taking_keyboard_control() {
+    let mut app = start(1.0);
+    let leases = calls(&mut app, "acquire");
+    app.press("id:hold-ready").unwrap();
+    shells(&mut app, 1);
+    app.wait_for("text:ok").unwrap();
+    assert_eq!(leases.try_iter().count(), 0);
+    app.press("id:resume").unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.press_key("ctrl+c").unwrap();
+    app.wait_for("text:Interrupt reached shell-1").unwrap();
+    assert_eq!(leases.try_iter().count(), 1);
+}
+
+#[test]
+fn a_refused_shell_can_take_control_on_the_next_visit_after_the_list_is_ready() {
+    let mut app = start(1.0);
+    let leases = calls(&mut app, "acquire");
+    let controls = calls(&mut app, "control");
+    app.send_host_event("occupied", true.into()).unwrap();
+    shells(&mut app, 1);
+    app.wait_for(&button("Reconnect")).unwrap();
+    absent(&app, "id:terminal-cursor");
+    app.press("id:files").unwrap();
+    gone(&mut app, "id:terminal-body");
+    assert_eq!(leases.try_iter().count(), 1);
+    app.send_host_event("occupied", false.into()).unwrap();
+    app.press("id:hold-list").unwrap();
+    shells(&mut app, 1);
+    assert_eq!(leases.try_iter().count(), 0);
+    absent(&app, "id:terminal-cursor");
+    app.press("id:resume").unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.press_key("ctrl+c").unwrap();
+    app.wait_for("text:Interrupt reached shell-1").unwrap();
+    absent(&app, &button("Reconnect"));
+    assert_eq!(leases.try_iter().count(), 1);
+    assert_eq!(controls.try_recv().unwrap()["input"], "\x03");
+    assert_eq!(controls.try_iter().count(), 0);
+}
+
+#[test]
+fn a_shell_that_exited_while_browsing_files_never_requests_a_stale_lease() {
+    let mut app = start(1.0);
+    let leases = calls(&mut app, "acquire");
+    let closed = calls(&mut app, "unwatchList");
+    shells(&mut app, 1);
+    app.wait_for("id:terminal-cursor").unwrap();
+    assert_eq!(leases.try_iter().count(), 1);
+    app.press("id:files").unwrap();
+    gone(&mut app, "id:terminal-body");
+    assert_eq!(closed.try_iter().count(), 1);
+    app.press("id:natural").unwrap();
+    app.press("id:hold-list").unwrap();
+    shells(&mut app, 1);
+    absent(&app, "id:terminal-cursor");
+    assert_eq!(leases.try_iter().count(), 0);
+    app.press("id:resume").unwrap();
+    app.wait_for("text:failed · Exit 7").unwrap();
+    app.wait_for("text:ok").unwrap();
+    assert_eq!(leases.try_iter().count(), 0);
+    absent(&app, "text:/Active PTY is not available/");
+    absent(&app, &button("Reconnect"));
+    absent(&app, "id:terminal-cursor");
+}
+
+#[test]
+fn either_terminal_exit_or_output_end_clears_a_live_control_refusal() {
+    for output_first in [false, true] {
+        let mut app = start(1.0);
+        app.send_host_event("occupied", true.into()).unwrap();
+        shells(&mut app, 1);
+        app.wait_for(&button("Reconnect")).unwrap();
+        if output_first {
+            app.send_host_event("end-output", serde_json::Value::Null)
+                .unwrap();
+        } else {
+            app.press("id:natural").unwrap();
+            app.wait_for("text:failed · Exit 7").unwrap();
+        }
+        gone(&mut app, &button("Reconnect"));
+        absent(&app, "text:/already has a connected controller/");
+        absent(&app, "id:terminal-cursor");
+    }
+}
+
+#[test]
+fn a_terminal_exit_does_not_discard_an_output_read_failure() {
+    let mut app = start(1.0);
+    shells(&mut app, 1);
+    app.wait_for("text:ok").unwrap();
+    app.send_host_event("output", "invalid-encoding".into())
+        .unwrap();
+    let failure = "text:Could not read terminal output. Try reconnecting.";
+    app.wait_for(failure).unwrap();
+    app.press("id:natural").unwrap();
+    app.wait_for("text:failed · Exit 7").unwrap();
+    assert!(app.screen().matches(failure).unwrap());
+    assert!(app.screen().matches(&button("Reconnect")).unwrap());
+}
+
+#[test]
+fn a_new_lease_restores_the_view_size_only_if_the_remote_pty_changed() {
+    let mut app = start(1.0);
+    let resizes = calls(&mut app, "resize");
+    shells(&mut app, 1);
+    app.wait_for("text:ok").unwrap();
+    let local = resizes.try_iter().last().expect("measured size");
+    let other = serde_json::json!({"cols":120, "rows":40});
+    assert_ne!(local, other);
+    for remote in [&other, &local] {
+        app.press("id:commands").unwrap();
+        app.wait_for("text:cargo test").unwrap();
+        app.send_host_event("resize", remote.clone()).unwrap();
+        shells(&mut app, 1);
+        app.wait_for("id:terminal-cursor").unwrap();
+        let sizes: Vec<_> = resizes.try_iter().collect();
+        if remote == &other {
+            assert_eq!(sizes, [local.clone()]);
+        } else {
+            assert!(sizes.is_empty(), "{sizes:?}");
+        }
+    }
+}
+
+#[test]
+fn paste_is_filtered_and_an_interrupted_transfer_never_replays_on_a_new_lease() {
+    use maka_plugin_core::terminal::{
+        TerminalScreen, TerminalSize,
+        input::{InputAction, encode_controller_actions},
+    };
+    use nsh_core::PasteEvent;
+    use serde_json::json;
+
+    let mut app = start(1.0);
+    let controls = calls(&mut app, "control");
+    shells(&mut app, 1);
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.compose("id:terminal-body", "zhong").unwrap();
+    assert_eq!(controls.try_iter().count(), 0);
+    app.type_text("id:terminal-body", "中").unwrap();
+    assert_eq!(controls.try_recv().unwrap()["input"], "中");
+    app.press_key("left").unwrap();
+    assert_eq!(controls.try_recv().unwrap()["input"], "\x1b[D");
+    for text in ["\x03\x7f\u{9f}", "a\x03b\x1b[201~\t界\r\nz"] {
+        app.paste("id:terminal-body", &PasteEvent::new(text))
+            .unwrap();
+    }
+    assert_eq!(
+        controls.try_recv().unwrap()["actions"],
+        json!([{"type": "paste", "text": "ab\t界\rz"}])
+    );
+    app.press("id:pause").unwrap();
+    app.paste("id:terminal-body", &PasteEvent::new("界".repeat(32000)))
+        .unwrap();
+    let mut first = controls.try_recv().unwrap();
+    assert!(first.get("input").is_none());
+    let actions: Vec<InputAction> = serde_json::from_value(first["actions"].take()).unwrap();
+    let screen = TerminalScreen::new(TerminalSize::new(80, 24).unwrap());
+    let encode = |bracketed| {
+        encode_controller_actions(&actions, screen.input, screen.size, bracketed).unwrap()
+    };
+    let plain = encode(false);
+    let framed = encode(true);
+    assert!(plain.starts_with('界') && framed.len() <= 32768);
+    assert_eq!(
+        framed.replace("\x1b[201~\x1b[200~", ""),
+        format!("\x1b[200~{plain}\x1b[201~")
+    );
+    app.press("id:commands").unwrap();
+    app.wait_for("text:cargo test").unwrap();
+    app.press("id:resume").unwrap();
+    shells(&mut app, 1);
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.press_key("ctrl+c").unwrap();
+    app.wait_for("text:Interrupt reached shell-1").unwrap();
+    let next = controls.try_recv().unwrap();
+    assert_ne!(first["controller"], next["controller"]);
+    assert_eq!(next["input"], "\x03");
+    assert_eq!(controls.try_iter().count(), 0);
+}
+
+#[test]
+fn light_ansi_neutrals_keep_dark_and_light_cell_colors_distinct() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use nsh_core::color::{Hsla, rgba};
+    let mut app = start(1.0);
+    shells(&mut app, 1);
+    app.wait_for("text:ok").unwrap();
+    let cells = concat!(
+        "\r\x1b[2K\x1b[?25l\x1b[97;40mSnow\x1b[30;107mCoal\x1b[30;47mInk",
+        "\x1b[30;47;7mGray\x1b[0;97;44mBlue\x1b[0;37mPlain\x1b[97mBright",
+        "\x1b[37;7mFlip\x1b[97;7mSwap\x1b[0;90mDim\x1b[0mBase",
+    );
+    app.send_host_event("output", serde_json::json!(STANDARD.encode(cells)))
+        .unwrap();
+    let row = "text:/SnowCoalInkGrayBluePlainBrightFlipSwapDimBase/";
+    app.wait_for(row).unwrap();
+    let screen = app.screen();
+    let fg = |label: &str| -> Hsla {
+        screen
+            .span_style(&format!("text:{label}"))
+            .unwrap()
+            .color
+            .into()
+    };
+    let text = screen.id(row).unwrap();
+    let nodes = screen.layout_nodes();
+    let parent = nodes.iter().find(|n| n.id == text).unwrap().parent;
+    let mut backgrounds = nodes
+        .iter()
+        .filter(|n| n.parent == parent)
+        .filter_map(|n| {
+            let style = screen.view_style(&format!("view:{}", n.id)).unwrap()?;
+            Some((
+                n.bounds.origin.x.0,
+                Hsla::from(rgba(style.background_color?)),
+            ))
+        })
+        .collect::<Vec<_>>();
+    backgrounds.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let labels = ["Snow", "Coal", "Ink", "Gray", "Blue", "Flip", "Swap"];
+    assert_eq!(backgrounds.len(), labels.len(), "{backgrounds:?}");
+    for (label, (_, bg)) in labels.into_iter().zip(backgrounds) {
+        assert!(fg(label).contrast_ratio(bg) >= 4.5, "{label}");
+    }
+    assert!(fg("Coal").luminance() < fg("Dim").luminance());
+    assert!(fg("Dim").luminance() < fg("Gray").luminance());
+    assert!(fg("Gray").luminance() < fg("Snow").luminance());
+    assert_eq!(fg("Snow"), fg("Blue"));
+    assert_eq!(fg("Bright"), fg("Base"));
+    assert!(fg("Plain").contrast_ratio(fg("Flip")) >= 4.5);
+    assert!(fg("Bright").contrast_ratio(fg("Swap")) >= 4.5);
+
+    app.set_environment("dark", |env| {
+        env.color_scheme = nsh_core::platform::ColorScheme::Dark;
+    })
+    .unwrap();
+    let color = |label: &str| {
+        app.screen()
+            .span_style(&format!("text:{label}"))
+            .unwrap()
+            .color
+    };
+    assert_eq!(color("Plain"), color("Gray"));
+    assert_eq!(color("Bright"), color("Snow"));
+}
+
 #[test]
 fn an_existing_host_shell_wins_even_when_the_first_list_is_delayed() {
     let mut app = start(1.0);
@@ -199,6 +459,39 @@ fn closing_a_shell_listed_before_its_start_receipt_does_not_reopen_it() {
     app.press("id:open-shells").unwrap();
     app.wait_for(&button("Shell 2")).unwrap();
     app.wait_for("text:Starts: 2").unwrap();
+}
+
+#[test]
+fn a_manual_start_after_a_list_failure_restores_observation_and_keyboard_control() {
+    for still_offline in [false, true] {
+        let mut app = start(1.0);
+        let lists = calls(&mut app, "watchList");
+        let leases = calls(&mut app, "acquire");
+        app.send_host_event("list-offline", true.into()).unwrap();
+        app.press("id:open-shells").unwrap();
+        app.wait_for(&button("Refresh")).unwrap();
+        app.wait_for("text:Starts: 0").unwrap();
+
+        app.send_host_event("list-offline", still_offline.into())
+            .unwrap();
+        press(&mut app, "New terminal");
+        app.wait_for(&button("Shell 1")).unwrap();
+        assert_eq!(lists.try_iter().count(), 2);
+        if still_offline {
+            assert_eq!(leases.try_iter().count(), 0);
+            app.send_host_event("list-offline", false.into()).unwrap();
+            press(&mut app, "Refresh");
+        }
+        app.wait_for("text:ok").unwrap();
+        app.wait_for("id:terminal-cursor").unwrap();
+        app.press_key("ctrl+c").unwrap();
+        app.wait_for("text:Interrupt reached shell-1").unwrap();
+        assert_eq!(leases.try_iter().count(), 1);
+        absent(&app, &button("Refresh"));
+        app.press("id:natural").unwrap();
+        app.wait_for("text:failed · Exit 7").unwrap();
+        app.wait_for("text:Starts: 1").unwrap();
+    }
 }
 
 #[test]
@@ -530,10 +823,7 @@ fn terminal_pointer_tracks_the_rendered_grid_only_while_writable_and_reporting()
     use serde_json::json;
 
     let mut app = start(1.5);
-    let (tx, controls) = std::sync::mpsc::channel();
-    app.host().handle("control", move |mut call| {
-        tx.send(call.take_data()).unwrap();
-    });
+    let controls = calls(&mut app, "control");
     shells(&mut app, 1);
     app.wait_for("text:ok").unwrap();
     let output = |app: &mut nsh_testing::Headless, data: &str| {
@@ -633,24 +923,19 @@ fn terminal_pointer_tracks_the_rendered_grid_only_while_writable_and_reporting()
 }
 
 #[test]
-fn sidebar_prewarms_terminal_list_and_starts_at_measured_size() {
+fn only_terminal_sections_watch_the_list_and_start_at_measured_size() {
     let mut app = start(1.0);
-    let (wl_tx, watch_lists) = std::sync::mpsc::channel();
-    app.host().handle("watchList", move |mut call| {
-        wl_tx.send(call.take_data()).unwrap();
-    });
-    let (start_tx, starts) = std::sync::mpsc::channel();
-    app.host().handle("start", move |mut call| {
-        start_tx.send(call.take_data()).unwrap();
-    });
+    let watch_lists = calls(&mut app, "watchList");
+    let closed = calls(&mut app, "unwatchList");
+    let starts = calls(&mut app, "start");
     app.press("id:open-launchpad").unwrap();
     app.wait_for("text:Terminal").unwrap();
-    assert_eq!(watch_lists.try_iter().count(), 1);
+    assert_eq!(watch_lists.try_iter().count(), 0);
     assert_eq!(starts.try_iter().count(), 0);
     app.press("text:Terminal").unwrap();
     app.wait_for(&button("Shell 1")).unwrap();
     app.wait_for("text:ok").unwrap();
-    assert_eq!(watch_lists.try_iter().count(), 0);
+    assert_eq!(watch_lists.try_iter().count(), 1);
     let start_event = starts.try_iter().next().expect("start request");
     let cols = start_event["size"]["cols"].as_u64().expect("start cols");
     let rows = start_event["size"]["rows"].as_u64().expect("start rows");
@@ -660,4 +945,11 @@ fn sidebar_prewarms_terminal_list_and_starts_at_measured_size() {
     );
     app.press_key("ctrl+c").unwrap();
     app.wait_for("text:Interrupt reached shell-1").unwrap();
+    app.press("id:open-launchpad").unwrap();
+    gone(&mut app, "id:terminal-body");
+    assert_eq!(closed.try_iter().count(), 1);
+    assert_eq!(watch_lists.try_iter().count(), 0);
+    app.press("id:commands").unwrap();
+    app.wait_for("text:cargo test").unwrap();
+    assert_eq!(watch_lists.try_iter().count(), 1);
 }

@@ -62,6 +62,41 @@ test('large UTF-8 raw bursts respect controller limits without splitting CRLF or
   assert.equal(read, text);
 });
 
+test('each paste batch fits with complete Host framing, including UTF-8 and CRLF boundaries', () => {
+  const queue = controlQueue();
+  const text = `${'x'.repeat(8191)}\r\n${'y'.repeat(8189)}🦊${'漢🦊'.repeat(40000)}`;
+  assert.ok(queue.addAction({ type: 'paste', text }));
+  let read = '';
+  let batches = 0;
+  for (let batch = queue.take(); batch; batch = queue.take()) {
+    assert.ok(!('input' in batch));
+    let bytes = 0;
+    for (const action of batch.actions) {
+      assert.equal(action.type, 'paste');
+      assert.ok(action.text.length && action.text.isWellFormed() && !action.text.endsWith('\r'));
+      bytes += Buffer.byteLength(action.text) + 12;
+      read += action.text;
+    }
+    assert.ok(bytes <= 32768);
+    batches++;
+  }
+  assert.ok(batches > 1);
+  assert.equal(read, text);
+});
+
+test('lease confirmation keeps resizes ordered with input received during acquisition', () => {
+  const initial = { cols: 90, rows: 30 };
+  const latest = { cols: 120, rows: 40 };
+  const queue = controlQueue();
+  queue.resize(initial);
+  queue.addData('a');
+  queue.resize(latest);
+  queue.confirmSize(initial);
+  assert.deepEqual(queue.take(), { input: 'a' });
+  assert.deepEqual(queue.take(), { size: latest });
+  assert.equal(queue.take(), null);
+});
+
 test('a rejected backlog cannot cross a controller boundary', () => {
   const full = controlQueue();
   for (let i = 0; i < 1024; i++) assert.ok(full.addAction({ type: 'key', key: 'x' }));

@@ -36,67 +36,6 @@ use maka_plugin_core::terminal::{
     display::{self, Color, Display, Metadata, Row, Run, Style},
 };
 
-/// A physical viewport into the original styled grid. Capturing it visits only
-/// the requested rows, irrespective of the amount of retained scrollback.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Viewport {
-    pub metadata: Metadata,
-    pub rows: Vec<Row>,
-    /// Rows above the bottom of the grid, clamped to the retained extent.
-    pub offset: usize,
-    pub total_rows: usize,
-    pub scrollback_rows: usize,
-    /// Original grid coordinate: current screen starts at zero, history is negative.
-    pub first_line: i32,
-}
-
-impl Viewport {
-    /// Read a validated, settled display (for example from `Assembly::finish`)
-    /// without cloning its other rows or alternate buffer. This is not an input
-    /// validation boundary: validating again would walk the entire history.
-    pub fn from_display(
-        display: &Display,
-        offset: usize,
-        count: usize,
-    ) -> Result<Self, &'static str> {
-        let history = display.scrollback.len();
-        let (offset, first_line) = viewport_range(display.metadata.size, history, offset, count)?;
-        let first = (first_line + history as i32) as usize;
-        let rows = (first..first + count)
-            .map(|line| {
-                if line < history {
-                    display.scrollback[line].clone()
-                } else {
-                    display.screen[line - history].clone()
-                }
-            })
-            .collect();
-        Ok(Self {
-            metadata: display.metadata.clone(),
-            rows,
-            offset,
-            total_rows: history + usize::from(display.metadata.size.rows()),
-            scrollback_rows: history,
-            first_line,
-        })
-    }
-}
-
-fn viewport_range(
-    size: maka_plugin_core::terminal::TerminalSize,
-    history: usize,
-    offset: usize,
-    count: usize,
-) -> Result<(usize, i32), &'static str> {
-    let screen_rows = usize::from(size.rows());
-    if count == 0 || count > screen_rows {
-        return Err("terminal viewport must contain between one and the screen's rows");
-    }
-    let offset = offset.min(history + screen_rows - count);
-    Ok((offset, (screen_rows - count) as i32 - offset as i32))
-}
-
 pub use alacritty_terminal::term::cell::Flags as CellFlags;
 
 #[derive(Clone, Copy)]
@@ -141,13 +80,6 @@ impl View<'_> {
         match self {
             Self::Live(screen) => screen.input_modes(),
             Self::Settled(display) => display.metadata.input,
-        }
-    }
-
-    pub fn bracketed_paste(self) -> bool {
-        match self {
-            Self::Live(screen) => screen.bracketed_paste(),
-            Self::Settled(_) => false,
         }
     }
 
@@ -242,24 +174,6 @@ fn cell_style(cell: &Cell) -> Style {
 }
 
 impl Screen {
-    /// Capture at most one screen of original styled cells, without walking or
-    /// encoding the retained history. Offset zero follows the live bottom.
-    pub fn viewport(&self, offset: usize, count: usize) -> Result<Viewport, &'static str> {
-        let term = &self.state.term;
-        let history = term.history_size();
-        let (offset, first_line) = viewport_range(self.size(), history, offset, count)?;
-        let mut metadata = metadata(term, self);
-        metadata.truncated |= self.failed;
-        Ok(Viewport {
-            metadata,
-            rows: rows(term, first_line..first_line + count as i32),
-            offset,
-            total_rows: history + term.screen_lines(),
-            scrollback_rows: history,
-            first_line,
-        })
-    }
-
     /// Capture even a sticky-failed parser's structurally valid grid. The failed
     /// display includes only the applied prefix, and is explicitly incomplete.
     pub fn display(&self) -> Display {

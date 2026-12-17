@@ -111,6 +111,7 @@ fn reports(mode: MouseTracking, action: TerminalMouseAction, held: bool) -> bool
 struct Emulator {
     grid: Grid,
     text: RefCell<String>,
+    whites: Memo<[Option<TerminalColor>; 2]>,
 }
 
 fn color(screen: ScreenView<'_>, color: Color) -> Option<TerminalColor> {
@@ -129,11 +130,20 @@ fn color(screen: ScreenView<'_>, color: Color) -> Option<TerminalColor> {
     }
 }
 
-fn style(screen: ScreenView<'_>, source: &Style) -> TerminalStyle {
+fn style(
+    screen: ScreenView<'_>,
+    source: &Style,
+    [white, bright_white]: [Option<TerminalColor>; 2],
+) -> TerminalStyle {
     let flags = Flags::from_bits_retain(source.flags);
     let mut style = TerminalStyle::default();
-    style.fg = color(screen, source.foreground);
     style.bg = color(screen, source.background);
+    // NSH resolves default colors before swapping the pair for INVERSE.
+    style.fg = match (color(screen, source.foreground), style.bg) {
+        (Some(TerminalColor::Indexed(7)), None) => white,
+        (Some(TerminalColor::Indexed(15)), None) => bright_white,
+        (fg, _) => fg,
+    };
     style.bold = flags.contains(Flags::BOLD);
     style.italic = flags.contains(Flags::ITALIC);
     style.dim =
@@ -157,11 +167,12 @@ impl TerminalEmulator for Emulator {
     }
 
     fn line(&self, index: usize) -> TerminalLine {
+        let whites = self.whites.get();
         self.grid.0.with(|grid| {
             let screen = grid.view();
             let mut runs = Vec::new();
             screen.visit_line(index, &mut self.text.borrow_mut(), |text, source| {
-                runs.push(TerminalRun::new(text, style(screen, source)))
+                runs.push(TerminalRun::new(text, style(screen, source, whites)))
             });
             TerminalLine::new(runs)
         })
@@ -190,7 +201,8 @@ impl TerminalEmulator for Emulator {
             let screen = grid.view();
             let mut modes = TerminalModes::default();
             modes.application_cursor = screen.input_modes().application_cursor_keys_mode;
-            modes.bracketed_paste = screen.bracketed_paste();
+            // NSH merges keys and pastes into Data; only mode 2004 tags a paste.
+            modes.bracketed_paste = true;
             modes
         })
     }
@@ -348,6 +360,8 @@ pub(super) struct TerminalViewProps {
 pub(super) enum TerminalViewEvent {
     #[args(data)]
     Data(SharedString),
+    #[args(text)]
+    Paste(String),
     #[args(event)]
     Mouse(TerminalMouseInput),
     #[args(cols, rows)]
@@ -415,10 +429,28 @@ pub(super) fn TerminalView(
         rev,
     });
     let emu_grid = grid.clone();
+    let whites = computed(move || {
+        let palette = props.palette.get();
+        if let (Some(fg), Some(bg)) = (palette.foreground, palette.background)
+            && bg.luminance() > fg.luminance()
+        {
+            let gray = palette
+                .ansi
+                .filter(|ansi| ansi.0[8].contrast_ratio(bg) >= 4.5)
+                .map(|_| TerminalColor::Indexed(8));
+            [gray, None]
+        } else {
+            [
+                Some(TerminalColor::Indexed(7)),
+                Some(TerminalColor::Indexed(15)),
+            ]
+        }
+    });
     provide_context(TerminalEmulatorFactory::new(move |_, _| {
         Box::new(Emulator {
             grid: emu_grid.clone(),
             text: RefCell::default(),
+            whites,
         })
     }));
     let cell_width = computed(move || {
@@ -466,7 +498,22 @@ pub(super) fn TerminalView(
                 .read_only(props.read_only)
                 .accessibility_label(move || props.accessibility_label.get())
                 .palette(move || props.palette.get())
-                .on_data(move |data: &SharedString| cx.emit(TerminalViewEvent::Data(data.clone())))
+                .on_data(move |data: &SharedString| {
+                    let Some(body) = data
+                        .strip_prefix("\x1b[200~")
+                        .and_then(|s| s.strip_suffix("\x1b[201~"))
+                    else {
+                        cx.emit(TerminalViewEvent::Data(data.clone()));
+                        return;
+                    };
+                    let text: String = body
+                        .chars()
+                        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                        .collect();
+                    if !text.is_empty() {
+                        cx.emit(TerminalViewEvent::Paste(text));
+                    }
+                })
                 .on_resize(move |event: &TerminalEvent| {
                     if let TerminalEvent::Resize(cols, rows) = event {
                         let size = maka_plugin_core::terminal::TerminalSize::fit(

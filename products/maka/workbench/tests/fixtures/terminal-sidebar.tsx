@@ -30,12 +30,14 @@ import type {
   AgentHistorySourceRead,
   HistoryTool,
   TerminalOutputEvent,
+  TerminalSize,
 } from '../../../../../packages/plugin-sdk/src/index.js';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 const sessionId = 'workspace-session';
 const cwd = '/work/maka';
 const size = { cols: 80, rows: 24 };
+let ptySize = size;
 const makeShell = (
   cmd: string,
   initiator: ResourceUpdate['initiator'],
@@ -74,9 +76,12 @@ pipe.result.output = {
 const old = makeShell('historical', 'user', 'completed', 4);
 const shells = [running, finished, pipe, old];
 let nextShell = 0;
+let nextController = 0;
+let occupied = false;
+let listOffline = false;
 const starts = signal(0);
 let failStart = false;
-const phases = ['list', 'pending', 'recovery', 'start', 'receipt'] as const;
+const phases = ['list', 'pending', 'recovery', 'start', 'receipt', 'ready'] as const;
 let delayed: (typeof phases)[number] | null = null;
 let failStop = false;
 let cleanupFailure = false;
@@ -171,6 +176,7 @@ const stream = (...values: unknown[]) => {
 };
 const received = signal('');
 let emitOutput: (dataBase64: string) => void;
+let endOutput: () => void;
 let keyboardEvents = 0;
 const error = signal('');
 const host = {
@@ -218,23 +224,48 @@ const host = {
     throw new Error(`Unexpected query ${service}.${method}`);
   },
   async subscribe(service: string, method: string, input: any) {
+    if (service === 'agent' && method === 'watchFiles') return stream();
     if (service !== 'terminal') throw new Error(`Unexpected subscription: ${service}.${method}`);
     if (method === 'watchList') {
       fixture.post('watchList', input);
+      if (listOffline) throw new Error('Terminal list unavailable');
       if (delayed === 'list') await gate;
       const list = stream(page());
       notifyList = () => list.emit(page());
-      return list;
+      return {
+        ...list,
+        close() {
+          fixture.post('unwatchList', input);
+          return list.close();
+        },
+      };
     }
     if (method === 'watch') return stream(shells.find((s) => s.result.ref === input.ref));
     if (method === 'acquire') {
-      if (shells.some((shell) => shell.result.ref === input.ref && shell.initiator === 'agent'))
-        throw new Error('Agent terminal must remain read-only');
-      return stream({ held: true, controllerId: 'controller', nextSequence: 1 });
+      fixture.post('acquire', input);
+      const shell = shells.find((shell) => shell.result.ref === input.ref);
+      if (!shell) throw new Error('Unknown terminal');
+      if (shell.initiator === 'agent') throw new Error('Agent terminal must remain read-only');
+      if (shell.result.status === 'starting') throw new Error('Terminal is not ready');
+      if (shell.result.status !== 'running') throw new Error('Active PTY is not available');
+      if (occupied) throw new Error('Terminal already has a connected controller');
+      const output = {
+        mode: 'pty' as const,
+        ...ptySize,
+        screen: '',
+        scrollback: '',
+        cursor: { x: 0, y: 0, visible: true },
+        alternateScreen: false,
+        truncated: false,
+        redacted: false,
+      };
+      const resource: ResourceUpdate = { ...shell, result: { ...shell.result, output } };
+      const controllerId = `controller-${++nextController}`;
+      return stream({ held: true, controllerId, nextSequence: 1, resource });
     }
     if (method === 'watchOutput') {
       const events: TerminalOutputEvent[] = [];
-      const geometry = { size, initialSize: size };
+      const geometry = { size: ptySize, initialSize: size };
       if (input.after === 0) {
         events.push({ kind: 'resize', sequence: 1, ...geometry });
         events.push({
@@ -245,13 +276,16 @@ const host = {
         });
         events.push({ kind: 'data', sequence: 3, ...geometry, dataBase64: 'zIFvaw==' });
       }
+      const shell = shells.find((shell) => shell.result.ref === input.target.ref);
+      const live = shell?.result.status === 'starting' || shell?.result.status === 'running';
       events.push({
-        kind: input.target.ref === finished.result.ref ? 'closed' : 'pending',
+        kind: live ? 'pending' : 'closed',
         after: 3,
         ...geometry,
       });
       const output = stream(...events);
       let sequence = 3;
+      endOutput = () => output.emit({ kind: 'closed', after: sequence, ...geometry });
       emitOutput = (dataBase64) =>
         output.emit({ kind: 'data', sequence: ++sequence, ...geometry, dataBase64 });
       return output;
@@ -275,7 +309,7 @@ const host = {
         };
       },
       async terminal(method: string, input: any) {
-        let value;
+        let value: unknown;
         let cleanupError: string | undefined;
         switch (method) {
           case 'start': {
@@ -288,7 +322,15 @@ const host = {
             }
             const shell = makeShell('exec "$SHELL" -l', 'user', 'running', shells.length + 1);
             shell.result.ref = 'shell-' + ++nextShell;
-            shells.push(shell);
+            if (delayed === 'ready') {
+              const index = shells.length;
+              shells.push({ ...shell, result: { ...shell.result, status: 'starting' } });
+              notifyList?.();
+              await gate;
+              shell.result.revision++;
+              shells[index] = shell;
+              notifyList?.();
+            } else shells.push(shell);
             if (delayed === 'receipt') {
               notifyList?.();
               await gate;
@@ -312,6 +354,7 @@ const host = {
             break;
           }
           case 'control': {
+            if (input.size) fixture.post('resize', input.size);
             if ('input' in input || 'actions' in input) fixture.post('control', input);
             const ref = input.controller.target.ref;
             if (typeof input.input === 'string') {
@@ -324,7 +367,7 @@ const host = {
                 received.set(`${++keyboardEvents}: Enter reached ${ref}`);
               if (action.type === 'key' && action.key === 'c' && action.modifiers?.includes('ctrl'))
                 received.set(`Interrupt reached ${ref}`);
-              if (action.type === 'paste') received.set(`Pasted into ${ref}: ${action.text}`);
+              if (action.type === 'paste' && gate && !delayed) await gate;
             }
             value = { sequence: input.sequence, controllerId: input.controller.controllerId };
             break;
@@ -351,6 +394,16 @@ const host = {
 
 function Fixture() {
   fixture.on('output', (dataBase64: string) => emitOutput(dataBase64));
+  fixture.on('end-output', () => endOutput());
+  fixture.on('occupied', (value: boolean) => {
+    occupied = value;
+  });
+  fixture.on('list-offline', (value: boolean) => {
+    listOffline = value;
+  });
+  fixture.on('resize', (value: TerminalSize) => {
+    ptySize = value;
+  });
   keymap.bind('ctrl+c', () => received.set('Workbench interrupt'), { when: 'always' });
   const sessions = signal([sessionId]);
   const resources = createResources(host, {
@@ -414,6 +467,9 @@ function Fixture() {
         </View>
         <View style={{ flexDirection: 'row', gap: 8, flexShrink: 0 }}>
           <Text>{'Starts: ' + starts()}</Text>
+          <View testID="files" onPress={() => resources.openFiles({ sessionId })}>
+            <Text>Files</Text>
+          </View>
           <View
             testID="existing"
             onPress={() => {
