@@ -43783,6 +43783,12 @@ export const contracts: {
                     maxLength: 71,
                     pattern: '^sha256:[a-f0-9]{64}$',
                   },
+                  rangeVersion: {
+                    type: 'string',
+                    minLength: 71,
+                    maxLength: 71,
+                    pattern: '^sha256:[a-f0-9]{64}$',
+                  },
                   bytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -43818,6 +43824,7 @@ export const contracts: {
                 required: [
                   'kind',
                   'version',
+                  'rangeVersion',
                   'bytes',
                   'markdown',
                   'paragraphCount',

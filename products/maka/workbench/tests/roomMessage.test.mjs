@@ -24,12 +24,42 @@ import {
   extractInlineRoleMentions,
   formatInlineMention,
   formatInlineRoleMention,
+  formatRoomQuote,
   isGroupContinuation,
   roomInlineSegments,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
 const REMOTE_SESSION = `maka://root/${REMOTE_ROOT}/session/remote_1`;
+
+test('Room renders one quote heading and keeps recipient links inert only inside the quote', () => {
+  const text =
+    '  "原文" [附件]\n\n[@Agent](maka://session/s1)\n' +
+    `[@Remote](${REMOTE_SESSION})\n[\\@Escaped](maka://session/s2)\n[@Reviewer](maka://role/reviewer) `;
+  const quote = { label: 'Agreement.docx', text, note: '[@Editor](maka://session/s3)' };
+  const block = formatRoomQuote(quote);
+  assert.equal(
+    block,
+    [
+      '> **Agreement.docx**',
+      '>   "原文" [附件]',
+      '> ',
+      '> \\u005b@Agent](maka://session/s1)',
+      `> \\u005b@Remote](${REMOTE_SESSION})`,
+      '> \\u005b\\@Escaped](maka://session/s2)',
+      '> \\u005b@Reviewer](maka://role/reviewer) ',
+      '',
+      quote.note,
+    ].join('\n'),
+  );
+  assert.equal(quote.text, text);
+  assert.deepEqual(extractInlineMentionIds(block), ['s3']);
+  assert.deepEqual(extractInlineRoleMentions(block), []);
+  assert.equal(
+    formatRoomQuote({ label: '[@A](maka://session/s1)', text: 'line' }),
+    '> **\\u005b@A](maka://session/s1)**\n> line',
+  );
+});
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {
   assert.deepEqual(roomInlineSegments(''), []);

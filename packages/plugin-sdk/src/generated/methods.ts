@@ -6199,6 +6199,7 @@ export interface ServiceMethods {
         | {
             kind: 'ready';
             version: string;
+            rangeVersion: string;
             bytes: number;
             markdown: string;
             title?: string | null;

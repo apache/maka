@@ -20,7 +20,7 @@
 use std::path::Path;
 
 use nsh_core::{
-    Size,
+    Point, Size,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::{Callback, px},
@@ -554,4 +554,26 @@ fn opening_another_stage_respects_the_current_workbook_question() {
         "text:handoff:scope=session-a:active=stage:Artideck:ro=none:ext=none:delivered=none",
     )
     .unwrap();
+}
+
+#[test]
+fn docx_reads_from_the_source_session_and_delivers_only_to_the_display_session() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Shared DOCX]").unwrap();
+    app.press("role:button[Shared DOCX]").unwrap();
+    app.wait_for("text:Payment terms").unwrap();
+    app.drag(
+        "text:Payment terms",
+        Point::new(px(-340.), px(0.)),
+        Default::default(),
+    )
+    .unwrap();
+    app.press("role:button[Ask about selection]").unwrap();
+    app.type_text("label:Ask about this text…", "Explain")
+        .unwrap();
+    app.press("role:button[Open Default Stage]").unwrap();
+    app.wait_for("text:Discard the unsent question?").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.press("role:button[Add to draft]").unwrap();
+    app.wait_for("text:handoff:scope=session-b:active=file:shared.docx:ro=true:ext=none:delivered=session-b:shared.docx").unwrap();
 }

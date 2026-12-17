@@ -18,7 +18,8 @@
  */
 
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import type { DataTableSelection } from 'nsh/base';
+import type { TextSelectionEndpoint } from 'nsh';
+import type { DataTableSelection, TextViewBlock, TextViewInline } from 'nsh/base';
 import { csvGridRow, type ParsedCsv } from './viewers/csvParser.ts';
 import type { SpreadsheetPreviewReady } from './viewers/SpreadsheetView';
 import type { WorkspaceFileTarget } from './workspaceFileState';
@@ -149,7 +150,7 @@ export type TableRange = {
   address: string;
 };
 
-export function tableQuoteSource(
+export function selectionQuoteSource(
   { title, path }: Pick<WorkspaceFileTarget, 'title' | 'path'>,
   attachmentLabel: string,
 ): string {
@@ -193,8 +194,193 @@ type TableQuoteResult =
   | { kind: 'ready'; quote: QuoteRef; truncated: boolean }
   | { kind: 'missing' | 'tooLarge' };
 
-function tableString(value: string): string {
+function quoteString(value: string): string {
   return JSON.stringify(value).replaceAll('[', '\\u005b');
+}
+
+export function buildDocxQuote(source: string, text: string): QuoteRef | null {
+  if (text.length > MAX_QUOTE_UTF8_BYTES || !text.trim()) return null;
+  if (new TextEncoder().encode(text).length > MAX_QUOTE_UTF8_BYTES) return null;
+  const file = source.replace(/[\r\n]+/g, ' ');
+  const extension = file.match(/\.docx$/i)?.[0] ?? '';
+  const stem = file.slice(0, file.length - extension.length);
+  return { label: clampUtf8(stem, 64 - extension.length) + extension, text };
+}
+
+// NSH searchMatches counts inline code and other non-text runs but leaves them unmarked.
+function markable(run: TextViewInline): boolean {
+  return (
+    run.type === 'text' ||
+    run.type === 'break' ||
+    ('content' in run && run.type !== 'custom' && run.content.every(markable))
+  );
+}
+
+// NSH skips U+FFFC on copy. Web merges boundary breaks and can omit trailing spaces.
+const unreliableCopyOffset = /[\r\uFFFC]|^\n|\n$|[ \t](?:[\n\t]|$)/;
+
+export function docxTextMap(
+  title: string,
+  paragraphs: readonly string[],
+  blocks: readonly TextViewBlock[],
+  terminal = false,
+) {
+  const offset = title ? title.length + 2 : 0;
+  const parts = title ? [title, '\n\n'] : [];
+  const rows: {
+    index: number;
+    start: number;
+    end: number;
+    mapping: 'unknown' | 'copyOnly' | 'highlight';
+    table: boolean;
+  }[] = [];
+  let cursor = offset;
+  for (const [index, block] of blocks.entries()) {
+    if (cursor > offset) {
+      parts.push('\n\n');
+      cursor += 2;
+    }
+    const paragraph = paragraphs[index]!;
+    parts.push(paragraph);
+    const table = block.type === 'table';
+    // NSH terminal table borders can count as list markers in the copied prefix.
+    const markableBlock =
+      ((block.type === 'paragraph' || block.type === 'heading') && block.content.every(markable)) ||
+      (table &&
+        !terminal &&
+        block.head.length >= 2 &&
+        block.head.every((cell) => cell.content.every(markable)) &&
+        (block.rows ?? []).every((row) => row.every((cell) => cell.content.every(markable))) &&
+        paragraph.split('\n').every((line) => {
+          const cells = line.split('\t');
+          return cells.length === block.head.length && cells.every(Boolean);
+        }));
+    const end = cursor + paragraph.length;
+    // NSH terminal headings flatten inline styles, including search matches, to plain text.
+    const mapping =
+      !markableBlock || unreliableCopyOffset.test(paragraph)
+        ? 'unknown'
+        : terminal && block.type === 'heading'
+          ? 'copyOnly'
+          : 'highlight';
+    // NSH terminal lists skip rules, while searchMatches still counts their separators.
+    if (!terminal || block.type !== 'rule')
+      rows.push({ index, start: cursor, end, mapping, table });
+    cursor = end;
+  }
+  return {
+    plain: parts.join(''),
+    offset,
+    titleLength: title.length,
+    exactTitle: !unreliableCopyOffset.test(title),
+    rows,
+    count: blocks.length,
+  };
+}
+
+export type DocxSelection = {
+  text: string;
+  start?: number;
+  anchor?: TextSelectionEndpoint;
+  focus?: TextSelectionEndpoint;
+  firstBlock?: number | null;
+  lastBlock?: number | null;
+  webWindow?: 'stable' | 'recycled';
+};
+
+export function docxQuoteRanges(
+  map: ReturnType<typeof docxTextMap>,
+  { text, start, anchor, focus, firstBlock, lastBlock, webWindow }: DocxSelection,
+) {
+  const none = { title: [], body: [] };
+  const { plain, offset, titleLength, rows } = map;
+  // NSH gives the fixed title no row key. Only the body TextView recycles its blocks.
+  if (!anchor && !focus && start !== undefined && start < titleLength) {
+    const end = start + text.length;
+    if (end > titleLength) {
+      // Web Select All can join the fixed title to a body missing its first rows.
+      if (firstBlock !== 0) return null;
+    } else if (Number.isSafeInteger(start) && start >= 0 && plain.startsWith(text, start)) {
+      if (map.exactTitle) return { title: [{ start, end }], body: [] };
+      if (!unreliableCopyOffset.test(plain.slice(0, end))) return none;
+    }
+  }
+  if (webWindow === 'recycled') return null;
+  const entire = firstBlock === 0 && lastBlock === map.count - 1;
+  // NSH copies only one line break next to a multi-cell table row.
+  const lines = (s: string) => s.replaceAll('\n\n', '\n');
+  // NSH virtualizes TextView blocks. Copy offsets skip recycled rows and a
+  // Shift-selection can retain both endpoints while losing the text between.
+  const position = (end: TextSelectionEndpoint) => {
+    const row = rows[Number(end.key)];
+    return row && row.mapping !== 'unknown' && end.offset >= 0 && row.start + end.offset <= row.end
+      ? row.start + end.offset
+      : undefined;
+  };
+  let end: number;
+  if (anchor || focus) {
+    const visible = (endpoint?: TextSelectionEndpoint) => {
+      if (!endpoint) return firstBlock === 0;
+      const index = rows[Number(endpoint.key)]?.index;
+      return (
+        index !== undefined &&
+        firstBlock != null &&
+        lastBlock != null &&
+        firstBlock <= index &&
+        index <= lastBlock
+      );
+    };
+    const complete = entire || anchor?.key === focus?.key || (visible(anchor) && visible(focus));
+    const a = anchor ? position(anchor) : start;
+    const b = focus ? position(focus) : start;
+    if (
+      a === undefined ||
+      b === undefined ||
+      (!anchor && a >= titleLength) ||
+      (!focus && b >= titleLength)
+    ) {
+      return complete ? none : null;
+    }
+    start = Math.min(a, b);
+    end = Math.max(a, b);
+    if (plain.startsWith('\n\n', start)) start += 2;
+    if (plain.slice(end - 2, end) === '\n\n') end -= 2;
+    const expected = plain.slice(start, end);
+    if (expected !== text) {
+      return complete || lines(expected) === lines(text) ? none : null;
+    }
+  } else {
+    if (!entire && webWindow !== 'stable' && text.includes('\n')) {
+      if (firstBlock == null || lastBlock == null) return null;
+      const from = firstBlock === 0 ? 0 : rows[firstBlock]?.start;
+      const to = rows[lastBlock]?.end;
+      if (
+        from === undefined ||
+        to === undefined ||
+        !lines(plain.slice(from, to)).includes(lines(text))
+      )
+        return null;
+    }
+    if (firstBlock !== 0 || start === undefined || !Number.isSafeInteger(start) || start < 0)
+      return none;
+    let afterTable = false;
+    for (const row of rows) {
+      if (row.start > start + 1) break;
+      if (row.mapping === 'unknown') return none;
+      if (afterTable || (row.table && row.start > 0 && start >= plain.indexOf('\t', row.start)))
+        start++;
+      afterTable = row.table;
+    }
+    end = start + text.length;
+    if ((!rows.length && end > titleLength) || plain.slice(start, end) !== text) return none;
+  }
+  if (!map.exactTitle && (!anchor || !focus)) return none;
+  if (rows.some((row) => row.mapping !== 'highlight' && row.start < end && row.end > start))
+    return none;
+  return {
+    title: start < titleLength ? [{ start, end: Math.min(end, titleLength) }] : [],
+    body: end > offset ? [{ start: Math.max(start - offset, 0), end: end - offset }] : [],
+  };
 }
 
 type TableData =
@@ -243,8 +429,8 @@ export function buildTableQuote(
   const tooLarge = { kind: 'tooLarge' } as const;
   if (height * (3 * columns.length + 4) > MAX_QUOTE_UTF8_BYTES) return tooLarge;
   const encoder = new TextEncoder();
-  const file = tableString(source).slice(1, -1);
-  const sheet = 'active' in table ? [tableString(table.active.activeSheet).slice(1, -1)] : [];
+  const file = quoteString(source).slice(1, -1);
+  const sheet = 'active' in table ? [quoteString(table.active.activeSheet).slice(1, -1)] : [];
   const separator = ' · ';
   const header = [file, ...sheet, address, previewLabel].join(separator);
   let remaining = MAX_QUOTE_UTF8_BYTES - encoder.encode(header).length;
@@ -264,7 +450,7 @@ export function buildTableQuote(
       const value = row.values[c];
       if (value === undefined) return { kind: 'missing' } as const;
       if (value.length + 2 > remaining) return tooLarge;
-      const encoded = tableString(value);
+      const encoded = quoteString(value);
       remaining -= encoder.encode(encoded).length;
       if (remaining < 0) return tooLarge;
       values.push(encoded);
