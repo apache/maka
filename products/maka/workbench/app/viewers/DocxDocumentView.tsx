@@ -17,11 +17,14 @@
  * under the License.
  */
 
-import type { JSX } from 'nsh';
+import type { Bounds, JSX, ViewRef } from 'nsh';
 import {
   Clipboard,
   cleanup,
+  effect,
+  Overlay,
   inputAction,
+  keymap,
   openUrl,
   platform,
   Scroll,
@@ -29,17 +32,26 @@ import {
   Text,
   View,
 } from 'nsh';
-import { TextView } from 'nsh/base';
+import { TextView, type TextViewVisibleBlocksEvent } from 'nsh/base';
+import {
+  buildDocxQuote,
+  docxQuoteRanges,
+  docxTextMap,
+  type DocxSelection,
+} from '../stageFileQuote';
+import { createSelectionEditor, type SelectionAsk, type Snapshot } from './SelectionAsk';
 import { codeBlockStyles } from '../codeBlockLook';
 import type { Output } from '../host';
 import { InlineCallout } from '../Feedback';
 import { Icon } from '../Icon';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from '../LinkContextMenu';
 import { tr } from '../locale';
+import { hasOpenModalSurface } from '../ModalDialog';
 import { formatCount } from '../numberFormat';
 import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
 import {
+  ActionButton,
   Button,
   bodyTextStyle,
   C,
@@ -103,7 +115,236 @@ function hasMatchingLeadingHeading(markdown: string, title: string): boolean {
   return headingText.toLowerCase() === title.trim().toLowerCase();
 }
 
+const docxOptions = {
+  preserveLineBreaks: false,
+  html: false,
+  images: false,
+  math: false,
+  alerts: false,
+};
+
+type Passage = DocxSelection & {
+  page: DocxFileView;
+  bounds?: Bounds;
+  pageBounds?: Bounds;
+};
+
+function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () => string) {
+  const q = ask.question;
+  const selected = signal<Passage | null>(null);
+  const available = signal(0);
+  const focused = signal(false);
+  const matches = (s: Snapshot) => s.kind === 'docx' && s.page === view();
+  let area: ViewRef | undefined;
+  let offset = 0;
+  let visible: TextViewVisibleBlocksEvent = {};
+  let webAnchor: TextViewVisibleBlocksEvent | undefined;
+  let previousAnchor: TextViewVisibleBlocksEvent | undefined;
+  let dragging = false;
+  let pressed: Passage | null = null;
+  let clearTimer: ReturnType<typeof setTimeout> | undefined;
+  let textMap: ReturnType<typeof docxTextMap> | undefined;
+  const editor = createSelectionEditor(ask, matches, () => area?.focus());
+  const canOpen = () => ask.current() && !q.editing() && editor.mode() !== 'unavailable';
+  const clear = () => {
+    clearTimeout(clearTimer);
+    pressed = null;
+    selected.set(null);
+  };
+  const reset = () => {
+    clear();
+    area?.clearSelection();
+  };
+  cleanup(clear);
+  effect(() => {
+    q.generation();
+    view();
+    textMap = undefined;
+    reset();
+    editor.error.set('');
+  });
+  effect(() => {
+    const s = q.snapshot();
+    if (!ask.current() || (s && !matches(s))) {
+      reset();
+      q.verification.set(null);
+      editor.close();
+    }
+  });
+  const marks = () => {
+    const s = q.snapshot();
+    return s?.kind === 'docx' && matches(s) ? s : null;
+  };
+  const open = () => {
+    const passage = selected();
+    if (!passage || (pressed && pressed !== passage) || passage.page !== view() || !canOpen())
+      return;
+    reset();
+    const quote = buildDocxQuote(ask.source, passage.text);
+    if (!quote) {
+      editor.error.set(tr('Selection exceeds 4,000 bytes. Select less text.'));
+      return;
+    }
+    if (!textMap) {
+      const document = TextView.parse(passage.page.markdown, docxOptions);
+      textMap = docxTextMap(
+        title(),
+        document.blocks.map((block) =>
+          block.type === 'paragraph' &&
+          block.content.length === 1 &&
+          block.content[0]?.type === 'text'
+            ? block.content[0].text
+            : TextView.plainText({ blocks: [block] }),
+        ),
+        document.blocks,
+        platform.idiom === 'terminal',
+      );
+    }
+    const ranges = docxQuoteRanges(textMap, passage);
+    if (!ranges) {
+      editor.error.set(tr('Could not verify the entire selection. Select less text.'));
+      return;
+    }
+    // A TextView table scrolls independently of the document viewport.
+    const { rows, offset: bodyStart } = textMap;
+    const range = ranges.body[0];
+    const table =
+      passage.anchor || passage.focus
+        ? [passage.anchor, passage.focus].some((end) => end && rows[Number(end.key)]?.table)
+        : range &&
+          rows.some(
+            (row) =>
+              row.table && row.start < bodyStart + range.end && row.end > bodyStart + range.start,
+          );
+    const b = !table && (ranges.title.length || range) ? passage.bounds : null;
+    editor.point.set(
+      b
+        ? { x: b.origin.x, y: b.origin.y + b.size.height - offset, top: b.origin.y - offset }
+        : null,
+    );
+    q.accepted.set(false);
+    q.snapshot.set({ kind: 'docx', page: passage.page, quote, ...ranges });
+  };
+  effect(() => {
+    if (!focused() || !selected() || !canOpen() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('enter', open, { when: 'notEditing', forFocus: true }));
+    cleanup(keymap.bind('escape', reset, { when: 'notEditing', forFocus: true }));
+  });
+  const label = () => tr('Ask about selected text in {source}', { source: ask.source });
+  const button = (floating: boolean) => (
+    <View tooltip={textTooltip(label)}>
+      <ActionButton
+        accessibilityLabel={floating ? label() : tr('Ask about selection')}
+        label={tr('Ask') + (!floating && focused() ? ' ↵' : '')}
+        icon={floating || available() < 80 ? 'conversation' : undefined}
+        iconOnly={!floating && available() < 80}
+        tone="primary"
+        onPressDown={() => {
+          clearTimeout(clearTimer);
+          pressed = selected();
+        }}
+        onPressUp={() => {
+          clearTimeout(clearTimer);
+          clearTimer = setTimeout(clear, 0);
+        }}
+        onPress={open}
+      />
+    </View>
+  );
+  const dock = () => {
+    const current = selected();
+    if (current && !pressed) selected.set({ ...current, bounds: undefined, pageBounds: undefined });
+    editor.point.set(null);
+  };
+  return {
+    editor,
+    marks,
+    focused,
+    dock,
+    visible(event: TextViewVisibleBlocksEvent) {
+      visible = event;
+    },
+    bind(node: ViewRef) {
+      area = node;
+      offset = 0;
+      visible = {};
+      webAnchor = undefined;
+      previousAnchor = undefined;
+      dragging = false;
+    },
+    // NSH Web routes link presses to the link. Touch capture runs first, but only the press reports Shift.
+    begin() {
+      previousAnchor = webAnchor;
+      webAnchor = visible;
+    },
+    press(shift: boolean) {
+      if (shift) webAnchor = previousAnchor;
+    },
+    select(page: DocxFileView, event: Omit<Passage, 'page'> & { dragging: boolean }) {
+      if (view() !== page || !ask.current() || q.editing() || !ask.delivery) return;
+      const wasDragging = dragging;
+      dragging = event.dragging;
+      if (!event.text) {
+        // NSH can clear the selection just before the button's press-down in the same turn.
+        if (!pressed && selected()) {
+          clearTimeout(clearTimer);
+          clearTimer = setTimeout(clear, 0);
+        }
+        return;
+      }
+      if (pressed) return;
+      clear();
+      if (event.dragging === false && event.text.trim()) {
+        editor.error.set('');
+        q.accepted.set(false);
+        selected.set({
+          page,
+          ...visible,
+          ...event,
+          webWindow:
+            webAnchor && (webAnchor !== visible ? 'recycled' : wasDragging ? 'stable' : undefined),
+        });
+        if (platform.idiom === 'desktop' && canOpen() && !hasOpenModalSurface()) area?.focus();
+      }
+    },
+    resize({ size }: Bounds) {
+      if (editor.resize(size.width, size.height)) dock();
+    },
+    scroll(y: number) {
+      if (offset !== y) {
+        offset = y;
+        dock();
+      }
+    },
+    toolbar: () => (
+      <View
+        style={{ flex: 1, minWidth: ask.delivery ? 32 : 0, alignItems: 'flex-end' }}
+        onLayout={({ bounds }) => available.set(bounds.size.width)}
+      >
+        <If when={canOpen() && !!selected()}>{button(false)}</If>
+      </View>
+    ),
+    floating: () => (
+      <If when={platform.idiom !== 'terminal' && canOpen() ? selected()?.pageBounds : null}>
+        {(bounds) => (
+          <Overlay
+            anchor={bounds()}
+            placement="top"
+            align="center"
+            offset={8}
+            margin={8}
+            onCancel={reset}
+          >
+            {button(true)}
+          </Overlay>
+        )}
+      </If>
+    ),
+  };
+}
+
 export function DocxDocumentView(props: {
+  ask: SelectionAsk;
   view(): DocxFileView;
   onRefresh?: () => void;
   openInDefaultApp?: () => Promise<void>;
@@ -185,45 +426,52 @@ export function DocxDocumentView(props: {
     return Boolean(doc.title && !hasMatchingLeadingHeading(doc.markdown, doc.title));
   };
 
+  const title = () => (showDocumentTitle() ? props.view().title! : '');
+  const ask = createDocxAsk(props.ask, props.view, title);
   const hasContent = () => props.view().markdown.trim().length > 0;
   const isCopied = () => copiedVersion() === props.view().version;
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      <If when={Boolean(props.externalPathLabel)}>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          {props.externalPathLabel}
+        </View>
+      </If>
+      {props.statusBanner}
       <View
         style={{
-          gap: 4,
-          paddingBottom: 4,
-          borderBottomWidth: lineWidth(),
-          borderBottomColor: C.line,
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          justifyContent: 'flex-end',
+          alignItems: 'center',
+          gap: 6,
         }}
       >
-        <If when={Boolean(props.externalPathLabel)}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 0 }}>
-            {props.externalPathLabel}
-          </View>
-        </If>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-          <Text
-            tooltip={textTooltip(metaTooltip)}
+        {ask.toolbar()}
+        {props.askButton}
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          <Button
+            accessibilityLabel={isCopied() ? tr('Copied') : tr('Copy document text')}
+            tooltip={textTooltip(() => (isCopied() ? tr('Copied') : tr('Copy document text')))}
+            disabled={!hasContent() || copying()}
+            onPress={copyDocument}
             style={{
-              ...captionTextStyle,
-              color: C.muted,
-              flex: 1,
-              minWidth: 0,
-              numberOfLines: 1,
-              textOverflow: 'ellipsis',
+              ...controlStyle(),
+              minHeight: 28,
+              paddingHorizontal: 7,
+              alignItems: 'center',
+              justifyContent: 'center',
             }}
+            focusStyle={controlFocusStyle()}
           >
-            {metaLine()}
-          </Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            {props.askButton}
+            <Icon name={isCopied() ? 'check' : 'copy'} size={14} color={C.secondary} />
+          </Button>
+          <If when={Boolean(props.onRefresh)}>
             <Button
-              accessibilityLabel={isCopied() ? tr('Copied') : tr('Copy document text')}
-              tooltip={textTooltip(() => (isCopied() ? tr('Copied') : tr('Copy document text')))}
-              disabled={!hasContent() || copying()}
-              onPress={copyDocument}
+              accessibilityLabel={tr('Refresh current file')}
+              tooltip={textTooltip(() => tr('Refresh current file'))}
+              onPress={() => props.onRefresh?.()}
               style={{
                 ...controlStyle(),
                 minHeight: 28,
@@ -233,32 +481,14 @@ export function DocxDocumentView(props: {
               }}
               focusStyle={controlFocusStyle()}
             >
-              <Icon name={isCopied() ? 'check' : 'copy'} size={14} color={C.secondary} />
+              <Icon name="refresh" size={14} color={C.secondary} />
             </Button>
-            <If when={Boolean(props.onRefresh)}>
-              <Button
-                accessibilityLabel={tr('Refresh current file')}
-                tooltip={textTooltip(() => tr('Refresh current file'))}
-                onPress={() => props.onRefresh?.()}
-                style={{
-                  ...controlStyle(),
-                  minHeight: 28,
-                  paddingHorizontal: 7,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-                focusStyle={controlFocusStyle()}
-              >
-                <Icon name="refresh" size={14} color={C.secondary} />
-              </Button>
-            </If>
-            {props.revealButton}
-            {props.openExternalButton}
-          </View>
+          </If>
+          {props.revealButton}
+          {props.openExternalButton}
         </View>
       </View>
-
-      {props.statusBanner}
+      {ask.editor.viewChat()}
 
       <If when={props.view().truncated}>
         <InlineCallout
@@ -295,102 +525,144 @@ export function DocxDocumentView(props: {
           </View>
         }
       >
-        <Scroll accessibilityLabel={tr('Word document preview')} style={{ flex: 1, minHeight: 0 }}>
-          <View selectable style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 10 }}>
-            <If when={showDocumentTitle()}>
-              <Text
-                style={{
-                  ...readingTextStyle(),
-                  fontSize: fontSizes.heading,
-                  fontWeight: fontWeights.semibold,
-                  color: C.text,
-                }}
-              >
-                {props.view().title}
-              </Text>
-            </If>
-            <TextView
-              markdown={props.view().markdown}
-              contentStyle={{ rowGap: 10 }}
-              options={{
-                preserveLineBreaks: false,
-                html: false,
-                images: false,
-                math: false,
-                alerts: false,
-              }}
-              labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
-              contextMenu={textViewLinkContextMenu({ canOpen: true })}
-              onContextMenuSelect={(event) =>
-                handleTextViewLinkContextMenuSelect({
-                  id: event.id,
-                  url: event.url ?? undefined,
-                })
-              }
-              onLinkPress={(event) => {
-                if (!isSafeDocxLinkUrl(event.url)) return;
-                void openUrl(event.url).catch((reason) => {
-                  toast.show({
-                    id: 'docx.link',
-                    tone: 'danger',
-                    message: renderText(errorText(reason, 'Could not open the link.')),
-                  });
-                });
-              }}
-              styles={{
-                root: { ...readingTextStyle(), color: C.text },
-                paragraph: readingTextStyle(),
-                heading: {
-                  ...readingTextStyle(),
-                  fontSize: fontSizes.title,
-                  fontWeight: fontWeights.semibold,
-                  color: C.text,
-                },
-                heading1: { fontSize: fontSizes.heading },
-                heading2: { fontSize: fontSizes.title },
-                heading3: { fontSize: fontSizes.subtitle },
-                heading4: { fontSize: fontSizes.body },
-                heading5: { fontSize: fontSizes.body },
-                heading6: { fontSize: fontSizes.body },
-                blockquote: { borderLeftColor: C.line, color: C.secondary },
-                link: { color: C.accentText },
-                code: { color: C.text, backgroundColor: C.card, borderRadius: radius(4) },
-                ...codeBlockStyles(C.text, 12),
-                ...(platform.idiom === 'terminal'
-                  ? {}
-                  : {
-                      tableGrid: {
-                        borderWidth: lineWidth(),
-                        borderColor: C.line,
-                        borderRadius: radius(10),
+        <If when={!!ask.editor.error() && !props.ask.question.editing()}>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{ask.editor.error()}</Text>
+        </If>
+        <View style={{ flex: 1, minHeight: 0 }} onLayout={({ bounds }) => ask.resize(bounds)}>
+          <Scroll
+            accessibilityLabel={tr('Word document preview')}
+            style={{ flex: 1, minHeight: 0 }}
+            onScroll={({ offset }) => ask.scroll(offset.y)}
+          >
+            <Each of={[props.view()]} key={(doc) => doc}>
+              {(doc) => (
+                <View
+                  ref={ask.bind}
+                  selectable
+                  focusable
+                  onFocus={() => ask.focused.set(true)}
+                  onBlur={() => ask.focused.set(false)}
+                  onSelectionChange={(event) => ask.select(doc(), event)}
+                  onTouchStartCapture={platform.os === 'web' ? ask.begin : undefined}
+                  onPressDown={
+                    platform.os === 'web' ? (event) => ask.press(event.modifiers.shift) : undefined
+                  }
+                  style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 10 }}
+                >
+                  <If when={showDocumentTitle()}>
+                    <TextView
+                      document={{
+                        blocks: [{ type: 'paragraph', content: [{ type: 'text', text: title() }] }],
+                      }}
+                      searchMatches={ask.marks()?.title ?? []}
+                      classes={{ searchMatch: 'bg-amber-400/30 underline' }}
+                      styles={{
+                        paragraph: {
+                          ...readingTextStyle(),
+                          fontSize: fontSizes.heading,
+                          fontWeight: fontWeights.semibold,
+                          color: C.text,
+                        },
+                      }}
+                    />
+                  </If>
+                  <TextView
+                    markdown={doc().markdown}
+                    contentStyle={{ rowGap: 10 }}
+                    onVisibleBlocksChange={ask.visible}
+                    onScrollIntent={ask.dock}
+                    options={docxOptions}
+                    searchMatches={ask.marks()?.body ?? []}
+                    classes={{ searchMatch: 'bg-amber-400/30 underline' }}
+                    labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
+                    contextMenu={textViewLinkContextMenu({ canOpen: true })}
+                    onContextMenuSelect={(event) =>
+                      handleTextViewLinkContextMenuSelect({
+                        id: event.id,
+                        url: event.url ?? undefined,
+                      })
+                    }
+                    onLinkPress={(event) => {
+                      if (!isSafeDocxLinkUrl(event.url)) return;
+                      void openUrl(event.url).catch((reason) => {
+                        toast.show({
+                          id: 'docx.link',
+                          tone: 'danger',
+                          message: renderText(errorText(reason, 'Could not open the link.')),
+                        });
+                      });
+                    }}
+                    styles={{
+                      root: { ...readingTextStyle(), color: C.text },
+                      paragraph: readingTextStyle(),
+                      heading: {
+                        ...readingTextStyle(),
+                        fontSize: fontSizes.title,
+                        fontWeight: fontWeights.semibold,
+                        color: C.text,
                       },
-                    }),
-                tableCell: {
-                  ...readingTextStyle(),
-                  ...(platform.idiom === 'terminal' ? {} : tableRule(1)),
-                  color: C.text,
-                },
-                tableHeaderCell: {
-                  ...readingTextStyle(),
-                  ...(platform.idiom === 'terminal' ? {} : tableRule(0)),
-                  color: C.text,
-                  fontWeight: fontWeights.semibold,
-                },
-                tableHead: {
-                  backgroundColor: C.card,
-                  ...(platform.idiom === 'terminal'
-                    ? {}
-                    : {
-                        borderTopLeftRadius: radius(9),
-                        borderTopRightRadius: radius(9),
-                      }),
-                },
-                rule: { backgroundColor: C.line },
-              }}
-            />
-          </View>
-        </Scroll>
+                      heading1: { fontSize: fontSizes.heading },
+                      heading2: { fontSize: fontSizes.title },
+                      heading3: { fontSize: fontSizes.subtitle },
+                      heading4: { fontSize: fontSizes.body },
+                      heading5: { fontSize: fontSizes.body },
+                      heading6: { fontSize: fontSizes.body },
+                      blockquote: { borderLeftColor: C.line, color: C.secondary },
+                      link: { color: C.accentText },
+                      code: { color: C.text, backgroundColor: C.card, borderRadius: radius(4) },
+                      ...codeBlockStyles(C.text, 12),
+                      ...(platform.idiom === 'terminal'
+                        ? {}
+                        : {
+                            tableGrid: {
+                              borderWidth: lineWidth(),
+                              borderColor: C.line,
+                              borderRadius: radius(10),
+                            },
+                          }),
+                      tableCell: {
+                        ...readingTextStyle(),
+                        ...(platform.idiom === 'terminal' ? {} : tableRule(1)),
+                        color: C.text,
+                      },
+                      tableHeaderCell: {
+                        ...readingTextStyle(),
+                        ...(platform.idiom === 'terminal' ? {} : tableRule(0)),
+                        color: C.text,
+                        fontWeight: fontWeights.semibold,
+                      },
+                      tableHead: {
+                        backgroundColor: C.card,
+                        ...(platform.idiom === 'terminal'
+                          ? {}
+                          : {
+                              borderTopLeftRadius: radius(9),
+                              borderTopRightRadius: radius(9),
+                            }),
+                      },
+                      rule: { backgroundColor: C.line },
+                    }}
+                  />
+                </View>
+              )}
+            </Each>
+          </Scroll>
+          {ask.floating()}
+          {ask.editor.panel()}
+        </View>
       </If>
+      <Text
+        tooltip={textTooltip(metaTooltip)}
+        style={{
+          ...captionTextStyle,
+          color: C.muted,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+          userSelect: 'none',
+        }}
+      >
+        {metaLine()}
+      </Text>
     </View>
   );
 }

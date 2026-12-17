@@ -22,6 +22,7 @@ import type {
   AgentRoomMessage,
   AgentSession,
   OperationReply,
+  QuoteRef,
   RoleLocation,
   RolePermissions,
   RoleWorkspace,
@@ -348,6 +349,18 @@ const INLINE_ROLE_MENTION_RE = new RegExp(
 
 function isBlockquoteLine(line: string): boolean {
   return line.trimStart().startsWith('>');
+}
+
+export function formatRoomQuote(quote: QuoteRef): string {
+  const header = quote.label ? `> **${quote.label}**\n` : '';
+  const body = quote.text
+    .split(/\r?\n/)
+    .map((line) => `> ${line}`)
+    .join('\n');
+  const block = header + body;
+  // The Room host scans even blockquotes for mentions and unescapes a backslash before @.
+  const quoted = block.includes('](maka://') ? block.replace(/\[(?=\\?@)/g, '\\u005b') : block;
+  return quote.note ? `${quoted}\n\n${quote.note}` : quoted;
 }
 
 function stripBlockquoteLines(text: string): string {

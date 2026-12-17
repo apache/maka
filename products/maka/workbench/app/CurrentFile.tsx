@@ -67,12 +67,13 @@ import { toast } from './toastStore';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';
 import { reviewNoteToQuote, InlineReviewComposer, InlineReviewNoteCard } from './ReviewComposer';
-import type {
-  CodeDefinitionResult as AgentCodeDefinitionResult,
-  CodeHoverResult as AgentCodeHoverResult,
-  ReviewNote,
-  ReviewPromptPayload,
-  ReviewStore,
+import {
+  basenameLabel,
+  type CodeDefinitionResult as AgentCodeDefinitionResult,
+  type CodeHoverResult as AgentCodeHoverResult,
+  type ReviewNote,
+  type ReviewPromptPayload,
+  type ReviewStore,
 } from './reviewState';
 import {
   createText,
@@ -116,7 +117,11 @@ import {
   type DocxFileView,
 } from './viewers/DocxDocumentView';
 import { isCsvFileName } from './viewers/csvParser';
-import { buildStageFileQuote, extractEditorSelection, tableQuoteSource } from './stageFileQuote';
+import {
+  buildStageFileQuote,
+  extractEditorSelection,
+  selectionQuoteSource,
+} from './stageFileQuote';
 import { isMediaFileName, MediaViewer, workspaceMediaRequest } from './viewers/MediaViewer';
 import { PdfViewer, type PdfFileView } from './viewers/PdfViewer';
 import {
@@ -136,12 +141,12 @@ import {
   SpreadsheetView,
 } from './viewers/SpreadsheetView';
 import {
-  createTableQuestion,
-  TableQuestionGuard,
-  type TableDelivery,
-  type TableAskController,
-  type TableAsk,
-} from './viewers/TableAsk';
+  createSelectionQuestion,
+  SelectionQuestionGuard,
+  type SelectionDelivery,
+  type SelectionAsk,
+} from './viewers/SelectionAsk';
+import type { TableAskController } from './viewers/TableAsk';
 import {
   isAttachmentFilePath,
   isExternalFilePath,
@@ -181,7 +186,7 @@ export type CurrentFileModel = FileActions & {
   target: WorkspaceFileTarget;
   readOnly: boolean;
   externalPath?: string;
-  tableQuestion?: ReturnType<typeof createTableQuestion>;
+  selectionQuestion?: ReturnType<typeof createSelectionQuestion>;
   anchor(): WorkspaceFileAnchor | undefined;
   setAnchor(anchor?: WorkspaceFileAnchor): void;
   state(): FileState;
@@ -197,7 +202,7 @@ export type CurrentFileModel = FileActions & {
   activate(): void;
   suspend(): void;
   loadSpreadsheetPage?: (request: SpreadsheetPageRequest) => Promise<SpreadsheetPreviewOutput>;
-  verifyTable(version: string): Promise<boolean>;
+  verifySelection(version: string): Promise<boolean>;
   readRange?: PdfRangeReader;
   pdfViewerUrl?: () => Promise<string>;
   pdfViewerOrigin?: () => Promise<string>;
@@ -325,7 +330,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       createHash('sha256')
         .update(rangeVersion + file.digest)
         .digest('hex');
-  const verifyTable = async (
+  const verifySelection = async (
     version: string,
     phase: 'watch' | 'submit' | 'retry' = 'submit',
   ): Promise<boolean> => {
@@ -333,6 +338,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     if (!alive || !active || stale()) return false;
     if (file.kind === 'text') {
       if (file.version !== version || saving()) return false;
+    } else if (file.kind === 'docx') {
+      if (file.version !== version) return false;
     } else if (file.kind !== 'spreadsheet' || file.preview.version !== version) return false;
     const diskText = file.kind === 'text' && !isAttachment;
     const changes = watching?.changes;
@@ -358,24 +365,27 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     if (!alive || !active || file !== state() || stale() || saving()) return false;
     if (matches) {
       if (changes === watching?.changes) return true;
-      return phase === 'submit' && verifyTable(version, 'retry');
+      return phase === 'submit' && verifySelection(version, 'retry');
     }
     stale.set(true);
     return false;
   };
-  const checkTableChange = async (watch: Watching) => {
+  const checkSelectionChange = async (watch: Watching) => {
     if (watch.checking) return;
     watch.checking = true;
     try {
       while (ownsWatch(watch) && !stale()) {
         const file = state();
-        if (file.kind !== 'spreadsheet' && file.kind !== 'text') break;
+        if (file.kind !== 'spreadsheet' && file.kind !== 'text' && file.kind !== 'docx') break;
         const changes = watch.changes;
         try {
-          await verifyTable(file.kind === 'text' ? file.version : file.preview.version, 'watch');
+          await verifySelection(
+            file.kind === 'spreadsheet' ? file.preview.version : file.version,
+            'watch',
+          );
         } catch (reason) {
           if (ownsWatch(watch) && state() === file)
-            console.warn('Could not verify table version', reason);
+            console.warn('Could not verify preview version', reason);
         }
         if (changes === watch.changes) break;
       }
@@ -440,8 +450,10 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
           revision.set(revision() + 1);
         }
         buffer.set(null);
-        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
+        const changed = watch !== null && watch.changes !== changes;
+        stale.set(result.kind === 'changed' || (changed && result.kind !== 'docx'));
         state.set(result);
+        if (changed && result.kind === 'docx') void checkSelectionChange(watch);
         return;
       }
       if (isSpreadsheet) {
@@ -464,7 +476,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         buffer.set(null);
         stale.set(result.kind === 'changed');
         state.set(result);
-        if (watch && watch.changes !== changes) void checkTableChange(watch);
+        if (watch && watch.changes !== changes) void checkSelectionChange(watch);
         return;
       }
       if (isMedia) {
@@ -579,7 +591,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         const checkTable = isCsv && result.kind === 'text';
         stale.set(changed || (!checkTable && !!watch && watch.changes !== changes));
         state.set(result);
-        if (checkTable && watch && watch.changes !== changes) void checkTableChange(watch);
+        if (checkTable && watch && watch.changes !== changes) void checkSelectionChange(watch);
       } finally {
         await close(request);
       }
@@ -637,7 +649,12 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
               read(watch);
             } else {
               watch.changes += 1;
-              if (isSpreadsheet || (isCsv && state().kind === 'text')) void checkTableChange(watch);
+              if (
+                isSpreadsheet ||
+                (isDocx && state().kind === 'docx') ||
+                (isCsv && state().kind === 'text')
+              )
+                void checkSelectionChange(watch);
               else stale.set(true);
             }
           }
@@ -683,7 +700,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const suspend = () => {
     if (!active) return;
     active = false;
-    model.tableQuestion?.detach();
+    model.selectionQuestion?.detach();
     if (alive) void model.save();
     stop();
     const previous = captured(state());
@@ -694,8 +711,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     target,
     readOnly,
     externalPath,
-    tableQuestion: isSpreadsheet || isCsv ? createTableQuestion() : undefined,
-    verifyTable,
+    selectionQuestion: isSpreadsheet || isCsv || isDocx ? createSelectionQuestion() : undefined,
+    verifySelection,
     anchor,
     ...diskFileActions(host, platform.idiom, target.sessionId, target.path),
     loadSpreadsheetPage: isSpreadsheet
@@ -785,7 +802,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
 }
 
 export function CurrentFile(props: {
-  selectionAsk?: TableDelivery;
+  selectionAsk?: SelectionDelivery;
   model: CurrentFileModel;
   openImageViewer: OpenImageViewer;
   navigation?: FileCodeNavigation;
@@ -793,18 +810,19 @@ export function CurrentFile(props: {
   onAsk?(quote: QuoteRef): boolean;
 }) {
   const model = props.model;
-  const question = model.tableQuestion;
-  const tableAsk: TableAsk | undefined = question && {
+  const question = model.selectionQuestion;
+  const selection: SelectionAsk | undefined = question && {
     question,
     delivery: props.selectionAsk,
     get source() {
-      return tableQuoteSource(model.target, tr('Attachment'));
+      if (model.state().kind === 'docx') return basenameLabel(model.target.title);
+      return selectionQuoteSource(model.target, tr('Attachment'));
     },
-    verify: model.verifyTable,
+    verify: model.verifySelection,
     current: () => {
       const state = model.state();
       if (model.stale()) return false;
-      if (state.kind === 'spreadsheet') return true;
+      if (state.kind === 'spreadsheet' || state.kind === 'docx') return true;
       const buffer = model.buffer();
       return state.kind === 'text' && (!buffer || buffer.version === state.version);
     },
@@ -1007,7 +1025,9 @@ export function CurrentFile(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
-      {question ? <TableQuestionGuard question={question} /> : undefined}
+      {question ? (
+        <SelectionQuestionGuard question={question} docx={isDocxFileName(model.target.title)} />
+      ) : undefined}
       <If when={nonTextTopBar()}>
         <View
           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
@@ -1139,13 +1159,14 @@ export function CurrentFile(props: {
                 copied={copied}
                 navigation={props.navigation}
                 canAsk={askEnabled}
-                tableAsk={tableAsk}
+                tableAsk={selection}
                 onAsk={props.onAsk}
               />
             );
           if (snapshot.kind === 'docx')
             return (
               <DocxDocumentView
+                ask={selection!}
                 view={() => value() as DocxFileView}
                 onRefresh={model.externalPath ? inputAction(model.refresh, null) : undefined}
                 openInDefaultApp={model.openInDefaultApp}
@@ -1155,7 +1176,7 @@ export function CurrentFile(props: {
                 }
                 askButton={
                   <If when={askEnabled()}>
-                    <AskFileAction hasSelection={false} onPress={askWholeFile} />
+                    <AskFileAction fileLabel hasSelection={false} onPress={askWholeFile} />
                   </If>
                 }
                 revealButton={<RevealFile model={model} />}
@@ -1172,7 +1193,7 @@ export function CurrentFile(props: {
                 </If>
                 <CapturedFileStatus model={model} />
                 <SpreadsheetView
-                  ask={tableAsk!}
+                  ask={selection!}
                   initial={() => (value() as SpreadsheetReadyFile).preview}
                   loadPage={(request) =>
                     model.loadSpreadsheetPage
@@ -1396,7 +1417,7 @@ function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean })
 }
 
 function SourceEditorView(props: {
-  tableAsk?: TableAsk;
+  tableAsk?: SelectionAsk;
   model: CurrentFileModel;
   view: () => Extract<FileView, { kind: 'text' }>;
   copyAction: () => (() => void) | undefined;
@@ -1411,7 +1432,7 @@ function SourceEditorView(props: {
   const csvAsk = signal<TableAskController | null>(null);
   const tableView = signal(
     tabular &&
-      (model.tableQuestion?.editing() ||
+      (model.selectionQuestion?.editing() ||
         (!model.target.rawSource && !model.anchor() && props.view().bytes <= AUTO_TABLE_CSV_BYTES)),
   );
   const leaveTable = (next: () => void) => {
@@ -1530,7 +1551,7 @@ function SourceEditorView(props: {
     flashTimer = setTimeout(() => flashRange.set(null), 2200);
   };
 
-  let appliedAnchor = model.tableQuestion?.editing() ? model.anchor() : undefined;
+  let appliedAnchor = model.selectionQuestion?.editing() ? model.anchor() : undefined;
   let pendingAnchor: WorkspaceFileAnchor | undefined = appliedAnchor ? undefined : model.anchor();
 
   const consumePendingAnchor = () => {

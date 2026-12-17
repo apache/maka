@@ -107,6 +107,9 @@ const host = createHost({
   pathLabel: (p: unknown) => (typeof p === 'string' ? p : 'file'),
   async query(_endpoint: string, method: string, input: Record<string, unknown>) {
     if (method === 'readFileRange') {
+      if ((input.path as { absolute?: string }).absolute === '/tmp/shared.docx') {
+        return { kind: 'ready', version: input.sessionId === 'session-a' ? 'shared' : 'wrong' };
+      }
       if (hold)
         await new Promise<void>((resolve) => {
           releaseCheck = resolve;
@@ -155,6 +158,20 @@ const host = createHost({
       return null;
     }
     if (method === 'readDocxPreview') {
+      if (
+        (input.path as { absolute?: string }).absolute === '/tmp/shared.docx' &&
+        input.sessionId === 'session-a'
+      ) {
+        return {
+          kind: 'ready',
+          version: 'shared',
+          bytes: 1024,
+          paragraphCount: 1,
+          wordCount: 2,
+          truncated: false,
+          markdown: 'Payment terms',
+        };
+      }
       const path = input.path as { attachment?: { id?: string } } | undefined;
       if (path?.attachment?.id === DOC_ATTACHMENT_ID) {
         return {
@@ -304,7 +321,7 @@ function App() {
       >
         <Text>{`state:${summary()}`}</Text>
         <Text>{`handoff:${handoffSummary()}`}</Text>
-        <If when={activeFileModel()?.tableQuestion}>
+        <If when={activeFileModel()?.selectionQuestion}>
           <Button
             onPress={async () => {
               let latest = false;
@@ -370,7 +387,25 @@ function App() {
             Switch to B
           </Button>
         </If>
-        <Button onPress={openWorkbook}>Open Workbook</Button>
+        <View style={{ flexDirection: 'row' }}>
+          <Button onPress={openWorkbook}>Open Workbook</Button>
+          <Button
+            onPress={() =>
+              resources.openFileRaw(
+                {
+                  sessionId: 'session-a',
+                  path: { absolute: '/tmp/shared.docx' },
+                  title: 'shared.docx',
+                  parent: null,
+                },
+                undefined,
+                'session-b',
+              )
+            }
+          >
+            Shared DOCX
+          </Button>
+        </View>
         <Button
           onPress={() => {
             withCard.set(true);
@@ -555,24 +590,27 @@ function App() {
         >
           Open Encrypted Docx Attachment Link
         </Button>
-        <Each of={activeFileModel() ? [activeFileModel()!] : []} key={(m) => m.target.title}>
-          {(m) => (
-            <View style={{ flex: 1, minHeight: 160 }}>
-              <CurrentFile
-                model={m()}
-                openImageViewer={() => {}}
-                selectionAsk={{
-                  mode: () => 'send',
-                  deliver: (quote, text, mode) =>
-                    resources.deliverPrompt('session-a', { quotes: [quote], text }, mode),
-                }}
-                canAsk={() => true}
-                onAsk={(quote) =>
-                  resources.deliverPrompt('session-b', { quotes: [quote] }, 'insert')
-                }
-              />
-            </View>
-          )}
+        <Each of={activeFileModel() ? [activeFileModel()!] : []} key={(m) => m}>
+          {(m) => {
+            const tab = resources.activeTab()!;
+            return (
+              <View style={{ flex: 1, minHeight: 160 }}>
+                <CurrentFile
+                  model={m()}
+                  openImageViewer={() => {}}
+                  selectionAsk={{
+                    mode: () => 'send',
+                    deliver: (quote, text, mode) =>
+                      resources.deliverPrompt(tab.sessionId!, { quotes: [quote], text }, mode),
+                  }}
+                  canAsk={() => true}
+                  onAsk={(quote) =>
+                    resources.deliverPrompt('session-b', { quotes: [quote] }, 'insert')
+                  }
+                />
+              </View>
+            );
+          }}
         </Each>
       </View>
       <StageOverlays resources={resources} visible={visible} />

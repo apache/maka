@@ -108,6 +108,7 @@ import {
   formatInlineMention,
   formatInlineRoleMention,
   formatRoomPreviewText,
+  formatRoomQuote,
   replaceInlineRoleMention,
   roomAuthorSession,
   roomMemberId,
@@ -339,16 +340,7 @@ export function RoomComposer(props: {
   };
 
   const formatRoomPromptBlock = (action: RoomComposerPromptAction): string => {
-    const parts: string[] = [];
-    for (const quote of action.quotes ?? []) {
-      const header = quote.label ? `> **${quote.label}**\n` : '';
-      const quoted = quote.text
-        .split(/\r?\n/)
-        .map((line) => `> ${line}`)
-        .join('\n');
-      const block = quote.note ? `${header}${quoted}\n\n${quote.note}` : `${header}${quoted}`;
-      parts.push(block);
-    }
+    const parts = action.quotes?.map(formatRoomQuote) ?? [];
     if (action.text?.trim()) parts.push(action.text.trim());
     return parts.join('\n\n');
   };

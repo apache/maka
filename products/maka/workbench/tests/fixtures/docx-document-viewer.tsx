@@ -22,7 +22,14 @@ import { CurrentFile, createCurrentFile } from '../../app/CurrentFile';
 import type { Host } from '../../app/host';
 import type { DocxPreviewOutput } from '../../app/viewers/DocxDocumentView';
 
-type ScenarioKey = 'rich' | 'truncated' | 'empty' | 'encrypted' | 'corrupt' | 'too_large';
+type ScenarioKey =
+  | 'contract'
+  | 'rich'
+  | 'truncated'
+  | 'empty'
+  | 'encrypted'
+  | 'corrupt'
+  | 'too_large';
 
 const versionHash = (n: number) => `sha256:${String(n).padStart(64, 'a')}`;
 
@@ -35,6 +42,10 @@ function makeDocxModel(
     localFolderPicker: Boolean(options?.withOpenDefault),
     async query(_endpoint: string, method: string) {
       if (method === 'readDocxPreview') return responder();
+      if (method === 'readFileRange') {
+        const current = responder();
+        if (current.kind === 'ready') return { kind: 'ready', version: current.version };
+      }
       throw new Error(`unexpected query ${method}`);
     },
     async openWorkspaceFile() {},
@@ -55,6 +66,38 @@ function makeDocxModel(
 mount(() => {
   const scenario = signal<ScenarioKey>('rich');
   let richRev = 1;
+
+  const receipt = signal('Idle');
+  const room = signal(false);
+  const reject = signal(false);
+  let long = false;
+  let version = 1;
+  const contract = makeDocxModel(
+    'Agreement.docx',
+    () => ({
+      kind: 'ready',
+      version: versionHash(version),
+      bytes: 1024,
+      title: long ? undefined : 'Service agreement',
+      paragraphCount: long ? 200 : 5,
+      wordCount: long ? 2000 : 19,
+      truncated: false,
+      markdown: long
+        ? Array.from(
+            { length: 200 },
+            (_, i) =>
+              'Pay the full amount within thirty days under contract ' + String(i).padStart(3, '0'),
+          ).join('\n\n')
+        : [
+            'First term: **30 days**.',
+            'Second term: **30 days**.',
+            'See [clause 3](https://example.com/3).',
+            '| Party | Amount |\n| --- | --- |\n| Vendor | 250 |',
+            'End of contract.',
+          ].join('\n\n'),
+    }),
+    { withOpenDefault: true },
+  );
 
   const richFixture = makeDocxModel(
     'architecture.docx',
@@ -156,54 +199,107 @@ mount(() => {
 
   return (
     <View style={{ flex: 1, padding: 8, gap: 6 }}>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-        <View
-          role="button"
-          accessibilityLabel="Reload DOCX"
-          onPress={() => {
-            richRev += 1;
-            richFixture.model.refresh();
-          }}
-        >
-          <Text>Reload DOCX</Text>
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <View role="button" onPress={() => scenario.set('contract')}>
+          <Text>Open contract</Text>
         </View>
-        <View
-          role="button"
-          accessibilityLabel="Open Truncated DOCX"
-          onPress={() => scenario.set('truncated')}
-        >
-          <Text>Open Truncated DOCX</Text>
-        </View>
-        <View
-          role="button"
-          accessibilityLabel="Open Empty DOCX"
-          onPress={() => scenario.set('empty')}
-        >
-          <Text>Open Empty DOCX</Text>
-        </View>
-        <View
-          role="button"
-          accessibilityLabel="Open Encrypted DOCX"
-          onPress={() => scenario.set('encrypted')}
-        >
-          <Text>Open Encrypted DOCX</Text>
-        </View>
-        <View
-          role="button"
-          accessibilityLabel="Open Corrupt DOCX"
-          onPress={() => scenario.set('corrupt')}
-        >
-          <Text>Open Corrupt DOCX</Text>
-        </View>
-        <View
-          role="button"
-          accessibilityLabel="Open Oversize XML DOCX"
-          onPress={() => scenario.set('too_large')}
-        >
-          <Text>Open Oversize XML DOCX</Text>
-        </View>
+        <If when={scenario() !== 'contract'}>
+          <View
+            role="button"
+            onPress={() => {
+              long = true;
+              contract.model.refresh();
+              scenario.set('contract');
+            }}
+          >
+            <Text>Long contract</Text>
+          </View>
+        </If>
+        <If when={scenario() === 'contract'}>
+          <View role="button" onPress={() => room.set(!room())}>
+            <Text>Room</Text>
+          </View>
+          <View role="button" onPress={() => reject.set(!reject())}>
+            <Text>Reject</Text>
+          </View>
+          <View
+            role="button"
+            onPress={() => {
+              version += 1;
+            }}
+          >
+            <Text>Replace file</Text>
+          </View>
+          <Text>{receipt()}</Text>
+        </If>
       </View>
-
+      <If when={scenario() !== 'contract'}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+          <View
+            role="button"
+            accessibilityLabel="Reload DOCX"
+            onPress={() => {
+              richRev += 1;
+              richFixture.model.refresh();
+            }}
+          >
+            <Text>Reload DOCX</Text>
+          </View>
+          <View
+            role="button"
+            accessibilityLabel="Open Truncated DOCX"
+            onPress={() => scenario.set('truncated')}
+          >
+            <Text>Open Truncated DOCX</Text>
+          </View>
+          <View
+            role="button"
+            accessibilityLabel="Open Empty DOCX"
+            onPress={() => scenario.set('empty')}
+          >
+            <Text>Open Empty DOCX</Text>
+          </View>
+          <View
+            role="button"
+            accessibilityLabel="Open Encrypted DOCX"
+            onPress={() => scenario.set('encrypted')}
+          >
+            <Text>Open Encrypted DOCX</Text>
+          </View>
+          <View
+            role="button"
+            accessibilityLabel="Open Corrupt DOCX"
+            onPress={() => scenario.set('corrupt')}
+          >
+            <Text>Open Corrupt DOCX</Text>
+          </View>
+          <View
+            role="button"
+            accessibilityLabel="Open Oversize XML DOCX"
+            onPress={() => scenario.set('too_large')}
+          >
+            <Text>Open Oversize XML DOCX</Text>
+          </View>
+        </View>
+      </If>
+      <If when={scenario() === 'contract'}>
+        <CurrentFile
+          model={contract.model}
+          openImageViewer={() => {}}
+          onAsk={(quote) => {
+            receipt.set('File ' + quote.text);
+            return true;
+          }}
+          selectionAsk={{
+            mode: () => (room() ? 'roomDraft' : 'send'),
+            deliver(quote, text, action) {
+              if (reject()) return false;
+              receipt.set([action, text, quote.label, quote.text].join(' / '));
+              return true;
+            },
+          }}
+        />
+      </If>
       <If when={scenario() === 'rich'}>
         <CurrentFile model={richFixture.model} openImageViewer={() => {}} />
       </If>
