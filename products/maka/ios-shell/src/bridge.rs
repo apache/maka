@@ -724,7 +724,8 @@ impl From<String> for MutationFailure {
 impl From<RemoteClientError> for MutationFailure {
     fn from(cause: RemoteClientError) -> Self {
         match cause {
-            RemoteClientError::MutationNotExecuted => Self::NotSubmitted(error(cause)),
+            // Unlike a preflight failure, this receipt retires the operation ID.
+            RemoteClientError::MutationNotExecuted => Self::Rejected(error(cause)),
             _ => Self::Unconfirmed(error(cause)),
         }
     }

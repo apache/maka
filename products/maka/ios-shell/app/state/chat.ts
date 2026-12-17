@@ -959,7 +959,7 @@ type ComposerSend = ComposerSubmission &
     | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
     | { state: 'started'; messageId: string }
     | { state: 'failed'; detail: string; messageId?: string }
-    | { state: 'unknown'; detail: string; messageId?: string; attempt?: SendAttempt }
+    | { state: 'unknown'; detail: string; messageId?: string; attempt: SendAttempt }
   );
 
 type QueueSnapshot = { generation: number; value: AgentQueue };
@@ -971,7 +971,7 @@ type DeliveryCheck = { generation: number } & (
 );
 
 export const canRetryPendingSend = (send: ComposerSend) =>
-  send.state === 'failed' || (send.state === 'unknown' && !!send.attempt && !!send.messageId);
+  send.state === 'failed' || (send.state === 'unknown' && !!send.messageId);
 
 const sentMessageId = (send: ComposerSend) => ('messageId' in send ? send.messageId : undefined);
 
@@ -1001,11 +1001,11 @@ onRecoveredSend((receipt) => {
     const sends = all[key];
     if (!sends) return all;
     const index = sends.findIndex(
-      (send) => 'attempt' in send && send.attempt?.operationId === receipt.operationId,
+      (send) => 'attempt' in send && send.attempt.operationId === receipt.operationId,
     );
     if (index < 0) return all;
     const pending = sends[index]!;
-    if (!('attempt' in pending) || !pending.attempt) return all;
+    if (!('attempt' in pending)) return all;
     const settled = settledSend(
       pending,
       pending.attempt.startsRun,
@@ -1908,10 +1908,10 @@ export function createConversationController(
       rootId,
     );
 
-  const recoverDelivery = (messageId: string, cancelled: boolean) => {
+  const cancelDelivery = (messageId: string) => {
     const send = composerSends().find((item) => sentMessageId(item) === messageId);
     if (!send) {
-      if (cancelled) forgetSteering(new Set([messageId]));
+      forgetSteering(new Set([messageId]));
       return;
     }
     if (send.state === 'sending' || send.state === 'failed') return;
@@ -1923,9 +1923,8 @@ export function createConversationController(
       draft,
       delivery,
       messageId,
-      state: cancelled ? 'failed' : 'unknown',
-      detail: cancelled ? stoppedSend() : unconfirmedSend(),
-      ...(!cancelled && send.state === 'unknown' && { attempt: send.attempt }),
+      state: 'failed',
+      detail: stoppedSend(),
     };
     batch(() => {
       forgetSteering(new Set([messageId]));
@@ -1993,7 +1992,6 @@ export function createConversationController(
           return;
         }
         deliveryChecks.set(id, { generation, kind: 'interrupted', snapshot });
-        recoverDelivery(id, false);
       };
       void (async () => {
         try {
@@ -2036,8 +2034,8 @@ export function createConversationController(
               );
             }
             void loadHistory();
-          } else if (result.reason === 'cancelled' || queue()?.revision === check.revision) {
-            recoverDelivery(id, result.reason === 'cancelled');
+          } else if (result.reason === 'cancelled') {
+            cancelDelivery(id);
           }
         } catch (cause) {
           if (!isCurrent(generation)) return;
@@ -2242,7 +2240,7 @@ export function createConversationController(
     try {
       const original = retryId === undefined ? undefined : failedSend(retryId);
       const pending = original?.state === 'unknown' ? original : undefined;
-      const pendingTarget = pending?.attempt?.target;
+      const pendingTarget = pending?.attempt.target;
       if (!room && !pendingTarget && (retryId !== undefined || !observation())) {
         await loadObserve(retryId !== undefined);
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
@@ -2250,7 +2248,7 @@ export function createConversationController(
       }
       const run = observation()?.run;
       const expectedRunId = pendingTarget ? pendingTarget.expectedRunId : (run?.runId ?? null);
-      const startsRun = pending?.attempt?.startsRun ?? run == null;
+      const startsRun = pending?.attempt.startsRun ?? run == null;
       const send = {
         id: retryId ?? ++nextSendId,
         generation,
@@ -2295,14 +2293,14 @@ export function createConversationController(
       }
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
-      let address = pending?.attempt?.address;
+      let address = pending?.attempt.address;
       if (room && !address) {
         const members = content.reply?.sender ? (await readRoom(rootId, sessionId)).members : [];
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
         address = roomAddress(sessionId, content.input.text, content.reply, members);
       }
       const attempt: SendAttempt = {
-        operationId: pending?.attempt?.operationId ?? crypto.randomUUID(),
+        operationId: pending?.attempt.operationId ?? crypto.randomUUID(),
         startsRun,
         target: { backend, expectedRunId },
         ...(room && { address }),

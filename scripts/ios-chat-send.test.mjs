@@ -125,7 +125,7 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
     onWatchAvailability() {},
     hostQuery: async (_endpoint, method) => {
       if (method === 'queue') return queue;
-      if (method === 'queueMessage') return { kind: 'missing', reason: delivery() };
+      if (method === 'queueMessage') return { kind: 'missing', reason: await delivery() };
       if (method === 'history') return history;
       if (method === 'observe')
         return { session, run: idle ? null : { runId: 'run', backend: 'model' }, through: 0 };
@@ -190,7 +190,7 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
       },
     };
   }
-  return { ...mod.exports, open, sends, recover, queue, history };
+  return { ...mod.exports, open, sends, recover, queue, history, bridge };
 }
 
 test('a prepared steer settles after leaving and reopening the chat', async () => {
@@ -229,6 +229,12 @@ test('an uncertain message can be put back without overwriting a newer draft', a
 
 test('a lost receipt is checked against the queue automatically without resubmitting', async () => {
   const f = fixture({ delivery: () => 'cancelled' });
+  const ctrl = await loseReceipt(f);
+  assert.equal(ctrl.pendingSends()[0].state, 'failed');
+  assert.equal(f.sends.length, 1);
+});
+
+async function loseReceipt(f) {
   const { ctrl } = f.open();
   f.setDraft('root', 'test-session', 'first');
   const result = ctrl.sendMessage();
@@ -237,8 +243,41 @@ test('a lost receipt is checked against the queue automatically without resubmit
   f.sends[0].reject(new Error('lost receipt'));
   await result;
   await setImmediate();
-  assert.equal(ctrl.pendingSends()[0].state, 'failed');
-  assert.equal(f.sends.length, 1);
+  return ctrl;
+}
+
+test('a late inconclusive delivery check cannot undo a recovered queue receipt', async () => {
+  const check = Promise.withResolvers();
+  const f = fixture({ delivery: () => check.promise });
+  const ctrl = await loseReceipt(f);
+  f.recover({
+    rootId: 'root',
+    sessionId: 'test-session',
+    operationId: f.sends[0].options.operationId,
+    value: { kind: 'queued', messageId: 'msg-1', revision: 1 },
+  });
+  check.resolve('unknown');
+  await setImmediate();
+  assert.equal(ctrl.pendingSends()[0].state, 'queued');
+});
+
+test('retry preserves an offline operation but replaces a terminal rejection', async () => {
+  const f = fixture();
+  const ctrl = await loseReceipt(f);
+  const { id } = ctrl.pendingSends()[0];
+  for (const error of [new f.bridge.MutationNotSubmitted(), new f.bridge.MutationRejected()]) {
+    const retry = ctrl.retryPendingSend(id);
+    await setImmediate();
+    const call = f.sends.at(-1);
+    assert.equal(call.options.operationId, f.sends[0].options.operationId);
+    call.reject(error);
+    await retry;
+  }
+  const retry = ctrl.retryPendingSend(id);
+  await setImmediate();
+  assert.notEqual(f.sends[3].options.operationId, f.sends[0].options.operationId);
+  f.sends[3].resolve({ kind: 'queued', messageId: 'msg-2', revision: 1 });
+  await retry;
 });
 
 test('a later send does not replace an uncertain steer and retry reuses its operation', async () => {
