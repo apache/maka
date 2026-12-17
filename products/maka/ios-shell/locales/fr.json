@@ -736,6 +736,7 @@
   "{used} tokens used": "Jetons utilisés : {used}",
   "{window} token window": "Fenêtre de {window} jetons",
   "“{title}” on {computer} will be permanently deleted.": "« {title} » sur {computer} sera supprimé définitivement.",
+  "View computer preview full screen": "Afficher l’aperçu de l’ordinateur en plein écran",
   "Computer preview": "Aperçu de l’ordinateur",
   "Computer preview ended": "Aperçu de l’ordinateur terminé",
   "Follow agent": "Suivre l’agent",

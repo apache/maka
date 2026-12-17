@@ -736,6 +736,7 @@
   "{used} tokens used": "Belegt: {used} Token",
   "{window} token window": "Kontextfenster: {window} Token",
   "“{title}” on {computer} will be permanently deleted.": "„{title}“ auf {computer} wird dauerhaft gelöscht.",
+  "View computer preview full screen": "Computervorschau im Vollbild anzeigen",
   "Computer preview": "Computervorschau",
   "Computer preview ended": "Computervorschau beendet",
   "Follow agent": "Agent folgen",

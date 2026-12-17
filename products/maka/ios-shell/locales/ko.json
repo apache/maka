@@ -736,6 +736,7 @@
   "{used} tokens used": "{used} 토큰 사용",
   "{window} token window": "컨텍스트 길이: {window} 토큰",
   "“{title}” on {computer} will be permanently deleted.": "{computer}의 “{title}”이(가) 영구적으로 삭제됩니다.",
+  "View computer preview full screen": "컴퓨터 미리보기를 전체 화면으로 보기",
   "Computer preview": "컴퓨터 미리보기",
   "Computer preview ended": "컴퓨터 미리보기가 종료되었습니다",
   "Follow agent": "에이전트 따라가기",

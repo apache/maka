@@ -736,6 +736,7 @@
   "{used} tokens used": "Tokens usados: {used}",
   "{window} token window": "Ventana de {window} tokens",
   "“{title}” on {computer} will be permanently deleted.": "“{title}” en {computer} se eliminará permanentemente.",
+  "View computer preview full screen": "Ver la vista previa del ordenador en pantalla completa",
   "Computer preview": "Vista previa del equipo",
   "Computer preview ended": "La vista previa del equipo ha finalizado",
   "Follow agent": "Seguir al agente",
