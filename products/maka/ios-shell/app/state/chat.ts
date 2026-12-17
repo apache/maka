@@ -1071,17 +1071,11 @@ export function createConversationController(
       ? snapshot.value
       : undefined;
   };
-  const visibleQueue = computed(
+  const queuedMessages = computed(
     () =>
       queue()?.entries.filter(
-        (entry) =>
-          entry.kind !== 'in_flight' &&
-          entry.origin?.kind !== 'session_completion' &&
-          entry.origin?.kind !== 'goal',
+        (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
       ) ?? [],
-  );
-  const queuedMessages = computed(() =>
-    visibleQueue().filter((entry) => entry.kind === 'followup' || entry.kind === 'held'),
   );
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
