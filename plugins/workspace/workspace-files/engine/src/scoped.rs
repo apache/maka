@@ -104,10 +104,14 @@ impl Authority {
         if !path.is_absolute() {
             return Err(failed("Captured directory location must be absolute"));
         }
-        let path = path::normalize_system_root_alias(path);
+        let normalized = path::normalize_system_root_alias(path.clone());
+        let mut aliases = vec![normalized.clone()];
+        if path != normalized {
+            aliases.push(path);
+        }
         let root = Root {
-            aliases: vec![path.clone()],
-            path: path.clone(),
+            aliases,
+            path: normalized.clone(),
             dir,
         };
         let scope = if policy.is_some() {
@@ -116,7 +120,7 @@ impl Authority {
             CapturedScope::Restricted(vec![root])
         };
         Ok(Self {
-            cwd: path.clone(),
+            cwd: normalized,
             policy,
             scope,
         })
@@ -341,17 +345,21 @@ impl Authority {
                 return Err(failed("Read roots must be absolute"));
             }
             let canonical = path.canonicalize().map_err(io_error)?;
-            let alias = path::normalize_system_root_alias(path);
+            let alias = path::normalize_system_root_alias(path.clone());
             if let Some(root) = roots.iter_mut().find(|root| root.path == canonical) {
-                if !root.aliases.contains(&alias) {
-                    root.aliases.push(alias);
+                for candidate in [alias, path] {
+                    if !root.aliases.contains(&candidate) {
+                        root.aliases.push(candidate);
+                    }
                 }
                 continue;
             }
             let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(io_error)?;
             let mut aliases = vec![canonical.clone()];
-            if alias != canonical {
-                aliases.push(alias);
+            for candidate in [alias, path] {
+                if !aliases.contains(&candidate) {
+                    aliases.push(candidate);
+                }
             }
             roots.push(Root {
                 path: canonical,

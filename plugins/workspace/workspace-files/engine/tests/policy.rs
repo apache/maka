@@ -523,6 +523,26 @@ async fn macos_captured_from_directory_and_restricted_aliases_match_normalized_r
         .await
         .unwrap();
     assert!(page.to_string().contains("second"));
+    fs::create_dir(captured_alias.join("sub")).unwrap();
+    let dotdot_page = from_dir_reader
+        .invoke(
+            "Read".into(),
+            json!({"path":captured_alias.join("sub/../note.txt")}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(dotdot_page.to_string().contains("second"));
+    assert!(
+        from_dir_reader
+            .invoke(
+                "Read".into(),
+                json!({"path":captured_alias.join("sub/../../target")}),
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
 
     // Bare /tmp root passed to from_directory(..., None) also aligns with request normalization.
     let tmp_handle =
@@ -586,6 +606,26 @@ async fn macos_captured_from_directory_and_restricted_aliases_match_normalized_r
         .await
         .unwrap();
     assert!(aliased_page.to_string().contains("beta"));
+    fs::create_dir(target_dir.join("sub")).unwrap();
+    let aliased_dotdot = restricted_reader
+        .invoke(
+            "Read".into(),
+            json!({"path":workspace_alias.join("sub/../item.txt")}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(aliased_dotdot.to_string().contains("beta"));
+    assert!(
+        restricted_reader
+            .invoke(
+                "Read".into(),
+                json!({"path":workspace_alias.join("sub/../../captured/note.txt")}),
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
     assert!(
         restricted_reader
             .invoke(
