@@ -33,14 +33,7 @@ use nsh_engine::{Bundle, Capabilities, EngineConfig, HostChannel, Limits, Policy
 pub const IOS_SHELL_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/ios-shell.js"));
 
 pub fn ios_bundle() -> Bundle {
-    shell_bundle(None)
-}
-
-fn shell_bundle(playback: Option<&std::path::Path>) -> Bundle {
     let mut caps = Capabilities::default();
-    if let Some(root) = playback {
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-    }
     caps.clipboard = true;
     caps.picker = true;
     caps.share = true;
@@ -61,18 +54,12 @@ fn shell_bundle(playback: Option<&std::path::Path>) -> Bundle {
         })
 }
 
-fn ui_sets(
-    bridge: Option<&bridge::HostBridge>,
-    playback: &std::path::Path,
-) -> Vec<nsh_core::element::Registry> {
+fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Registry> {
     vec![
         nsh_base::registry(),
         nsh_system_controls::registry(),
         nsh_extra::registry(),
-        attachments::registry(
-            bridge.map(bridge::HostBridge::attachment_host),
-            playback.to_owned(),
-        ),
+        attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
         #[cfg(target_os = "ios")]
         bridge::dictation::registry(bridge),
         #[cfg(not(target_os = "ios"))]
@@ -100,7 +87,7 @@ fn shell_config(
     EngineConfig {
         header_heights: nsh_core::NO_NATIVE_HEADER,
         limits: Limits::standalone(),
-        ui_sets: ui_sets(bridge, &std::env::temp_dir()),
+        ui_sets: ui_sets(bridge),
         runtime: Some(runtime),
         host,
         ..EngineConfig::new(ios_bundle())
@@ -123,13 +110,7 @@ pub fn run() {
                 .join("Maka")
         });
     let host = HostChannel::new();
-    let playback = tempfile::tempdir().expect("create private iOS video staging directory");
-    bridge::refresh::install(
-        host.clone(),
-        support_dir.clone(),
-        runtime.handle().clone(),
-        playback.path().to_owned(),
-    );
+    bridge::refresh::install(host.clone(), support_dir.clone(), runtime.handle().clone());
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
         bridge::preview::register(components);
@@ -138,7 +119,7 @@ pub fn run() {
         nsh_system_controls::__nsh_native_components_ios(components);
     });
     run_app(
-        AppSource::Bundle(shell_bundle(Some(playback.path()))),
+        AppSource::Bundle(ios_bundle()),
         AppOptions {
             host,
             runtime: Some(runtime.handle().clone()),
@@ -176,7 +157,7 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
     let mut app = nsh_testing::Headless::start(EngineConfig {
-        ui_sets: ui_sets(None, out.path()),
+        ui_sets: ui_sets(None),
         ..EngineConfig::new(bundle)
     })
     .unwrap();

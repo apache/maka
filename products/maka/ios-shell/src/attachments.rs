@@ -21,7 +21,7 @@ mod document_scan;
 
 use crate::{
     bridge::AttachmentHost,
-    media::{self, MediaPick, Playback},
+    media::{self, MediaPick},
 };
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
@@ -138,22 +138,17 @@ impl DocumentPreview {
 
 #[nsh_core::element::class]
 struct IosAttachments {
-    playback_root: std::path::PathBuf,
     host: Option<AttachmentHost>,
     scan: Option<CancellationToken>,
     attempts: Attempts,
     slot: Arc<Semaphore>,
 }
 
-pub(crate) fn registry(
-    host: Option<AttachmentHost>,
-    playback_root: std::path::PathBuf,
-) -> Registry {
+pub(crate) fn registry(host: Option<AttachmentHost>) -> Registry {
     let mut registry = Registry::ui_set("maka/host");
     let slot = Arc::new(Semaphore::new(1));
     registry.value("iosAttachments", move || {
         Instance::new(IosAttachments {
-            playback_root: playback_root.clone(),
             host: host.clone(),
             scan: None,
             attempts: Default::default(),
@@ -184,14 +179,6 @@ struct UploadRequest {
 impl IosAttachments {
     pub fn pick_media(&self, camera: bool, limit: u32) -> Later<Vec<Instance<MediaPick>>> {
         Later::new(media::pick(camera, limit))
-    }
-
-    pub fn playback(&self, blob: PickedBlob, mime_type: String) -> Later<Instance<Playback>> {
-        Later::new(media::playback(
-            self.playback_root.clone(),
-            blob.0,
-            mime_type,
-        ))
     }
 
     pub fn document_preview(
