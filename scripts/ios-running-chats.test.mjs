@@ -69,6 +69,8 @@ function reactive() {
   function run(node) {
     for (const source of node.sources) source.delete(node);
     node.sources.clear();
+    node.dispose?.();
+    node.dispose = undefined;
     track(node, node.read);
   }
 
@@ -98,6 +100,9 @@ function reactive() {
 
   return {
     signal,
+    cleanup(dispose) {
+      listener.dispose = dispose;
+    },
     computed(read) {
       const memo = signal();
       observe(updates, () => memo.set(read()));
@@ -153,6 +158,7 @@ function sessions(...rootIds) {
   store.startSessionsStore();
   return {
     store,
+    signal: nsh.signal,
     resume(sample) {
       nsh.lifecycle.set('background');
       bridge.takeSessionHead = async () => (Array.isArray(sample) ? sample : [sample]);
@@ -362,4 +368,22 @@ test('a background head cannot truncate a paginated window during reconnect', as
   lists.get('B')(first);
   await setImmediate();
   assert.equal(store.catalogSessions().length, 33);
+});
+
+test('returning to a parent keeps its child card until the resumed catalog replies', async () => {
+  const { connect, catalog, store, signal } = sessions('B');
+  connect(1);
+  const visible = signal(true);
+  const children = store.watchRelatedSessions('B', 'parent', visible, 'children');
+  catalog.get('B')(head);
+  await setImmediate();
+  assert.deepEqual(children.sessions(), [shared]);
+  visible.set(false);
+  visible.set(true);
+  assert.deepEqual(children.sessions(), [shared], 'no empty frame on back navigation');
+  catalog.get('B')({ revision: '2', sessions: [] });
+  await setImmediate();
+  assert.deepEqual(children.sessions(), [], 'an empty reply is authoritative');
+  connect(2);
+  assert.equal(children.sessions(), null, 'do not reuse a previous connection');
 });

@@ -384,10 +384,14 @@ export function watchRelatedSessions(
   const error = signal<string | null>(null);
   const scope = { kind, sessionId } as const;
   const connectedGeneration = computed(() => activeHostInfo(rootId)?.generation);
+  // Pushing a child pauses the watch, not the parent card used by the return transition.
+  effect(() => {
+    connectedGeneration();
+    sessions.set(null);
+  });
   effect(() => {
     const generation = connectedGeneration();
     if (!enabled() || generation == null) return;
-    sessions.set(null);
     error.set(null);
     let revision: string | undefined;
     let epoch = 0;
