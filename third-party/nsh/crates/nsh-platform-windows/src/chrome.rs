@@ -3218,6 +3218,9 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
 /// the key was pressed in. Full screen's, in a window that cannot go full
 /// screen, chooses nothing: the key goes on to the app.
 pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
+    if crate::keyboard::alt_graph(event) {
+        return false;
+    }
     let Some(key) = shortcut_key(event.vk) else {
         return false;
     };

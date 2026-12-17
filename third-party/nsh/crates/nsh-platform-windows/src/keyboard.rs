@@ -588,22 +588,45 @@ fn logical_char(event: &KeyEvent) -> Option<char> {
 /// Windows key is held and the key does not type AltGr's character.
 pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    (m.ctrl || m.alt || m.meta) && !(m.ctrl && m.alt && !m.meta && alt_graph(event))
+    (m.ctrl || m.alt || m.meta) && !alt_graph(event)
 }
 
 /// Whether `event` types its character from the layout's AltGr level, as
 /// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
-/// as Left Control plus Right Alt, so Control and Alt are held, Right Alt
-/// is down, and the key translates to a character with them held. A
-/// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
-fn alt_graph(event: &KeyEvent) -> bool {
+/// as Left Control plus Right Alt, so Control and Alt are held (without
+/// the Windows key), Right Alt is down, and the key translates to a
+/// character with them held. A Ctrl+Alt shortcut (left Alt, or a key with
+/// no AltGr character) is not.
+pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    if !(m.ctrl && m.alt) || dead_key(event.vk) {
+    if !(m.ctrl && m.alt && !m.meta) || dead_key(event.vk) {
         return false;
+    }
+    #[cfg(test)]
+    if let Some(forced) = TEST_ALT_GRAPH.with(|cell| cell.get()) {
+        return forced;
     }
     let state = actual_state();
     // VK_RMENU: the high bit is set while the key is down.
     state[0xA5] & 0x80 != 0 && translated(event, &state).is_some()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ALT_GRAPH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_alt_graph_for_test<R>(value: bool, run: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ALT_GRAPH.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_ALT_GRAPH.with(|cell| cell.replace(Some(value)));
+    let _reset = Reset(prev);
+    run()
 }
 
 /// `event`'s key translated with `state` (`ToUnicodeEx`): the first
@@ -892,7 +915,9 @@ fn dom_code(event: &KeyEvent) -> &'static str {
 /// for a key no shortcut names (a modifier key, an unidentified one) —
 /// only [`nsh_core::KeyCapture::All`] takes those.
 fn capture_keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    crate::keymap::virtual_keystroke(event.vk, event.modifiers.core())
+    let mut modifiers = event.modifiers.core();
+    modifiers.alt_graph = alt_graph(event);
+    crate::keymap::virtual_keystroke(event.vk, modifiers)
 }
 
 /// The core event of `event`, with the transition's capture decision.

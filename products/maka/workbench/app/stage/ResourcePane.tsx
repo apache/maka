@@ -23,6 +23,7 @@ import {
   fontScale,
   inputAction,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -162,8 +163,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         { when: 'notEditing' },
       ),
     );
-    cleanup(keymap.bind('mod+[', () => resources.goBack()));
-    cleanup(keymap.bind('mod+]', () => resources.goForward()));
+    const historyOptions = platform.os === 'macos' ? undefined : ({ when: 'notEditing' } as const);
+    cleanup(keymap.bind('mod+[', () => resources.goBack(), historyOptions));
+    cleanup(keymap.bind('mod+]', () => resources.goForward(), historyOptions));
   });
 
   effect(() => {
