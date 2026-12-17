@@ -32,9 +32,7 @@ import {
   MutationNotSubmitted,
   MutationRejected,
   onRecoveredSend,
-  watchHost,
   onWatchAvailability,
-  type HostWatch,
   type AgentBackendPreference,
   type AgentDeliveryPage,
   type AgentFork,
@@ -65,6 +63,7 @@ import {
   type QuoteRef,
 } from '../bridge';
 import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
+import { watchConversation } from './notifications';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
@@ -1025,8 +1024,6 @@ export function sendPreview(draft: DraftContent) {
   );
 }
 
-let watchSeq = 0;
-
 export function createConversationController(
   rootId: string,
   initialSession: AgentSession,
@@ -1271,7 +1268,7 @@ export function createConversationController(
     pageEpoch++;
     if (untracked(loadingEarlier)) earlierState.set(null);
   });
-  let stopSubscription: HostWatch | undefined;
+  let stopSubscription: ReturnType<typeof watchConversation> | undefined;
   let activeGeneration = -1;
 
   const stopWatch = () => {
@@ -1789,19 +1786,20 @@ export function createConversationController(
   const startWatch = (gen: number) => {
     stopWatch();
     const fence = historyFence();
-    const subId = 'watch:' + rootId + ':' + sessionId + ':' + String(++watchSeq);
     const historyThrough = fence?.generation === gen ? (fence.through ?? 0) : 0;
     const input = {
       sessionId,
       after: isRoom() ? historyThrough : accumulator.replayAfter(historyThrough, observation()),
     };
     let deliveredPending: AgentOutput<'pendingInteractions'> | undefined;
-    stopSubscription = watchHost<AgentDeliveryPage>(
+    stopSubscription = watchConversation(
       rootId,
       gen,
-      subId,
-      'watch',
       input,
+      fence?.generation === gen && fence.through != null
+        ? Math.max(fence.through, observation()?.through ?? 0)
+        : undefined,
+      observation()?.run?.runId,
       (page) => {
         if (page.kind === 'interactions') {
           if (!isCurrent(gen)) return;
@@ -1819,11 +1817,9 @@ export function createConversationController(
           return;
         }
         applyWatchItem(page, gen, historyThrough);
-        // through can be ahead of the last delivered page during catch-up.
-        if (page.kind === 'events') input.after = page.nextAfter;
-        if (page.kind === 'room') input.after = page.through;
       },
-      (cause) => console.warn('Could not watch conversation', cause),
+      observation()?.session,
+      observation()?.through,
     );
   };
 
@@ -3077,7 +3073,8 @@ export function createConversationController(
 
   cleanup(() => {
     disposed = true;
-    stopWatch();
+    stopSubscription?.leave();
+    stopSubscription = undefined;
   });
 
   const forking = signal(false);

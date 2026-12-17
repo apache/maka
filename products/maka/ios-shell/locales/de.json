@@ -956,5 +956,10 @@
   "No available projects": "Keine Projekte verfügbar",
   "Maka Bot can’t be edited in bulk.": "Maka Bot kann nicht zusammen mit anderen Chats bearbeitet werden.",
   "Already in this project: {count}": "Bereits in diesem Projekt: {count}",
-  "The project directory is unavailable.": "Das Projektverzeichnis ist nicht verfügbar."
+  "The project directory is unavailable.": "Das Projektverzeichnis ist nicht verfügbar.",
+  "Notifications are off in Settings.": "Mitteilungen sind in den Einstellungen deaktiviert.",
+  "Notifications": "Mitteilungen",
+  "Turn completed": "Runde abgeschlossen",
+  "Turn failed": "Runde fehlgeschlagen",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Wenn Maka im Hintergrund läuft oder die Verbindung getrennt ist, erhältst du möglicherweise keine Mitteilungen."
 }

@@ -39,6 +39,8 @@ pub fn ios_bundle() -> Bundle {
     caps.share = true;
     caps.speech = true;
     caps.status_bar = true;
+    caps.notifications = true;
+    caps.application = true;
     let mut open_url = nsh_core::access::OpenUrlGrant::default();
     open_url.schemes.push("https".into());
     caps.open_url = Some(open_url);
