@@ -2458,6 +2458,22 @@ export function createConversationController(
       return true;
     });
   };
+  const checkingSend = signal<number | null>(null);
+  const checkPendingSend = async (id: number) => {
+    const send = failedSend(id);
+    const generation = activeHostInfo(rootId)?.generation;
+    if (send?.state !== 'unknown' || generation === undefined || checkingSend() !== null) return;
+    checkingSend.set(id);
+    const messageId = sentMessageId(send);
+    if (messageId !== undefined && deliveryChecks.get(messageId)?.kind !== 'pending')
+      deliveryChecks.delete(messageId);
+    try {
+      await Promise.all([refreshQueue(generation), loadHistory()]);
+    } finally {
+      if (!disposed && checkingSend() === id) checkingSend.set(null);
+    }
+  };
+
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
     if (send && canRetryPendingSend(send)) return submit(send.draft, send.delivery, id);
@@ -3215,6 +3231,8 @@ export function createConversationController(
     pendingSends,
     editPendingSend,
     retryPendingSend,
+    checkPendingSend,
+    checkingSend,
     dismissPendingSend,
     queueBusy,
     queueError,

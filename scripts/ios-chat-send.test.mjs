@@ -246,6 +246,19 @@ async function loseReceipt(f) {
   return ctrl;
 }
 
+test('manual status check resolves a lost receipt without another send', async () => {
+  let reason = 'unknown';
+  const f = fixture({ delivery: () => reason });
+  const ctrl = await loseReceipt(f);
+  const [pending] = ctrl.pendingSends();
+  assert.equal(pending.state, 'unknown');
+  reason = 'cancelled';
+  await ctrl.checkPendingSend(pending.id);
+  await setImmediate();
+  assert.equal(ctrl.pendingSends()[0].state, 'failed');
+  assert.equal(f.sends.length, 1);
+});
+
 test('a late inconclusive delivery check cannot undo a recovered queue receipt', async () => {
   const check = Promise.withResolvers();
   const f = fixture({ delivery: () => check.promise });

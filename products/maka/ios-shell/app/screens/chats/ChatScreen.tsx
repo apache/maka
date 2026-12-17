@@ -3367,7 +3367,6 @@ export function ChatScreen(
         compactDelivery={!inSheet && (compact() || !!keyboardFrame().height)}
         expanded={queueExpanded()}
         onExpandedChange={queueExpanded.set}
-        running={isRunning()}
         generation={generation()}
         dictating={dictation.active()}
         onPreview={openRemotePreview}

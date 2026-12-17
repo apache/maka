@@ -1,4 +1,5 @@
 {
+  "Check status": "Проверить статус",
   "Show message details": "Показать сведения о сообщениях",
   "Hide message details": "Скрыть сведения о сообщениях",
   "{count} input tokens": "Входных токенов: {count}",

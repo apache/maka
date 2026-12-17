@@ -1,4 +1,5 @@
 {
+  "Check status": "状態を確認",
   "Show message details": "メッセージの詳細を表示",
   "Hide message details": "メッセージの詳細を非表示",
   "{count} input tokens": "入力 {count} トークン",

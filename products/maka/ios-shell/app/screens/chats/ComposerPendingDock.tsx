@@ -218,7 +218,6 @@ export function ComposerPendingDock(props: {
   compactDelivery: boolean;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
-  running: boolean;
   generation?: number;
   dictating: boolean;
   onPreview: OnAttachmentPreview;
@@ -323,13 +322,21 @@ export function ComposerPendingDock(props: {
                     icon: 'doc.on.doc',
                     disabled: !text(),
                   };
-                  if (!failed() && !uncertain()) return [copyItem];
+                  if (!failed() && !uncertain())
+                    return [{ id: 'detail', label: detail(), disabled: true }, copyItem];
                   const offline = props.generation === undefined;
                   const busy = ctrl.sending() || props.dictating;
                   const menu: MenuButtonItem[] = [
                     { id: 'detail', label: detail(), disabled: true },
                     { id: 'edit', label: tr('Edit in composer'), icon: 'pencil', disabled: busy },
                   ];
+                  if (uncertain())
+                    menu.push({
+                      id: 'check',
+                      label: tr('Check status'),
+                      icon: 'arrow.clockwise',
+                      disabled: offline || ctrl.checkingSend() !== null,
+                    });
                   if (canRetryPendingSend(send()))
                     menu.push({
                       id: 'retry',
@@ -349,6 +356,7 @@ export function ComposerPendingDock(props: {
                     props.focusComposer();
                   else if (id === 'retry' && !props.dictating)
                     void ctrl.retryPendingSend(send().id);
+                  else if (id === 'check') void ctrl.checkPendingSend(send().id);
                   else if (id === 'dismiss') ctrl.dismissPendingSend(send().id);
                 };
                 return (
@@ -378,6 +386,7 @@ export function ComposerPendingDock(props: {
                   text={entry().preview}
                   accessibilityLabel={entry().preview + ' · ' + tr('Steer · Waiting for next step')}
                   items={[
+                    { id: 'detail', label: tr('Steer · Waiting for next step'), disabled: true },
                     {
                       id: 'copy',
                       label: tr('Copy'),
@@ -466,19 +475,19 @@ export function ComposerPendingDock(props: {
                           <View style={actions}>
                             <DockAction
                               label={tr('Steer now')}
-                              disabled={!props.running || ctrl.queueBusy()}
+                              disabled={props.generation === undefined || ctrl.queueBusy()}
                               onPress={() => void ctrl.promoteQueuedMessage(entry().messageId)}
                             />
                             <DockAction
                               label={tr('Edit')}
                               accessibilityLabel={tr('Edit queued message')}
-                              disabled={ctrl.queueBusy()}
+                              disabled={props.generation === undefined || ctrl.queueBusy()}
                               onPress={() => void startEdit(entry().messageId)}
                             />
                             <DockAction
                               label={tr('Remove')}
                               accessibilityLabel={tr('Remove queued message')}
-                              disabled={ctrl.queueBusy()}
+                              disabled={props.generation === undefined || ctrl.queueBusy()}
                               destructive
                               onPress={() => void ctrl.cancelQueuedMessage(entry().messageId)}
                             />
