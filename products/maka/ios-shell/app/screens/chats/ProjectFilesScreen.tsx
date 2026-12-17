@@ -32,8 +32,9 @@ import {
   View,
   token,
 } from 'nsh';
-import { NavPage } from 'nsh/base';
+import { ContextMenu, NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
+import { createTextCopy } from '../../copyText';
 import { formatCount, tr } from '../../locale';
 import {
   appendFileQuote,
@@ -106,6 +107,7 @@ export function ProjectFilesScreen(props: {
     );
   });
   const draft = () => getDraft(rootId, sessionId);
+  const copy = createTextCopy();
 
   const segment = signal(0); // 0 = Changes, 1 = Files
   const diffFiles = signal<ParsedDiffFile[]>([]);
@@ -300,17 +302,19 @@ export function ProjectFilesScreen(props: {
 
   function FileRow(row: {
     index: number;
-    path?: string;
+    path: string;
+    selectable: boolean;
     drag?: (view: ViewRef) => void;
     children?: JSX.Element;
   }) {
     const index = row.index;
+    let shownPath: string | undefined;
     cleanup(() => stroke.rows.delete(index));
     return (
       <View
         ref={(view) => {
           row.drag?.(view);
-          if (row.path) stroke.rows.set(index, { view, path: row.path });
+          if (row.selectable) stroke.rows.set(index, { view, path: row.path });
         }}
         onStartShouldSetResponderCapture={(event) => stroke.capture(index, event)}
         onResponderGrant={() => true}
@@ -323,7 +327,23 @@ export function ProjectFilesScreen(props: {
         onResponderTerminate={stroke.cancel}
         onResponderTerminationRequest={() => false}
       >
-        {row.children}
+        <ContextMenu
+          disabled={editing()}
+          title={row.path}
+          items={[
+            { id: 'path', label: tr('Copy path'), icon: 'doc.on.doc' },
+            { id: 'name', label: tr('Copy name'), icon: 'doc.on.doc' },
+          ]}
+          onOpen={() => {
+            shownPath = row.path;
+          }}
+          onSelect={({ id }) => {
+            if (editing() || shownPath !== row.path) return;
+            if (id === 'path') void copy(row.path, tr('Copied'));
+            else if (id === 'name') void copy(row.path.split('/').at(-1)!, tr('Copied'));
+          }}
+          trigger={row.children}
+        />
       </View>
     );
   }
@@ -466,7 +486,7 @@ export function ProjectFilesScreen(props: {
                       return parts.length > 1 ? parts.slice(0, -1).join('/') : '';
                     };
                     return (
-                      <FileRow index={index()} path={selectable() ? file().path : undefined}>
+                      <FileRow index={index()} path={file().path} selectable={selectable()}>
                         <GroupRow
                           sharedElement={zoomSource()}
                           selected={checked(file().path)}
@@ -613,7 +633,8 @@ export function ProjectFilesScreen(props: {
                     return (
                       <FileRow
                         index={index()}
-                        path={entry().kind === 'file' ? entry().displayPath : undefined}
+                        path={entry().displayPath}
+                        selectable={entry().kind === 'file'}
                         drag={drag}
                       >
                         <GroupRow

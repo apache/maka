@@ -151,6 +151,8 @@
   "Copy a pairing link from Maka Settings on your computer, then paste it here.": "컴퓨터의 Maka 설정에서 페어링 링크를 복사해 여기에 붙여넣으세요.",
   "Copy code": "코드 복사",
   "Copy edit": "편집 내용 복사",
+  "Copy path": "경로 복사",
+  "Copy name": "이름 복사",
   "Copy reply": "응답 복사",
   "Could not change the model.": "모델을 변경할 수 없습니다.",
   "Could not confirm the goal change. Check its status before trying again.": "목표가 변경되었는지 확인할 수 없습니다. 다시 시도하기 전에 상태를 확인하세요.",
