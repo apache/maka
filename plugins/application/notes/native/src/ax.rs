@@ -515,6 +515,29 @@ pub(crate) fn apply_patch_sync(
         Delete { id: String },
     }
 
+    let conflicts_with_live_overlay = |overlay: &BTreeMap<String, Option<String>>,
+                                       target: &str,
+                                       ignore_id: Option<&str>|
+     -> bool {
+        let target_path = note_path(notes_dir, target);
+        overlay.iter().any(|(live_id, state)| {
+            if state.is_none() || Some(live_id.as_str()) == ignore_id || live_id == target {
+                return false;
+            }
+            let live_path = note_path(notes_dir, live_id);
+            if crate::is_case_only_leaf_rename(&live_path, &target_path) {
+                return true;
+            }
+            #[cfg(windows)]
+            if live_path.parent() == target_path.parent()
+                && crate::leaf_names_case_fold_equal(&live_path, &target_path)
+            {
+                return true;
+            }
+            false
+        })
+    };
+
     let mut steps: Vec<PlannedStep> = Vec::new();
 
     for mv in &input.moves {
@@ -540,14 +563,28 @@ pub(crate) fn apply_patch_sync(
                 });
             }
         };
-        let dst_existing = match load_state(&to, &mut overlay, &mut disk_checked)? {
-            Ok(existing) => existing,
-            Err(early) => {
-                return Ok(ApplyPatchPlanOutcome {
-                    output: early,
-                    events: Vec::new(),
-                    invalidated_ids: Vec::new(),
-                });
+        if conflicts_with_live_overlay(&overlay, &to, Some(&from)) {
+            return Err(format!(
+                "notes_already_exists: target note `{to}` already exists"
+            ));
+        }
+        let case_only_self = !overlay.contains_key(&to)
+            && crate::is_case_only_leaf_rename(
+                &note_path(notes_dir, &from),
+                &note_path(notes_dir, &to),
+            );
+        let dst_existing = if case_only_self {
+            None
+        } else {
+            match load_state(&to, &mut overlay, &mut disk_checked)? {
+                Ok(existing) => existing,
+                Err(early) => {
+                    return Ok(ApplyPatchPlanOutcome {
+                        output: early,
+                        events: Vec::new(),
+                        invalidated_ids: Vec::new(),
+                    });
+                }
             }
         };
         if dst_existing.is_some() {
@@ -566,6 +603,11 @@ pub(crate) fn apply_patch_sync(
                 let id = normalize_note_id(&path.to_string_lossy())?;
                 if content.len() > MAX_NOTE_BYTES {
                     return Err("notes_content_too_large".into());
+                }
+                if conflicts_with_live_overlay(&overlay, &id, None) {
+                    return Err(format!(
+                        "notes_already_exists: note `{id}` already exists; use *** Update File"
+                    ));
                 }
                 let existing = match load_state(&id, &mut overlay, &mut disk_checked)? {
                     Ok(existing) => existing,
@@ -1205,5 +1247,113 @@ mod tests {
             .note
             .unwrap();
         assert!(created.content.contains("Created via NotePatch."));
+    }
+
+    #[test]
+    fn apply_patch_supports_case_only_move_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = write_note_sync(dir.path(), "daily-plan", "# Daily\n\nOld line\n").unwrap();
+        let patch = [
+            "*** Begin Patch",
+            "*** Update File: Daily-Plan",
+            "@@ # Daily",
+            "-Old line",
+            "+New line",
+            "*** End Patch",
+        ]
+        .join("\n");
+        let applied = apply_patch_sync(
+            dir.path(),
+            &ApplyPatchInput {
+                patch: Some(patch),
+                moves: vec![maka_notes_api::NoteMoveOp {
+                    from: "daily-plan".into(),
+                    to: "Daily-Plan".into(),
+                }],
+                expected_revisions: BTreeMap::from([(doc.id.clone(), doc.revision.clone())]),
+            },
+        )
+        .unwrap();
+        match applied.output {
+            ApplyPatchOutput::Applied { changes } => assert_eq!(changes.len(), 2),
+            other => panic!("expected Applied, got {other:?}"),
+        }
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().any(|name| name == "Daily-Plan.md"),
+            "expected Daily-Plan.md on disk, found {entries:?}"
+        );
+        let updated = read_sync(dir.path(), "Daily-Plan").unwrap().note.unwrap();
+        assert!(updated.content.contains("New line"));
+
+        // On case-insensitive filesystems, adding or moving another note into the old casing
+        // within the same patch must be rejected instead of clobbering the renamed note.
+        if crate::is_case_only_leaf_rename(
+            &dir.path().join("Daily-Plan.md"),
+            &dir.path().join("daily-plan.md"),
+        ) {
+            write_note_sync(dir.path(), "other", "# Other\n").unwrap();
+            let Err(add_collision) = apply_patch_sync(
+                dir.path(),
+                &ApplyPatchInput {
+                    patch: Some(
+                        [
+                            "*** Begin Patch",
+                            "*** Add File: Daily-Plan",
+                            "+# Clobber",
+                            "*** End Patch",
+                        ]
+                        .join("\n"),
+                    ),
+                    moves: vec![maka_notes_api::NoteMoveOp {
+                        from: "Daily-Plan".into(),
+                        to: "daily-plan".into(),
+                    }],
+                    expected_revisions: BTreeMap::new(),
+                },
+            ) else {
+                panic!("expected add collision error");
+            };
+            assert!(
+                add_collision.contains("notes_already_exists"),
+                "got {add_collision}"
+            );
+
+            let Err(move_collision) = apply_patch_sync(
+                dir.path(),
+                &ApplyPatchInput {
+                    patch: None,
+                    moves: vec![
+                        maka_notes_api::NoteMoveOp {
+                            from: "Daily-Plan".into(),
+                            to: "daily-plan".into(),
+                        },
+                        maka_notes_api::NoteMoveOp {
+                            from: "other".into(),
+                            to: "Daily-Plan".into(),
+                        },
+                    ],
+                    expected_revisions: BTreeMap::new(),
+                },
+            ) else {
+                panic!("expected move collision error");
+            };
+            assert!(
+                move_collision.contains("notes_already_exists"),
+                "got {move_collision}"
+            );
+            assert!(
+                read_sync(dir.path(), "Daily-Plan")
+                    .unwrap()
+                    .note
+                    .unwrap()
+                    .content
+                    .contains("New line")
+            );
+        }
     }
 }
