@@ -39,11 +39,14 @@ declare module 'maka/host' {
     dispose(): void;
   }
   export const iosAttachments: {
+    referenceDrag(
+      view: import('nsh').ViewRef,
+      scope: string,
+      key: string,
+      event: ((key: string) => void) | undefined,
+    ): Promise<void>;
+    imageDrag(view: import('nsh').ViewRef, blobUrl: string): Promise<void>;
     pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
-    playback(
-      blobUrl: string,
-      mimeType: string,
-    ): Promise<{ readonly path: string; dispose(): void }>;
     documentPreview(
       mimeType: string,
       name: string,
@@ -52,6 +55,7 @@ declare module 'maka/host' {
       dispose(): void;
     } | null;
     share(blobUrl: string, name: string): Promise<void>;
+    liveText(image: import('nsh').ViewRef): void;
     scanAvailable(): Promise<boolean>;
     scanDocument(): Promise<File | null>;
     cancelScan(): void;
