@@ -248,16 +248,16 @@ function messageAlignment(row: DisplayTurn | RoomTranscriptRow) {
   return mine ? 'right' : 'left';
 }
 
-function messageDetails(row: DisplayTurn | RoomTranscriptRow) {
+function messageDetails(row: DisplayTurn | RoomTranscriptRow, body?: HistoryRow) {
   const locale = currentLocale();
   const time = (at?: number | null) =>
     at == null ? '' : formatMessageTime(at, Date.now(), { locale });
   if (row.kind === 'room') return time(row.message.at);
   if (row.role === 'user') return time(row.first.timestamp);
 
-  const last = row.bodies.at(-1)?.first ?? row.first;
+  const last = body?.first ?? row.bodies.at(-1)?.first ?? row.first;
   const { replyInfo, model } = last;
-  const { timing } = row;
+  const timing = body ? undefined : row.timing;
   const name =
     replyInfo?.modelId ??
     (model?.kind === 'native' ? (model.reportedModelId ?? model.requestedModelId) : model?.modelId);
@@ -763,6 +763,12 @@ export function ChatScreen(
   };
   const followLatest = signal(!ctrl.isRoom());
   const showMessageDetails = signal(false);
+  const detailOverride = signal<string | null>(null);
+  const detailsVisible = (key: string) => showMessageDetails() !== (detailOverride() === key);
+  const detailsAction = (key: string) => ({
+    label: detailsVisible(key) ? tr('Hide message details') : tr('Show message details'),
+    onSelect: () => detailOverride.update((current) => (current === key ? null : key)),
+  });
   const searching = signal(false);
   const searchHeight = signal(0);
   const searchHit = signal<SearchHit | null>(null);
@@ -2004,7 +2010,30 @@ export function ChatScreen(
     inputRef?.setSelection(range.start, range.end);
     inputRef?.insertText(formatInlineMention(roomMemberId(member), member.title));
   };
+  const MessageCaption = (props: { row: DisplayTurn | RoomTranscriptRow; body?: HistoryRow }) => (
+    <If
+      when={
+        !selection.active() && detailsVisible(props.body?.key ?? props.row.key)
+          ? messageDetails(props.row, props.body)
+          : ''
+      }
+    >
+      {(details) => (
+        <Text
+          style={{
+            ...type.caption,
+            color: token('muted-foreground'),
+            marginTop: 4,
+            textAlign: messageAlignment(props.row),
+          }}
+        >
+          {details()}
+        </Text>
+      )}
+    </If>
+  );
   const AssistantBody = (props: {
+    turn: DisplayTurn;
     row: HistoryRow;
     projected: boolean;
     share?: ReplyShare;
@@ -2027,6 +2056,7 @@ export function ChatScreen(
         }
         rootId={rootId}
         row={props.row}
+        details={detailsAction(props.row.key)}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
         share={props.share}
@@ -2036,6 +2066,9 @@ export function ChatScreen(
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
       />
+      <If when={props.row.key !== props.turn.key}>
+        <MessageCaption row={props.turn} body={props.row} />
+      </If>
       <If
         when={
           props.projected && canBranch() && props.row.first.position
@@ -2192,6 +2225,7 @@ export function ChatScreen(
               }
             >
               <ReplyActions
+                details={detailsAction(props.turn.key)}
                 onSelectMessages={props.onSelectMessages}
                 share={props.share}
                 bodies={props.turn.bodies}
@@ -2216,12 +2250,13 @@ export function ChatScreen(
                 onRetry: () => retryActivity(props.turn.activityKey),
               }}
               renderBody={(entry) => (
-                <AssistantBody row={entry().row} projected={entry().projected} />
+                <AssistantBody turn={props.turn} row={entry().row} projected={entry().projected} />
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
               {(row) => (
                 <AssistantBody
+                  turn={props.turn}
                   row={row()}
                   projected
                   share={props.share}
@@ -2256,6 +2291,7 @@ export function ChatScreen(
                 <MessageBody
                   rootId={rootId}
                   row={row()}
+                  details={detailsAction(props.turn.key)}
                   selecting={selection.active()}
                   onSelectMessages={props.onSelectMessages}
                   limitReached={quoteLimitReached()}
@@ -2415,6 +2451,7 @@ export function ChatScreen(
       case 'usage':
         return openDetails();
       case 'message-details':
+        detailOverride.set(null);
         showMessageDetails.update((value) => !value);
         return;
       case 'move-group':
@@ -3725,6 +3762,7 @@ export function ChatScreen(
                       <RoomTranscriptItem
                         rootId={rootId}
                         message={(row() as RoomTranscriptRow).message}
+                        details={detailsAction(row().key)}
                         members={transcriptMembers()}
                         pinned={
                           ctrl.roomState()
@@ -3743,22 +3781,7 @@ export function ChatScreen(
                       />
                     </View>
                   </If>
-                  <If
-                    when={showMessageDetails() && !selection.active() ? messageDetails(row()) : ''}
-                  >
-                    {(details) => (
-                      <Text
-                        style={{
-                          ...type.caption,
-                          color: token('muted-foreground'),
-                          marginTop: 4,
-                          textAlign: messageAlignment(row()),
-                        }}
-                      >
-                        {details()}
-                      </Text>
-                    )}
-                  </If>
+                  <MessageCaption row={row()} />
                 </View>
               )}
             </Each>
