@@ -38,11 +38,11 @@ import {
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { hasLiquidGlass } from 'nsh/mobile';
+import { DownloadSymbol } from '../../ui/FeedbackSymbol';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
-import { DownloadSymbol } from '../../ui/FeedbackSymbol';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 
