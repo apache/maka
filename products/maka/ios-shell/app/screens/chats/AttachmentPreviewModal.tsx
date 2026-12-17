@@ -43,6 +43,7 @@ import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
+import { DownloadSymbol } from '../../ui/FeedbackSymbol';
 import { sizeLabel } from './AttachmentStrip';
 
 function previewGlass(interactive = false) {
@@ -367,16 +368,28 @@ function PreviewBody(
             paddingVertical: 4,
           }}
         >
-          <Text
-            style={{
-              ...type.subheadlineMedium,
-              color: token('image-viewer-foreground'),
-              numberOfLines: 1,
-              textOverflow: 'ellipsis',
-            }}
-          >
-            {replyImage() ? tr('Original image') : info()?.name}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Text
+              style={{
+                ...type.subheadlineMedium,
+                flexShrink: 1,
+                color: token('image-viewer-foreground'),
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {replyImage() ? tr('Original image') : info()?.name}
+            </Text>
+            <If
+              when={
+                platform.os === 'ios' &&
+                props.preview.state()?.request.location.kind === 'remote' &&
+                props.preview.state()?.kind !== 'failed'
+              }
+            >
+              <DownloadSymbol ready={props.preview.state()?.kind === 'ready'} />
+            </If>
+          </View>
           <If when={info()}>
             {(file) => (
               <Text style={{ ...type.caption, color: token('image-viewer-muted') }}>
