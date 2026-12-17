@@ -9366,6 +9366,10 @@ export interface TerminalController {
 export interface TerminalControl {
   controller: TerminalController;
   sequence: number;
+  /**
+   * Raw UTF-8 terminal input, mutually exclusive with `actions`.
+   */
+  input?: string | null;
   actions?: RawAction[];
   size?: TerminalSize | null;
 }

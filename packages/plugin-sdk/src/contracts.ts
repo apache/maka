@@ -82894,6 +82894,11 @@ export const contracts: {
                 minimum: 1,
                 maximum: 9007199254740991,
               },
+              input: {
+                type: ['string', 'null'],
+                description: 'Raw UTF-8 terminal input, mutually exclusive with `actions`.',
+                default: null,
+              },
               actions: {
                 type: 'array',
                 items: {
