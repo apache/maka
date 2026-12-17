@@ -105,9 +105,10 @@ pub(super) fn resolve(cwd: &Path, input: &Path) -> Result<PathBuf, ToolError> {
 
 /// On macOS, `/tmp`, `/var`, and `/etc` are OS-level root symlinks to
 /// `/private/...`, whereas `O_NOFOLLOW` walks and materialized sandbox rules
-/// target `/private/...`. Rewrite only when used as an ancestor without `..`.
+/// target `/private/...`. Rewrite only without `..`, and keep bare leaves
+/// intact for request paths so writing `/tmp` directly is still rejected.
 #[cfg(target_os = "macos")]
-pub(crate) fn normalize_system_alias(path: PathBuf) -> PathBuf {
+fn normalize_system_alias_inner(path: PathBuf, allow_bare_root: bool) -> PathBuf {
     use std::path::Component;
     if has_parent_dir(&path) {
         return path;
@@ -128,7 +129,7 @@ pub(crate) fn normalize_system_alias(path: PathBuf) -> PathBuf {
         return path;
     };
     let mut rest = components.peekable();
-    if rest.peek().is_none() {
+    if !allow_bare_root && rest.peek().is_none() {
         return path;
     }
     let mut normalized = PathBuf::from(prefix);
@@ -138,8 +139,23 @@ pub(crate) fn normalize_system_alias(path: PathBuf) -> PathBuf {
     normalized
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn normalize_system_alias(path: PathBuf) -> PathBuf {
+    normalize_system_alias_inner(path, false)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn normalize_system_root_alias(path: PathBuf) -> PathBuf {
+    normalize_system_alias_inner(path, true)
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn normalize_system_alias(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn normalize_system_root_alias(path: PathBuf) -> PathBuf {
     path
 }
 

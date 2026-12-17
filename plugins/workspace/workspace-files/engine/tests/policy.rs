@@ -467,3 +467,133 @@ async fn macos_system_aliases_work_across_policy_read_write_and_workspace_roots(
     );
     assert!(!outside_dir.join("escaped.txt").exists());
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_captured_from_directory_and_restricted_aliases_match_normalized_requests() {
+    use std::os::unix::fs::symlink;
+
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("maka-captured-tmp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let captured_alias = tmp_dir.path().join("captured");
+    let target_dir = tmp_dir.path().join("target");
+    let workspace_alias = tmp_dir.path().join("workspace-alias");
+    fs::create_dir(&captured_alias).unwrap();
+    fs::create_dir(&target_dir).unwrap();
+    let target_canonical = target_dir.canonicalize().unwrap();
+    symlink(&target_canonical, &workspace_alias).unwrap();
+
+    // 1. Non-canonical /tmp/<dir> passed to from_directory(..., None) supports relative read/write/edit.
+    let read_dir =
+        cap_std::fs::Dir::open_ambient_dir(&captured_alias, cap_std::ambient_authority()).unwrap();
+    let write_dir = read_dir.try_clone().unwrap();
+    let from_dir_reader =
+        ReadExecutor::from_directory(captured_alias.clone(), read_dir, None).unwrap();
+    let from_dir_writer = MutationExecutor::from_directory(
+        captured_alias.clone(),
+        write_dir,
+        Arc::new(WriteCoordinator::default()),
+        None,
+    )
+    .unwrap();
+    from_dir_writer
+        .invoke(
+            "Write".into(),
+            json!({"path":"note.txt","content":"first"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    from_dir_writer
+        .invoke(
+            "Edit".into(),
+            json!({"path":"note.txt","old_string":"first","new_string":"second"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let page = from_dir_reader
+        .invoke(
+            "Read".into(),
+            json!({"path":"note.txt"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(page.to_string().contains("second"));
+
+    // Bare /tmp root passed to from_directory(..., None) also aligns with request normalization.
+    let tmp_handle =
+        cap_std::fs::Dir::open_ambient_dir("/tmp", cap_std::ambient_authority()).unwrap();
+    let bare_tmp_reader =
+        ReadExecutor::from_directory(std::path::PathBuf::from("/tmp"), tmp_handle, None).unwrap();
+    let rel_to_tmp = captured_alias
+        .join("note.txt")
+        .strip_prefix("/tmp")
+        .unwrap()
+        .to_owned();
+    let bare_page = bare_tmp_reader
+        .invoke(
+            "Read".into(),
+            json!({"path":rel_to_tmp}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(bare_page.to_string().contains("second"));
+
+    // 2. Restricted explicit /tmp/.../workspace-alias root supports read/write/edit through the alias.
+    let restricted_reader = ReadExecutor::new(
+        &workspace_alias,
+        ReadScope::Restricted {
+            roots: vec![workspace_alias.clone()],
+        },
+    )
+    .unwrap();
+    let restricted_writer = MutationExecutor::new(
+        &workspace_alias,
+        WriteScope::Restricted {
+            roots: vec![workspace_alias.clone()],
+        },
+        Arc::new(WriteCoordinator::default()),
+    )
+    .unwrap();
+    let aliased_file = workspace_alias.join("item.txt");
+    restricted_writer
+        .invoke(
+            "Write".into(),
+            json!({"path":aliased_file,"content":"alpha"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    restricted_writer
+        .invoke(
+            "Edit".into(),
+            json!({"path":aliased_file,"old_string":"alpha","new_string":"beta"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let aliased_page = restricted_reader
+        .invoke(
+            "Read".into(),
+            json!({"path":aliased_file}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(aliased_page.to_string().contains("beta"));
+    assert!(
+        restricted_reader
+            .invoke(
+                "Read".into(),
+                json!({"path":captured_alias.join("note.txt")}),
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
+}

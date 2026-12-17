@@ -104,6 +104,7 @@ impl Authority {
         if !path.is_absolute() {
             return Err(failed("Captured directory location must be absolute"));
         }
+        let path = path::normalize_system_root_alias(path);
         let root = Root {
             aliases: vec![path.clone()],
             path: path.clone(),
@@ -340,16 +341,17 @@ impl Authority {
                 return Err(failed("Read roots must be absolute"));
             }
             let canonical = path.canonicalize().map_err(io_error)?;
+            let alias = path::normalize_system_root_alias(path);
             if let Some(root) = roots.iter_mut().find(|root| root.path == canonical) {
-                if !root.aliases.contains(&path) {
-                    root.aliases.push(path);
+                if !root.aliases.contains(&alias) {
+                    root.aliases.push(alias);
                 }
                 continue;
             }
             let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(io_error)?;
             let mut aliases = vec![canonical.clone()];
-            if path != canonical {
-                aliases.push(path);
+            if alias != canonical {
+                aliases.push(alias);
             }
             roots.push(Root {
                 path: canonical,
