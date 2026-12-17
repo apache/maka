@@ -19,10 +19,14 @@
 "No active sessions" = "没有活跃会话";
 "Attention was needed at last sync" = "上次同步时有待处理";
 "Activity expired" = "活动状态已过期";
-"Running: %lld · Waiting: %lld" = "运行中：%lld · 待处理：%lld";
 "Observed at" = "更新于";
 "Last observed" = "上次更新";
 "Activity at last sync" = "上次同步时的活动";
-"Connected computers" = "已连接电脑";
 "Running: %lld" = "运行中：%lld";
 "Waiting: %lld" = "待处理：%lld";
+"%lld session is running" = "%lld 个会话正在运行";
+"%lld sessions are running" = "%lld 个会话正在运行";
+"%lld session is waiting" = "%lld 个会话等待处理";
+"%lld sessions are waiting" = "%lld 个会话等待处理";
+"Sessions are waiting" = "有会话等待处理";
+"Sessions are running" = "有会话正在运行";

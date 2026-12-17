@@ -19,10 +19,14 @@
 "No active sessions" = "No active sessions";
 "Attention was needed at last sync" = "Attention was needed at last sync";
 "Activity expired" = "Activity expired";
-"Running: %lld · Waiting: %lld" = "Running: %lld · Waiting: %lld";
 "Observed at" = "Observed at";
 "Last observed" = "Last observed";
 "Activity at last sync" = "Activity at last sync";
-"Connected computers" = "Connected computers";
 "Running: %lld" = "Running: %lld";
 "Waiting: %lld" = "Waiting: %lld";
+"%lld session is running" = "%lld session is running";
+"%lld sessions are running" = "%lld sessions are running";
+"%lld session is waiting" = "%lld session is waiting";
+"%lld sessions are waiting" = "%lld sessions are waiting";
+"Sessions are waiting" = "Sessions are waiting";
+"Sessions are running" = "Sessions are running";

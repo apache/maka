@@ -41,3 +41,50 @@ enum MiniValue: Equatable {
         else { self = .running(state.running) }
     }
 }
+
+@available(iOS 16.1, *)
+enum ActivityMessage: Identifiable, Equatable {
+    case running(Int), waiting(Int), finished, stale, staleWaiting
+
+    enum Kind { case running, waiting, finished, stale, staleWaiting }
+
+    var id: Kind {
+        switch self {
+        case .running: .running
+        case .waiting: .waiting
+        case .finished: .finished
+        case .stale: .stale
+        case .staleWaiting: .staleWaiting
+        }
+    }
+
+    var count: Int? {
+        switch self {
+        case .running(let count), .waiting(let count): count
+        case .finished, .stale, .staleWaiting: nil
+        }
+    }
+
+    var localizationKey: String {
+        switch self {
+        case .running(1): "%lld session is running"
+        case .running: "%lld sessions are running"
+        case .waiting(1): "%lld session is waiting"
+        case .waiting: "%lld sessions are waiting"
+        case .finished: "No active sessions"
+        case .stale: "Activity expired"
+        case .staleWaiting: "Attention was needed at last sync"
+        }
+    }
+}
+
+@available(iOS 16.1, *)
+func activityMessages(state: MakaActivity.ContentState, stale: Bool, historicalWaiting: Bool) -> [ActivityMessage] {
+    if state.finished { return [.finished] }
+    if historicalWaiting { return [.staleWaiting] }
+    if stale { return [.stale] }
+    var messages: [ActivityMessage] = []
+    if state.waiting > 0 { messages.append(.waiting(state.waiting)) }
+    if state.running > 0 { messages.append(.running(state.running)) }
+    return messages.isEmpty ? [.finished] : messages
+}

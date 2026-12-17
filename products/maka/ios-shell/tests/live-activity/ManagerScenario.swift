@@ -43,7 +43,18 @@ struct ManagerScenario: App {
     func scenario() async throws {
         let mixed = MakaActivity.ContentState(running: 7, waiting: 2, observedAt: Date(), finished: false)
         let runningOnly = MakaActivity.ContentState(running: 3, waiting: 0, observedAt: Date(), finished: false)
+        let waitingOnly = MakaActivity.ContentState(running: 0, waiting: 1, observedAt: Date(), finished: false)
         let ended = MakaActivity.ContentState(running: 0, waiting: 0, observedAt: Date(), finished: true)
+        guard activityMessages(state: mixed, stale: false, historicalWaiting: false) == [.waiting(2), .running(7)],
+              activityMessages(state: runningOnly, stale: false, historicalWaiting: false) == [.running(3)],
+              activityMessages(state: waitingOnly, stale: false, historicalWaiting: false) == [.waiting(1)],
+              activityMessages(state: mixed, stale: true, historicalWaiting: true) == [.staleWaiting],
+              activityMessages(state: runningOnly, stale: true, historicalWaiting: false) == [.stale],
+              activityMessages(state: ended, stale: true, historicalWaiting: true) == [.finished],
+              ActivityMessage.running(1).localizationKey == "%lld session is running",
+              ActivityMessage.running(2).localizationKey == "%lld sessions are running",
+              ActivityMessage.waiting(1).localizationKey == "%lld session is waiting",
+              ActivityMessage.waiting(2).localizationKey == "%lld sessions are waiting" else { throw Failure.message }
         guard MiniValue(state: mixed, fresh: true) == .waiting(2),
               MiniValue(state: runningOnly, fresh: true) == .running(3),
               MiniValue(state: mixed, fresh: false) == .stale,
@@ -94,4 +105,4 @@ struct ManagerScenario: App {
     }
 }
 
-enum Failure: Error { case noActivity, lostWaiting, waitingNotEnded, runningNotEnded, miniValue }
+enum Failure: Error { case noActivity, lostWaiting, waitingNotEnded, runningNotEnded, miniValue, message }

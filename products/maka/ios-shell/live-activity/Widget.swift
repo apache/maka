@@ -28,24 +28,11 @@ struct MakaLiveWidget: Widget {
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
                     MakaSignature(phase: ActivityPhase(context.state))
-                    if context.state.finished {
-                        Text("No active sessions").font(.headline).privacySensitive()
-                    } else if historicalWaiting(context) {
-                        Text("Attention was needed at last sync").font(.headline).privacySensitive()
-                    } else if isStale(context) {
-                        Text("Activity expired").font(.headline).privacySensitive()
-                    } else {
-                        Text(counts(context.state)).font(.headline).privacySensitive()
-                    }
-                    HStack {
-                        Text("Connected computers")
-                        Text("·")
-                        Text(freshness(context))
-                        Text(context.state.observedAt, style: .time)
-                    }.font(.caption).foregroundStyle(.secondary).privacySensitive()
+                    ActivityDetails(state: context.state, stale: isStale(context),
+                                    historicalWaiting: historicalWaiting(context))
                 }
                 Spacer(minLength: 0)
-                ThinkingMark(phase: ActivityPhase(context.state))
+                ThinkingMark(phase: ActivityPhase(context.state), fresh: !isStale(context) && !historicalWaiting(context))
                     .frame(width: 42, height: 42).privacySensitive()
             }
             .padding()
@@ -54,27 +41,15 @@ struct MakaLiveWidget: Widget {
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { MakaSignature(phase: ActivityPhase(context.state)) }
                 DynamicIslandExpandedRegion(.trailing) {
-                    ThinkingMark(phase: ActivityPhase(context.state))
-                        .frame(width: 32, height: 32).privacySensitive()
+                    ThinkingMark(phase: ActivityPhase(context.state), fresh: !isStale(context) && !historicalWaiting(context))
+                        .frame(width: 40, height: 40).privacySensitive()
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if context.state.finished {
-                            Text("No active sessions").privacySensitive()
-                        } else if historicalWaiting(context) {
-                            Text("Attention was needed at last sync").privacySensitive()
-                        } else if isStale(context) {
-                            Text("Activity expired").privacySensitive()
-                        } else {
-                            Text(counts(context.state)).privacySensitive()
-                        }
-                        HStack {
-                            Text("Connected computers")
-                        Text("·")
-                        Text(freshness(context))
-                            Text(context.state.observedAt, style: .time)
-                        }.font(.caption).privacySensitive()
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    ActivityDetails(state: context.state, stale: isStale(context),
+                                    historicalWaiting: historicalWaiting(context))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 6)
                 }
             } compactLeading: {
                 MiniExpression(phase: ActivityPhase(context.state), fresh: miniFresh(context))
@@ -91,11 +66,6 @@ struct MakaLiveWidget: Widget {
     }
 }
 
-private func freshness(_ context: ActivityViewContext<MakaActivity>) -> String {
-    if isStale(context) { return NSLocalizedString("Last observed", comment: "") }
-    return NSLocalizedString("Observed at", comment: "")
-}
-
 private func historicalWaiting(_ context: ActivityViewContext<MakaActivity>) -> Bool {
     guard context.state.waiting > 0 else { return false }
     if #available(iOS 16.2, *) { return context.isStale }
@@ -107,8 +77,47 @@ private func isStale(_ context: ActivityViewContext<MakaActivity>) -> Bool {
     return false
 }
 
-private func counts(_ state: MakaActivity.ContentState) -> String {
-    String(format: NSLocalizedString("Running: %lld · Waiting: %lld", comment: ""), Int64(state.running), Int64(state.waiting))
+private struct ActivityDetails: View {
+    let state: MakaActivity.ContentState
+    let stale: Bool
+    let historicalWaiting: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(activityMessages(state: state, stale: stale, historicalWaiting: historicalWaiting)) { message in
+                ActivityMessageText(message: message)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            (Text(LocalizedStringKey(stale || historicalWaiting ? "Last observed" : "Observed at"))
+                + Text(" ") + Text(state.observedAt, style: .time))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .privacySensitive()
+    }
+}
+
+private struct ActivityMessageText: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isLuminanceReduced) private var reducedLuminance
+    let message: ActivityMessage
+
+    var body: some View {
+        if let count = message.count, #available(iOS 17.0, *), !reduceMotion, !reducedLuminance {
+            text.contentTransition(.numericText(value: Double(count)))
+                .animation(.easeInOut(duration: 0.25), value: count)
+        } else {
+            text
+        }
+    }
+
+    private var text: Text {
+        let localized = NSLocalizedString(message.localizationKey, comment: "")
+        guard let count = message.count else { return Text(localized) }
+        return Text(String(format: localized, locale: Locale.current, Int64(count)))
+    }
 }
 
 private enum ActivityPhase: Hashable {
@@ -117,8 +126,6 @@ private enum ActivityPhase: Hashable {
     init(_ state: MakaActivity.ContentState) {
         self = state.finished ? .finished : state.waiting > 0 ? .waiting : .running
     }
-
-    var waitingProgress: CGFloat { self == .waiting ? 1 : 0 }
 }
 
 private struct MakaSignature: View {
@@ -128,35 +135,24 @@ private struct MakaSignature: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            if #available(iOS 17.0, *), !reduceMotion, !reducedLuminance {
-                ZStack {
-                    ForEach(0..<5) { index in
-                        MakaMarkStroke(index: index)
-                            .stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                            .id(phase)
-                            .transition(strokeTransition(index))
-                    }
+            ZStack {
+                ForEach(0..<5) { index in
+                    MakaMarkStroke(index: index)
+                        .stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                        .id(phase)
+                        .transition(motion ? .opacity.combined(with: .move(edge: .leading)) : .identity)
+                        .animation(motion ? .easeOut(duration: 0.25).delay(Double(index) * 0.04) : nil, value: phase)
                 }
-                .frame(width: 16, height: 16)
-            } else {
-                MakaMark().stroke(style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                    .frame(width: 16, height: 16)
-                    .transition(.identity)
             }
+            .frame(width: 16, height: 16)
             Text("Maka").font(.headline)
         }
         .accessibilityElement(children: .combine)
     }
 
-    private func strokeTransition(_ index: Int) -> AnyTransition {
-        let offsets: [(CGFloat, CGFloat)] = [(0, -3), (-2, 1), (2, 1), (-1, -1), (1, -1)]
-        let delays: [Double] = [0.18, 0, 0.03, 0.06, 0.09]
-        let (x, y) = offsets[index]
-        return .asymmetric(
-            insertion: .offset(x: x, y: y).combined(with: .opacity)
-                .animation(.easeOut(duration: 0.32).delay(delays[index])),
-            removal: .identity
-        )
+    private var motion: Bool {
+        if #available(iOS 17.0, *) { return !reduceMotion && !reducedLuminance }
+        return false
     }
 }
 
@@ -177,22 +173,14 @@ private struct MakaMarkStroke: Shape {
     }
 }
 
-private struct MakaMark: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        for index in makaMarkStrokes.indices {
-            path.addPath(MakaMarkStroke(index: index).path(in: rect))
-        }
-        return path
-    }
-}
-
 private func miniFresh(_ context: ActivityViewContext<MakaActivity>) -> Bool {
     if #available(iOS 16.2, *) { return !context.isStale }
     return false
 }
 
 private struct MiniCount: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isLuminanceReduced) private var reducedLuminance
     let state: MakaActivity.ContentState
     let fresh: Bool
 
@@ -211,17 +199,27 @@ private struct MiniCount: View {
         }
     }
 
+    @ViewBuilder
     private func number(_ count: Int, key: String) -> some View {
-        Text("\(count)")
+        let label = Text(String(format: NSLocalizedString(key, comment: ""), Int64(count)))
+        let value = Text("\(count)")
             .font(.system(.caption, design: .rounded).weight(.semibold))
             .monospacedDigit()
             .minimumScaleFactor(0.75)
-            .accessibilityLabel(Text(String(format: NSLocalizedString(key, comment: ""), Int64(count))))
+            .accessibilityLabel(label)
+        if #available(iOS 17.0, *), !reduceMotion, !reducedLuminance {
+            value.contentTransition(.numericText(value: Double(count)))
+                .animation(.easeInOut(duration: 0.25), value: count)
+        } else {
+            value
+        }
     }
 }
 
-private func detailAnimation(enabled: Bool, visible: Bool) -> Animation? {
-    enabled ? .easeInOut(duration: 0.1).delay(visible ? 0.1 : 0) : nil
+private func accessibilityKey(phase: ActivityPhase, fresh: Bool) -> String {
+    if phase == .finished { return "No active sessions" }
+    if !fresh { return phase == .waiting ? "Attention was needed at last sync" : "Activity at last sync" }
+    return phase == .waiting ? "Sessions are waiting" : "Sessions are running"
 }
 
 private struct MiniExpression: View {
@@ -239,44 +237,29 @@ private struct MiniExpression: View {
         GeometryReader { proxy in
             let size = min(proxy.size.width, proxy.size.height)
             ZStack {
-                if motion {
-                    MiniOutline(progress: phase.waitingProgress)
-                        .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
-                        .animation(.easeInOut(duration: 0.35), value: phase)
-                        .transition(.identity)
-                } else {
-                    MiniOutline(progress: phase.waitingProgress)
-                        .path(in: CGRect(origin: .zero, size: proxy.size))
-                        .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
-                        .transition(.identity)
+                MiniOutline(waiting: phase == .waiting)
+                    .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.06), lineCap: .round, lineJoin: .round))
+                    .id(phase == .waiting)
+                    .transition(motion ? .opacity : .identity)
+                MiniDetails(phase: phase, fresh: fresh)
+                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
+                    .id(phase)
+                    .transition(motion ? .opacity : .identity)
+                if phase == .waiting {
+                    WaitingDots(diameter: size * 1.64 / 24, spacing: size * 1.16 / 24)
+                        .offset(x: size / 24, y: size / 24)
+                        .transition(motion ? .opacity : .identity)
                 }
-                MiniDetails(phase: .running, fresh: fresh)
-                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
-                    .opacity(phase == .running ? 1 : 0)
-                    .animation(detailAnimation(enabled: motion, visible: phase == .running), value: phase)
-                WaitingDots(visible: phase == .waiting, motion: motion, diameter: size * 1.64 / 24,
-                            spacing: size * 1.16 / 24)
-                    .offset(x: size / 24, y: size / 24)
-                MiniDetails(phase: .finished, fresh: fresh)
-                    .stroke(.white, style: StrokeStyle(lineWidth: max(0.8, size * 0.05), lineCap: .round, lineJoin: .round))
-                    .opacity(phase == .finished ? 1 : 0)
-                    .animation(detailAnimation(enabled: motion, visible: phase == .finished), value: phase)
             }
+            .animation(motion ? .easeInOut(duration: 0.25) : nil, value: phase)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(NSLocalizedString(
-            phase == .finished ? "No active sessions" : phase == .waiting ? "Attention was needed at last sync" : "Activity at last sync",
-            comment: ""
-        )))
+        .accessibilityLabel(Text(NSLocalizedString(accessibilityKey(phase: phase, fresh: fresh), comment: "")))
     }
 }
 
 private struct MiniOutline: Shape {
-    var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
+    let waiting: Bool
 
     func path(in rect: CGRect) -> Path {
         let size = min(rect.width, rect.height)
@@ -284,7 +267,7 @@ private struct MiniOutline: Shape {
             center: CGPoint(x: rect.minX + size * 13 / 24, y: rect.minY + size * 13 / 24),
             radius: size * 7.2 / 24,
             segments: 64,
-            progress: progress
+            waiting: waiting
         )
     }
 }
@@ -305,8 +288,8 @@ private struct MiniDetails: Shape {
                 path.move(to: point(1, 10)); path.addLine(to: point(4, 10))
                 path.move(to: point(0.8, 13)); path.addLine(to: point(3.2, 13))
             }
-            path.move(to: point(13, 12)); path.addLine(to: point(13, 14))
-            path.move(to: point(16, 12)); path.addLine(to: point(16, 14))
+            path.move(to: point(12, 12)); path.addLine(to: point(12, 14))
+            path.move(to: point(15, 12)); path.addLine(to: point(15, 14))
         case .waiting:
             break
         case .finished:
@@ -318,21 +301,13 @@ private struct MiniDetails: Shape {
 }
 
 private struct WaitingDots: View {
-    let visible: Bool
-    let motion: Bool
     let diameter: CGFloat
     let spacing: CGFloat
 
     var body: some View {
         HStack(spacing: spacing) {
-            ForEach(0..<3) { index in
-                Circle()
-                    .fill(.white)
-                    .frame(width: diameter, height: diameter)
-                    .opacity(visible ? 1 : 0)
-                    .offset(y: visible ? 0 : diameter * 0.6)
-                    .animation(motion ? .easeOut(duration: 0.12)
-                        .delay(visible ? 0.1 + Double(index) * 0.06 : 0) : nil, value: visible)
+            ForEach(0..<3) { _ in
+                Circle().fill(.white).frame(width: diameter, height: diameter)
             }
         }
     }
@@ -342,6 +317,7 @@ private struct ThinkingMark: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isLuminanceReduced) private var reducedLuminance
     let phase: ActivityPhase
+    let fresh: Bool
 
     private var motion: Bool {
         if #available(iOS 17.0, *) { return !reduceMotion && !reducedLuminance }
@@ -352,67 +328,55 @@ private struct ThinkingMark: View {
         GeometryReader { geometry in
             let size = min(geometry.size.width, geometry.size.height)
             ZStack {
-                let gradient = LinearGradient(
-                    colors: phase == .running ? [.white.opacity(0.45), .white] : [.white, .white],
-                    startPoint: .bottomTrailing,
-                    endPoint: .topLeading
-                )
                 let stroke = StrokeStyle(lineWidth: max(1.2, size * 0.08), lineCap: .round, lineJoin: .round)
-                if motion {
-                    ThinkingOutline(progress: phase.waitingProgress)
-                        .stroke(gradient, style: stroke)
-                        .animation(.easeInOut(duration: 0.35), value: phase)
-                        .transition(.identity)
-                } else {
-                    ThinkingOutline(progress: phase.waitingProgress)
-                        .path(in: CGRect(origin: .zero, size: geometry.size))
-                        .stroke(gradient, style: stroke)
-                        .transition(.identity)
-                }
-                WaitingDots(visible: phase == .waiting, motion: motion, diameter: size * 0.08,
-                            spacing: size * 0.07)
-                HStack(spacing: size * 0.08) {
-                    ForEach(0..<2) { _ in
-                        Path { path in
-                            path.move(to: CGPoint(x: 0, y: 0))
-                            path.addQuadCurve(to: CGPoint(x: size * 0.17, y: 0), control: CGPoint(x: size * 0.085, y: size * 0.14))
+                ThinkingOutline(waiting: phase == .waiting)
+                    .stroke(.white, style: stroke)
+                    .id(phase == .waiting)
+                    .transition(motion ? .opacity : .identity)
+                if phase == .waiting {
+                    WaitingDots(diameter: size * 0.08, spacing: size * 0.07)
+                        .transition(motion ? .opacity : .identity)
+                } else if phase == .finished {
+                    HStack(spacing: size * 0.08) {
+                        ForEach(0..<2) { _ in
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: 0))
+                                path.addQuadCurve(to: CGPoint(x: size * 0.17, y: 0), control: CGPoint(x: size * 0.085, y: size * 0.14))
+                            }
+                            .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
+                            .frame(width: size * 0.17, height: size * 0.1)
                         }
-                        .stroke(.white, style: StrokeStyle(lineWidth: max(1, size * 0.07), lineCap: .round))
-                        .frame(width: size * 0.17, height: size * 0.1)
                     }
-                }.opacity(phase == .finished ? 1 : 0)
-                    .animation(detailAnimation(enabled: motion, visible: phase == .finished), value: phase)
-                HStack(spacing: size * 0.12) {
-                    ForEach(0..<2) { _ in
-                        Capsule().fill(.white).frame(width: size * 0.06, height: size * 0.12)
+                    .transition(motion ? .opacity : .identity)
+                } else {
+                    HStack(spacing: size * 0.12) {
+                        ForEach(0..<2) { _ in
+                            Capsule().fill(.white).frame(width: size * 0.06, height: size * 0.12)
+                        }
                     }
-                }.opacity(phase == .running ? 1 : 0)
-                    .animation(detailAnimation(enabled: motion, visible: phase == .running), value: phase)
+                    .offset(x: -size * 0.04)
+                    .transition(motion ? .opacity : .identity)
+                }
             }
+            .animation(motion ? .easeInOut(duration: 0.25) : nil, value: phase)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(NSLocalizedString(
-            phase == .finished ? "No active sessions" : phase == .waiting ? "Attention was needed at last sync" : "Activity at last sync",
-            comment: ""
-        )))
+        .accessibilityLabel(Text(NSLocalizedString(accessibilityKey(phase: phase, fresh: fresh), comment: "")))
     }
 }
 
 private struct ThinkingOutline: Shape {
-    var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
+    let waiting: Bool
 
     func path(in rect: CGRect) -> Path {
         thinkingOutline(center: CGPoint(x: rect.midX, y: rect.midY),
                         radius: min(rect.width, rect.height) * 0.38,
-                        segments: 80, progress: progress)
+                        segments: 80, waiting: waiting)
     }
 }
 
-private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, progress: CGFloat) -> Path {
+private func thinkingOutline(center: CGPoint, radius: CGFloat, segments: Int, waiting: Bool) -> Path {
+    let progress: CGFloat = waiting ? 1 : 0
     let tilt = -progress * CGFloat.pi / 24
     let horizontal = radius * (1 + 0.09 * progress)
     let vertical = radius * (1 - 0.14 * progress)

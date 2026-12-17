@@ -19,10 +19,14 @@
 "No active sessions" = "沒有活躍對話";
 "Attention was needed at last sync" = "上次同步時有待處理項目";
 "Activity expired" = "活動狀態已過期";
-"Running: %lld · Waiting: %lld" = "執行中：%lld · 待處理：%lld";
 "Observed at" = "更新於";
 "Last observed" = "上次更新";
 "Activity at last sync" = "上次同步時的活動";
-"Connected computers" = "已連線電腦";
 "Running: %lld" = "執行中：%lld";
 "Waiting: %lld" = "待處理：%lld";
+"%lld session is running" = "%lld 個對話正在執行";
+"%lld sessions are running" = "%lld 個對話正在執行";
+"%lld session is waiting" = "%lld 個對話等待處理";
+"%lld sessions are waiting" = "%lld 個對話等待處理";
+"Sessions are waiting" = "有對話等待處理";
+"Sessions are running" = "有對話正在執行";
