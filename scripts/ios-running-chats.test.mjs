@@ -389,6 +389,12 @@ function alerts(host) {
       },
       call: async (method, input) => {
         if (method === 'ios.unsubscribe') return stopped.push(input.subscriptionId);
+        if (method === 'ios.hostQuery') {
+          assert.equal(input.method, 'execution');
+          return {
+            value: { kind: 'found', execution: { ...input.input, state: { kind: 'failed' } } },
+          };
+        }
         assert.equal(method, 'ios.subscribe');
         subscriptionId = input.subscriptionId;
         return { ...input, generation: 9 };
@@ -552,14 +558,83 @@ test('iOS inbox alerts show names only from the current connection and never req
   assert.doesNotMatch(JSON.stringify(shown), /secret/);
 });
 
+test('disconnect preserves pending alerts until a complete inbox resolves them', async () => {
+  const { inbox, shown, closed, store } = alerts({
+    rootId: 'root',
+    pairingId: 'aa-bb',
+    hostName: 'Mac',
+  });
+  await setImmediate();
+  await store.setNotification('approvals', true);
+  const pending = {
+    sessionId: 'chat',
+    generation: 2,
+    sessionTitle: 'Chat',
+    summary: { kind: 'permissions', requestId: 'a' },
+  };
+  inbox.set({ root: [] });
+  inbox.set({ root: [pending] });
+  await setImmediate();
+  assert.equal(shown.length, 1);
+  inbox.set({});
+  await setImmediate();
+  assert.deepEqual(closed, []);
+  inbox.set({ root: [{ ...pending, generation: 3 }] });
+  await setImmediate();
+  assert.equal(shown.length, 1);
+  assert.deepEqual(closed, []);
+  inbox.set({});
+  inbox.set({ root: [] });
+  await setImmediate();
+  assert.deepEqual(closed, [shown[0].id]);
+});
+
+test('a later success in the same page does not suppress an opted-in failure', async () => {
+  const { events, subscription, shown, store } = alerts({
+    rootId: 'root',
+    pairingId: 'aa-bb',
+    hostName: 'Mac',
+  });
+  await setImmediate();
+  await store.setNotification('failed', true);
+  const watch = store.watchConversation(
+    'root',
+    2,
+    { sessionId: 'chat', after: 2 },
+    2,
+    undefined,
+    () => {},
+  );
+  await setImmediate();
+  events['ios.subscriptionItem']({
+    rootId: 'root',
+    subscriptionId: subscription(),
+    generation: 9,
+    item: {
+      kind: 'events',
+      nextAfter: 4,
+      events: [
+        { sequence: 3, runId: 'first', fact: { kind: 'ended', failed: true } },
+        { sequence: 4, runId: 'second', fact: { kind: 'ended', failed: false } },
+      ],
+    },
+  });
+  await setImmediate();
+  assert.deepEqual(
+    shown.map((n) => n.title),
+    ['Turn failed'],
+  );
+  watch();
+});
+
 test('iOS turn alerts skip history, replay and unfenced watches', () => {
   const { trackTurns } = load('notificationPolicy', {});
   const { end } = trackTurns(5);
   const ended = (sequence) => ({ sequence, fact: { kind: 'ended', failed: false } });
-  assert.equal(trackTurns(undefined).end([ended(6)]), undefined);
-  assert.equal(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), undefined);
-  assert.deepEqual(end([ended(7), ended(8)]), ended(8));
-  assert.equal(end([ended(8)]), undefined);
+  assert.deepEqual(trackTurns(undefined).end([ended(6)]), []);
+  assert.deepEqual(end([ended(5), { sequence: 6, fact: { kind: 'opened' } }]), []);
+  assert.deepEqual(end([ended(7), ended(8)]), [ended(8)]);
+  assert.deepEqual(end([ended(8)]), []);
 });
 
 test('Server watch survives switching tabs and background; clicks cannot cross a grant change', async () => {

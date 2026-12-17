@@ -30,7 +30,7 @@ export type AlertSource = {
 };
 type Pending = AlertSource & { summary: AgentInteractionSummary };
 
-function pendingGroups(rows: Pending[]) {
+export function pendingGroups(rows: Pending[]) {
   const groups = new Map<string, { source: Pending; category: Category; requests: Set<string> }>();
   for (const source of rows) {
     const { sessionId, summary } = source;
@@ -49,8 +49,7 @@ function pendingGroups(rows: Pending[]) {
   return groups;
 }
 
-export function pendingChanges(previous: Pending[] | undefined, items: Pending[]) {
-  if (!previous) return [];
+export function pendingChanges(previous: Pending[], items: Pending[]) {
   const before = pendingGroups(previous);
   const next = pendingGroups(items);
   const changes: { source: AlertSource; category: Category; show: boolean }[] = [];
@@ -71,8 +70,10 @@ export function trackTurns(through: number | undefined, runId?: string) {
   return {
     pending: () => through !== undefined && runId !== undefined,
     end(events: readonly AgentDelivery[], finishing = false) {
-      if (through === undefined) return;
-      let latest: AgentDelivery | undefined;
+      if (through === undefined) return [];
+      // Notifications are replaced per session and category, not per page.
+      let completed: AgentDelivery | undefined;
+      let failed: AgentDelivery | undefined;
       for (const event of events) {
         if (event.sequence <= through) continue;
         through = event.sequence;
@@ -80,11 +81,14 @@ export function trackTurns(through: number | undefined, runId?: string) {
         if (event.fact.kind === 'opened') runId = event.runId;
         if (event.fact.kind === 'ended') {
           if (event.runId === runId) runId = undefined;
-          latest = event;
+          if (event.fact.failed) failed = event;
+          else completed = event;
           if (finishing) break;
         }
       }
-      return latest;
+      if (completed && failed)
+        return completed.sequence < failed.sequence ? [completed, failed] : [failed, completed];
+      return completed ? [completed] : failed ? [failed] : [];
     },
   };
 }

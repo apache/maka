@@ -550,7 +550,7 @@ function MainTabShell() {
       }
       if (
         state.status === 'connecting' ||
-        (state.status === 'offline' && state.autoReconnect !== false)
+        ((state.status === 'offline' || state.status === 'error') && state.autoReconnect !== false)
       )
         return;
       if (state.status !== 'connected' || !hasAgentEndpoint(state.connection)) return fail();

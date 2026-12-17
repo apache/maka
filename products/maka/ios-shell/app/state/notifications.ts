@@ -42,6 +42,7 @@ import {
   notificationBinding,
   notificationTarget,
   pendingChanges,
+  pendingGroups,
   trackTurns,
   type AlertSource,
   type Category,
@@ -218,30 +219,31 @@ export function watchConversation(
       if (page.kind !== 'events') return;
       // through can be ahead of the last delivered page during catch-up.
       input.after = page.nextAfter;
-      const latest = turns.end(page.events, !receive);
-      if (latest?.fact.kind !== 'ended') return;
-      if (!receive) stop();
-      void notifyEnd(
-        rootId,
-        source,
-        latest.fact.failed,
-        async () => {
-          const result = await hostQuery<ServiceMethods['agent']['execution']['output']>(
-            'agent',
-            'execution',
-            { sessionId, runId: latest.runId },
-            rootId,
-            generation,
-          );
-          return (
-            result.kind === 'found' &&
-            result.execution.sessionId === sessionId &&
-            result.execution.runId === latest.runId &&
-            result.execution.state.kind === 'failed'
-          );
-        },
-        current,
-      ).catch(report);
+      for (const latest of turns.end(page.events, !receive)) {
+        if (latest.fact.kind !== 'ended') continue;
+        if (!receive) stop();
+        void notifyEnd(
+          rootId,
+          source,
+          latest.fact.failed,
+          async () => {
+            const result = await hostQuery<ServiceMethods['agent']['execution']['output']>(
+              'agent',
+              'execution',
+              { sessionId, runId: latest.runId },
+              rootId,
+              generation,
+            );
+            return (
+              result.kind === 'found' &&
+              result.execution.sessionId === sessionId &&
+              result.execution.runId === latest.runId &&
+              result.execution.state.kind === 'failed'
+            );
+          },
+          current,
+        ).catch(report);
+      }
     },
     (cause) => {
       interrupted = true;
@@ -305,12 +307,24 @@ export function startNotifications() {
     const next = inboxSnapshot();
     untracked(() => {
       if (notificationEnabled('approvals') || notificationEnabled('questions')) {
-        for (const rootId of new Set([...Object.keys(previous), ...Object.keys(next)])) {
-          if (next[rootId] === previous[rootId]) continue;
-          for (const { source, category, show } of pendingChanges(
-            previous[rootId],
-            next[rootId] ?? [],
-          ))
+        // A missing host is disconnected, not an empty inbox. On reconnect
+        // retire resolved notices without replaying the new baseline.
+        for (const [rootId, items] of Object.entries(next)) {
+          const before = previous[rootId];
+          if (items === before) continue;
+          if (!before) {
+            const pending = pendingGroups(items);
+            for (const [id, item] of delivered) {
+              if (
+                item.rootId === rootId &&
+                (item.category === 'approvals' || item.category === 'questions') &&
+                !pending.has(item.category + ':' + item.sessionId)
+              )
+                close(id);
+            }
+            continue;
+          }
+          for (const { source, category, show } of pendingChanges(before, items))
             notify(rootId, source, category, show);
         }
       }
