@@ -122,7 +122,7 @@ function durationLabel(seconds: number) {
   return Math.floor(time / 60) + ':' + String(time % 60).padStart(2, '0');
 }
 
-let nextThumbnail = 0;
+let nextPreviewSource = 0;
 
 function AttachmentRow(props: {
   item: DraftAttachment;
@@ -131,11 +131,8 @@ function AttachmentRow(props: {
   sheet?: boolean;
 }) {
   const item = () => props.item;
-  const thumbnail = 'draft-image-' + ++nextThumbnail;
-  const zoomSource = () =>
-    !props.sheet && item().local && isPreviewableImage(item().info.mimeType)
-      ? thumbnail
-      : undefined;
+  const source = 'draft-attachment-' + ++nextPreviewSource;
+  const zoomSource = () => (props.sheet ? undefined : source);
   const label = () => item().info.name;
   const size = () => (item().info.bytes ? sizeLabel(item().info.bytes) : '');
   const detail = () => status(item());
@@ -189,7 +186,11 @@ function AttachmentRow(props: {
     <>
       <If
         when={preview()}
-        else={<AttachmentGlyph mimeType={item().info.mimeType} failed={item().kind === 'failed'} />}
+        else={
+          <View sharedElement={zoomSource()}>
+            <AttachmentGlyph mimeType={item().info.mimeType} failed={item().kind === 'failed'} />
+          </View>
+        }
       >
         {(url) => (
           <View style={{ width: 48, height: 44, borderRadius: 8, overflow: 'hidden' }}>
@@ -367,7 +368,7 @@ export function AttachmentStrip(props: {
 }
 
 export type OnAttachmentPreview = {
-  open(info: AttachmentInfo, source: AgentAttachmentImageSource): void;
+  open(info: AttachmentInfo, source: AgentAttachmentImageSource, zoomSource: string): void;
   duration(source: AgentAttachmentImageSource): Promise<number | undefined> | undefined;
 };
 
@@ -397,7 +398,7 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
                 {(location) => (
                   <AttachmentChip
                     item={item()}
-                    onPress={() => props.onPreview.open(item(), location())}
+                    onPress={(source) => props.onPreview.open(item(), location(), source)}
                     duration={() => props.onPreview.duration(location())}
                   />
                 )}
@@ -425,9 +426,10 @@ export function UploadedAttachments(props: {
 
 function AttachmentChip(props: {
   item: AttachmentInfo;
-  onPress?: () => void;
+  onPress?: (source: string) => void;
   duration?: () => Promise<number | undefined> | undefined;
 }) {
+  const zoomSource = 'chat-attachment-' + ++nextPreviewSource;
   const duration = resource(
     () => (isVideo(props.item.mimeType) ? props.duration?.() : undefined),
     (read) => read,
@@ -443,9 +445,14 @@ function AttachmentChip(props: {
     <>
       <If
         when={isVideo(props.item.mimeType)}
-        else={<AttachmentGlyph mimeType={props.item.mimeType} />}
+        else={
+          <View sharedElement={props.onPress ? zoomSource : undefined}>
+            <AttachmentGlyph mimeType={props.item.mimeType} />
+          </View>
+        }
       >
         <View
+          sharedElement={props.onPress ? zoomSource : undefined}
           style={{
             width: 36,
             height: 36,
@@ -490,7 +497,7 @@ function AttachmentChip(props: {
         testID="chat-history-attachment"
         accessibilityLabel={tr('Preview {name}', { name: props.item.name })}
         accessibilityHint={detail()}
-        onPress={() => props.onPress?.()}
+        onPress={() => props.onPress?.(zoomSource)}
         activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
         style={{
           ...chipStyle,
