@@ -160,6 +160,12 @@ export function manualHostConnection(rootId: string) {
     : null;
 }
 
+export function hasOfflineMirror(host: SavedHostItem | undefined) {
+  if (!host?.mirrored) return false;
+  const { status } = hostConnectionState(host.rootId);
+  return status === 'offline' || status === 'error';
+}
+
 export function hostListStatus(hosts: SavedHostItem[]) {
   if (!hosts.length) return 'empty';
   if (hosts.some(({ rootId }) => isHostConnected(rootId))) return 'connected';
@@ -167,7 +173,8 @@ export function hostListStatus(hosts: SavedHostItem[]) {
   for (const { rootId, mirrored } of hosts) {
     const retry = reconnects().get(rootId);
     const state = hostConnectionState(rootId);
-    if (retry?.kind === 'manual' && state.status === 'connecting') return 'connecting';
+    if ((mirrored || retry?.kind === 'manual') && state.status === 'connecting')
+      return 'connecting';
     if (mirrored || state.status === 'error') continue;
     if (retry?.kind === 'scheduled' && reconnectAvailable()) return 'connecting';
     if (retry?.kind === 'dialing' && retry.error === undefined) return 'connecting';
@@ -377,10 +384,28 @@ function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined 
     };
 }
 
-export function openChatLink(url: string, rootId: string) {
+export function openChatLink(url: string, rootId: string, preview: (path: string) => void) {
   const link = sessionLink(url, rootId);
-  if (link) deepLinkRequest.set(link);
-  else if (!/^maka:/i.test(url)) void openUrl(url);
+  if (link) return deepLinkRequest.set(link);
+  if (/^maka:/i.test(url)) return;
+  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return void openUrl(url);
+  const target = url.split(/[?#]/, 1)[0]!;
+  if (!target) return;
+  let path: string;
+  try {
+    path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
+  } catch (cause) {
+    if (!(cause instanceof URIError)) throw cause;
+    return showToast(tr('Invalid file'));
+  }
+  if (
+    !path ||
+    /[\\\0]/.test(path) ||
+    path.split('/').some((part) => !part || part === '..' || part === '.')
+  )
+    return showToast(tr('Invalid file'));
+  preview(path);
 }
 
 export function handleIncomingUrl(url: string) {

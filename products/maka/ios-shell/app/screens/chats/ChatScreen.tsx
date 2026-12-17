@@ -1055,6 +1055,10 @@ export function ChatScreen(
     composerSheet.set(null);
     void attachmentPreview.open(request);
   };
+  const onLink = (url: string) =>
+    openChatLink(url, rootId, (path) =>
+      openPreview({ location: { kind: 'remote', source: { kind: 'workspace', path } } }),
+    );
   function* attachmentRows() {
     const fence = ctrl.historyFence();
     for (const row of transcript()) {
@@ -2054,7 +2058,7 @@ export function ChatScreen(
             ? props.publishOutline
             : undefined
         }
-        rootId={rootId}
+        onLink={onLink}
         row={props.row}
         details={detailsAction(props.row.key)}
         inlineImage={attachmentPreview.inlineImage}
@@ -2289,7 +2293,7 @@ export function ChatScreen(
                 }}
               >
                 <MessageBody
-                  rootId={rootId}
+                  onLink={onLink}
                   row={row()}
                   details={detailsAction(props.turn.key)}
                   selecting={selection.active()}
@@ -3650,7 +3654,7 @@ export function ChatScreen(
                       styles={{
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
-                      onLinkPress={({ url }) => openChatLink(url, rootId)}
+                      onLinkPress={({ url }) => onLink(url)}
                     />
                   </If>
                 </View>
@@ -3760,7 +3764,7 @@ export function ChatScreen(
                         </View>
                       </If>
                       <RoomTranscriptItem
-                        rootId={rootId}
+                        onLink={onLink}
                         message={(row() as RoomTranscriptRow).message}
                         details={detailsAction(row().key)}
                         members={transcriptMembers()}
