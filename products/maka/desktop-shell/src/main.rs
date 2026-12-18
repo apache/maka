@@ -439,8 +439,9 @@ fn consume_reopen(marker: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Parses direct-launch arguments when they only select `--root` (or pass no
-/// options / Windows toast activation `-ToastActivated`); returns `None` for
-/// options like `--wsl` that still forward to `maka desktop`.
+/// options / Windows COM toast activation `-ToastActivated`, `-Embedding`,
+/// `/Embedding`); returns `None` for options like `--wsl` that still forward to
+/// `maka desktop`.
 #[cfg(windows)]
 fn direct_root_arg(args: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
     let mut root = None;
@@ -455,12 +456,14 @@ fn direct_root_arg(args: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
             if value.is_empty() || root.replace(PathBuf::from(value)).is_some() {
                 return None;
             }
-        } else if arg
-            .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("-ToastActivated"))
-        {
+        } else if arg.to_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("-ToastActivated")
+                || s.eq_ignore_ascii_case("-Embedding")
+                || s.eq_ignore_ascii_case("/Embedding")
+        }) {
             // Windows COM LocalServer32 starts the shell with `-ToastActivated`
-            // when a user clicks a toast while the desktop is closed.
+            // and appends `-Embedding` (or `/Embedding`) when a user clicks a
+            // toast while the desktop is closed.
             continue;
         } else {
             return None;
@@ -479,6 +482,16 @@ fn direct_root_arg_handles_toast_activation_and_root_options() {
     assert_eq!(direct_root_arg(&os(&["-ToastActivated"])), Some(None));
     assert_eq!(direct_root_arg(&os(&["-toastactivated"])), Some(None));
     assert_eq!(
+        direct_root_arg(&os(&["-ToastActivated", "-Embedding"])),
+        Some(None)
+    );
+    assert_eq!(
+        direct_root_arg(&os(&["-toastactivated", "/embedding"])),
+        Some(None)
+    );
+    assert_eq!(direct_root_arg(&os(&["-Embedding"])), Some(None));
+    assert_eq!(direct_root_arg(&os(&["/Embedding"])), Some(None));
+    assert_eq!(
         direct_root_arg(&os(&["--root", r"C:\Maka Root"])),
         Some(Some(PathBuf::from(r"C:\Maka Root")))
     );
@@ -487,7 +500,12 @@ fn direct_root_arg_handles_toast_activation_and_root_options() {
         Some(Some(PathBuf::from(r"C:\Maka Root")))
     );
     assert_eq!(
-        direct_root_arg(&os(&["-ToastActivated", "--root", r"C:\Maka Root"])),
+        direct_root_arg(&os(&[
+            "-ToastActivated",
+            "-Embedding",
+            "--root",
+            r"C:\Maka Root"
+        ])),
         Some(Some(PathBuf::from(r"C:\Maka Root")))
     );
     assert_eq!(direct_root_arg(&os(&["--root", ""])), None);
