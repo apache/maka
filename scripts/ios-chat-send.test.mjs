@@ -158,7 +158,11 @@ function fixture() {
       hostById: () => null,
       showToast: noop,
     },
-    './sessions': { refreshHostSessions: noop, listHostModels: async () => [] },
+    './sessions': {
+      isHostBotSession: () => false,
+      refreshHostSessions: noop,
+      listHostModels: async () => [],
+    },
     './goal': { createGoalController: () => ({}) },
     './preferences': { hapticImpact: noop, hapticNotification: noop, hapticSelection: noop },
     './attachments': {

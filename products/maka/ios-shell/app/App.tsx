@@ -18,7 +18,7 @@
  */
 
 import { startLiveActivityStore } from './state/liveActivity';
-import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
+import { closeCodeBlock, codeBlockOpen, CodeBlockModal } from './CodeBlockModal';
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
   cleanup,
@@ -291,6 +291,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 function MainTabShell() {
   const activeTab = signal(0);
   const runningOpen = signal(false);
+  const choosingLinkHost = signal(0);
   const chatSelection = signal<Selection | null>(null);
   const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
@@ -507,6 +508,7 @@ function MainTabShell() {
     const implicit = !link.rootId && hosts.length === 1;
     const selected = signal(implicit ? paired[0]!.rootId : link.rootId);
     if (!selected()) {
+      choosingLinkHost.update((count) => count + 1);
       void AlertDialog.show({
         title: tr('Open Conversation'),
         presentation: 'actionSheet',
@@ -517,11 +519,19 @@ function MainTabShell() {
           })),
           { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
         ],
-      }).then(({ action }) => {
-        if (currentDeepLink() !== link) return;
-        if (action && action !== 'cancel') selected.set(action);
-        else clearDeepLink();
-      }, fail);
+      }).then(
+        ({ action }) => {
+          choosingLinkHost.update((count) => count - 1);
+          if (currentDeepLink() !== link) return;
+          if (action && action !== 'cancel') selected.set(action);
+          else clearDeepLink();
+        },
+        (cause) => {
+          choosingLinkHost.update((count) => count - 1);
+          fail();
+          console.warn('Could not choose a computer', cause);
+        },
+      );
     }
     let openingGeneration: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -744,6 +754,9 @@ function MainTabShell() {
     return (
       <ChatListScreen
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+        shortcutsActive={() =>
+          !isPairingModalOpen() && !runningOpen() && !choosingLinkHost() && !codeBlockOpen()
+        }
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
         onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
